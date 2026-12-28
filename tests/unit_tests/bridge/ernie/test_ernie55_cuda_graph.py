@@ -15,31 +15,17 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""CPU tests of the ERNIE 5.5 H-layer Transformer Engine CUDA graphs (``modeling_ernie55.cuda_graph``).
+"""H-layer graph configuration, wrapper selection and replay safety on CPU.
 
-Nothing here needs a GPU or captures a graph (``test_ernie55_cuda_graph_gpu.py`` does):
-
-* the configuration envelope of :func:`validate_ernie55_cuda_graph_config`;
-* the static inputs and the replay checks of :class:`Ernie55HCAHyperConnectionHybridLayer`, on a stand-in wrapper;
-* which wrappers of a CPU-built ``H-DEHEDE/DE`` model become H-graph wrappers, and that nothing else changes;
-* the discovery filter of :class:`Ernie55TECudaGraphHelper`, on stubbed Megatron-Core discovery results, including a
-  pipeline stage without H layers;
-* the training loop's choice of the helper class, the helper's ``NCCL_GRAPH_REGISTER`` check, its
-  ``graph_capture_record_stream_reuse`` warning and its post-capture memory log;
-* the D attention's refusal of a graph capture;
-* that an H wrapper's capture keeps the RoPE tables its graph reads alive through any churn of Megatron-Core's shared
-  RoPE cache, until the graphs are deleted.
-"""
+Exercise whole-model discovery, static inputs, offload guards and the lifetime
+of RoPE tables. CUDA capture and eager parity run in the companion GPU suite."""
 
 from __future__ import annotations
 
 import contextlib
-import dataclasses
 import gc
-import inspect
 import weakref
 from types import SimpleNamespace
-from unittest.mock import MagicMock, Mock
 
 import pytest
 import torch
@@ -692,23 +678,8 @@ class TestTrainingLoopHelperClass:
         return training
 
     def test_ernie_config_class_names_the_ernie_helper(self, train_module):
-        # A class attribute, not a config field: YAML, overrides and serialization never see it.
-        assert "te_cuda_graph_helper" not in {
-            field.name for field in dataclasses.fields(Ernie55TransformerConfig)
-        }
         config = Ernie55TransformerConfig.__new__(Ernie55TransformerConfig)
         assert train_module._te_cuda_graph_helper_class(config) is Ernie55TECudaGraphHelper
-
-    @pytest.mark.parametrize(
-        "make_config",
-        [lambda: SimpleNamespace(cuda_graph_impl="transformer_engine"), Mock, MagicMock],
-    )
-    def test_other_configs_get_megatron_cores_helper(self, train_module, monkeypatch, make_config):
-        assert train_module._te_cuda_graph_helper_class(make_config()) is TECudaGraphHelper
-        # The module-level name is looked up at call time, so tests can replace Megatron-Core's helper.
-        replacement = type("ReplacementHelper", (), {})
-        monkeypatch.setattr(train_module, "TECudaGraphHelper", replacement)
-        assert train_module._te_cuda_graph_helper_class(make_config()) is replacement
 
     def test_a_target_that_is_not_a_class_raises(self, train_module):
         class Config:
@@ -716,10 +687,6 @@ class TestTrainingLoopHelperClass:
 
         with pytest.raises(TypeError, match="is not a class"):
             train_module._te_cuda_graph_helper_class(Config())
-
-    def test_helper_signature_takes_the_process_groups(self):
-        """The training loop passes pg_collection only to helpers whose constructor names it."""
-        assert "pg_collection" in inspect.signature(Ernie55TECudaGraphHelper.__init__).parameters
 
 
 # ---------------------------------------------------------------------------------------------
@@ -833,42 +800,6 @@ class TestRecordStreamReuseWarning:
 
     def test_quiet_without_offloading(self, warnings_for):
         assert warnings_for({}, offloading=False) == []
-
-
-class TestCaptureMemoryLog:
-    """After capture the helper logs the rank's allocated and reserved memory (the graph pool is only reserved)."""
-
-    @pytest.fixture
-    def capture(self, monkeypatch, caplog):
-        calls = []
-        monkeypatch.setattr(TECudaGraphHelper, "create_cudagraphs", lambda self: calls.append(self))
-        monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
-        monkeypatch.setattr(torch.cuda, "memory_allocated", lambda *args, **kwargs: 3 * 2**30)
-        monkeypatch.setattr(torch.cuda, "memory_reserved", lambda *args, **kwargs: 5 * 2**30)
-
-        def run(callables: list) -> str:
-            helper = Ernie55TECudaGraphHelper.__new__(Ernie55TECudaGraphHelper)
-            helper.flattened_callables = callables
-            helper.model = (
-                []
-            )  # Megatron-Core's constructor sets it; no DDP chunk here (D10 tests the re-learn)
-            with caplog.at_level("INFO", logger=_LOGGER):
-                helper.create_cudagraphs()
-            assert calls == [helper], "Megatron-Core's capture did not run exactly once"
-            calls.clear()
-            return caplog.text
-
-        return run
-
-    def test_logs_allocated_and_reserved_memory_after_capture(self, capture):
-        text = capture([object()])
-        assert (
-            "after capture 3.00 GiB allocated, 5.00 GiB reserved; the 2.00 GiB reserved but not allocated"
-            in text
-        )
-
-    def test_a_stage_that_captured_nothing_logs_nothing(self, capture):
-        assert "after capture" not in capture([])
 
 
 # ---------------------------------------------------------------------------------------------

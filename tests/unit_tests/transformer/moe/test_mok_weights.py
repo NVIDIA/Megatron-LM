@@ -266,19 +266,34 @@ def test_shared_execution_is_independent_of_activation_and_preserves_native_prec
 
 
 def test_mok_virtual_expert_config_supports_eager_native_routing():
-    """The MoK integration owns the slots and requires no HybridEP dispatcher."""
+    """MoK owns its replicas without requiring a HybridEP dispatcher."""
     kwargs = dict(
-        moe_virtual_expert_load_balance=True,
-        moe_router_dtype="fp32",
-        params_dtype=torch.bfloat16,
-        moe_token_dispatcher_type="alltoall",
-        moe_use_grouped_tensor=False,
+        moe_virtual_expert_load_balance=True, moe_router_dtype="fp32", params_dtype=torch.bfloat16
     )
-    assert _mok_transformer_config(**kwargs).moe_virtual_expert_load_balance
+    _mok_transformer_config(
+        **kwargs, moe_token_dispatcher_type="alltoall", moe_use_grouped_tensor=False
+    )
     with pytest.raises(ValueError, match="2<=expert_model_parallel_size<=64"):
         _mok_transformer_config(**kwargs, expert_model_parallel_size=1)
     with pytest.raises(ValueError, match="cuda_graph_impl='none'"):
         _mok_transformer_config(**kwargs, cuda_graph_impl="local")
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        {"gated_linear_unit": False, "activation_func_tanh_clamp_scale_linear": None},
+        {"activation_func_clamp_value": 7.0},
+        {"activation_func": situlu},
+    ],
+    ids=["not-gated", "hard-clamp", "situlu-with-tanh-clamp"],
+)
+def test_mok_rejects_incompatible_situ_clamps(overrides):
+    clamps = dict(
+        activation_func_tanh_clamp_scale=4.0, activation_func_tanh_clamp_scale_linear=25.0
+    )
+    with pytest.raises(ValueError, match="MOK supports activation_func_tanh_clamp_scale"):
+        _mok_transformer_config(**{**clamps, **overrides})
 
 
 @pytest.mark.parametrize(

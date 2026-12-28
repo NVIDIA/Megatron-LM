@@ -40,31 +40,31 @@ from __future__ import annotations
 
 import logging
 import re
-from types import SimpleNamespace
-from unittest import mock
 
 import pytest
 import torch
 
-from megatron.bridge.models.ernie import ernie55_step
 from megatron.bridge.models.ernie.ernie55_context_parallel import (
     IGNORE_LABEL,
     ernie55_per_row_lm_loss,
 )
 from megatron.bridge.models.ernie.ernie55_data import collate_ernie55_rows
 from megatron.bridge.models.ernie.ernie55_step import forward_step
-from megatron.bridge.models.ernie.modeling_ernie55 import context_parallel
 from megatron.core import parallel_state
 from megatron.core.transformer.experimental_attention_variant import dsa
 from megatron.core.transformer.multi_token_prediction import MTPLossAutoScaler, MTPLossLoggingHelper
-from megatron.training import training
-from tests.unit_tests.bridge.ernie.ernie55_cp_harness import run_cases
-from tests.unit_tests.bridge.ernie.ernie55_test_utils import mtp_tracked_losses
+from tests.unit_tests.bridge.ernie.ernie55_test_utils import (  # noqa: F401
+    assert_cp_case,
+    cp_results,
+    install_step_context,
+    mtp_tracked_losses,
+)
 from tests.unit_tests.bridge.ernie.test_ernie55_cp_model import (  # noqa: F401 - setup_rank runs on spawned ranks
     PAD_TOKEN,
     _all_reduce_sum,
     _error,
     _model_parallel,
+    _padded,
     _Rank,
     setup_rank,
 )
@@ -116,56 +116,10 @@ def _grad_errors(actual: dict, expected: dict, cp_group, cp_size: int) -> dict[s
     }
 
 
-class _Timer:
-    def start(self) -> None:
-        return None
-
-    def stop(self) -> None:
-        return None
-
-
-class _StragglerTimer:
-    def __call__(self, **kwargs) -> "_StragglerTimer":
-        return self
-
-    def __enter__(self) -> "_StragglerTimer":
-        return self
-
-    def __exit__(self, *args) -> bool:
-        return False
-
-
-def _state() -> SimpleNamespace:
-    """Native timer and rerun settings used by the training step."""
-    return SimpleNamespace(
-        timers=lambda *args, **kwargs: _Timer(),
-        straggler_timer=_StragglerTimer(),
-        cfg=SimpleNamespace(
-            rerun_state_machine=SimpleNamespace(
-                check_for_nan_in_loss=True, check_for_spiky_loss=False, spiky_loss_factor=10.0
-            )
-        ),
-    )
-
-
 def _collated(documents: list[tuple[torch.Tensor, torch.Tensor]]) -> dict:
     """The data loader's micro-batch of ``documents`` (one packed row, ``cu_seqlens`` and the pad token)."""
     row = [(tokens.tolist(), labels.tolist()) for tokens, labels in documents]
     return collate_ernie55_rows([row], pad_token_id=PAD_TOKEN)
-
-
-def _padded_documents(documents, multiple: int) -> list[tuple[torch.Tensor, torch.Tensor]]:
-    """``documents`` padded to ``multiple`` the way the step pads them at CP > 1 (pad token, label ``-100``)."""
-    padded = []
-    for tokens, labels in documents:
-        pad = -tokens.numel() % multiple
-        padded.append(
-            (
-                torch.cat([tokens, tokens.new_full((pad,), PAD_TOKEN)]),
-                torch.cat([labels, labels.new_full((pad,), IGNORE_LABEL)]),
-            )
-        )
-    return padded
 
 
 def _step(model, collated: dict, *, cp_size: int) -> dict:
@@ -176,17 +130,9 @@ def _step(model, collated: dict, *, cp_size: int) -> dict:
     MTPLossAutoScaler.set_loss_scale(torch.tensor(1.0))
     dsa.DSAIndexerLossAutoScaler.set_loss_scale(torch.tensor(float(cp_size)))
     model.zero_grad(set_to_none=True)
-    state = _state()
     flops = []
-    with (
-        mock.patch.object(training, "update_seqlen_stats_from_cu_seqlens", flops.append),
-        mock.patch.object(ernie55_step, "get_run_config", return_value=state.cfg),
-        mock.patch.object(
-            ernie55_step, "get_train_state", return_value=SimpleNamespace(iteration=0)
-        ),
-        mock.patch.object(ernie55_step, "get_timers", return_value=state.timers),
-        mock.patch.object(ernie55_step, "_stimer", state.straggler_timer),
-    ):
+    with pytest.MonkeyPatch.context() as patch:
+        install_step_context(patch, flops.append)
         output, loss_function = forward_step(iter([collated]), model)
     assert len(flops) == 1
     loss, num_tokens, report = loss_function(output)
@@ -225,11 +171,9 @@ def case_step_matches_cp1(rank: _Rank) -> None:
     reference = _build_model(
         _model_parallel(1), pattern=PATTERN, seed=seed, context_parallel_size=1, **values
     )
-    expected = _step(reference, _collated(_padded_documents(documents, 2 * cp_size)), cp_size=1)
+    expected = _step(reference, _collated(_padded(documents, 2 * cp_size)), cp_size=1)
     # CP = 1 run-to-run noise: the same documents in reverse order change only the summation order.
-    reordered = _step(
-        reference, _collated(_padded_documents(documents[::-1], 2 * cp_size)), cp_size=1
-    )
+    reordered = _step(reference, _collated(_padded(documents[::-1], 2 * cp_size)), cp_size=1)
     noise = _grad_errors(reordered["grads"], expected["grads"], None, 1)
     parallel_state.destroy_model_parallel()
 
@@ -300,28 +244,6 @@ def case_step_matches_cp1(rank: _Rank) -> None:
 CASES = ["case_step_matches_cp1"]
 
 
-@pytest.fixture(scope="module", params=[2, 4], ids=["cp2", "cp4"])
-def cp_results(request, tmp_path_factory):
-    """Run every case once on ``CP`` spawned gloo ranks."""
-    if context_parallel.load_cp_layout_api() is None:
-        pytest.skip(
-            "Megatron-Core main has no CP partition converter; ERNIE 5.5 rejects CP > 1 there"
-        )
-    return run_cases(
-        world_size=request.param,
-        module_name=__name__,
-        setup_name="setup_rank",
-        case_names=CASES,
-        workdir=tmp_path_factory.mktemp(f"ernie55_step_cp{request.param}"),
-    )
-
-
 @pytest.mark.parametrize("case", CASES, ids=[case.removeprefix("case_") for case in CASES])
 def test_forward_step_under_context_parallelism(cp_results, case):
-    failures = {
-        rank: result["error"] for rank, result in cp_results[case].items() if not result["ok"]
-    }
-    assert len(cp_results[case]) > 1, "no rank reported"
-    assert not failures, "\n".join(
-        f"--- rank {rank} ---\n{error}" for rank, error in failures.items()
-    )
+    assert_cp_case(cp_results[case])

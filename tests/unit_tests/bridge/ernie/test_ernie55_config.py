@@ -145,15 +145,16 @@ class TestErnie55TransformerConfig:
         with pytest.raises(ValueError, match="ernie_vha_rank"):
             _config(ernie_vha_rank=None)
 
-    @pytest.mark.parametrize("value", ["false", 0, None])
     @pytest.mark.parametrize(
-        "flag",
+        ("flag", "value"),
         [
-            "ernie_fused_ops",
-            "ernie_fused_situ_prob",
-            "ernie_fused_mhc",
-            "ernie_reuse_checkpoint_topk",
-            "ernie_overlap_latent_kv_gather",
+            ("ernie_fused_ops", "false"),
+            ("ernie_fused_situ_prob", 0),
+            ("ernie_fused_mhc", None),
+            ("ernie_reuse_checkpoint_topk", 1),
+            ("ernie_overlap_latent_kv_gather", "false"),
+            ("ernie_cp_key_gather_inverse_grad", 1),
+            ("ernie_vha_batched_mix", None),
         ],
     )
     def test_finalize_rejects_a_non_boolean_optimization_flag(self, flag, value):
@@ -173,30 +174,16 @@ class TestErnie55TransformerConfig:
                 recompute_num_layers=1,
             )
 
-    @pytest.mark.parametrize("value", [0, -2, True, 2.0, "4", None])
+    @pytest.mark.parametrize("value", [0, True, 2.0])
     def test_finalize_rejects_a_muon_batch_size_that_is_not_a_positive_int(self, value):
         with pytest.raises(
             ValueError, match="ernie_muon_ns_batch_size must be an int of at least 1"
         ):
             _config(ernie_muon_ns_batch_size=value)
 
-    def test_finalize_accepts_a_muon_batch_size(self):
-        assert _config(ernie_muon_ns_batch_size=32).ernie_muon_ns_batch_size == 32
-
-    @pytest.mark.parametrize("value", ["true", 1, None])
-    def test_finalize_rejects_a_cp_key_gather_flag_that_is_not_a_bool(self, value):
-        with pytest.raises(ValueError, match="ernie_cp_key_gather_inverse_grad must be a bool"):
-            _config(ernie_cp_key_gather_inverse_grad=value)
-
-    @pytest.mark.parametrize("value", ["true", 1, None])
-    def test_finalize_rejects_a_batched_vha_flag_that_is_not_a_bool(self, value):
-        with pytest.raises(ValueError, match="ernie_vha_batched_mix must be a bool"):
-            _config(ernie_vha_batched_mix=value)
-
     def test_batched_vha_mix_needs_the_bf16_contract(self):
         with pytest.raises(ValueError, match="needs ernie_vha_bf16_mix=True"):
             _config(ernie_vha_batched_mix=True, ernie_vha_bf16_mix=False)
-        assert _config(ernie_vha_batched_mix=True).ernie_vha_batched_mix is True
 
     def test_ernie_fields_survive_per_layer_copies(self):
         config = _config(

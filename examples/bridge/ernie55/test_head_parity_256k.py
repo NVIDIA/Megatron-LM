@@ -110,17 +110,8 @@ def test_original_timing_covers_each_update_and_releases_cache_once(tmp_path, mo
 
     time_training(tmp_path, train)
     assert (DDP.finish_grad_sync, Trainer.run_train_step) == originals
-    assert calls == [
-        "sync_gpu",
-        "reset",
-        "release",
-        "sync_grad",
-        "sync_gpu",
-        "sync_gpu",
-        "reset",
-        "sync_grad",
-        "sync_gpu",
-    ]
+    assert calls[:5] == ["sync_gpu", "reset", "release", "sync_grad", "sync_gpu"]
+    assert calls[5:] == ["sync_gpu", "reset", "sync_grad", "sync_gpu"]
     rows = [json.loads(line) for line in (tmp_path / "steps-01.jsonl").read_text().splitlines()]
     assert [row["iteration"] for row in rows] == [1, 2]
     assert all(

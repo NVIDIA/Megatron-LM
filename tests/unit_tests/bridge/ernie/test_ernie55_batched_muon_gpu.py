@@ -244,9 +244,7 @@ def test_batched_updates_match_the_reference():
         + ", ".join(f"({ref:.1f}, {bat:.1f})" for ref, bat in times)
     )
 
-
-def test_state_dicts_match():
-    _, _, reference, batched, _, _ = _run(32)
+    # Reuse the same three-step run for the checkpoint format comparison.
     ref_state, bat_state = reference.state_dict(), batched.state_dict()
     assert ref_state["state"].keys() == bat_state["state"].keys()
     for key, state in ref_state["state"].items():

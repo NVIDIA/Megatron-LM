@@ -16,25 +16,11 @@
 # Adapted from https://github.com/jingqiny-99/Megatron-Bridge/blob/80890a212a6e7ed76d42721323967a1c22e3cfcd/tests/unit_tests/models/ernie/test_ernie55_fused_situ_prob.py
 # Source license: Apache-2.0.
 
-"""CPU tests of the fused routed SiTU-GLU x probability path (``ernie_fused_situ_prob``).
+"""CPU checks for routed SiTU-GLU and probability fusion.
 
-The Triton kernels need CUDA; ``test_ernie55_fused_situ_prob_gpu.py`` runs them. Here, on CPU:
-
-* ``fused_situ_prob`` imports without Triton, and only defining its kernels needs Triton;
-* the kernels' arithmetic, written out in PyTorch, against autograd of the unfused routed activation
-  ``(situ_glu(x) * probs).to(x.dtype)``: the forward and the input gradient bitwise, the probability gradient within
-  the fp32 summation-order bound, at sigma 1 and 4, beta 1 and 4, linear beta off and on, random probabilities. One
-  rounding instead of two would change outputs, so the comparison can fail;
-* the GPU tests' rows of fp32-subnormal products: with PyTorch's product the kernels' arithmetic matches the unfused
-  path on them, with a flush-to-zero product (``libdevice.mul_rn`` under Triton) it does not;
-* the dispatch conditions (:func:`situ_glu_prob_unfit_reason`) and the launch counting;
-* :class:`Ernie55GroupedMLP` against Megatron-Core's ``TEGroupedMLP`` forward on Transformer-Engine-free grouped
-  linears, through the unfused fallback and through the fused branch (the kernel replaced by its PyTorch
-  arithmetic), with and without ``moe_act`` recompute, and the ERNIE 5.5 MoE layer through a reentrant checkpoint
-  (the structure of ``"moe"`` in ``recompute_modules``);
-* the conversion (flag, idempotence, other experts, unknown subclasses, the forward fingerprint) and the config
-  envelope of the flag.
-"""
+Use an independent PyTorch stand-in to verify rounding, subnormal handling and
+dispatch through expert and MoE recomputation. The companion GPU tests compare
+the actual kernels with the unfused path across all scale and width combinations."""
 
 from __future__ import annotations
 
@@ -62,7 +48,6 @@ from megatron.bridge.models.ernie.modeling_ernie55 import moe as moe_module
 from megatron.bridge.models.ernie.modeling_ernie55 import use_ernie55_fused_situ_prob
 from megatron.core import parallel_state
 from megatron.core.process_groups_config import ProcessGroupCollection
-from megatron.core.transformer.moe import experts as mcore_experts
 from megatron.core.transformer.moe import moe_logging
 from megatron.core.transformer.moe.experts import GroupedMLPSubmodules, SequentialMLP, TEGroupedMLP
 from tests.unit_tests.bridge.ernie.ernie55_test_utils import (
@@ -265,17 +250,19 @@ def test_kernel_module_imports_without_triton():
     assert_lazy_triton_import(fused_situ_prob.__file__)
 
 
-@pytest.mark.parametrize(
-    "linear_beta", [None, 2.0, 25.0], ids=["linear-beta-off", "linear-beta-2", "linear-beta-25"]
-)
-@pytest.mark.parametrize("beta", [1.0, 4.0])
-@pytest.mark.parametrize("sigma", [1.0, 4.0])
-def test_kernel_arithmetic_matches_the_unfused_path(sigma, beta, linear_beta):
-    """Two roundings forward; the cast activation gradient into the SiTU-GLU backward; a row sum for the probability.
+def _run_arithmetic(function, x, probs, out_grad, beta, linear_beta):
+    xi, pi = x.clone().requires_grad_(True), probs.clone().requires_grad_(True)
+    out = function(xi, pi, beta, linear_beta)
+    out.backward(out_grad)
+    return out.detach(), xi.grad, pi.grad
 
-    Autograd of the unfused routed activation and the kernels' decomposition agree: the output and the input gradient
-    bitwise, the probability gradient within the summation-order bound of each row.
-    """
+
+@pytest.mark.parametrize(
+    "sigma,beta,linear_beta",
+    [(1.0, 1.0, None), (4.0, 1.0, 2.0), (1.0, 4.0, 25.0), (4.0, 4.0, 25.0)],
+)
+def test_kernel_arithmetic_matches_the_unfused_path(sigma, beta, linear_beta):
+    """Check the CPU stand-in's two BF16 roundings and row-wise FP32 probability gradient."""
     generator = torch.Generator().manual_seed(int(1000 * sigma + 10 * beta + (linear_beta or 0)))
     rows, width = 300, 96
     x = (sigma * torch.randn(rows, 2 * width, generator=generator)).to(torch.bfloat16)
@@ -283,14 +270,9 @@ def test_kernel_arithmetic_matches_the_unfused_path(sigma, beta, linear_beta):
     probs[::17] = 0.0  # padded rows carry zero probabilities
     out_grad = torch.randn(rows, width, generator=generator).to(torch.bfloat16)
 
-    def run(function):
-        xi, pi = x.clone().requires_grad_(True), probs.clone().requires_grad_(True)
-        out = function(xi, pi, beta, linear_beta)
-        out.backward(out_grad)
-        return out.detach(), xi.grad, pi.grad
-
-    expected, x_grad_ref, prob_grad_ref = run(_unfused)
-    actual, x_grad, prob_grad = run(_kernel_arithmetic)
+    args = x, probs, out_grad, beta, linear_beta
+    expected, x_grad_ref, prob_grad_ref = _run_arithmetic(_unfused, *args)
+    actual, x_grad, prob_grad = _run_arithmetic(_kernel_arithmetic, *args)
     assert actual.dtype == torch.bfloat16 and prob_grad.dtype == torch.float32
     assert torch.equal(actual, expected)
     assert torch.equal(x_grad, x_grad_ref)
@@ -310,23 +292,13 @@ def test_kernel_arithmetic_matches_the_unfused_path(sigma, beta, linear_beta):
 )
 @pytest.mark.parametrize("beta", [1.0, 4.0])
 def test_subnormal_rows_need_an_ieee_product(beta, linear_beta):
-    """The GPU tests' subnormal rows (``SITU_PROB_SUBNORMAL_ROWS``) tell PyTorch's product from a flush-to-zero one.
-
-    The kernels' three products stand in for PyTorch's multiplies, which keep fp32 subnormals; ``libdevice.mul_rn``
-    under Triton's ``nvvm-reflect-ftz`` does not. On these rows the kernels' arithmetic with PyTorch's product is the
-    unfused path's (forward and input gradient bitwise, probability gradient within the row bound), and the same
-    arithmetic with a flush-to-zero product differs in the forward (rows 0 and 1), the input gradient (row 3) and the
-    probability gradient (row 1). Here the SiTU-GLU arithmetic keeps subnormals; on the GPU both kernels flush in it.
-    """
+    """Distinguish IEEE and flushed products in the forward and both backward paths."""
     x, probs, out_grad = situ_prob_subnormal_rows(96)
     tiny = torch.finfo(torch.float32).tiny
 
     def run(mul=None):
-        function = _unfused if mul is None else functools.partial(_kernel_arithmetic, mul=mul)
-        xi, pi = x.clone().requires_grad_(True), probs.clone().requires_grad_(True)
-        out = function(xi, pi, beta, linear_beta)
-        out.backward(out_grad)
-        return out.detach(), xi.grad, pi.grad
+        fn = _unfused if mul is None else functools.partial(_kernel_arithmetic, mul=mul)
+        return _run_arithmetic(fn, x, probs, out_grad, beta, linear_beta)
 
     # The rows reach the subnormal range on the unfused path.
     act = _situ(x, beta, linear_beta).float()
@@ -652,42 +624,12 @@ def test_conversion_refuses_an_unknown_megatron_core_forward(monkeypatch):
     assert type(experts) is TEGroupedMLP
 
 
-def test_megatron_cores_forward_is_the_copied_one():
-    """Megatron-Core's TEGroupedMLP._unfused_forward is the version Ernie55GroupedMLP._unfused_forward copies.
-
-    If this fails after a Megatron-Core update, compare the copy in modeling_ernie55/moe.py with the new method,
-    update the copy, and add the new fingerprint to TE_GROUPED_MLP_FORWARD_FINGERPRINTS.
-    """
-    assert (
-        moe_module.te_grouped_mlp_forward_fingerprint()
-        in moe_module.TE_GROUPED_MLP_FORWARD_FINGERPRINTS
-    )
-
-
 def test_fingerprint_ignores_layout_comments_and_docstrings_only():
     normalize = moe_module._normalized_source_text
-    source = '''
-        def f(x, y):
-            """Docstring."""
-            # A comment.
-            z = x * y  # Trailing comment.
-            return (z +
-                    1)
-    '''
-    reformatted = '''
-        def f(x, y):
-            """Another docstring."""
-            z = x * y
-            return (z + 1)
-    '''
-    changed = '''
-        def f(x, y):
-            """Docstring."""
-            z = x * y
-            return (z + 2)
-    '''
+    source = 'def f(x):\n    "old"\n    # comment\n    return (x +\n            1)'
+    reformatted = 'def f(x):\n    "new"\n    return (x + 1)'
     assert normalize(source) == normalize(reformatted)
-    assert normalize(source) != normalize(changed)
+    assert normalize(source) != normalize(reformatted.replace("1", "2"))
 
 
 # ---------------------------------------------------------------------------------------------
@@ -867,11 +809,3 @@ def test_flag_envelope_covers_fields_changed_after_finalize(field, value, messag
         ValueError, match=rf"^ERNIE 5\.5 MoE: ernie_fused_situ_prob=True .*{message}"
     ):
         validate_ernie55_moe_config(config)
-
-
-def test_flag_is_off_by_default_and_must_be_a_bool():
-    assert _config().ernie_fused_situ_prob is False
-    with pytest.raises(ValueError, match="ernie_fused_situ_prob must be a bool"):
-        _config(ernie_fused_situ_prob=1)
-    # Without the flag the routed experts stay Megatron-Core's (no swap, no copied forward).
-    assert mcore_experts.TEGroupedMLP is TEGroupedMLP

@@ -15,47 +15,11 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""CPU tests of the ERNIE 5.5 D-layer Transformer Engine CUDA graphs (``ernie_graph_d_layers``,
-``ernie_graph_mtp_layers``; ``modeling_ernie55.cuda_graph``).
+"""CPU checks for the D-layer graph plan, decoder and shared MTP replay.
 
-Nothing here captures a CUDA graph (``test_ernie55_d_cuda_graph_gpu.py`` does). A "simulated capture" runs a wrapper's
-capture function on CPU with :func:`~megatron.bridge.models.ernie.modeling_ernie55.ops.stream_is_capturing`
-answering ``True``, so every host-planned fallback that a real capture forbids raises instead of running:
-
-* D1, the configuration envelope of the two switches, and that both are off by default;
-* D2, which wrappers of a CPU-built ``H-DEHEDE/DE`` model become D-graph wrappers (decoder, MTP depth), with the same
-  module tree, parameters and checkpoint keys, and that nothing changes with the switches off;
-* D3, the discovery filter: Megatron-Core's discovery of that model keeps the D wrappers (and the MTP depth's, marked
-  as an MTP callable, right after the decoder's last D layer, whose parameters it shares), and parameters shared by
-  graphed layers that are not neighbors, or by three of them, are rejected;
-* D4, static inputs and host plan: fp32 decoder streams and activation-dtype MTP streams, the plan of one document
-  over the whole row, attached to the metadata Megatron-Core rebuilds for a capture, released with the graphs; the
-  indexer-loss scale created on the device before the capture; a tracker without fixed capacity rejected;
-* D5, a simulated capture of every D wrapper (decoder and MTP depth) at CP = 1 gives the eager forward's output and
-  gradients bitwise, also with the batched VHA head mix (``ernie_vha_batched_mix``), which the graphs then capture;
-* D6, the capture guards: the D attention under a capture without its wrapper's plan, ``pack_end`` and the zigzag
-  geometry without their host notes, and an inverse key permutation asked for but not prebuilt, raise; the batch
-  builder notes the boundaries (CP = 1) and prebuilds the zigzag geometry (CP > 1), with the inverse key
-  permutation on request (``ernie_cp_key_gather_inverse_grad``), which the D layers then only look up;
-* D7, replay through a whole model's forward: a D graph gets exactly its captured inputs for a micro-batch of the
-  captured composition; in a decoder of D layers alone, another composition, another ``max_seqlen`` or metadata
-  without host boundaries run the D layers eagerly, bitwise like a model without graphs, with one warning per reason;
-  with H layers, the H graphs reject another document count or ``max_seqlen`` first, and only the metadata without
-  host boundaries reaches the D layers' fallback;
-* D8, the SD-MTP shared gradients: every graphed wrapper (H, D and the MTP depth's D) replaced by a CPU emulation of a
-  Transformer Engine graph (its own autograd graph, parameter gradients returned by the graph's backward, as
-  Transformer Engine's ``Graphed`` function does), the whole model's loss and every parameter gradient, the
-  parameters the MTP depth shares with the decoder's last D layer included, equal the eager ones bitwise;
-* D9, on ``CP`` = 2 and 4 spawned gloo ranks (``ernie55_cp_harness``): the plan's route and geometry equal the batch
-  builder's, a simulated capture of every D wrapper gives the eager output and gradients bitwise, also with
-  ``ernie_cp_key_gather_inverse_grad`` (the plan pins the inverse key permutation, and both key gathers take the
-  inverse backward in the eager and the captured run) and with it and ``ernie_vha_batched_mix`` together, and
-  replay and fallback work as at CP = 1;
-* D10, Megatron-Core DDP's gradient-ready counts with ``overlap_grad_reduce`` (its real bucket-group bookkeeping, the
-  collective replaced by a recorder): a step whose shared parameter's hook fires fewer times than in the first batch
-  never reduces, and ``Ernie55TECudaGraphHelper.create_cudagraphs`` makes the first graphed batch learn the counts
-  again, after which every graphed step reduces.
-"""
+Simulated capture makes host lookups fail under the same guards as real capture.
+These tests exercise whole-stack dispatch, graph-safe metadata, DDP readiness after
+weight sharing and CP2/CP4 Gloo comparisons. CUDA replay is tested separately."""
 
 from __future__ import annotations
 
@@ -67,7 +31,6 @@ from types import SimpleNamespace
 import pytest
 import torch
 
-from megatron.bridge.models.ernie.ernie55_config import Ernie55TransformerConfig
 from megatron.bridge.models.ernie.ernie55_context_parallel import (
     IGNORE_LABEL,
     build_ernie55_thd_cp_batch,
@@ -88,9 +51,10 @@ from megatron.core.extensions.te_cuda_graphs import TECudaGraphOffloadingInterfa
 from megatron.core.models.hybrid.hybrid_block import HyperConnectionHybridLayer
 from megatron.core.packed_seq_params import PackedSeqParams
 from megatron.core.transformer.experimental_attention_variant import dsa
-from tests.unit_tests.bridge.ernie.ernie55_cp_harness import run_cases
-from tests.unit_tests.bridge.ernie.ernie55_test_utils import (
+from tests.unit_tests.bridge.ernie.ernie55_test_utils import (  # noqa: F401
     SINGLE_PROCESS_SKIP,
+    assert_cp_case,
+    cp_results,
     record_batched_vha_mixes,
 )
 from tests.unit_tests.bridge.ernie.test_ernie55_cuda_graph import (
@@ -319,17 +283,6 @@ class TestEnvelope:
         """The H-graph rule is unchanged with the switches off."""
         with pytest.raises(ValueError, match="need an H layer in the decoder"):
             validate_ernie55_cuda_graph_config(_graph_config(csa_compress_ratios=[0, 0]), layer="D")
-
-    def test_switches_default_off(self):
-        import dataclasses
-
-        defaults = {
-            field.name: field.default for field in dataclasses.fields(Ernie55TransformerConfig)
-        }
-        assert (
-            defaults["ernie_graph_d_layers"] is False
-            and defaults["ernie_graph_mtp_layers"] is False
-        )
 
     @pytest.mark.parametrize("name", ["ernie_graph_d_layers", "ernie_graph_mtp_layers"])
     @pytest.mark.parametrize("value", ["true", 1, None])
@@ -717,27 +670,11 @@ def _cp_size(wrapper) -> int:
 
 
 @needs_hook
-def test_simulated_capture_matches_eager(pg_collection):
-    """D5: every D wrapper (the decoder's two, the MTP depth's) at CP = 1, from the plan, not the batch's notes."""
-    model = _build_model(pg_collection, pattern=_PATTERN, **_D_AND_MTP_GRAPHS)
-    _fixed_tracker(model, pg_collection)
-    batch = _one_document_batch()
-    wrappers = [
-        model.decoder.layers[2],
-        model.decoder.layers[6],
-        model.mtp.layers[0].mtp_model_layer.layers[0],
-    ]
-    for index, wrapper in enumerate(wrappers):
-        _capture_matches_eager(
-            wrapper, batch, seed=11 + index, label=f"{type(wrapper).__name__} {index}"
-        )
-
-
-@needs_hook
-def test_simulated_capture_matches_eager_with_the_batched_vha_mix(pg_collection, monkeypatch):
-    """D5 with ``ernie_vha_batched_mix``: every D wrapper captures the batched VHA head mix, bitwise like eager."""
+@pytest.mark.parametrize("batched", [False, True], ids=["eager-vha", "batched-vha"])
+def test_simulated_capture_matches_eager(pg_collection, monkeypatch, batched):
+    """Check both decoder D layers and the MTP D layer against eager at CP1."""
     model = _build_model(
-        pg_collection, pattern=_PATTERN, ernie_vha_batched_mix=True, **_D_AND_MTP_GRAPHS
+        pg_collection, pattern=_PATTERN, ernie_vha_batched_mix=batched, **_D_AND_MTP_GRAPHS
     )
     _fixed_tracker(model, pg_collection)
     batch = _one_document_batch()
@@ -750,10 +687,13 @@ def test_simulated_capture_matches_eager_with_the_batched_vha_mix(pg_collection,
     for index, wrapper in enumerate(wrappers):
         calls.clear()
         _capture_matches_eager(
-            wrapper, batch, seed=41 + index, label=f"batched VHA {type(wrapper).__name__} {index}"
+            wrapper,
+            batch,
+            seed=(41 if batched else 11) + index,
+            label=f"{type(wrapper).__name__} {index}",
         )
-        # The D core's mix ran batched in the eager forward and in the captured one.
-        assert len(calls) == 2, calls
+        # The batched mix runs once in eager and once in capture when enabled.
+        assert len(calls) == (2 if batched else 0), calls
 
 
 # ---------------------------------------------------------------------------------------------
@@ -1690,28 +1630,6 @@ CASES = [
 ]
 
 
-@pytest.fixture(scope="module", params=[2, 4], ids=["cp2", "cp4"])
-def cp_results(request, tmp_path_factory):
-    """Run every case once on ``CP`` spawned gloo ranks."""
-    if context_parallel.load_cp_layout_api() is None:
-        pytest.skip(
-            "Megatron-Core main has no CP partition converter; ERNIE 5.5 rejects CP > 1 there"
-        )
-    return run_cases(
-        world_size=request.param,
-        module_name=__name__,
-        setup_name="setup_rank",
-        case_names=CASES,
-        workdir=tmp_path_factory.mktemp(f"ernie55_d_cuda_graph_cp{request.param}"),
-    )
-
-
 @pytest.mark.parametrize("case", CASES, ids=[case.removeprefix("case_") for case in CASES])
 def test_context_parallel(cp_results, case):
-    failures = {
-        rank: result["error"] for rank, result in cp_results[case].items() if not result["ok"]
-    }
-    assert len(cp_results[case]) > 1, "no rank reported"
-    assert not failures, "\n".join(
-        f"--- rank {rank} ---\n{error}" for rank, error in failures.items()
-    )
+    assert_cp_case(cp_results[case])

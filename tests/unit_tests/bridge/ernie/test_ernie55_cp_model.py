@@ -55,12 +55,15 @@ from megatron.bridge.models.ernie.ernie55_context_parallel import (
     IGNORE_LABEL,
     build_ernie55_thd_cp_batch,
 )
-from megatron.bridge.models.ernie.modeling_ernie55 import context_parallel
 from megatron.core import parallel_state
 from megatron.core.process_groups_config import ProcessGroupCollection
 from megatron.core.transformer.experimental_attention_variant import dsa
-from tests.unit_tests.bridge.ernie.ernie55_cp_harness import run_cases
-from tests.unit_tests.bridge.ernie.ernie55_test_utils import CPURotaryTorch, cpu_current_device
+from tests.unit_tests.bridge.ernie.ernie55_test_utils import (  # noqa: F401
+    CPURotaryTorch,
+    assert_cp_case,
+    cp_results,
+    cpu_current_device,
+)
 from tests.unit_tests.bridge.ernie.test_ernie55_cp import (
     _cpu_pos_emb_on_this_cp_rank,
     _rows_of_rank,
@@ -338,28 +341,6 @@ def case_model_full_recompute(rank: _Rank) -> None:
 CASES = ["case_model", "case_model_full_recompute"]
 
 
-@pytest.fixture(scope="module", params=[2, 4], ids=["cp2", "cp4"])
-def cp_results(request, tmp_path_factory):
-    """Run every case once on ``CP`` spawned gloo ranks."""
-    if context_parallel.load_cp_layout_api() is None:
-        pytest.skip(
-            "Megatron-Core main has no CP partition converter; ERNIE 5.5 rejects CP > 1 there"
-        )
-    return run_cases(
-        world_size=request.param,
-        module_name=__name__,
-        setup_name="setup_rank",
-        case_names=CASES,
-        workdir=tmp_path_factory.mktemp(f"ernie55_cp_model{request.param}"),
-    )
-
-
 @pytest.mark.parametrize("case", CASES, ids=[case.removeprefix("case_") for case in CASES])
 def test_context_parallel_model(cp_results, case):
-    failures = {
-        rank: result["error"] for rank, result in cp_results[case].items() if not result["ok"]
-    }
-    assert len(cp_results[case]) > 1, "no rank reported"
-    assert not failures, "\n".join(
-        f"--- rank {rank} ---\n{error}" for rank, error in failures.items()
-    )
+    assert_cp_case(cp_results[case])

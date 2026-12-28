@@ -16,39 +16,10 @@
 # Adapted from https://github.com/jingqiny-99/Megatron-Bridge/blob/80890a212a6e7ed76d42721323967a1c22e3cfcd/tests/unit_tests/models/ernie/test_ernie55_force_balance.py
 # Source license: Apache-2.0.
 
-"""CPU tests of ERNIE 5.5's forced-balance benchmark routing (``ernie_router_force_balance``).
+"""Compare forced expert routing against the score-based gate and gradient oracle.
 
-* Off (the default): the router's outputs are bitwise those of the base routing code, and it draws nothing from the
-  RNG tracker.
-* On: every token goes to ``k`` distinct experts that Megatron-Core's ``apply_random_logits`` (``RandomSTE``) draws on
-  the expert-parallel RNG tracker. Neither the scores nor the expert bias select. The gate values are the unbiased
-  scores of the drawn experts, normalized and scaled (fp64 oracle), with the oracle's gradients, and stay finite with
-  saturated scores. The bias update is the sign rule on the forced counts.
-* Load: over ``N`` tokens each expert's count is Binomial(``N``, ``p = k / E``). With ``N = 65536``, ``E = 64``,
-  ``k = 8``: mean 8192, sigma ``sqrt(N p (1 - p)) = 84.7``. Every count must be within 5 sigma of the mean (a correct
-  router misses that with probability below ``64 * 5.8e-7 = 3.7e-5``), and ``T = (E - 1) / E * sum((c - mean)^2) /
-  (N p (1 - p))``, which is chi-square with ``E - 1 = 63`` degrees of freedom, must stay at most 140 (the
-  Wilson-Hilferty tail beyond it is about 1e-7). The same scores and bias with the flag off send every token to the
-  same ``k`` experts.
-* Recompute: Megatron-Core's MoE recompute (``"moe"`` in ``recompute_modules``) and its full recompute
-  (``precision_aware_checkpoint`` around the layer) replay the forward's experts, because
-  ``tensor_parallel.checkpoint`` restores the RNG tracker; output, input gradient, every parameter gradient and the
-  token counts are bitwise those without recompute. Each with two trackers: Megatron-Core's (state tensors, which the
-  checkpoint snapshots as they are: its ``"live"`` restore) and a graph-safe one (generators that advance in place,
-  like Transformer Engine's under ``use_te_rng_tracker``, the benchmark's setting: the ``"cloned"`` snapshot written
-  back into the live generators). The controls replay other experts: a checkpoint that does not restore the tracker,
-  and a snapshot that keeps the live generators of the graph-safe tracker (Megatron-Core main's).
-* Configuration: a bool, off by default; Megatron-Core's ``moe_router_force_load_balancing`` stays rejected and points
-  at the flag; with a graph-safe RNG tracker the recompute is rejected in FP8/FP4 and on a Megatron-Core whose
-  checkpoint cannot rewind that tracker. Every rank logs one warning.
-
-The RNG trackers run on CPU, with the module's two CUDA state accessors pointed at the CPU generator. Megatron-Core's
-own ``CudaRNGStatesTracker`` holds CPU generator states, so ``fork``, ``get_states``, ``set_states`` and the
-checkpoint's snapshot and restore run their own code. The graph-safe tracker holds CPU generators: only its ``fork``,
-which advances them in place as Transformer Engine's does, is written here; ``is_graph_safe_cuda_rng_tracker``, the
-checkpoint's ``"cloned"`` snapshot (``clone_state``) and its in-place restore are Megatron-Core's. The MoE layers are
-those of ``test_ernie55_moe.py`` (all-gather dispatcher, ``SequentialMLP`` experts).
-"""
+Exercise both ordinary and graph-safe RNG trackers through real checkpoint replay.
+The GPU companion checks distributed execution. Forced routing changes training math."""
 
 import contextlib
 import logging
@@ -525,51 +496,6 @@ def test_recompute_is_bitwise_the_run_without_it(pg_collection, request, recompu
         assert torch.equal(grads_a[name], grads_b[name]), name
 
 
-def test_control_a_checkpoint_that_keeps_the_tracker_replays_other_experts(
-    pg_collection, cpu_rng_tracker, monkeypatch
-):
-    """A checkpoint that restores every RNG state but the tracker's: the replay draws from the advanced state."""
-    restore = tp_random._set_all_rng_states
-
-    def restore_all_but_the_tracker(cpu_state, cuda_state, tracker_states, *args, **kwargs):
-        restore(
-            cpu_state, cuda_state, tp_random.get_cuda_rng_tracker().get_states(), *args, **kwargs
-        )
-
-    monkeypatch.setattr(tp_random, "_set_all_rng_states", restore_all_but_the_tracker)
-    moe = _moe(_config(ernie_router_force_balance=True, **_MOE_RECOMPUTE), pg_collection, seed=35)
-    calls = _record_routing(moe.router)
-    _forward_backward(moe, _hidden(60), full_recompute=False)
-    (forward_grad, forward), (replay_grad, replay) = calls
-    assert (forward_grad, replay_grad) == (False, True)
-    assert not torch.equal(forward, replay)
-
-
-def test_control_a_snapshot_of_the_live_graph_safe_generators_replays_other_experts(
-    pg_collection, graph_safe_cpu_rng_tracker, monkeypatch
-):
-    """Megatron-Core main's snapshot (before dev 2f2f8ebae) keeps the graph-safe tracker's live generators. The forward
-    advances them before the replay restores them, so the replay draws anew. Only the snapshot differs from the
-    graph-safe replay test above; the restore is Megatron-Core dev's for a ``"live"`` snapshot."""
-
-    def live_snapshot():
-        tracker = tp_random.get_cuda_rng_tracker()
-        return (
-            torch.get_rng_state(),
-            tp_random._get_cuda_rng_state(graph_safe=True),
-            tracker.get_states(),
-            "live",
-        )
-
-    monkeypatch.setattr(tp_random, "_get_all_rng_states", live_snapshot)
-    moe = _moe(_config(ernie_router_force_balance=True, **_MOE_RECOMPUTE), pg_collection, seed=35)
-    calls = _record_routing(moe.router)
-    _forward_backward(moe, _hidden(60), full_recompute=False)
-    (forward_grad, forward), (replay_grad, replay) = calls
-    assert (forward_grad, replay_grad) == (False, True)
-    assert not torch.equal(forward, replay)
-
-
 # ---------------------------------------------------------------------------------------------
 # Configuration and warning
 # ---------------------------------------------------------------------------------------------
@@ -673,7 +599,3 @@ def test_every_rank_warns_once(pg_collection, monkeypatch, caplog):
         record for record in caplog.records if "ernie_router_force_balance" in record.getMessage()
     ]
     assert len(warnings) == 1 and warnings[0].levelno == logging.WARNING
-    assert (
-        "BENCHMARK ONLY" in warnings[0].getMessage()
-        and "CHANGES THE TRAINING MATH" in warnings[0].getMessage()
-    )

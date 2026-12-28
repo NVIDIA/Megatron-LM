@@ -48,7 +48,10 @@ from megatron.bridge.models.ernie.ernie55_step import (
     forward_step,
     get_batch,
 )
-from tests.unit_tests.bridge.ernie.ernie55_test_utils import SINGLE_PROCESS_SKIP
+from tests.unit_tests.bridge.ernie.ernie55_test_utils import (
+    SINGLE_PROCESS_SKIP,
+    install_step_context,
+)
 from tests.unit_tests.bridge.ernie.test_ernie55_builder import _build, _tiny_config
 from tests.unit_tests.bridge.ernie.test_ernie55_mhc_mtp import (  # noqa: F401 - pytest fixtures
     _cpu_nvtx,
@@ -637,9 +640,7 @@ def test_forward_step_numbers_micro_batches_for_the_expert_load_diagnostic(
     recorder = expert_load.expert_load_recorder()
     atexit.unregister(recorder._dump_at_exit)
     _randomize_(model, seed=6)
-    from megatron.training import training
-
-    monkeypatch.setattr(training, "update_seqlen_stats_from_cu_seqlens", lambda cu_seqlens: None)
+    state = install_step_context(monkeypatch, lambda cu_seqlens: None)
     _run_the_step_on_the_cpu(monkeypatch)
     rows = [
         [
@@ -649,39 +650,8 @@ def test_forward_step_numbers_micro_batches_for_the_expert_load_diagnostic(
     ]
     collated = collate_ernie55_rows(rows, pad_token_id=0)
 
-    class _Context:
-        def __call__(self, *args, **kwargs):
-            return self
-
-        def __enter__(self):
-            return self
-
-        def __exit__(self, *args):
-            return False
-
-        def start(self):
-            return None
-
-        def stop(self):
-            return None
-
-    state = SimpleNamespace(
-        timers=_Context(),
-        straggler_timer=_Context(),
-        train_state=SimpleNamespace(iteration=0),
-        cfg=SimpleNamespace(
-            profiling=None,
-            rerun_state_machine=SimpleNamespace(
-                check_for_nan_in_loss=True, check_for_spiky_loss=False, spiky_loss_factor=10.0
-            ),
-        ),
-    )
-    monkeypatch.setattr(ernie55_step, "get_timers", lambda: state.timers)
-    monkeypatch.setattr(ernie55_step, "get_train_state", lambda: state.train_state)
-    monkeypatch.setattr(ernie55_step, "get_run_config", lambda: state.cfg)
-    monkeypatch.setattr(ernie55_step, "_stimer", state.straggler_timer)
     for step in (0, 1, 2):
-        state.train_state.iteration = step
+        state.iteration = step
         for _ in range(1 if step == 2 else 2):
             output, loss_function = forward_step(iter([collated]), model)
             loss_function(output)[0].backward()

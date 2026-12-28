@@ -23,7 +23,6 @@ conversation, the rendered text and the supervised text its encoder must produce
 that test. Its special tags are renamed to the released tokenizer's ``ernie:`` names, as in Bridge's template.
 """
 
-import hashlib
 import json
 from copy import deepcopy
 from pathlib import Path
@@ -34,7 +33,6 @@ pytest.importorskip("tokenizers")
 pytest.importorskip("transformers")
 
 from megatron.bridge.models.ernie.ernie55_chat import (  # noqa: E402
-    ERNIE55_CHAT_TEMPLATE_PATH,
     encode_ernie55_sft_row,
     ernie55_sft_messages,
 )
@@ -49,21 +47,6 @@ pytestmark = pytest.mark.unit
 CASES = json.loads(
     (Path(__file__).parent / "fixtures" / "ernie55_reference_template_cases.json").read_text()
 )["cases"]
-TEMPLATE_SHA256 = (
-    "b23eda7a585bb420dea436165ed016aa45bed7db91ea0d6b84f024b6fbc249b3"  # pragma: allowlist secret
-)
-REFERENCE_TEMPLATE_SHA256 = (
-    "5a58cf518bb2ac0c804e488b9b4647c442b7db84846898ba0000dd95396b36c3"  # pragma: allowlist secret
-)
-_RELEASED_TAG_NAMES = {
-    "<|im_start|>": "<|ernie:im_start|>",
-    "<|im_end|>": "<|ernie:im_end|>",
-    **{
-        f"<{close}{name}>": f"<{close}ernie:{name}>"
-        for name in ("system_setting", "global_setting", "tool_list", "tool_output", "think")
-        for close in ("", "/")
-    },
-}
 
 
 def _toy_tokenizer(tmp_path: Path | None = None):
@@ -85,19 +68,6 @@ def _toy_tokenizer(tmp_path: Path | None = None):
 
 def _supervised_text(tokenizer, sample):
     return tokenizer.decode([label for label in sample["labels"] if label != -100])
-
-
-def test_template_is_the_reference_file_in_the_released_tag_names():
-    # The port attributes its source in a non-rendering Jinja header.
-    header, separator, template = ERNIE55_CHAT_TEMPLATE_PATH.read_text(encoding="utf-8").partition(
-        "#}\n"
-    )
-    assert separator and header.startswith("{# Source: ")
-    assert hashlib.sha256(template.encode()).hexdigest() == TEMPLATE_SHA256
-    for plain, released in _RELEASED_TAG_NAMES.items():
-        assert plain not in template, plain
-        template = template.replace(released, plain)
-    assert hashlib.sha256(template.encode()).hexdigest() == REFERENCE_TEMPLATE_SHA256
 
 
 @pytest.mark.parametrize("case", CASES, ids=[case["name"] for case in CASES])

@@ -19,31 +19,24 @@
 
 import numpy as np
 import pytest
-from compare_optimizer_256k import (
-    DEFAULT_FIXTURE,
-    FIXTURES,
-    SHAPES,
-    coordinates,
-    errors,
-    read_arrays,
-)
+from compare_optimizer_256k import FIXTURES, SHAPES, coordinates, errors, read_arrays
 
 
 def test_master_shards_are_joined_by_logical_coordinate(tmp_path, monkeypatch):
     name = "last_shared_fc2"
     monkeypatch.setitem(SHAPES, name, (2, 2048))
+    expected_indices = np.array([0, 1021, 2042, 3063, 4084])
     records = []
     for rank, (start, end) in enumerate(((2048, 4096), (0, 2048))):
         records.append(
             {"rank": rank, "observed": {name: {"primary": True, "start": start, "end": end}}}
         )
-        ix = coordinates(name)
-        ix = ix[(start <= ix) & (ix < end)][::-1]
+        ix = expected_indices[(start <= expected_indices) & (expected_indices < end)][::-1]
         pre = ix.astype(np.float32) + 1
         post = np.nextafter(pre, np.float32(np.inf))
         np.savez(tmp_path / f"{rank:02}-{name}.npz", index=ix, pre=pre, grad=-pre, post=post)
     data = read_arrays(tmp_path, records, name)
-    expected = coordinates(name).astype(np.float32) + 1
+    expected = expected_indices.astype(np.float32) + 1
     np.testing.assert_array_equal(data["grad"], -expected)
     np.testing.assert_array_equal(data["delta"], np.spacing(expected).astype(np.float64))
     assert data["delta"].dtype == np.float64
@@ -70,29 +63,16 @@ def test_relative_peak_and_l2_gate_each_apply():
 
 
 @pytest.mark.parametrize(
-    "name,cp,ga,docs,doc_length",
-    [("uniform-256k", 16, 8, 8, 32768), ("single-1m", 64, 16, 1, 1048576)],
+    "name,cp,docs,doc_length", [("uniform-256k", 16, 8, 32768), ("single-1m", 64, 1, 1048576)]
 )
-def test_optimizer_fixture_positions(name, cp, ga, docs, doc_length):
+def test_optimizer_fixture_positions(name, cp, docs, doc_length):
     fixture = FIXTURES[name]
-    assert (fixture.cp, fixture.ga, fixture.documents, fixture.document_length) == (
-        cp,
-        ga,
-        docs,
-        doc_length,
-    )
-    assert DEFAULT_FIXTURE == FIXTURES["uniform-256k"]
-    expected = np.arange(fixture.length)
-    for zigzag in (False, True):
-        shards = [fixture.physical_positions(rank, zigzag=zigzag) for rank in range(cp)]
-        np.testing.assert_array_equal(np.sort(np.concatenate(shards)), expected)
-        if zigzag:
-            tile = doc_length // (2 * cp)
-            np.testing.assert_array_equal(shards[0][:tile], np.arange(tile))
-            np.testing.assert_array_equal(
-                shards[0][tile : 2 * tile], np.arange(doc_length - tile, doc_length)
-            )
-        else:
-            np.testing.assert_array_equal(np.concatenate(shards), expected)
+    rows = np.arange(docs * doc_length)
+    chunks = rows.reshape(docs, 2 * cp, -1)
+    for rank, contiguous in enumerate(rows.reshape(cp, -1)):
+        np.testing.assert_array_equal(fixture.physical_positions(rank, zigzag=False), contiguous)
+        # Every document contributes a front chunk and its mirrored tail in that order.
+        zigzag = chunks[:, [rank, 2 * cp - 1 - rank]].reshape(-1)
+        np.testing.assert_array_equal(fixture.physical_positions(rank, zigzag=True), zigzag)
     with pytest.raises(ValueError, match="Invalid CP rank"):
         fixture.physical_positions(cp, zigzag=False)

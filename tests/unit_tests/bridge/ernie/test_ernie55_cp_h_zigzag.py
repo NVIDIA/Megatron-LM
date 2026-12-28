@@ -64,7 +64,10 @@ from megatron.core import parallel_state
 from megatron.core.transformer.experimental_attention_variant import dsa
 from megatron.core.transformer.multi_token_prediction import MTPLossAutoScaler, MTPLossLoggingHelper
 from megatron.core.transformer.transformer_config import TransformerConfig
-from tests.unit_tests.bridge.ernie.ernie55_cp_harness import run_cases
+from tests.unit_tests.bridge.ernie.ernie55_test_utils import (  # noqa: F401
+    assert_cp_case,
+    cp_results,
+)
 from tests.unit_tests.bridge.ernie.test_ernie55_cp_model import (
     PAD_TOKEN,
     _all_reduce_sum,
@@ -416,28 +419,6 @@ def case_h_zigzag_stack_full_recompute(rank: _Rank) -> None:
 CASES = ["case_h_zigzag_stack", "case_h_zigzag_stack_full_recompute"]
 
 
-@pytest.fixture(scope="module", params=[2, 4], ids=["cp2", "cp4"])
-def cp_results(request, tmp_path_factory):
-    """Run every case once on ``CP`` spawned gloo ranks."""
-    if context_parallel.load_cp_layout_api() is None:
-        pytest.skip(
-            "Megatron-Core main has no CP partition converter; ERNIE 5.5 rejects CP > 1 there"
-        )
-    return run_cases(
-        world_size=request.param,
-        module_name=__name__,
-        setup_name="setup_rank",
-        case_names=CASES,
-        workdir=tmp_path_factory.mktemp(f"ernie55_cp_h_zigzag{request.param}"),
-    )
-
-
 @pytest.mark.parametrize("case", CASES, ids=[case.removeprefix("case_") for case in CASES])
 def test_h_layer_zigzag_stack_under_context_parallelism(cp_results, case):
-    failures = {
-        rank: result["error"] for rank, result in cp_results[case].items() if not result["ok"]
-    }
-    assert len(cp_results[case]) > 1, "no rank reported"
-    assert not failures, "\n".join(
-        f"--- rank {rank} ---\n{error}" for rank, error in failures.items()
-    )
+    assert_cp_case(cp_results[case])

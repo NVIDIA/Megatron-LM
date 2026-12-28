@@ -54,17 +54,8 @@ def test_small_reduces_follow_original_owners_and_reuse_window_storage(monkeypat
     assert reducer.small_reduce_calls == 5
     assert reducer.coalescing_buffer_bytes == (3 + 4 + 6 + 8 + 9) * 4
     assert [i for i, writes in enumerate(reducer.small_writes) if writes] == [0, 1, 3, 6, 7]
-    assert [[owner for owner, *_ in group] for group in reducer.small_flushes] == [
-        [],
-        [],
-        [],
-        [0, 1],
-        [],
-        [],
-        [],
-        [1],
-        [],
-    ]
+    flush_owners = [[owner for owner, *_ in group] for group in reducer.small_flushes]
+    assert flush_owners == [[], [], [], [0, 1], [], [], [], [1], []]
 
     # Exercise both windows twice. Send tensors may alias the same arena in
     # different windows, but each owner must observe the right input and target.

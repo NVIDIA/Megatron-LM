@@ -18,7 +18,13 @@
 # Adapted from https://github.com/jingqiny-99/Megatron-Bridge/blob/80890a212a6e7ed76d42721323967a1c22e3cfcd/tests/unit_tests/models/ernie/ernie55_test_utils.py
 # Source license: Apache-2.0.
 
-"""Helpers shared by the ERNIE 5.5 CPU unit tests."""
+# Graph prerequisites and CP harness adapted from:
+# https://github.com/jingqiny-99/Megatron-Bridge/tree/80890a212a6e7ed76d42721323967a1c22e3cfcd/tests/unit_tests/models/ernie
+# Sources: test_ernie55_cuda_graph_gpu.py, test_ernie55_d_cuda_graph_gpu.py, test_ernie55_cp_model.py.
+# Also adapted from test_ernie55_step.py and test_ernie55_step_cp.py at the same revision.
+# Source license: Apache-2.0.
+
+"""Shared fixtures and numerical checks for ERNIE 5.5 tests."""
 
 from __future__ import annotations
 
@@ -500,3 +506,181 @@ def compare_mhc_gate_samples(
         if (x.mean() - y.mean()).abs() > 1e-2 * y.mean().abs():
             failures.append(f"{name} local means differ: {x.mean().item()} vs {y.mean().item()}")
     return failures, names
+
+
+def graph_model_config(*, local_rows: int, streams: int) -> dict[str, Any]:
+    """Build a fresh graph configuration with the same H and D geometry in both GPU suites."""
+    return dict(
+        normalization="RMSNorm",
+        layernorm_epsilon=1e-06,
+        attention_dropout=0.0,
+        hidden_dropout=0.0,
+        add_bias_linear=False,
+        experimental_attention_variant="dsv4_hybrid",
+        apply_rope_fusion=False,
+        bias_activation_fusion=False,
+        gradient_accumulation_fusion=False,
+        bf16=True,
+        params_dtype=torch.bfloat16,
+        init_method_std=0.02,
+        cp_partition_mode="contiguous",
+        cp_comm_type="all_gather",
+        dsa_kernel_backend="cudnn",
+        dsa_indexer_loss_coeff=0.01,
+        dsa_indexer_use_sparse_loss=True,
+        dsa_indexer_k_norm_fp32=True,
+        gated_linear_unit=True,
+        ffn_hidden_size=2048,
+        enable_mhc_connections=True,
+        mhc_num_residual_streams=streams,
+        ernie_fused_mhc=True,
+        recompute_granularity="selective",
+        recompute_modules=["layernorm"],
+        cuda_graph_impl="transformer_engine",
+        cuda_graph_modules=["attn"],
+        use_te_rng_tracker=True,
+        max_seqlen_per_dp_cp_rank=local_rows,
+        # H layers use 64 heads of width 512.
+        hidden_size=1024,
+        num_attention_heads=64,
+        q_lora_rank=512,
+        v_head_dim=512,
+        qk_pos_emb_head_dim=64,
+        output_projection_groups=8,
+        output_projection_lora_rank=512,
+        csa_window_size=128,
+        csa_compress_rotary_base=160000.0,
+        ernie_vha_rank=16,
+        # D layers use absorbed MLA and a cuDNN indexer.
+        ernie_d_num_attention_heads=64,
+        ernie_d_q_lora_rank=1024,
+        ernie_d_kv_lora_rank=512,
+        ernie_d_qk_head_dim=448,
+        ernie_d_qk_pos_emb_head_dim=64,
+        ernie_d_v_head_dim=256,
+        ernie_d_rotary_base=10000.0,
+        dsa_indexer_n_heads=64,
+        dsa_indexer_head_dim=128,
+        dsa_indexer_topk=2048,
+    )
+
+
+def missing_graph_dependencies(world_size: int, *, require_hadamard: bool) -> tuple[str, ...]:
+    """Check all graph prerequisites, including the D layer's Hadamard transform."""
+    if not torch.cuda.is_available():
+        return ("CUDA devices",)
+    missing = []
+    if (
+        torch.cuda.device_count() < world_size
+        or int(os.environ.get("WORLD_SIZE", "1")) != world_size
+    ):
+        missing.append(
+            f"{world_size} GPUs and a {world_size}-rank launch "
+            f"(torch.distributed.run --nproc-per-node {world_size})"
+        )
+    expandable = [
+        name
+        for name in ("PYTORCH_CUDA_ALLOC_CONF", "PYTORCH_ALLOC_CONF")
+        if "expandable_segments:True" in os.environ.get(name, "")
+    ]
+    if expandable and os.environ.get("NCCL_GRAPH_REGISTER") != "0":
+        missing.append(
+            f"NCCL_GRAPH_REGISTER=0 ({expandable[0]} enables expandable segments, as Ernie55TECudaGraphHelper checks)"
+        )
+    packages = [("transformer_engine.pytorch", "Transformer Engine"), ("triton", "Triton")]
+    if require_hadamard:
+        packages.append(("fast_hadamard_transform", "fast_hadamard_transform"))
+    for module_name, label in packages:
+        try:
+            importlib.import_module(module_name)
+        except Exception as error:
+            missing.append(f"{label} ({type(error).__name__}: {error})")
+    major, minor = torch.cuda.get_device_capability()
+    if major < 9:
+        missing.append(f"an SM90+ GPU (found sm_{major}{minor})")
+    try:
+        from flash_mla import flash_mla_sparse_fwd  # noqa: F401
+    except Exception as error:
+        missing.append(f"FlashMLA flash_mla_sparse_fwd ({type(error).__name__}: {error})")
+    try:
+        from cudnn import DSA  # noqa: F401
+    except Exception as error:
+        missing.append(f"cudnn-frontend DSA ({type(error).__name__}: {error})")
+    from megatron.bridge.models.ernie.modeling_ernie55 import context_parallel
+    from megatron.core.transformer.experimental_attention_variant.csa_utils import (
+        thd_layout_kernels,
+    )
+    from megatron.core.transformer.experimental_attention_variant.deepseek_v4_hybrid_attention import (
+        DSv4HybridAttention,
+    )
+
+    if not getattr(thd_layout_kernels, "_CUTE_AVAILABLE", False):
+        missing.append("CuTe DSL (nvidia-cutlass-dsl) for DSv4's THD CP kernels")
+    if not callable(getattr(DSv4HybridAttention, "_post_o_group_proj", None)):
+        missing.append("Megatron-Core's DSv4 _post_o_group_proj hook (dev f78809f6d or later)")
+    if context_parallel.load_cp_layout_api() is None:
+        missing.append("Megatron-Core's CP partition converter (dev)")
+    return tuple(missing)
+
+
+def assert_all_ranks(failures: list[str], label: str) -> None:
+    """Fail on every rank if any rank failed, so no rank waits in a later collective."""
+    import torch.distributed as dist
+
+    gathered = [None] * dist.get_world_size()
+    dist.all_gather_object(gathered, failures)
+    problems = [
+        f"rank {rank}: {failure}" for rank, items in enumerate(gathered) for failure in items
+    ]
+    assert not problems, f"{label}:\n" + "\n".join(problems[:40])
+
+
+@pytest.fixture(scope="module", params=[2, 4], ids=["cp2", "cp4"])
+def cp_results(request, tmp_path_factory):
+    """Run a module's CASES together under one Gloo launch per CP size."""
+    from megatron.bridge.models.ernie.modeling_ernie55 import context_parallel
+    from tests.unit_tests.bridge.ernie.ernie55_cp_harness import run_cases
+
+    if context_parallel.load_cp_layout_api() is None:
+        pytest.skip("ERNIE 5.5 requires the CP partition converter for CP > 1")
+    return run_cases(
+        world_size=request.param,
+        module_name=request.module.__name__,
+        setup_name="setup_rank",
+        case_names=request.module.CASES,
+        workdir=tmp_path_factory.mktemp(f"ernie55_cp{request.param}"),
+    )
+
+
+def assert_cp_case(results: dict) -> None:
+    """Report every failed rank of a distributed comparison."""
+    assert len(results) > 1, "no rank reported"
+    failures = [
+        f"--- rank {rank} ---\n{result['error']}"
+        for rank, result in results.items()
+        if not result["ok"]
+    ]
+    assert not failures, "\n".join(failures)
+
+
+def install_step_context(monkeypatch, record_lengths):
+    """Supply timers and mutable iteration state to the real forward step in CPU tests."""
+    from unittest.mock import MagicMock
+
+    from megatron.bridge.models.ernie import ernie55_step
+    from megatron.training import training
+    from megatron.training.config import RerunStateMachineConfig
+
+    state = types.SimpleNamespace(iteration=0)
+    cfg = types.SimpleNamespace(
+        profiling=None,
+        rerun_state_machine=RerunStateMachineConfig(
+            check_for_nan_in_loss=True, check_for_spiky_loss=False, spiky_loss_factor=10.0
+        ),
+    )
+    monkeypatch.setattr(training, "update_seqlen_stats_from_cu_seqlens", record_lengths)
+    monkeypatch.setattr(ernie55_step, "get_run_config", lambda: cfg)
+    monkeypatch.setattr(ernie55_step, "get_train_state", lambda: state)
+    monkeypatch.setattr(ernie55_step, "get_timers", MagicMock())
+    monkeypatch.setattr(ernie55_step, "_stimer", MagicMock())
+    return state

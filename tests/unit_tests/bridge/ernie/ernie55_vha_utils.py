@@ -144,28 +144,6 @@ def mix_gradients(
     return result
 
 
-def compare_numerics(
-    case: str, *, device: torch.device, seed: int = 0, rows: int = ROWS
-) -> dict[str, float]:
-    """Batched against ``torch.matmul`` at one case: differing elements, mix-gradient ulps, factor-gradient errors."""
-    inputs = make_inputs(case, device=device, rows=rows, seed=seed)
-    matmul = vha_step(*inputs, batched_mix=False)
-    batched = vha_step(*inputs, batched_mix=True)
-    report = {}
-    for name, expected, actual in zip(("output", "d_out", "d_u", "d_v"), matmul, batched):
-        report[f"{name}_differing"] = int((expected != actual).sum().item())
-        report[f"{name}_max_rel"] = (
-            (actual.float() - expected.float()).abs().max() / expected.float().abs().max()
-        ).item()
-    out, u, v, grad = inputs
-    mix = mix_gradients(out, u=u, v=v, grad=grad)
-    report["d_mix_differing"] = int((mix["matmul"] != mix["batched"]).sum().item())
-    difference = (mix["batched"].float() - mix["matmul"].float()).abs().max()
-    report["d_mix_max_rel"] = (difference / mix["matmul"].float().abs().max()).item()
-    report["d_mix_max_ulps_own_entry"] = bf16_ulp_distance(mix["batched"], mix["matmul"])
-    return report
-
-
 def _time(run, *, iters: int, label: str) -> list[float]:
     """Milliseconds of ``run()`` per iteration (CUDA events), each iteration in an NVTX range ``label``."""
     times = []

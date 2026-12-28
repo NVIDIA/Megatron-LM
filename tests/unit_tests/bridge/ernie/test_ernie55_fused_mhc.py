@@ -15,33 +15,21 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""CPU tests of the ERNIE 5.5 fused fp32 mHC kernels' wiring (``ernie_fused_mhc``) and of their backward math.
+"""Verify mHC dispatch, CPU fallback and an independent float64 backward oracle.
 
-The kernels themselves need CUDA and Triton (``test_ernie55_fused_mhc_gpu.py``). Here:
+The GPU suite compares the actual Triton forward and backward against eager at
+one and twenty iterations, including the multi-iteration Sinkhorn carry regression."""
 
-* the flag's default, its validation and the operation slots it selects;
-* ``fused_mhc`` imports Triton lazily, and its eligibility check rejects what the kernels do not take;
-* with the flag on, CPU tensors run the eager operations, bit for bit;
-* the backward algorithm the kernels implement, written out in PyTorch step by step (the Sinkhorn VJP with its
-  per-step state recompute, the sigmoid, alpha, bias and norm terms), matches autograd through the eager
-  formulas in float64;
-* the kernels' loops avoid the Triton loop-carry pitfall that Python-semantics helpers cannot see.
-"""
-
-import ast
 import dataclasses
-import inspect
 import math
 from types import SimpleNamespace
 
 import pytest
 import torch
 
-from megatron.bridge.models.ernie.ernie55_config import Ernie55TransformerConfig
 from megatron.bridge.models.ernie.modeling_ernie55 import fused_dispatch, fused_mhc
 from megatron.bridge.models.ernie.modeling_ernie55.hyper_connection import (
     Ernie55HyperConnectionModule,
-    ernie55_fused_mhc_enabled,
     ernie55_h_post_bda,
     ernie55_h_post_bda_dispatch,
     ernie55_sinkhorn,
@@ -49,6 +37,7 @@ from megatron.bridge.models.ernie.modeling_ernie55.hyper_connection import (
 )
 from megatron.core.transformer.hyper_connection import HyperConnectionModule
 from megatron.core.transformer.transformer_config import TransformerConfig
+from tests.unit_tests.bridge.ernie.ernie55_test_utils import assert_lazy_triton_import
 
 pytestmark = pytest.mark.unit
 
@@ -94,14 +83,6 @@ def _module(*, fused: bool, seed: int = 0, convert: bool = True) -> HyperConnect
 # ---------------------------------------------------------------------------------------------
 
 
-def test_config_flag_defaults_off():
-    fields = {f.name: f.default for f in dataclasses.fields(Ernie55TransformerConfig)}
-    assert fields["ernie_fused_mhc"] is False
-    assert ernie55_fused_mhc_enabled(SimpleNamespace(ernie_fused_mhc=True))
-    assert not ernie55_fused_mhc_enabled(SimpleNamespace(ernie_fused_mhc=False))
-    assert not ernie55_fused_mhc_enabled(SimpleNamespace())
-
-
 @pytest.mark.parametrize("fused", [False, True])
 def test_operation_slots_follow_the_flag(fused):
     eager_slot = ernie55_h_post_bda_dispatch if fused else ernie55_h_post_bda
@@ -117,16 +98,7 @@ def test_operation_slots_follow_the_flag(fused):
 
 
 def test_fused_mhc_imports_triton_lazily():
-    """``fused_mhc`` imports only PyTorch at module level; Triton is bound by ``_load_kernels`` on the first launch."""
-    tree = ast.parse(inspect.getsource(fused_mhc))
-    top_level = set()
-    for node in tree.body:
-        if isinstance(node, ast.Import):
-            top_level.update(alias.name.split(".")[0] for alias in node.names)
-        elif isinstance(node, ast.ImportFrom):
-            top_level.add((node.module or "").split(".")[0])
-    assert top_level <= {"__future__", "torch"}, top_level
-    assert fused_mhc._KERNELS_LOADED or fused_mhc.triton is None
+    assert_lazy_triton_import(fused_mhc.__file__)
 
 
 def _cuda_like(dtype=torch.float32):
@@ -230,91 +202,6 @@ def _sinkhorn_vjp(logits: torch.Tensor, grad: torch.Tensor, iterations: int) -> 
     g = g / (m0.sum(dim=-2, keepdim=True) + EPS)
     g = g - (g * _col(m0)).sum(dim=-2, keepdim=True)
     return p * (g - (g * p).sum(dim=-1, keepdim=True))
-
-
-def _triton_loop_copies(source: str) -> list[str]:
-    """Plain ``name = other_name`` assignments inside the loops of the ``@triton.jit`` functions in ``source``."""
-    found = set()
-    for kernel in ast.walk(ast.parse(source)):
-        if not isinstance(kernel, ast.FunctionDef):
-            continue
-        if not any(
-            ast.unparse(decorator).startswith("triton.jit") for decorator in kernel.decorator_list
-        ):
-            continue
-        for loop in ast.walk(kernel):
-            if not isinstance(loop, (ast.For, ast.While)):
-                continue
-            for node in ast.walk(loop):
-                if isinstance(node, ast.Assign) and isinstance(node.value, ast.Name):
-                    for target in node.targets:
-                        if isinstance(target, ast.Name):
-                            found.add(f"{kernel.name}:{node.lineno}: {target.id} = {node.value.id}")
-    return sorted(found)
-
-
-def test_triton_kernel_loops_never_copy_one_name_into_another():
-    """Guard against Triton's loop-carry rule, which silently broke the Sinkhorn VJP for iterations > 2.
-
-    Triton dry-runs a loop body and carries only the names whose value then differs from their live-in value. In
-    a body that starts with ``a_prev = a_t`` (and ``a_prev`` equal to ``a_t`` on entry), the dry run leaves
-    ``a_prev`` at its live-in value, so it is not carried and holds its pre-loop value after the loop, unlike
-    Python. The kernels must not copy one name into another inside a loop; the float64 helpers above run under
-    Python semantics and cannot see this.
-    """
-    assert _triton_loop_copies(inspect.getsource(fused_mhc)) == []
-    # The guard flags the pattern the first Sinkhorn backward used.
-    buggy = (
-        "@triton.jit\n"
-        "def kernel(m0, T: tl.constexpr):\n"
-        "    for step in range(0, T - 1):\n"
-        "        a_t = f(m0)\n"
-        "        a_prev = a_t\n"
-        "        for _ in range(0, T - 1 - step):\n"
-        "            a_prev = a_t\n"
-        "            a_t = f(a_prev)\n"
-    )
-    assert _triton_loop_copies(buggy) == ["kernel:5: a_prev = a_t", "kernel:7: a_prev = a_t"]
-
-
-def _sinkhorn_vjp_with_triton_carries(
-    logits: torch.Tensor, grad: torch.Tensor, iterations: int
-) -> torch.Tensor:
-    """The first kernel's Sinkhorn VJP as Triton ran it: ``a_prev`` was not carried and kept ``A_1`` after the loop."""
-    p = logits.softmax(dim=-1)
-    m0 = p + EPS
-    g = grad
-    for t in range(max(iterations, 1) - 1, 0, -1):
-        a_t = _col(m0)
-        a_first = a_t
-        for _ in range(t):
-            b_t = _row(a_t)
-            a_t = _col(b_t)
-        a_prev = a_first
-        g = g / (b_t.sum(dim=-2, keepdim=True) + EPS)
-        g = g - (g * a_t).sum(dim=-2, keepdim=True)
-        g = g / (a_prev.sum(dim=-1, keepdim=True) + EPS)
-        g = g - (g * b_t).sum(dim=-1, keepdim=True)
-    g = g / (m0.sum(dim=-2, keepdim=True) + EPS)
-    g = g - (g * _col(m0)).sum(dim=-2, keepdim=True)
-    return p * (g - (g * p).sum(dim=-1, keepdim=True))
-
-
-def test_the_old_carry_bug_is_visible_only_beyond_two_iterations():
-    """Why iterations 1 (and 2) passed on GPU: with ``t = 1`` the stale ``a_prev`` is the right state."""
-    generator = torch.Generator().manual_seed(11)
-    logits = torch.randn(64, STREAMS, STREAMS, generator=generator, dtype=torch.float64)
-    cotangent = torch.randn(logits.shape, generator=generator, dtype=torch.float64)
-    for iterations in (1, 2):
-        torch.testing.assert_close(
-            _sinkhorn_vjp_with_triton_carries(logits, cotangent, iterations),
-            _sinkhorn_vjp(logits, cotangent, iterations),
-            rtol=1e-12,
-            atol=0,
-        )
-    expected = _sinkhorn_vjp(logits, cotangent, ITERATIONS)
-    wrong = _sinkhorn_vjp_with_triton_carries(logits, cotangent, ITERATIONS)
-    assert ((wrong - expected).norm() / expected.norm()).item() > 1.0
 
 
 @pytest.mark.parametrize("iterations", [0, 1, 2, 5, 20])

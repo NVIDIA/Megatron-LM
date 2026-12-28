@@ -15,59 +15,15 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""GPU tests of the ERNIE 5.5 H-layer Transformer Engine CUDA graphs: captured graphs against eager execution.
+"""Validate H-layer CUDA graph replay at CP2 and CP4 on four GPUs.
 
-Needs four GPUs (SM90+), Transformer Engine, Triton, FlashMLA, the cuDNN frontend DSA kernels, CuTe DSL and a
-Megatron-Core dev build with the CP partition converter and the DSv4 ``_post_o_group_proj`` hook (dev f78809f6d or
-later). Launch on all four ranks (CP = 2 runs as two CP groups of two ranks, CP = 4 as one group)::
-
-    ERNIE55_GPU_STRICT=1 uv run python -m torch.distributed.run --nproc-per-node 4 -m pytest -rA \\
-        -o log_cli=true -o log_cli_level=INFO tests/unit_tests/models/ernie/test_ernie55_cuda_graph_gpu.py
-
-Without them the tests skip and name what is missing; ``ERNIE55_GPU_STRICT=1`` turns the skips into failures. Every
-rank runs the same tests; failures are gathered so all ranks fail together.
-
-Each test builds a one-H-layer ERNIE 5.5 model (pattern ``"H-"``) at CP = 2 and CP = 4 (contiguous THD, 1024 rows per
-rank) with fp32 decoder streams, the fused mHC kernels (``ernie_fused_mhc``), ``layernorm`` recompute, Transformer
-Engine graphs of the attention (``cuda_graph_impl="transformer_engine"``, ``cuda_graph_modules=["attn"]``) and the TE
-RNG tracker, so its decoder's H wrapper is an ``Ernie55HCAHyperConnectionHybridLayer``. The tests capture that wrapper
-with Transformer Engine's ``make_graphed_callables`` on the wrapper's own static inputs, with the arguments
-Megatron-Core's ``TECudaGraphHelper`` passes at PP = 1 (one graph, order ``[1, -1]``, buffer reuse), and replay it
-through the wrapper's ``__call__``, as training does. The input streams have the scale of an embedding at
-initialization (std 0.02), where the attention update is a large part of the layer output, so a graph that replayed
-stale inputs could not hide behind the mixed streams.
-
-Gate of a graph replay against an eager run of the same row: the output, the input gradient and every parameter
-gradient have cosine >= 0.9999 and relative L2 <= 1e-2, widened to 3 times the eager run-to-run noise where that is
-larger (the cuDNN DSA backward and the compressor accumulate with atomics). The output and the input gradient are fp32
-in both. For the three replicated scalar mHC gates, compare eight paired local means and
-every CP-reduced gradient at the original 1% bound. Each graph call must replay once.
-
-* ``test_graph_matches_eager`` (G1): one document over the whole row, the full-size row shape.
-* ``test_graph_replays_new_rows`` (G2): one graph replays another one-document row; a graph captured with
-  ``thd_max_packed_sequences=2`` replays two-document rows with different boundaries (they cut the ranks' chunks). Both
-  match eager execution, so the graph reads the rows and their boundaries on the device and bakes none of them in.
-* ``test_graph_rejects_rows_it_cannot_replay`` (G3): the one-document graph rejects a two-document row with a
-  ``ValueError`` before anything runs, and still replays rows of its shape afterwards.
-* ``test_batched_vha_graph_matches_eager`` (G5): with ``ernie_vha_batched_mix`` (the VHA head mix as one batched GEMM
-  over the tokens). Every forward of the H core (eager, and the capture's) calls the batched mix once, and none does
-  with the flag cleared. Eagerly, the layer output is bitwise the one with ``torch.matmul``'s mix (when two eager runs
-  with ``torch.matmul`` agree bitwise, i.e. the forward is deterministic), and every gradient passes the gates above
-  against it (the mix gradient sums in another order); the graph captured with it matches eager execution on two rows.
-  At CP = 4 one more row runs through the eager batched mix, the eager ``torch.matmul`` mix and the graph inside the
-  file's only ``cudaProfilerStart``/``Stop`` range, with NVTX ranges ``vha/G5/cp4/<batched|matmul>/<eager|graph>``: the
-  capture range of an nsys run of this file (``--capture-range=cudaProfilerApi``).
-* ``test_graph_outlives_the_shared_rope_cache`` (G4): after capture, Megatron-Core's shared RoPE cache is cleared (what
-  the eager D and MTP layers' lookups do by eviction in training, and eval CP rebinding at once), the allocator's cache
-  is emptied and NaN tensors of the table's size are allocated. Check each retained pointer and every RoPE byte.
-"""
+Compare eager and replay gradients, new packed rows, rejected layouts, VHA mixing
+and RoPE cache eviction. Set ERNIE55_GPU_STRICT=1 to require all kernel dependencies."""
 
 from __future__ import annotations
 
 import contextlib
 import dataclasses
-import functools
-import importlib
 import itertools
 import logging
 import os
@@ -75,7 +31,12 @@ import os
 import pytest
 import torch
 
-from tests.unit_tests.bridge.ernie.ernie55_test_utils import compare_mhc_gate_samples
+from tests.unit_tests.bridge.ernie.ernie55_test_utils import (
+    assert_all_ranks,
+    compare_mhc_gate_samples,
+    graph_model_config,
+    missing_graph_dependencies,
+)
 from tests.unit_tests.test_utilities import Utils
 
 logger = logging.getLogger(__name__)
@@ -104,66 +65,6 @@ _NOISE_MULTIPLE = 3.0
 _PROFILED_CP = 4
 """CP size at which G5 runs one row through each VHA mix inside a ``cudaProfilerStart``/``Stop`` range (for nsys)."""
 
-_COMMON_CONFIG = dict(
-    num_layers=2,
-    csa_compress_ratios=[128, 0],
-    normalization="RMSNorm",
-    layernorm_epsilon=1e-6,
-    attention_dropout=0.0,
-    hidden_dropout=0.0,
-    add_bias_linear=False,
-    experimental_attention_variant="dsv4_hybrid",
-    apply_rope_fusion=False,
-    bias_activation_fusion=False,
-    gradient_accumulation_fusion=False,
-    bf16=True,
-    params_dtype=torch.bfloat16,
-    init_method_std=0.02,
-    cp_partition_mode="contiguous",
-    cp_comm_type="all_gather",
-    dsa_kernel_backend="cudnn",
-    dsa_indexer_loss_coeff=0.01,
-    dsa_indexer_use_sparse_loss=True,
-    dsa_indexer_k_norm_fp32=True,
-    gated_linear_unit=True,
-    ffn_hidden_size=2048,
-    enable_mhc_connections=True,
-    mhc_num_residual_streams=_STREAMS,
-    ernie_fused_mhc=True,
-    recompute_granularity="selective",
-    recompute_modules=["layernorm"],
-    cuda_graph_impl="transformer_engine",
-    cuda_graph_modules=["attn"],
-    use_te_rng_tracker=True,
-    max_seqlen_per_dp_cp_rank=_LOCAL_ROWS,
-)
-# The H-layer geometry of test_ernie55_cp_gpu.py: FlashMLA d_qk = d_v = 512, 64 heads.
-_H_GEOMETRY = dict(
-    hidden_size=1024,
-    num_attention_heads=64,
-    q_lora_rank=512,
-    v_head_dim=512,
-    qk_pos_emb_head_dim=64,
-    output_projection_groups=8,
-    output_projection_lora_rank=512,
-    csa_window_size=128,
-    csa_compress_rotary_base=160000.0,
-    ernie_vha_rank=16,
-)
-# The D-layer settings the config validation reads (the model has no D layer).
-_D_GEOMETRY = dict(
-    ernie_d_num_attention_heads=64,
-    ernie_d_q_lora_rank=1024,
-    ernie_d_kv_lora_rank=512,
-    ernie_d_qk_head_dim=448,
-    ernie_d_qk_pos_emb_head_dim=64,
-    ernie_d_v_head_dim=256,
-    ernie_d_rotary_base=10000.0,
-    dsa_indexer_n_heads=64,
-    dsa_indexer_head_dim=128,
-    dsa_indexer_topk=2048,
-)
-
 
 # ---------------------------------------------------------------------------------------------
 # Environment probes and fixtures
@@ -182,64 +83,6 @@ def _skip(reason: str) -> None:
     pytest.skip(reason)
 
 
-@functools.lru_cache(maxsize=None)
-def _missing_dependencies() -> tuple[str, ...]:
-    if not torch.cuda.is_available():
-        return ("CUDA devices",)
-    missing = []
-    if (
-        torch.cuda.device_count() < _WORLD_SIZE
-        or int(os.environ.get("WORLD_SIZE", "1")) != _WORLD_SIZE
-    ):
-        missing.append(
-            f"{_WORLD_SIZE} GPUs and a {_WORLD_SIZE}-rank launch "
-            f"(torch.distributed.run --nproc-per-node {_WORLD_SIZE})"
-        )
-    expandable = [
-        name
-        for name in ("PYTORCH_CUDA_ALLOC_CONF", "PYTORCH_ALLOC_CONF")
-        if "expandable_segments:True" in os.environ.get(name, "")
-    ]
-    if expandable and os.environ.get("NCCL_GRAPH_REGISTER") != "0":
-        missing.append(
-            f"NCCL_GRAPH_REGISTER=0 ({expandable[0]} enables expandable segments, as Ernie55TECudaGraphHelper checks)"
-        )
-    for module_name, label in (
-        ("transformer_engine.pytorch", "Transformer Engine"),
-        ("triton", "Triton"),
-    ):
-        try:
-            importlib.import_module(module_name)
-        except Exception as error:
-            missing.append(f"{label} ({type(error).__name__}: {error})")
-    major, minor = torch.cuda.get_device_capability()
-    if major < 9:
-        missing.append(f"an SM90+ GPU (found sm_{major}{minor})")
-    try:
-        from flash_mla import flash_mla_sparse_fwd  # noqa: F401
-    except Exception as error:
-        missing.append(f"FlashMLA flash_mla_sparse_fwd ({type(error).__name__}: {error})")
-    try:
-        from cudnn import DSA  # noqa: F401
-    except Exception as error:
-        missing.append(f"cudnn-frontend DSA ({type(error).__name__}: {error})")
-    from megatron.bridge.models.ernie.modeling_ernie55 import context_parallel
-    from megatron.core.transformer.experimental_attention_variant.csa_utils import (
-        thd_layout_kernels,
-    )
-    from megatron.core.transformer.experimental_attention_variant.deepseek_v4_hybrid_attention import (
-        DSv4HybridAttention,
-    )
-
-    if not getattr(thd_layout_kernels, "_CUTE_AVAILABLE", False):
-        missing.append("CuTe DSL (nvidia-cutlass-dsl) for DSv4's THD CP kernels")
-    if not callable(getattr(DSv4HybridAttention, "_post_o_group_proj", None)):
-        missing.append("Megatron-Core's DSv4 _post_o_group_proj hook (dev f78809f6d or later)")
-    if context_parallel.load_cp_layout_api() is None:
-        missing.append("Megatron-Core's CP partition converter (dev)")
-    return tuple(missing)
-
-
 @dataclasses.dataclass
 class _Setup:
     cp: int
@@ -250,7 +93,7 @@ class _Setup:
 @pytest.fixture(scope="module")
 def distributed():
     """Share the test session's default process group and run capture on a side stream."""
-    missing = _missing_dependencies()
+    missing = missing_graph_dependencies(_WORLD_SIZE, require_hadamard=False)
     if missing:
         _skip("the ERNIE 5.5 CUDA graph GPU tests need " + "; ".join(missing))
     # Recreating WORLD in another module can reuse stale rendezvous keys. The
@@ -313,9 +156,13 @@ def _build(setup: _Setup, *, documents: int, seed: int = _SEED, **overrides):
     )
     from megatron.core.tensor_parallel.random import model_parallel_cuda_manual_seed
 
-    values = {**_COMMON_CONFIG, **_H_GEOMETRY, **_D_GEOMETRY}
+    values = graph_model_config(local_rows=_LOCAL_ROWS, streams=_STREAMS)
     values.update(
-        context_parallel_size=setup.cp, thd_max_packed_sequences=documents, activation_func=F.silu
+        num_layers=2,
+        csa_compress_ratios=[128, 0],
+        context_parallel_size=setup.cp,
+        thd_max_packed_sequences=documents,
+        activation_func=F.silu,
     )
     values.update(overrides)
     config = Ernie55TransformerConfig(**values)
@@ -563,18 +410,6 @@ def _compare(
     return failures
 
 
-def _assert_all_ranks(failures: list[str], label: str) -> None:
-    """Fail on every rank if any rank failed, so no rank waits in a later collective."""
-    import torch.distributed as dist
-
-    gathered = [None] * dist.get_world_size()
-    dist.all_gather_object(gathered, failures)
-    problems = [
-        f"rank {rank}: {failure}" for rank, items in enumerate(gathered) for failure in items
-    ]
-    assert not problems, f"{label}:\n" + "\n".join(problems[:40])
-
-
 def _graph_against_eager(
     setup: _Setup, wrapper, captured: _Graph, params, *, seed: int, label: str
 ) -> list[str]:
@@ -626,7 +461,7 @@ def test_graph_matches_eager(cp_setup):
         )
     finally:
         _release(wrapper, captured)
-    _assert_all_ranks(failures, f"G1 graph vs eager at CP = {cp_setup.cp}")
+    assert_all_ranks(failures, f"G1 graph vs eager at CP = {cp_setup.cp}")
 
 
 def test_graph_replays_new_rows(cp_setup):
@@ -658,7 +493,7 @@ def test_graph_replays_new_rows(cp_setup):
             failures += [f"{label}: {problem}" for problem in problems]
     finally:
         _release(wrapper, captured)
-    _assert_all_ranks(failures, f"G2 new rows at CP = {cp_setup.cp}")
+    assert_all_ranks(failures, f"G2 new rows at CP = {cp_setup.cp}")
 
 
 def test_graph_rejects_rows_it_cannot_replay(cp_setup):
@@ -690,7 +525,7 @@ def test_graph_rejects_rows_it_cannot_replay(cp_setup):
         )
     finally:
         _release(wrapper, captured)
-    _assert_all_ranks(failures, f"G3 rejected rows at CP = {cp_setup.cp}")
+    assert_all_ranks(failures, f"G3 rejected rows at CP = {cp_setup.cp}")
 
 
 def _profile_vha_mixes(setup: _Setup, wrapper, core, params) -> None:
@@ -805,7 +640,7 @@ def test_batched_vha_graph_matches_eager(cp_setup, monkeypatch):
             _release(wrapper, captured)
     finally:
         hook.remove()
-    _assert_all_ranks(failures, f"G5 batched VHA at CP = {cp_setup.cp}")
+    assert_all_ranks(failures, f"G5 batched VHA at CP = {cp_setup.cp}")
 
 
 def test_graph_outlives_the_shared_rope_cache(cp_setup):
@@ -856,4 +691,4 @@ def test_graph_outlives_the_shared_rope_cache(cp_setup):
         _release(wrapper, captured)
     if getattr(wrapper, cuda_graph._ROPE_TABLES, None) is not None:
         failures.append("deleting the graph did not release its RoPE tables")
-    _assert_all_ranks(failures, f"G4 RoPE tables at CP = {cp_setup.cp}")
+    assert_all_ranks(failures, f"G4 RoPE tables at CP = {cp_setup.cp}")

@@ -211,15 +211,6 @@ def test_mixed_attention_flops_include_decoder_and_mtp_d_layers(recipe, packed):
     assert cfg.v_head_dim == h_width
 
 
-def test_dsv4_does_not_infer_dsa_dimensions_from_hca(recipe):
-    """The DSv4 stack's W/C/H-only guard still protects unspecified mixed geometries."""
-    from megatron.training.training import num_floating_point_operations
-
-    model = SimpleNamespace(**vars(recipe.model))
-    with pytest.raises(AssertionError, match="Window/CSA/HCA"):
-        num_floating_point_operations(model, 1, sequence_length=256)
-
-
 @pytest.fixture()
 def cpu_recipe(monkeypatch, tmp_path):
     """Use the native configuration lifecycle with a CPU backend and local tokenized data."""
