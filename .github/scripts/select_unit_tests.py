@@ -255,7 +255,7 @@ def main() -> None:
             bucket_args.extend(["--shard", entry["shard"]])
         if entry.get("runner"):
             bucket_args.extend(["--runner", entry["runner"]])
-        if any(path in testmon_disabled_buckets for path in bucket.split(",")):
+        if bucket in testmon_disabled_buckets:
             selections.append((entry, None, ""))
             continue
         logger.info("Selecting %s", label)

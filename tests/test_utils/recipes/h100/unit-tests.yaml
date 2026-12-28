@@ -59,7 +59,7 @@ spec:
     fi
 
     # Preserve the one-rank override for launchers that do not use the CPU runner.
-    if [[ ",$BUCKET," == *",tests/unit_tests/data/test_preprocess_parallelism.py,"* ]]; then
+    if [[ "$BUCKET" == "tests/unit_tests/data/test_preprocess_parallelism.py" ]]; then
         export GPUS_PER_NODE=1
     fi
 
@@ -72,7 +72,7 @@ spec:
     bash $TEST_PATH/tests/unit_tests/run_ci_test.sh \
       --tag $TAG \
       --environment $ENVIRONMENT \
-      --bucket "$BUCKET" \
+      --bucket $BUCKET \
       --scope {scope} \
       --unit-test-repeat $UNIT_TEST_REPEAT \
       --log-dir {assets_dir}/logs/1/
@@ -140,14 +140,17 @@ products:
         scope: [unit-tests]
         n_repeat: [1]
         time_limit: [1800]
-  - test_case: [tests/unit_tests/data/test_preprocess_parallelism.py, tests/unit_tests/data/test_preprocess_multiprocessing.py]
+  - test_case: [tests/unit_tests/data/test_preprocess_parallelism.py]
     runner: cpu
-    products:
+    products: &preprocess_products
       - environment: [lts, dev]
         tag: [latest]
         scope: [unit-tests]
         n_repeat: [1]
         time_limit: [1800]
+  - test_case: [tests/unit_tests/data/test_preprocess_multiprocessing.py]
+    runner: cpu
+    products: *preprocess_products
   - test_case: [tests/unit_tests/data/**/*.py]
     products:
       - environment: [lts, dev]

@@ -13,8 +13,6 @@ from types import SimpleNamespace
 import pytest
 import yaml
 
-from tests.test_utils.python_scripts import recipe_parser
-
 ROOT = Path(__file__).parents[2]
 
 
@@ -35,11 +33,7 @@ def _bucket_entries(products: list[dict]) -> list[dict]:
         }
         for product in products
         for count in (product.get("shards", 1),)
-        for case in (
-            [",".join(product["test_case"])]
-            if product.get("runner") == "cpu"
-            else product["test_case"]
-        )
+        for case in product["test_case"]
         for number in range(1, count + 1)
     ]
 
@@ -257,28 +251,12 @@ def test_cpu_suite_routing(tmp_path: Path, shell_environment: dict[str, str]) ->
         parser["run"], tmp_path, {**shell_environment, "UNIT_TEST_DIR": "tests/unit_tests/data"}
     )
     assert result.returncode == 0, result.stderr
-    files = [
-        "tests/unit_tests/data/test_preprocess_parallelism.py",
-        "tests/unit_tests/data/test_preprocess_multiprocessing.py",
-    ]
-    bucket = ",".join(files)
-    assert json.loads(outputs["unit-tests"]) == [
-        {"bucket": bucket, "runner": "cpu"},
-        {"bucket": "tests/unit_tests/data/**/*.py"},
-    ]
-    workloads = recipe_parser.load_workloads(
-        container_tag="none",
-        scope="unit-tests",
-        platform="dgx_h100",
-        tag="latest",
-        model="unit-tests",
-        environment="dev",
-        test_case=bucket,
-    )
-    suites = [w for w in workloads if w["type"] != "build"]
-    assert [w["spec"]["test_case"] for w in suites] == [bucket]
-    assert recipe_parser.filter_by_test_cases(suites, files[1]) == suites
-    assert recipe_parser.filter_by_test_cases(suites, bucket) == suites
+    routes = {e["bucket"]: e.get("runner") for e in json.loads(outputs["unit-tests"])}
+    assert routes == {
+        "tests/unit_tests/data/**/*.py": None,
+        "tests/unit_tests/data/test_preprocess_parallelism.py": "cpu",
+        "tests/unit_tests/data/test_preprocess_multiprocessing.py": "cpu",
+    }
     for file, job in [
         ("_unit-tests.yml", "run"),
         ("populate-build-cache.yml", "populate-testmon-cache"),
@@ -300,17 +278,13 @@ def test_cpu_route_applies_to_every_shard_and_rejects_runner_labels(
     """Recipes can opt in to CPU execution but cannot specify a runner label."""
     recipe = tmp_path / "tests/test_utils/recipes/h100/unit-tests.yaml"
     parser = _step("cicd-main.yml", "cicd-parse-unit-tests", "parse-unit-tests")
-    product = {"test_case": ["a.py", "b.py"], "shards": 2, "runner": "cpu"}
+    product = {"test_case": ["a.py"], "shards": 2, "runner": "cpu"}
     recipe.write_text(json.dumps({"products": [product]}))
     result, outputs = _run(parser["run"], tmp_path, shell_environment)
     assert result.returncode == 0, result.stderr
     assert json.loads(outputs["unit-tests"]) == [
-        {"bucket": "a.py,b.py", "shard": shard, "runner": "cpu"} for shard in ("1/2", "2/2")
+        {"bucket": "a.py", "shard": shard, "runner": "cpu"} for shard in ("1/2", "2/2")
     ]
-    for invalid in ([], ["a.py,a.py"], ["a.py", "a.py"], ["a.py", "data/**/*.py"]):
-        recipe.write_text(json.dumps({"products": [{**product, "test_case": invalid}]}))
-        result, _ = _run(parser["run"], tmp_path, shell_environment)
-        assert result.returncode != 0 and "a CPU file list" in result.stderr
     product["runner"] = "arbitrary-label"
     recipe.write_text(json.dumps({"products": [product]}))
     result, _ = _run(parser["run"], tmp_path, shell_environment)

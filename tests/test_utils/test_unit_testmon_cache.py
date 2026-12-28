@@ -139,22 +139,6 @@ def test_platform_and_bucket_are_isolated(source_tree):
         )
 
 
-def test_cpu_file_group_has_one_key_and_tracks_each_members_conftests(source_tree):
-    files = ["tests/unit_tests/data/test_a.py", "tests/unit_tests/training/test_b.py"]
-    conftests = [Path(path).with_name("conftest.py") for path in files]
-    for path in conftests:
-        (source_tree / path).parent.mkdir(parents=True)
-        (source_tree / path).write_text("fixture")
-
-    bucket = ",".join(files)
-    group = cache.cache_identity(source_tree, bucket, "dgx_h100", runner="cpu")
-    assert group["compatibility"]["bucket"] == bucket
-    assert all(str(path) in group["compatibility"]["inputs"] for path in conftests)
-    for path in files:
-        single = cache.cache_identity(source_tree, path, "dgx_h100", runner="cpu")
-        assert group["cache_prefix"] != single["cache_prefix"]
-
-
 def test_new_platform_uses_registry_without_hashing_its_recipe(source_tree, monkeypatch):
     recipe = "tests/test_utils/recipes/gb300/unit-tests.yaml"
     monkeypatch.setitem(cache.PLATFORMS, "dgx_gb300", {"cloud": "gb300-test", "recipe": recipe})
