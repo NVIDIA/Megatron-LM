@@ -8,6 +8,39 @@ import torch
 
 from megatron.core.models.multimodal.llava_model import LLaVAModel
 from megatron.core.models.vision.radio import RADIOViTModel
+from megatron.core.process_groups_config import ProcessGroupCollection
+from megatron.core.transformer.transformer_config import TransformerConfig
+
+
+def test_hf_vision_and_language_models_inherit_llava_tp_group(monkeypatch):
+    """Both Hugging Face wrappers use the owning model's group for checkpoint replicas."""
+    from megatron.core.models.huggingface import module as hf
+    from megatron.core.models.multimodal import llava_model
+
+    monkeypatch.setattr(hf, "build_hf_model", lambda config, path: hf.HuggingFaceModule(config))
+    monkeypatch.setattr(hf, "get_hf_model_type", lambda path: "siglip")
+    monkeypatch.setattr(llava_model, "MultimodalProjector", torch.nn.Identity)
+    language = TransformerConfig(num_layers=1, hidden_size=8, num_attention_heads=1)
+    language.language_model_type = "hf://qwen"
+    vision = TransformerConfig(num_layers=1, hidden_size=8, num_attention_heads=1)
+    vision.vision_model_type = "hf://siglip"
+    groups = ProcessGroupCollection(tp=object())
+
+    model = LLaVAModel(
+        language_transformer_config=language,
+        language_transformer_layer_spec=None,
+        language_vocab_size=32,
+        language_max_sequence_length=64,
+        vision_transformer_config=vision,
+        vision_transformer_layer_spec=None,
+        drop_vision_class_token=False,
+        vision_projection_config=language,
+        vision_projection_layer_spec=None,
+        pg_collection=groups,
+    )
+
+    assert model.language_model.tp_group is groups.tp
+    assert model.vision_model.tp_group is groups.tp
 
 
 def _minimal_llava_forward(model, **kwargs):

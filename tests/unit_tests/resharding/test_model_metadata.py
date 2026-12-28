@@ -120,6 +120,30 @@ def test_vit_constructor_groups_support_refit_metadata(monkeypatch):
     assert model.tp_group is pg.tp
 
 
+@pytest.mark.parametrize("encoder", ["QwenVLViTModel", "KimiViTModel"])
+def test_vision_encoder_uses_tp_group_resolved_by_decoder(monkeypatch, encoder):
+    """With no explicit collection, replicated encoder weights follow the decoder's group."""
+    from megatron.core.models.vision import vit_model
+
+    decoder = torch.nn.Module()
+    decoder.tp_group = object()
+    monkeypatch.setattr(vit_model, "HAVE_TE", True)
+    monkeypatch.setattr(vit_model, "TransformerBlock", lambda **kwargs: decoder)
+    monkeypatch.setattr(vit_model, "_NORM_IMPL", torch.nn.Identity)
+
+    model = getattr(vit_model, encoder)(
+        transformer_config=SimpleNamespace(
+            hidden_size=8, num_attention_heads=1, layernorm_epsilon=1e-6
+        ),
+        transformer_layer_spec=None,
+        patch_dim=1,
+        img_h=2,
+        img_w=2,
+    )
+
+    assert model.tp_group is decoder.tp_group
+
+
 @pytest.mark.parametrize("explicit_none", [False, True])
 def test_ordinary_models_require_root_groups(explicit_none):
     model = MegatronModule(SimpleNamespace(num_moe_experts=None))
