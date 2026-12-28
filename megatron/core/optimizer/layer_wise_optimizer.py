@@ -1,4 +1,4 @@
-# Copyright (c) 2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 
 import logging
 import math
@@ -1127,6 +1127,12 @@ class LayerWiseDistributedOptimizer(ChainedOptimizer):
         dp_cp_size = get_pg_size(self.dp_cp)
         expt_dp_size = get_pg_size(self.expt_dp)
         if dp_cp_size == 1 and expt_dp_size == 1:
+            for optimizer in optimizers:
+                for group in optimizer.param_groups:
+                    for param in group["params"]:
+                        owner_grad = getattr(param, "_dense_owner_grad", None)
+                        if owner_grad is not None:
+                            owner_grad.set_muon_owner(0)
             self.dp_cp_params_list = None
             self.expt_dp_params_list = None
             return
@@ -1221,6 +1227,9 @@ class LayerWiseDistributedOptimizer(ChainedOptimizer):
                     f"included in the full_param_layout passed to DDP."
                 )
                 shard_id = param_to_shard[param]
+                owner_grad = getattr(param, "_dense_owner_grad", None)
+                if owner_grad is not None:
+                    owner_grad.set_muon_owner(shard_id)
                 params_list[shard_id].append(param)
                 if shard_id == local_rank:
                     param_groups_this_rank[group_index].append(param)
@@ -1278,9 +1287,13 @@ class LayerWiseDistributedOptimizer(ChainedOptimizer):
                 self.expt_dp_params_list[expt_dp_loop[expt_dp_idx]].append(p)
                 expt_dp_idx = (expt_dp_idx + 1) % len(expt_dp_loop)
             else:
-                if dp_cp_loop[dp_cp_idx] == get_pg_rank(self.dp_cp):
+                owner = dp_cp_loop[dp_cp_idx]
+                owner_grad = getattr(p, "_dense_owner_grad", None)
+                if owner_grad is not None:
+                    owner_grad.set_muon_owner(owner)
+                if owner == get_pg_rank(self.dp_cp):
                     param_groups_this_rank[group_index].append(p)
-                self.dp_cp_params_list[dp_cp_loop[dp_cp_idx]].append(p)
+                self.dp_cp_params_list[owner].append(p)
                 dp_cp_idx = (dp_cp_idx + 1) % len(dp_cp_loop)
 
         # Now we modify the group to only handle local params.
