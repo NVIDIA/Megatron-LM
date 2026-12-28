@@ -140,6 +140,7 @@ jobs:
         uses: ./.github/actions
         env:
           UNIT_TEST_RUNNER: ${{ matrix.runner || '' }}
+          UNIT_TEST_CPU_RUNNER: ${{ matrix.runner == 'cpu' && 'nvidia-ci-aws-cpu' || '' }}
         with:
           script: ""
           test_case: ${{ matrix.bucket }}

@@ -111,7 +111,7 @@ runs:
   steps:
     - name: Print node name
       shell: bash -x -e -u -o pipefail {0}
-      run: echo "node_name=${NODE_NAME:-$RUNNER_NAME}" | tee -a "$GITHUB_OUTPUT"
+      run: echo "node_name=$NODE_NAME" | tee -a "$GITHUB_OUTPUT"
 
     # A caller that passes unit_testmon_prepared_sha has already switched the workspace to
     # the prepared checkout; checking out inputs.sha here would discard it.
@@ -182,6 +182,18 @@ runs:
         fi
         [[ "$TARGET_BRANCH" == "main" && "$SUITE_TAG" == "latest" ]]
         [[ "$REQUESTED_SHA" == "$SOURCE_SHA" && "$(git rev-parse HEAD)" == "$SOURCE_SHA" ]]
+
+    # Use the build workflow's registry login only on the corresponding managed CPU host.
+    - name: Log in to ECR for CPU unit tests
+      if: env.UNIT_TEST_CPU_RUNNER == 'nvidia-ci-aws-cpu' && startsWith(inputs.container-image, '766267172432.dkr.ecr.us-east-1.amazonaws.com/')
+      uses: aws-actions/amazon-ecr-login@03f1aad4c6c7ffd436567f42f9384779290529bd # v2.1.7
+      env:
+        AWS_REGION: us-east-1
+
+    - name: Configure GAR for CPU unit tests
+      if: env.UNIT_TEST_CPU_RUNNER == 'nvidia-ci-gcp-cpu-h100' && startsWith(inputs.container-image, 'asia-southeast1-docker.pkg.dev/')
+      shell: bash
+      run: docker-credential-gcr configure-docker --registries=asia-southeast1-docker.pkg.dev
 
     - name: Pull container
       shell: bash -x -e -u -o pipefail {0}

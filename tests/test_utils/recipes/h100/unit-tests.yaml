@@ -58,9 +58,8 @@ spec:
         export UNIT_TEST_PACK=0
     fi
 
-    # Keep one rank per launch when running these suites outside the CPU launcher.
-    if [[ "$BUCKET" == "tests/unit_tests/data/test_preprocess_parallelism.py" ||
-          "$BUCKET" == "tests/unit_tests/data/test_preprocess_multiprocessing.py" ]]; then
+    # Preserve the one-rank override for launchers that do not use the CPU runner.
+    if [[ "$BUCKET" == "tests/unit_tests/data/test_preprocess_parallelism.py" ]]; then
         export GPUS_PER_NODE=1
     fi
 
@@ -143,7 +142,7 @@ products:
         time_limit: [1800]
   - test_case: [tests/unit_tests/data/test_preprocess_parallelism.py]
     runner: cpu
-    products:
+    products: &preprocess_products
       - environment: [lts, dev]
         tag: [latest]
         scope: [unit-tests]
@@ -151,12 +150,7 @@ products:
         time_limit: [1800]
   - test_case: [tests/unit_tests/data/test_preprocess_multiprocessing.py]
     runner: cpu
-    products:
-      - environment: [lts, dev]
-        tag: [latest]
-        scope: [unit-tests]
-        n_repeat: [1]
-        time_limit: [1800]
+    products: *preprocess_products
   - test_case: [tests/unit_tests/data/**/*.py]
     products:
       - environment: [lts, dev]

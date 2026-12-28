@@ -204,6 +204,7 @@ jobs:
         env:
           UNIT_TEST_RECIPE_BUCKET: ${{ matrix.recipe_bucket }}
           UNIT_TEST_RUNNER: ${{ matrix.runner || '' }}
+          UNIT_TEST_CPU_RUNNER: ${{ matrix.runner == 'cpu' && !startsWith(fromJSON(inputs.runner), 'ephe-v2-') && inputs.cpu_runner || '' }}
         with:
           script: ""
           test_case: ${{ matrix.bucket }}
