@@ -14,9 +14,10 @@ and must exercise the same behavior at a world size of one. Check the test IDs,
 skips and outcomes before moving a suite. Keep GPU and distributed tests on their
 existing runners.
 
-To move a file out of a mixed directory, give it a separate product like
-`data/test_preprocess_multiprocessing.py`. The parent bucket excludes child products
-automatically. Keep the existing directory product on the default runner.
+List explicit files together in one CPU product's `test_case` to run them in one
+job with a shared Testmon baseline, as in the two preprocessing tests. Each
+parent directory bucket automatically excludes the listed files. Use separate
+products to run the files in parallel.
 
 ## A2A Overlap Test Isolation
 

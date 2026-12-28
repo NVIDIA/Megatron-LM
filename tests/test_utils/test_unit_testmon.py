@@ -541,6 +541,38 @@ def _run_runner_functions(runner, cwd, *lines):
     )
 
 
+def test_cpu_file_list_reaches_full_and_testmon_launches(tmp_path: Path) -> None:
+    """Both files are pytest arguments, even when only the second has experimental tests."""
+    (tmp_path / "first.py").write_text("def test_one(): pass\n")
+    (tmp_path / "second.py").write_text("@pytest.mark.experimental\ndef test_two(): pass\n")
+    runner = _source("tests/unit_tests/run_ci_test.sh")
+    result = _run_runner_functions(
+        runner,
+        tmp_path,
+        SELECTED_RUN_STATE,
+        "BUCKET=first.py,second.py TAG=latest UNIT_TEST_REPEAT=1 MARKER_ARG='' IGNORE_ARGS=()",
+        "UNIT_TESTMON_CACHE_DIR=cache UNIT_TESTMON_INSTALLED=true DISTRIBUTED_ARGS=()",
+        _functions(
+            runner,
+            "run_full_tests",
+            "run_testmon_phase",
+            "run_bucket",
+            "uses_mark",
+            "main_uses_mark",
+            "start_bucket_shard_records",
+            "check_bucket_shard_ran",
+        ),
+        "coverage() { :; }",
+        'run_test_cmd() { printf "%s\\n" "${@: -2}"; }',
+        'run_prod_tests() { run_test_cmd "$@"; }',
+        "run_full_tests",
+        'run_testmon_phase baseline prod "$BUCKET"',
+        'run_testmon_phase select prod "$BUCKET"',
+    )
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.splitlines() == ["first.py", "second.py"] * 4
+
+
 @pytest.mark.parametrize("has_isolated_dir", (True, False))
 def test_inference_profiles_run_only_in_suites_that_have_them(tmp_path, has_isolated_dir):
     # The legacy suite is an older release's tests, from before the isolated directory.
@@ -739,7 +771,7 @@ def cpu_baseline(project, tmp_path):
         ("mandatory", "selected", ["test_other.py"]),
         ("missing-cache", "full", []),
         ("explicit-file", "selected", []),
-        ("cpu-runner", "selected", []),
+        ("cpu-runner", "selected", ["test_other.py"]),
     ],
 )
 def test_cpu_selection(cpu_baseline, change, mode, selected):
@@ -777,6 +809,14 @@ def test_cpu_selection(cpu_baseline, change, mode, selected):
         arguments["cache_dir"] = directory.with_name("missing-cache")
     elif change in {"explicit-file", "cpu-runner"}:
         arguments["bucket"] = "tests/unit_tests/example/test_app.py"
+        if change == "cpu-runner":
+            # A change to just the second file must survive grouping and plan preparation.
+            second = "tests/unit_tests/example/test_other.py"
+            arguments["bucket"] += "," + second
+            (arguments["pr_files_dir"] / "changed-files").write_text(second + "\n")
+            (arguments["pr_files_dir"] / "metadata.json").write_text(
+                json.dumps({"tested_sha": arguments["source_sha"], "changed_paths": 1})
+            )
         cache_module = sys.modules["testmon_cache"]
         identity = cache_module.cache_identity(
             project,
