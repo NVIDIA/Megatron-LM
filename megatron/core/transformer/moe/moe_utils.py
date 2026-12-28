@@ -539,6 +539,14 @@ def permute(
         sorted_indices = flat_sorted % num_tokens
 
         if probs is not None:
+            # Indexing saves flat_sorted for backward. A slice would keep the entire
+            # [num_experts, num_tokens] argsort allocation alive for just the routed pairs.
+            if (
+                torch.is_grad_enabled()
+                and probs.requires_grad
+                and flat_sorted.numel() < routing_map.numel()
+            ):
+                flat_sorted = flat_sorted.clone()
             permuted_probs = probs.T.contiguous().reshape(-1)[flat_sorted]
 
         if return_batch_invariant_inverse_map:

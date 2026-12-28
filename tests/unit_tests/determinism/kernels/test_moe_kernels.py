@@ -599,6 +599,33 @@ def test_ncclep_padding_mask_metadata_replays(routing):
 # --- permute / unpermute --------------------------------------------------------------------
 
 
+@pytest.mark.single_rank
+def test_unfused_permute_saves_compact_probability_indices() -> None:
+    """Probability backward should retain at most one index per routed pair."""
+    seeded()
+    num_tokens, topk = 32, 2
+    routing_map, probs = _routing(num_tokens=num_tokens, num_experts=16, topk=topk)
+    probs.requires_grad_()
+    # Keep tokens out of autograd to isolate the probability gather.
+    tokens = torch.zeros(num_tokens, 1, device="cuda")
+    saved_bytes = []
+
+    def pack(tensor: torch.Tensor) -> torch.Tensor:
+        saved_bytes.append(tensor.untyped_storage().nbytes())
+        return tensor.detach()
+
+    with torch.autograd.graph.saved_tensors_hooks(pack, lambda tensor: tensor):
+        _, permuted_probs, indices, *_ = moe_utils.permute(
+            tokens, routing_map, probs=probs, num_out_tokens=num_tokens * topk
+        )
+
+    assert sum(saved_bytes) <= num_tokens * topk * indices.element_size()
+    assert permuted_probs is not None
+    torch.testing.assert_close(permuted_probs, probs.T[routing_map.T], rtol=0, atol=0)
+    permuted_probs.backward(permuted_probs.detach())
+    torch.testing.assert_close(probs.grad, probs.detach(), rtol=0, atol=0)
+
+
 def _permute_roundtrip(fused, with_probs):
     def fn(tokens, routing_map, probs):
         permuted, permuted_probs, sorted_indices, *_ = moe_utils.permute(
