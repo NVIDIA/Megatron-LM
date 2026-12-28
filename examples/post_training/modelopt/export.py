@@ -6,9 +6,9 @@ Megatron-Bridge (``megatron.bridge``) writes the export at any TP / EP / PP, fro
 config and tokenizer with the loaded model's dimensions (e.g. after pruning). It writes quantized
 weights, or BF16 weights for unquantized checkpoints and ``--export-vllm-fq``. ModelOpt's
 deprecated ``export_mcore_gpt_to_hf`` writes it, at TP=1, only for what Megatron-Bridge can't
-export yet: Medusa heads, EAGLE drafts with older ModelOpt (see below), GGML / IQ formats (also
-PP=1), quantizers or weight formats it can't pack, architectures it has no bridge for, ModelOpt
-older than 0.49, unclamped KV-cache scales (``--no-clamp-kv-scales``), and
+export yet: Medusa heads, EAGLE drafts with older ModelOpt (see below), quantizers or weight
+formats it can't pack (e.g. GGML / IQ formats before ModelOpt 0.50, or whose TP shards split
+blocks; these also need PP=1), architectures it has no bridge for, ModelOpt older than 0.49, and
 ``--modelopt-megatron-exporter``. With
 ``--export-vllm-fq``, ModelOpt's ``export_mcore_gpt_to_hf_vllm_fq`` writes it, at TP=1, for
 speculative-decoding modules, architectures with no bridge and ``--modelopt-megatron-exporter``.
@@ -101,9 +101,7 @@ def add_modelopt_export_args(parser):
         action="store_false",
         dest="clamp_kv_scales",
         default=True,
-        help="Preserve FP8 KV-cache scales learned during QAT instead of clamping them to 1.0. "
-        "Megatron-Bridge always clamps them, so such checkpoints export with ModelOpt's "
-        "exporter (TP=1).",
+        help="Preserve FP8 KV-cache scales learned during QAT instead of clamping them to 1.0.",
     )
     group.add_argument("--export-dir", type=str, help="The target export path.")
     add_modelopt_args(parser)
@@ -155,19 +153,12 @@ def export_route(model: list, args, trust_remote_code: bool) -> ExportRoute:
                 for chunk in model
                 for module in unwrap_model(chunk).modules()
             ),
-            any(
-                isinstance(module, TensorQuantizer)
-                and module.is_enabled
-                and re.search(r"(?:^|\.)[kv]_bmm_quantizer$", name)
-                for chunk in model
-                for name, module in unwrap_model(chunk).named_modules()
-            ),
         ],
         dtype=torch.int,
         device=torch.cuda.current_device(),
     )
     torch.distributed.all_reduce(flags, op=torch.distributed.ReduceOp.MAX)
-    eagle, medusa, ggml, unpackable, quantized, kv_cache = (bool(f) for f in flags.tolist())
+    eagle, medusa, ggml, unpackable, quantized = (bool(f) for f in flags.tolist())
     speculative = eagle or medusa
     # The vLLM fake-quant export of a draft is ModelOpt's TP=1 one.
     draft = eagle and MODELOPT_SUPPORTS_DRAFT_EXPORT and not args.export_vllm_fq
@@ -181,12 +172,8 @@ def export_route(model: list, args, trust_remote_code: bool) -> ExportRoute:
         reason = f"Megatron-Bridge doesn't support {args.pretrained_model_name}'s architecture"
     elif args.export_vllm_fq or not quantized:
         reason = None  # BF16 weights: Megatron-Bridge folds every weight format.
-    elif ggml:
-        reason = "the checkpoint has GGML / IQ formats"
     elif not MODELOPT_SUPPORTS_BRIDGE_EXPORT:
         reason = "Megatron-Bridge's quantized export needs ModelOpt 0.49 or newer"
-    elif kv_cache and not args.clamp_kv_scales:
-        reason = "--no-clamp-kv-scales, while Megatron-Bridge clamps FP8 KV-cache scales to 1.0"
     elif unpackable:
         reason = f"Megatron-Bridge can't pack {weight or 'a weight on another rank'}"
     else:
@@ -324,7 +311,9 @@ if __name__ == "__main__":
         if args.export_vllm_fq or not route.quantized:
             export_bf16(bridge, model, args.export_dir, vllm_fq=args.export_vllm_fq)
         else:
-            bridge.save_hf_pretrained_modelopt(model, args.export_dir)
+            bridge.save_hf_pretrained_modelopt(
+                model, args.export_dir, clamp_kv_cache_scales=args.clamp_kv_scales
+            )
     else:
         exporter = (
             "export_mcore_gpt_to_hf_vllm_fq"

@@ -179,6 +179,11 @@ class PreTrainedCausalLM(PreTrainedBase, Generic[CausalLMType]):
         if config is not None:
             model_kwargs["config"] = config
 
+        if self.trust_remote_code:
+            from megatron.bridge.conversion.transformers_compat import ensure_remote_model_compat
+
+            ensure_remote_model_compat(model_kwargs.get("config"))
+
         model = self._get_auto_model_class().from_pretrained(
             self.model_name_or_path, **model_kwargs
         )

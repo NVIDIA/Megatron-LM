@@ -50,6 +50,7 @@ For NVIDIA GPU Cloud (NGC) container setup and all installation options, review 
 
 # Latest News
 
+- **[2026/12]** **[Generalized Tensor Parallelism: Powering Trillion-Parameter LLM Training at 10+ EFLOP/s](https://arxiv.org/abs/2611.32057)** - Unifies DP, TP, SP, CP, and FSDP with per-GEMM rematerialization, reaching 13.0 EFLOP/s on 12,288 GB300 GPUs. Supports BF16/MXFP8/NVFP4, CUDA Graphs, Adam/Muon, and Dynamic CP; see the [GTP guide](docs/api-guide/core/generalized_tensor_parallel.md).
 - **[2026/12]** **Megatron Bridge contributions are now welcome in Megatron-LM!** Please submit new features and improvements directly to this repository. Explore the [`megatron/bridge/`](megatron/bridge/) folder and see the [migration guide](https://docs.nvidia.com/nemo/megatron-bridge/nightly/unified-megatron.html) for details.
 - **[2026/11]** **Megatron Bridge will be merged into the Megatron-LM repository.** See [Unified Megatron-LM](https://docs.nvidia.com/nemo/megatron-bridge/nightly/unified-megatron.html) for more details.
 - **[2026/11]** **[The Ultimate MoE Training Handbook](https://huggingface.co/spaces/huggingface/moe-blogpost)** - Hugging Face's hands-on guide to training MoE models with Megatron, covering routing, load balancing, expert parallelism, and training-to-serving workflows.

@@ -25,7 +25,7 @@ import torch
 from transformers.models.exaone4_5.configuration_exaone4_5 import Exaone4_5_Config
 
 from megatron.bridge.models.common.gpt.model_config import BridgeGPTModelConfig
-from megatron.bridge.models.common.te_layers import TERowParallelLinearLayerNorm
+from megatron.bridge.models.common.layers import TERowParallelLinearLayerNorm
 from megatron.bridge.models.common.transformer_config import TransformerConfig
 from megatron.bridge.models.exaone.exaone45.exaone45_bridge import Exaone45Bridge
 from megatron.bridge.models.exaone.exaone45.exaone45_builder import Exaone45ModelBuilder

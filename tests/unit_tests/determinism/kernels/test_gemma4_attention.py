@@ -18,6 +18,9 @@ Sliding layers pass Gemma's left window to TE causal attention, and global layer
 causal attention, which ``test_te_wrappers.py`` replays. Explicit masks run as TE arbitrary masks,
 which TE runs only in its unfused attention: a vision-language model's sliding layers open image
 blocks with the window composed in, and a caller's padding reaches global layers the same way.
+DiffusionGemma's single pass gives every layer one complete mask per layer type, also unfused.
+Dense models built with TE run Megatron Core's TE attention in the same two modes, with the
+global layer at head_dim 512.
 """
 
 from types import SimpleNamespace
@@ -25,15 +28,24 @@ from types import SimpleNamespace
 import pytest
 import torch
 
-from megatron.bridge.models.gemma.gemma4_config import Gemma4TransformerConfig
+from megatron.bridge.models.gemma.diffusion_gemma.diffusion_gemma_config import (
+    DiffusionGemmaTransformerConfig,
+)
+from megatron.bridge.models.gemma.diffusion_gemma.joint_layout import joint_attention_mask
+from megatron.bridge.models.gemma.gemma4_config import (
+    Gemma4DenseTransformerConfig,
+    Gemma4TransformerConfig,
+)
 from megatron.bridge.models.gemma.gemma_vl.gemma4_vl_config import Gemma4VLTransformerConfig
 from megatron.bridge.models.gemma.modeling_gemma4.model import (
     Gemma4TEDotProductAttention,
+    get_gemma4_layer_spec,
     stack_gemma4_layer_masks,
 )
 from megatron.core.extensions.transformer_engine import HAVE_TE
 from megatron.core.tensor_parallel.random import model_parallel_cuda_manual_seed
 from megatron.core.transformer.enums import AttnMaskType
+from megatron.core.transformer.spec_utils import build_module
 from tests.unit_tests.determinism.kernels.harness import assert_replays_bit_exact, seeded
 from tests.unit_tests.test_utilities import Utils, clear_nvte_env_vars
 
@@ -42,6 +54,7 @@ pytestmark = pytest.mark.skipif(
 )
 
 SEQ, BATCH, HEADS, KV_HEADS, HEAD_DIM, WINDOW = 512, 2, 8, 2, 64, 128
+DENSE_GLOBAL_HEAD_DIM = 512
 IMAGE_TOKENS = slice(192, 320)
 
 
@@ -59,6 +72,8 @@ def _select_deterministic_backend(monkeypatch, backend):
     clear_nvte_env_vars()
     monkeypatch.setenv("NVTE_FUSED_ATTN", "1" if backend == "fused" else "0")
     monkeypatch.setenv("NVTE_FLASH_ATTN", "1" if backend == "flash" else "0")
+    # Otherwise TE falls back to unfused attention when the named backend cannot serve it.
+    monkeypatch.setenv("NVTE_UNFUSED_ATTN", "1" if backend == "unfused" else "0")
     monkeypatch.setenv("NVTE_ALLOW_NONDETERMINISTIC_ALGO", "0")
     # TE caches its backend choice per AttentionParams and only re-selects when the params
     # change, so an env flip alone would replay the previously chosen backend.
@@ -101,10 +116,10 @@ def _config(config_class=Gemma4TransformerConfig, **overrides):
     return config_class(**kwargs)
 
 
-def _qkv():
+def _qkv(head_dim=HEAD_DIM):
     def tensor(heads):
         return torch.randn(
-            SEQ, BATCH, heads, HEAD_DIM, device="cuda", dtype=torch.bfloat16, requires_grad=True
+            SEQ, BATCH, heads, head_dim, device="cuda", dtype=torch.bfloat16, requires_grad=True
         )
 
     return tensor(HEADS), tensor(KV_HEADS), tensor(KV_HEADS)
@@ -113,7 +128,8 @@ def _qkv():
 def _replay_or_skip(fn, inputs, what):
     try:
         result = assert_replays_bit_exact(fn, inputs, replays=4, contention=True, what=what)
-    except (RuntimeError, AssertionError) as error:
+    # TE raises ValueError when it has no backend left for the input.
+    except (RuntimeError, AssertionError, ValueError) as error:
         if "backend" in str(error).lower() and "avail" in str(error).lower():
             pytest.skip(f"{what}: {error}")
         raise
@@ -136,6 +152,45 @@ def test_sliding_window_attention_replays(monkeypatch, backend):
         lambda q, k, v: module(q, k, v, None, AttnMaskType.causal),
         _qkv(),
         f"Gemma4TEDotProductAttention[sliding,{backend}]",
+    )
+
+
+@pytest.mark.parametrize("backend", ["unfused", "fused", "flash"])
+@pytest.mark.parametrize(
+    "kind, layer_number, head_dim, window",
+    [("sliding", 1, HEAD_DIM, (WINDOW - 1, 0)), ("global", 6, DENSE_GLOBAL_HEAD_DIM, (-1, 0))],
+)
+def test_dense_te_attention_replays(monkeypatch, backend, kind, layer_number, head_dim, window):
+    """A dense model's layer built with TE: the core attention of its TE layer spec."""
+    seeded()
+    _select_deterministic_backend(monkeypatch, backend)
+    config = Gemma4DenseTransformerConfig(
+        num_layers=6,
+        hidden_size=HEADS * HEAD_DIM,
+        num_attention_heads=HEADS,
+        num_query_groups=KV_HEADS,
+        kv_channels=HEAD_DIM,
+        global_kv_channels=DENSE_GLOBAL_HEAD_DIM,
+        num_global_query_groups=KV_HEADS,
+        num_kv_shared_layers=0,
+        bf16=True,
+        params_dtype=torch.bfloat16,
+        attention_dropout=0.0,
+        hidden_dropout=0.0,
+        deterministic_mode=True,
+        # As the Gemma 4 bridge maps dense checkpoints: one flag per layer, True = sliding.
+        window_size=(WINDOW - 1, 0),
+        window_attn_skip_freq=[True] * 5 + [False],
+    )
+    config.finalize()
+    spec = get_gemma4_layer_spec(config, use_transformer_engine=True).submodules.self_attention
+    module = build_module(spec, config=config, layer_number=layer_number).cuda().core_attention
+    assert module.window_size == window
+
+    _replay_or_skip(
+        lambda q, k, v: module(q, k, v, None, AttnMaskType.causal),
+        _qkv(head_dim),
+        f"Gemma 4 dense TEDotProductAttention[{kind},{backend}]",
     )
 
 
@@ -175,4 +230,33 @@ def test_vision_language_attention_replays(monkeypatch, kind, layer_number):
         lambda q, k, v: module(q, k, v, mask, AttnMaskType.causal),
         _qkv(),
         f"Gemma4TEDotProductAttention[vision-language,{kind}]",
+    )
+
+
+@pytest.mark.parametrize("kind, layer_number", [("sliding", 1), ("global", 6)])
+def test_diffusion_gemma_per_layer_type_mask_replays(monkeypatch, kind, layer_number):
+    """DiffusionGemma's single pass: each layer applies its layer type's mask as given, unfused.
+
+    The mask covers a left-padded prompt with an image block, then a noisy canvas that sees the
+    real prompt keys (the last window - 1 of them in sliding layers) and itself.
+    """
+    seeded()
+    _select_deterministic_backend(monkeypatch, "unfused")
+    config = _config(
+        DiffusionGemmaTransformerConfig,
+        text_config=SimpleNamespace(use_bidirectional_attention="vision"),
+    )
+    module = Gemma4TEDotProductAttention(
+        config, layer_number=layer_number, attn_mask_type=AttnMaskType.causal, attention_type="self"
+    ).cuda()
+    prompt, canvas = SEQ - 128, 128
+    prompt_valid = torch.ones(BATCH, prompt, dtype=torch.bool, device="cuda")
+    prompt_valid[1, :64] = False
+    encoder_blocked = _image_block_mask()[:, :, :prompt, :prompt] | ~prompt_valid[:, None, None, :]
+    mask = joint_attention_mask(encoder_blocked, prompt_valid, canvas, WINDOW)
+
+    _replay_or_skip(
+        lambda q, k, v: module(q, k, v, mask, AttnMaskType.causal),
+        _qkv(),
+        f"Gemma4TEDotProductAttention[diffusion-gemma,{kind}]",
     )

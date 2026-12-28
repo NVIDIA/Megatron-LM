@@ -61,6 +61,7 @@ class StaticInferenceEngineTestHarness:
             pipeline_model_parallel_size=pipeline_model_parallel_size,
             expert_model_parallel_size=expert_model_parallel_size,
             num_moe_experts=None if expert_model_parallel_size == 1 else expert_model_parallel_size,
+            moe_token_dispatcher_type="alltoall",
             sequence_parallel=sequence_parallel,
             pipeline_dtype=inference_config_params_dtype,
             params_dtype=inference_config_params_dtype,

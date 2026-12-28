@@ -9,7 +9,7 @@ from transformers import PretrainedConfig
 
 from megatron.bridge.conversion.checkpoint import get_hf_source_from_model_config
 from megatron.bridge.models.qwen.qwen4_exp.qwen4_exp_config import Qwen4ExpModelConfig
-from megatron.bridge.models.qwen.recipes.gb200 import qwen38_flash_next
+from megatron.bridge.models.qwen.qwen4_exp.recipes.gb200 import qwen38_flash_next
 from megatron.core.datasets.gpt_dataset import MockGPTDataset
 from megatron.core.optimizer.optimizer_config import resolve_layer_wise_distributed_optimizer
 from megatron.training.config import PretrainConfigContainer, container

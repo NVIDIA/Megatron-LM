@@ -15,6 +15,8 @@
 # Adapted from https://github.com/NVIDIA-NeMo/Megatron-Bridge/blob/c209ed397fb36272c2216053058cda4e37802f2d/src/megatron/bridge/models/deepseek/deepseek_v3_bridge.py
 # Source license: Apache-2.0.
 
+import re
+from collections import defaultdict
 from collections.abc import Mapping
 from functools import partial
 from typing import Any
@@ -23,7 +25,12 @@ import torch
 from transformers import PretrainedConfig
 
 from megatron.bridge.conversion.mapping_registry import MegatronMappingRegistry
-from megatron.bridge.conversion.model_bridge import MegatronModelBridge, WeightConversionTask
+from megatron.bridge.conversion.model_bridge import (
+    HFWeightTuple,
+    MegatronModelBridge,
+    WeightConversionTask,
+)
+from megatron.bridge.conversion.peft_bridge import convert_adapter_weights_to_peft_state
 from megatron.bridge.models.common.gpt.model_config import BridgeGPTMLAModelConfig
 from megatron.bridge.models.deepseek.deepseek_v3.common import get_common_mapping_list
 from megatron.bridge.models.deepseek.deepseek_v3.modeling.attention import (
@@ -58,6 +65,104 @@ class DeepSeekV3Bridge(MegatronModelBridge):
     # weights, so strict saving must not wait for these keys: otherwise every shard holding one is
     # left unwritten.
     DEQUANTIZED_SOURCE_KEY_SUFFIXES = ("_scale_inv",)
+    # vLLM's DeepSeek-V2/V3 MLA loads K/V-cache scales only under k_proj / v_proj names.
+    KV_SCALES_ON_KV_PROJECTIONS = True
+
+    def prepare_hf_adapter(self, adapter_state: dict, adapter_config: dict) -> None:
+        """Preserve exact LoRA targets when PEFT loads DeepSeek's stacked Transformers v5 experts."""
+        if self.hf_config.model_type != "deepseek_v3":
+            return
+        # PEFT rewrites even fully qualified *module* targets ending in these names to
+        # an unqualified routed-expert parameter. Address dense/shared MLP weights directly.
+        modules = set(adapter_config["target_modules"])
+        parameters = set(adapter_config.get("target_parameters", []))
+        ranks = adapter_config["rank_pattern"]
+        routed = defaultdict(lambda: defaultdict(dict))
+        routed_has_custom_rank = False
+        for target in adapter_config["target_modules"]:
+            parent, _, projection = target.rpartition(".")
+            if projection not in ("gate_proj", "up_proj", "down_proj"):
+                continue
+            match = re.fullmatch(r"(model\.layers\.\d+\.mlp\.experts)\.(\d+)", parent)
+            if match:
+                expert_group, expert_id = match.groups()
+                routed[expert_group][projection][int(expert_id)] = target
+                routed_has_custom_rank |= target in ranks
+            else:
+                modules.remove(target)
+                parameters.add(f"{target}.weight")
+                if target in ranks:
+                    ranks[f"{target}.weight"] = ranks.pop(target)
+
+        # The numbered checkpoint format is compatible when every routed layer uses the
+        # same default-rank projections. PEFT's legacy gate/up converter assumes down
+        # is present (it writes the inner wrapper), and ignores per-expert rank patterns.
+        if routed:
+            expected_groups = {
+                f"model.layers.{index}.mlp.experts"
+                for index in range(
+                    self.hf_config.first_k_dense_replace, self.hf_config.num_hidden_layers
+                )
+            }
+            first = next(iter(routed.values()))
+            expected_ids = set(range(self.hf_config.n_routed_experts))
+            for projections in routed.values():
+                if any(targets.keys() != expected_ids for targets in projections.values()):
+                    raise ValueError(
+                        "DeepSeek packed LoRA requires every routed expert within a targeted layer"
+                    )
+            if (
+                routed.keys() != expected_groups
+                or "down_proj" not in first
+                or any(projections.keys() != first.keys() for projections in routed.values())
+                or routed_has_custom_rank
+            ):
+                for group, projections in routed.items():
+                    self._pack_expert_adapters(
+                        group, projections, adapter_state, modules, parameters, adapter_config
+                    )
+
+        adapter_config["target_modules"] = sorted(modules)
+        if parameters:
+            adapter_config["target_parameters"] = sorted(parameters)
+        if routed or parameters:
+            adapter_config["lora_dropout"] = (
+                0.0  # Required by PEFT ParamWrapper during inference too.
+            )
+
+    @staticmethod
+    def _pack_expert_adapters(group, projections, state, modules, parameters, config):
+        """Write one layer in native PEFT format with its original expert rank and scaling."""
+        factors = []
+        for destination, sources in (
+            ("gate_up_proj", ("gate_proj", "up_proj")),
+            ("down_proj", ("down_proj",)),
+        ):
+            if not any(source in projections for source in sources):
+                continue
+            if not all(source in projections for source in sources):
+                raise ValueError("DeepSeek grouped FC1 LoRA requires both gate and up projections")
+            all_a, all_b = [], []
+            for expert in sorted(projections[sources[0]]):
+                rows = []
+                for source in sources:
+                    target = projections[source][expert]
+                    prefix = f"base_model.model.{target}"
+                    a = state.pop(f"{prefix}.lora_A.weight")
+                    rows.append(state.pop(f"{prefix}.lora_B.weight"))
+                    modules.remove(target)
+                    config["rank_pattern"].pop(target, None)
+                # Native grouped FC1 has a single A shared by its gate and up row slices.
+                all_a.append(a)
+                all_b.append(torch.cat(rows) if len(rows) == 2 else rows[0])
+            name = f"{group}.{destination}"
+            factors.append(HFWeightTuple(f"{name}.lora_A.weight", torch.stack(all_a)))
+            factors.append(HFWeightTuple(f"{name}.lora_B.weight", torch.stack(all_b)))
+            if a.shape[0] != config["r"]:
+                config["rank_pattern"][name] = a.shape[0]
+        packed, _, targets = convert_adapter_weights_to_peft_state(factors)
+        state.update(packed)
+        parameters.update(targets)
 
     @staticmethod
     def generate_pipeline_layout(num_layers: int, pp: int, mtp_layers: int = 1) -> list[list[str]]:

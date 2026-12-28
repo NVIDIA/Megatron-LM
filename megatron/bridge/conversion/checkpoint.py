@@ -6,26 +6,35 @@
 """Experimental weights-only conversion I/O using MCore and MLM config metadata.
 
 This intentionally does not import Bridge's training loop or install global MLM
-arguments. It supports builder-backed torch_dist checkpoints only. Optimizer,
-training progress, ModelOpt transforms, adapters and destructive low-memory saves
-remain outside this initial port.
+arguments. It supports builder-backed torch_dist checkpoints, including ModelOpt
+reconstruction state. Optimizer, training progress, adapters and destructive
+low-memory saves remain outside this conversion path.
 """
 
 from contextlib import contextmanager
+from copy import copy
 from pathlib import Path
 from typing import Any, Iterator
 
 import torch.distributed as dist
 
 from megatron.core import dist_checkpointing, parallel_state
+from megatron.core.dist_checkpointing.dict_utils import nested_values
+from megatron.core.dist_checkpointing.mapping import ShardedTensor
+from megatron.core.dist_checkpointing.state_dict_utils import load_preprocess
 from megatron.core.utils import unwrap_model
-from megatron.training.checkpointing import get_checkpoint_name, get_checkpoint_tracker_filename
+from megatron.training.checkpointing import (
+    get_checkpoint_name,
+    get_checkpoint_tracker_filename,
+    resolve_checkpoint_iteration,
+)
 from megatron.training.config import (
     CheckpointConfig,
     InferenceConfigContainer,
     InferenceSetupConfig,
 )
 from megatron.training.models.base import ModelConfig
+from megatron.training.models.hybrid import HybridModelBuilder
 from megatron.training.utils.checkpoint_utils import (
     get_checkpoint_run_config_filename,
     read_run_config,
@@ -48,22 +57,22 @@ def temporary_distributed_context(backend: str = "gloo") -> Iterator[None]:
         dist.destroy_process_group()
 
 
-def resolve_checkpoint_path(path: str | Path) -> Path:
-    """Resolve MLM's tracker file, or accept an explicit distributed iteration dir."""
+def resolve_checkpoint_path(path: str | Path, *, ckpt_step: int | None = None) -> Path:
+    """Accept a torch_dist directory under any name, or resolve a checkpoint root as training
+    loads do."""
     path = Path(path)
-    tracker = Path(get_checkpoint_tracker_filename(str(path)))
-    if tracker.is_file():
-        # MLM's training reader reduces a CUDA tensor. Conversion also supports
-        # Gloo/CPU, so read the same selector format without that training collective.
-        selector = tracker.read_text().strip()
-        release = selector == "release"
-        iteration = 0 if release else int(selector)
-        if iteration < 0:
-            raise ValueError(f"Invalid checkpoint iteration in {tracker}: {selector}")
-        path = Path(get_checkpoint_name(str(path), iteration, release, return_base_dir=True))
-    if not dist_checkpointing.check_is_distributed_checkpoint(str(path)):
-        raise ValueError(f"Not a torch_dist checkpoint directory: {path}")
-    return path
+    # Conversion also runs on one rank or before any process group exists, so read the
+    # trackers without the training collectives.
+    if dist_checkpointing.check_is_distributed_checkpoint(str(path)):
+        if ckpt_step is not None:
+            # Rejects a conflicting step, and a step for a directory without an iteration name.
+            resolve_checkpoint_iteration(str(path), ckpt_step=ckpt_step, collective=False)
+        return path
+    selection = resolve_checkpoint_iteration(str(path), ckpt_step=ckpt_step, collective=False)
+    checkpoint = Path(selection.path) if selection.found else path
+    if not dist_checkpointing.check_is_distributed_checkpoint(str(checkpoint)):
+        raise ValueError(f"Not a torch_dist checkpoint directory: {checkpoint}")
+    return checkpoint
 
 
 def load_model_config(path: str | Path) -> tuple[ModelConfig, None]:
@@ -92,8 +101,7 @@ def load_model_config(path: str | Path) -> tuple[ModelConfig, None]:
         raise TypeError("This conversion port requires a builder-backed model config")
     # Match Bridge's loader: model-specific from_dict restores activation callables
     # and other serialized fields before reverse HF config translation consumes them.
-    config = model_config_cls.from_dict(model_dict)
-    return config, None
+    return model_config_cls.from_dict(model_dict), None
 
 
 def get_hf_source_from_model_config(config: ModelConfig) -> tuple[str | None, str | None]:
@@ -118,6 +126,35 @@ def _model_state_dict(models: list, metadata: dict | None = None) -> dict:
     }
 
 
+def _validate_adapter_checkpoint_keys(checkpoint: Path, template: dict) -> None:
+    """Check that the export topology requests exactly the trained adapter matrices."""
+
+    def adapter_keys(keys):
+        return {
+            key
+            for key in keys
+            if ".adapter." in f".{key}"
+            and ".optimizer." not in f".{key}"
+            and (".linear_in.weight" in key or ".linear_out.weight" in key)
+        }
+
+    expanded, _, _ = load_preprocess(template)
+    local = adapter_keys(
+        value.key for value in nested_values(expanded) if isinstance(value, ShardedTensor)
+    )
+    by_rank = [None] * dist.get_world_size()
+    dist.all_gather_object(by_rank, local)
+    requested = set().union(*by_rank)
+    saved = adapter_keys(dist_checkpointing.load_tensors_metadata(str(checkpoint)))
+    if omitted := saved - requested:
+        raise ValueError(
+            "Checkpoint adapter weights are absent from the reconstructed model. "
+            f"Check the layer-specific LoRA targets and pipeline layout: {sorted(omitted)[:5]}"
+        )
+    if missing := requested - saved:
+        raise ValueError(f"Missing checkpoint weights for export: {sorted(missing)[:5]}")
+
+
 def _rank_zero_action(action) -> None:
     """Propagate filesystem/tokenizer failures before peers enter the next collective."""
     errors = [None]
@@ -129,6 +166,20 @@ def _rank_zero_action(action) -> None:
     dist.broadcast_object_list(errors, src=0)
     if errors[0] is not None:
         raise RuntimeError(errors[0])
+
+
+def _is_modelopt_model(models: list) -> bool:
+    """Detect transformed models without requiring ModelOpt for plain conversions."""
+    try:
+        import modelopt.torch.opt as mto
+    except ModuleNotFoundError as error:
+        if error.name == "modelopt":
+            return False
+        raise
+    converted = any(mto.ModeloptStateManager.is_converted(model) for model in models)
+    if converted and len(models) != 1:
+        raise ValueError("ModelOpt checkpoint conversion does not support virtual pipeline chunks")
+    return converted
 
 
 def save_megatron_model(
@@ -144,8 +195,22 @@ def save_megatron_model(
     config = getattr(model[0], "model_config", None)
     if not isinstance(config, ModelConfig):
         raise TypeError("Expected models built by AutoBridge.get_model with native model_config")
-    if config.restore_modelopt_state:
-        raise NotImplementedError("ModelOpt checkpoint conversion is not included in this port")
+    model = unwrap_model(model)
+    has_modelopt_state = _is_modelopt_model(model)
+    if has_modelopt_state and config.get_builder_cls() is HybridModelBuilder:
+        raise NotImplementedError(
+            "Standalone ModelOpt checkpoint saves with megatron.training.models.hybrid."
+            "HybridModelBuilder are unsupported because its restore spec can miss fused "
+            "Transformer Engine layer norm weights."
+        )
+    if config.restore_modelopt_state and not has_modelopt_state:
+        raise ValueError(
+            "Model config requires ModelOpt state, but the model has not been restored"
+        )
+    # Calibration can transform a model after it was built. Save that fact without
+    # mutating the caller's configuration or requiring a manually set restore flag.
+    config = copy(config)
+    config.restore_modelopt_state = has_modelopt_state
     if not dist.is_initialized() or not parallel_state.is_initialized():
         raise RuntimeError("Save requires the process groups used to construct the model")
     root = Path(path)
@@ -181,6 +246,10 @@ def save_megatron_model(
     state = _model_state_dict(model)
     state.update(checkpoint_version=3.1, iteration=0)
     dist_checkpointing.save(state, str(iteration_dir))
+    if has_modelopt_state:
+        from megatron.core.post_training.modelopt.checkpointing import save_sharded_modelopt_state
+
+        save_sharded_modelopt_state(model, iteration_dir)
     _rank_zero_action(lambda: Path(get_checkpoint_tracker_filename(str(root))).write_text("0"))
     dist.barrier()
 
@@ -195,12 +264,20 @@ def load_megatron_model(
     """
     checkpoint = resolve_checkpoint_path(path)
     config, _ = load_model_config(checkpoint)
+    modelopt_path = checkpoint / "modelopt_state"
+    if modelopt_path.is_dir():
+        modelopt_state = dist_checkpointing.load_common_state_dict(str(modelopt_path))
+        # KD-only state is deprecated and does not change the student architecture.
+        config.restore_modelopt_state = any(
+            mode != "kd_loss" for mode, _ in modelopt_state["modelopt_state_dict"]
+        )
+    elif config.restore_modelopt_state:
+        raise FileNotFoundError(f"ModelOpt reconstruction state is missing: {modelopt_path}")
+
     if hasattr(config, "trust_remote_code"):
         # Whether checkpoint code may run is the caller's decision, as in
         # AutoBridge.get_model_config, not the value saved with the checkpoint.
         config.trust_remote_code = getattr(bridge, "trust_remote_code", False)
-    if config.restore_modelopt_state:
-        raise NotImplementedError("ModelOpt checkpoint conversion is not included in this port")
     from megatron.bridge.conversion.runtime import (
         _get_checkpoint_weight_topology,
         _validate_checkpoint_weight_topology,
@@ -232,11 +309,32 @@ def load_megatron_model(
         "use_cpu_initialization", dist.is_initialized() and dist.get_backend() == "gloo"
     )
     kwargs.setdefault("wrap_with_ddp", False)
-    models = bridge.get_model(config, load_weights=False, **kwargs)
-    common = dist_checkpointing.load_common_state_dict(str(checkpoint))
-    metadata = dist_checkpointing.load_content_metadata(preloaded_state_dict=common)
-    template = _model_state_dict(models, metadata)
-    loaded = dist_checkpointing.load(template, str(checkpoint))
-    for i, model in enumerate(unwrap_model(models)):
-        model.load_state_dict(loaded["model" if len(models) == 1 else f"model{i}"], strict=True)
+    original_hooks = list(config.pre_wrap_hooks)
+    if config.restore_modelopt_state:
+        from megatron.core.post_training.modelopt.checkpointing import (
+            forget_modelopt_checkpoint_layout,
+            restore_sharded_modelopt_state,
+        )
+
+        def restore_modelopt(chunks):
+            # Restore both global modes and per-module extra state.
+            # Quantizers must exist before full tensor loading and DDP wrapping.
+            restore_sharded_modelopt_state(chunks, checkpoint)
+            return chunks
+
+        config.pre_wrap_hooks = [restore_modelopt, *original_hooks]
+    try:
+        models = bridge.get_model(config, load_weights=False, **kwargs)
+    finally:
+        config.pre_wrap_hooks = original_hooks
+    try:
+        common = dist_checkpointing.load_common_state_dict(str(checkpoint))
+        metadata = dist_checkpointing.load_content_metadata(preloaded_state_dict=common)
+        template = _model_state_dict(models, metadata)
+        loaded = dist_checkpointing.load(template, str(checkpoint))
+        for i, model in enumerate(unwrap_model(models)):
+            model.load_state_dict(loaded["model" if len(models) == 1 else f"model{i}"], strict=True)
+    finally:
+        if config.restore_modelopt_state:
+            forget_modelopt_checkpoint_layout(unwrap_model(models))
     return models

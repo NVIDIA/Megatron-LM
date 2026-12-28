@@ -9,7 +9,7 @@ import torch
 from transformers import PretrainedConfig
 
 from megatron.bridge.models.kimi.kimi_k3.kimi_k3_config import KimiK3ModelConfig
-from megatron.bridge.models.kimi.recipes.gb300 import kimi_k3
+from megatron.bridge.models.kimi.kimi_k3.recipes.gb300 import kimi_k3
 from megatron.core.datasets.gpt_dataset import MockGPTDataset
 from megatron.core.transformer.enums import AttnBackend
 from megatron.training.config import PretrainConfigContainer, container

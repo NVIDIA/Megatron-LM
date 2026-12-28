@@ -26,8 +26,8 @@ convolutions.
 
 With ``compiled=True`` an operator runs through ``torch.compile`` as one full
 graph, a few fused kernels instead of a chain of FP32 passes. Dynamo builds a
-graph for every new call signature (shapes, strides, source count, grad mode),
-so compiled operators suit training at fixed sequence shapes.
+graph for each call signature (strides, source count, grad mode), and
+automatically generalizes changing dimensions for variable-length batches.
 """
 
 import inspect
@@ -45,7 +45,7 @@ _ACCUMULATED_RECOMPILE_LIMIT = 8192
 _COMPILED: dict[tuple[Callable, bool | None], Callable] = {}
 
 
-def _compiled(fn: Callable, *, dynamic: bool | None = False) -> Callable:
+def _compiled(fn: Callable, *, dynamic: bool | None = None) -> Callable:
     """Return ``fn`` compiled as one full graph, built once per process."""
     key = (fn, dynamic)
     compiled = _COMPILED.get(key)

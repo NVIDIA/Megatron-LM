@@ -34,8 +34,6 @@ from huggingface_hub import constants as hf_constants
 from transformers import AutoConfig
 from transformers.configuration_utils import PretrainedConfig
 
-import megatron.bridge.conversion.transformers_compat  # noqa: F401  # patches removed HF utils
-
 
 def safe_load_config_with_retry(
     path: Union[str, Path],
@@ -89,6 +87,10 @@ def safe_load_config_with_retry(
         >>> os.environ["MEGATRON_CONFIG_LOCK_DIR"] = "/shared/locks"
         >>> config = safe_load_config_with_retry("meta-llama/Meta-Llama-3-8B")
     """
+    # Apply remote-config compatibility patches when loading, not while the HF
+    # wrapper modules are still being initialized by conversion registration.
+    from megatron.bridge.conversion.transformers_compat import ensure_remote_model_compat
+
     last_exception = None
 
     for attempt in range(max_retries + 1):
@@ -108,9 +110,23 @@ def safe_load_config_with_retry(
             lock_file.parent.mkdir(parents=True, exist_ok=True)
 
             with filelock.FileLock(str(lock_file) + ".lock", timeout=60):
-                return AutoConfig.from_pretrained(
-                    path, trust_remote_code=trust_remote_code, **kwargs
-                )
+                try:
+                    config = AutoConfig.from_pretrained(
+                        path, trust_remote_code=trust_remote_code, **kwargs
+                    )
+                except ValueError:
+                    if trust_remote_code:
+                        raise
+                    from megatron.bridge.models.nemotron.nemotron_omni.nemotron_omni_bridge import (
+                        load_omni_config,
+                    )
+
+                    config = load_omni_config(path, **kwargs)
+                    if config is None:
+                        raise
+                if trust_remote_code:
+                    ensure_remote_model_compat(config)
+                return config
 
         except Exception as e:
             last_exception = e

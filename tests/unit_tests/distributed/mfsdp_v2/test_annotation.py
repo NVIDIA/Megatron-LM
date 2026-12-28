@@ -15,7 +15,6 @@ from megatron.core.distributed.fsdp.src.megatron_fsdp.experimental import (
     FsdpContext,
     GradientFinalizationMode,
     Placements,
-    PrefetchOrder,
     RuntimePolicy,
     fully_shard,
     fully_shard_context,
@@ -113,9 +112,7 @@ def test_training_operation_ranges(distributed_setup, monkeypatch):
         NvtxEvent("push", "<root>", "forward"),
         NvtxEvent("push", "<root>", "unshard"),
         NvtxEvent("pop", "<root>", "unshard"),
-        # The next execution event is this module's backward, so forward prefetches its weights.
-        NvtxEvent("push", "<root>", "unshard"),
-        NvtxEvent("pop", "<root>", "unshard"),
+        # The first step records the execution order, so forward prefetches nothing.
         NvtxEvent("push", "<root>", "reshard"),
         NvtxEvent("push", "<root>", "release_unsharded_storage"),
         NvtxEvent("pop", "<root>", "release_unsharded_storage"),
@@ -216,7 +213,7 @@ def test_frozen_parameters_backward_range(distributed_setup, monkeypatch):
 
 
 def test_frozen_child_without_grad_inputs_skips_backward_range(distributed_setup, monkeypatch):
-    """Frozen children skip backward and final sync releases their unused prefetch."""
+    """Frozen children without grad inputs skip backward and are not prefetched for it."""
     if distributed_setup.world_size < 2:
         pytest.skip("Requires a sharded weight buffer.")
 
@@ -228,11 +225,8 @@ def test_frozen_child_without_grad_inputs_skips_backward_range(distributed_setup
     mesh = init_device_mesh(distributed_setup.device.type, (distributed_setup.world_size,))
     context = FsdpContext(
         device=distributed_setup.device,
-        runtime_policy=RuntimePolicy(
-            prefetch_order=PrefetchOrder.REGISTRATION,
-            # Let the caller inspect and release the prefetch before completing the schedule.
-            autograd_completes_execution=False,
-        ),
+        # Let the caller inspect prefetch state before completing the schedule.
+        runtime_policy=RuntimePolicy(autograd_completes_execution=False),
         gradient_finalization_mode=GradientFinalizationMode.REDUCE_OUTER,
     )
     with fully_shard_context(context):
@@ -242,33 +236,31 @@ def test_frozen_child_without_grad_inputs_skips_backward_range(distributed_setup
 
     groups = frozen_layer.parameter_groups
     assert groups
-    loss = model(torch.ones(2, 4, device=distributed_setup.device)).sum()
-    assert all(not group._unshard_events for group in groups)
-    loss.backward()
+    # The first step records the execution order; the second replays it.
+    for _ in range(2):
+        events.clear()
+        model(torch.ones(2, 4, device=distributed_setup.device)).sum().backward()
 
-    # The head prefetched the frozen layer, but autograd skipped its backward hook.
-    for group in groups:
-        assert Phase.BACKWARD in group._unshard_events
-        assert group._unsharded_model_weight.is_allocated
+        # The recorded order has no backward for the frozen layer, so nothing prefetched it.
+        for group in groups:
+            assert Phase.BACKWARD not in group._unshard_events
+            assert not group._unsharded_model_weight.is_allocated
 
-    context.finish_grad_sync()
+        context.post_backward()
+        context.finish_grad_sync()
 
-    for group in groups:
-        assert not group._unshard_events
-        assert not group._unsharded_model_weight.is_allocated
-
-    assert _forward_backward_events(events) == [
-        ("push", "<root>", "forward"),
-        ("push", "layers.0", "forward"),
-        ("pop", "layers.0", "forward"),
-        ("push", "layers.1", "forward"),
-        ("pop", "layers.1", "forward"),
-        ("pop", "<root>", "forward"),
-        ("push", "<root>", "backward"),
-        ("push", "layers.1", "backward"),
-        ("pop", "layers.1", "backward"),
-        ("pop", "<root>", "backward"),
-    ]
+        assert _forward_backward_events(events) == [
+            ("push", "<root>", "forward"),
+            ("push", "layers.0", "forward"),
+            ("pop", "layers.0", "forward"),
+            ("push", "layers.1", "forward"),
+            ("pop", "layers.1", "forward"),
+            ("pop", "<root>", "forward"),
+            ("push", "<root>", "backward"),
+            ("push", "layers.1", "backward"),
+            ("pop", "layers.1", "backward"),
+            ("pop", "<root>", "backward"),
+        ]
 
 
 def test_tied_parameters_backward_once_per_cycle(distributed_setup, monkeypatch):

@@ -514,7 +514,9 @@ class TestPLEShardLoading:
             assert name == f"hf.shard_{index}.weight" and shard.dtype == torch.bfloat16
             assert torch.equal(shard, table[4 * index : 4 * (index + 1)].to(torch.bfloat16))
 
-        plain = Qwen4ExpBridge._cast_export_weight_dtype(mapping.megatron_to_hf(table, None), None)
+        plain = Qwen4ExpBridge._cast_export_weight_dtype(
+            mapping.megatron_to_hf(table, None), "source"
+        )
         assert torch.equal(plain["hf.shard_1.weight"], table[4:8])
         other = Qwen4ExpBridge._cast_export_weight_dtype(
             {"w": torch.ones(2), "ids": torch.ones(2, dtype=torch.long)}, torch.bfloat16

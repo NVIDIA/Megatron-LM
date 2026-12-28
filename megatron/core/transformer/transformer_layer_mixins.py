@@ -15,6 +15,7 @@ from megatron.core.extensions.te_cuda_graphs import TECudaGraphMixin
 from megatron.core.packed_seq_params import PackedSeqParams
 from megatron.core.transformer.enums import CudaGraphModule
 from megatron.core.transformer.identity_op import IdentityOp
+from megatron.core.transformer.layer_interface import AuxInputs, RotaryInputs
 from megatron.core.transformer.mlp import MLP
 from megatron.core.transformer.transformer_config import TransformerConfig
 from megatron.core.typed_torch import apply_module
@@ -127,6 +128,16 @@ class TECudaGraphTransformerLayerMixin(TECudaGraphMixin):
                 "pre_mlp_layernorm recompute is not supported with moe router "
                 "cudagraph + shared expert overlap. Disabling pre_mlp_layernorm "
                 "recompute.",
+            )
+            return False
+        if config.moe_megakernel_backend == "te":
+            # Fixed-shape TE preprocessing still returns the norm output to the eager
+            # expert backend. It cannot discard that graph-static output for recompute.
+            log_single_rank(
+                logger,
+                logging.WARNING,
+                "Disabling pre_mlp_layernorm recompute for TE MoE partial CUDA graphs: "
+                "the eager expert backend consumes the graph's norm output.",
             )
             return False
         if CudaGraphModule.moe_preprocess in config.cuda_graph_modules and (
@@ -407,9 +418,8 @@ class TECudaGraphTransformerLayerMixin(TECudaGraphMixin):
         """Return the MoE megakernel backend that this layer's TE CUDA graph runs, else None.
 
         The graph contains the megakernel when its scope covers the whole MoE (``moe``, or every
-        module when ``cuda_graph_modules`` is empty). Otherwise the whole MoE layer runs eagerly:
-        TransformerConfig rejects the ``moe_router`` and ``moe_preprocess`` scopes for MOK, whose
-        graphs would end between the router and the megakernel.
+        module when ``cuda_graph_modules`` is empty). TE router/preprocess graphs leave
+        the expert backend eager. MOK does not support these partial MoE scopes.
         """
         if not self.is_moe_layer or (
             self.config.cuda_graph_modules
@@ -493,6 +503,7 @@ class TECudaGraphTransformerLayerMixin(TECudaGraphMixin):
             if (
                 self.config.moe_shared_expert_intermediate_size is not None
                 and not self.config.moe_shared_expert_overlap
+                and self.config.moe_megakernel_backend != "te"
             ):
                 submodules += [self.mlp.shared_experts]
         return submodules
@@ -878,16 +889,20 @@ class TECudaGraphHyperConnectionTransformerLayerMixin(TECudaGraphTransformerLaye
                 "owns the carried state."
             )
         nvtx_range_push(suffix="self_attention")
-        attention_output, attention_bias = self.self_attention(
+        # Transitional glue for the mHC split graph. Its capture and replay entry points
+        # exchange flat tensors, so only the attention layer core sees the layer interface.
+        attention_output, aux_outputs = self.self_attention.forward_interface(
             input_layernorm_output,
-            attention_mask=attention_mask,
-            rotary_pos_emb=rotary_pos_emb,
-            packed_seq_params=packed_seq_params,
+            AuxInputs(
+                attention_mask=attention_mask,
+                rotary=RotaryInputs(pos_emb=rotary_pos_emb),
+                packed_seq_params=packed_seq_params,
+            ),
         )
         nvtx_range_pop(suffix="self_attention")
-        if attention_bias is None:
+        if aux_outputs.bias is None:
             return (attention_output,)
-        return attention_output, attention_bias
+        return attention_output, aux_outputs.bias
 
     def _prepare_mhc_attention_graph_split_replay(self, hidden_states: Tensor, *args, **kwargs):
         """Run the eager mHC read and bind the attention graph and its eager continuation."""

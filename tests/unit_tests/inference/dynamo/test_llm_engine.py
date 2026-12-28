@@ -468,6 +468,31 @@ async def test_streaming_generation_forwards_selected_log_probs():
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "stop_conditions,final_extra,expected",
+    [
+        # Cut off by the context window: no max_tokens, the engine records "length".
+        ({}, {"finish_reason": "length"}, "length"),
+        # EOS sampled exactly at max_tokens: the engine records "stop".
+        ({"max_tokens": 2}, {"finish_reason": "stop"}, "stop"),
+        # No recorded reason: fall back to the max_tokens comparison.
+        ({}, {}, "stop"),
+        ({"max_tokens": 2}, {}, "length"),
+    ],
+)
+async def test_final_chunk_reports_engine_finish_reason(stop_conditions, final_extra, expected):
+    stream = _stream({"final": {"generated_tokens": [7, 8], **final_extra}})
+    engine = MegatronLLMEngine(_config())
+    engine.client = SimpleNamespace(add_request_streaming=MagicMock(return_value=stream))
+    request = {"token_ids": [1], "sampling_options": {}, "stop_conditions": stop_conditions}
+
+    chunks = [chunk async for chunk in engine.generate(request, _Context())]
+
+    assert chunks[-1]["finish_reason"] == expected
+    assert chunks[-1]["completion_usage"]["completion_tokens"] == 2
+
+
+@pytest.mark.asyncio
 async def test_streaming_generation_rejects_misaligned_log_probs():
     stream = _stream({"partial": {"new_tokens": [7], "new_log_probs": []}})
     engine = MegatronLLMEngine(_config())

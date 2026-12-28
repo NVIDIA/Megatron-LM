@@ -43,7 +43,11 @@ from transformers import PretrainedConfig
 
 from megatron.bridge.conversion import quantization_utils
 from megatron.bridge.conversion.mapping_registry import MegatronMappingRegistry
-from megatron.bridge.conversion.model_bridge import MegatronModelBridge
+from megatron.bridge.conversion.model_bridge import (
+    ExportWeightDtype,
+    MegatronModelBridge,
+    validate_export_weight_dtype,
+)
 from megatron.bridge.conversion.param_mapping import (
     AutoMapping,
     GatedMLPMapping,
@@ -782,7 +786,7 @@ class Qwen4ExpBridge(MegatronModelBridge):
     # ------------------------------------------------------------------ streamed PLE export
     @staticmethod
     def _cast_export_weight_dtype(
-        weights: Mapping[str, torch.Tensor], weight_dtype: torch.dtype | None
+        weights: Mapping[str, torch.Tensor], weight_dtype: ExportWeightDtype
     ) -> Mapping[str, torch.Tensor]:
         """Cast export weights to ``weight_dtype`` while the PLE table stays streamed.
 
@@ -790,6 +794,9 @@ class Qwen4ExpBridge(MegatronModelBridge):
         table's HF shards at once (about 100 GB for Qwen3.8-Flash-Next). PLE shards are cast
         one at a time instead, as the export loop assembles them.
         """
+        validate_export_weight_dtype(weight_dtype)
+        if not isinstance(weight_dtype, torch.dtype):
+            return weights
         if isinstance(weights, _PLEShardExport):
             return weights.cast(weight_dtype)
         return MegatronModelBridge._cast_export_weight_dtype(weights, weight_dtype)

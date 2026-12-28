@@ -251,3 +251,64 @@ class TestKimiK3WeightRoundTrip:
                 written = sorted(path.name for path in export_path.iterdir())
 
         assert written == []
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="Builds a Megatron model on GPU.")
+class TestKimiK3KVCacheExport:
+    """ModelOpt K/V-cache scales of K3's MLA layer export under the names vLLM's K3 model loads."""
+
+    def teardown_method(self, method):
+        Utils.destroy_model_parallel()
+
+    @pytest.mark.parametrize("tensor_parallel_size", [1, 2])
+    def test_mla_kv_cache_scales_export_on_the_attention(
+        self, tmp_path_dist_ckpt, tensor_parallel_size
+    ):
+        mtq = pytest.importorskip("modelopt.torch.quantization")
+        if Utils.world_size % tensor_parallel_size:
+            pytest.skip(
+                f"TP{tensor_parallel_size} needs a multiple of {tensor_parallel_size} ranks."
+            )
+        Utils.initialize_model_parallel(tensor_parallel_size, 1)
+        fp8 = {"num_bits": (4, 3), "axis": None}
+        recipe = {
+            "quant_cfg": [
+                {"quantizer_name": "*", "enable": False},
+                {"quantizer_name": "*[kv]_bmm_quantizer", "cfg": fp8},
+            ],
+            "algorithm": "max",
+        }
+
+        with TempNamedDir(tmp_path_dist_ckpt / f"kimi_k3_kv_tp{tensor_parallel_size}") as hf_path:
+            if torch.distributed.get_rank() == 0:
+                save_file(_toy_state_dict(), hf_path / "model.safetensors")
+            torch.distributed.barrier()
+            pretrained = PreTrainedCausalLM(hf_path)
+            pretrained.config = _toy_config()
+            bridge = AutoBridge(pretrained)
+            model_config = bridge.get_model_config()
+            model_config.tensor_model_parallel_size = tensor_parallel_size
+            model_config.sequence_parallel = tensor_parallel_size > 1
+            models = bridge.get_model(model_config, wrap_with_ddp=False)
+            for chunk in models:
+                # Without a forward loop, "max" calibrates nothing; pin the K/V ranges instead.
+                mtq.quantize(chunk, recipe)
+                for name, module in chunk.named_modules():
+                    if name.endswith(("k_bmm_quantizer", "v_bmm_quantizer")):
+                        module.amax = torch.tensor(896.0 if "k_bmm" in name else 1792.0).cuda()
+            scales = {
+                name: tensor.item()
+                for name, tensor in bridge.export_hf_weights_modelopt(
+                    models, cpu=True, show_progress=False
+                )
+                if name.endswith("_scale")
+            }
+            torch.distributed.barrier()
+
+        # Only the MLA layer (the third) has a KV cache; FP8 scales are amax / 448.
+        attention = "language_model.model.layers.2.self_attn"
+        assert scales == {
+            f"{attention}.q_scale": 1.0,
+            f"{attention}.k_scale": 2.0,
+            f"{attention}.v_scale": 4.0,
+        }

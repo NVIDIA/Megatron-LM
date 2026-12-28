@@ -95,7 +95,9 @@ def custom_module(monkeypatch):
 
 
 def _config(custom_manager_class=None):
-    return SimpleNamespace(custom_manager_class=custom_manager_class)
+    return SimpleNamespace(
+        custom_manager_class=custom_manager_class, load=None, exit_on_missing_checkpoint=False
+    )
 
 
 class TestCreateCheckpointManager:
@@ -156,7 +158,9 @@ class TestCreateCheckpointManager:
 
 
 class TestDefaultCheckpointManager:
-    def test_save_forwards_every_context_field(self):
+    @pytest.mark.parametrize("adapter_only", [False, True])
+    def test_save_forwards_every_context_field(self, adapter_only):
+        adapter_filter = (lambda key: ".adapter." in key) if adapter_only else None
         groups = {name: object() for name in _GROUP_NAMES}
         ctx = cm.CheckpointSaveContext(
             iteration=7,
@@ -170,6 +174,7 @@ class TestDefaultCheckpointManager:
             preprocess_common_state_dict_fn=Mock(),
             rng_state_key_prefix="language.",
             on_saved=Mock(),
+            adapter_key_filter=adapter_filter,
             **groups,
         )
 
@@ -188,10 +193,13 @@ class TestDefaultCheckpointManager:
             preprocess_common_state_dict_fn=ctx.preprocess_common_state_dict_fn,
             rng_state_key_prefix="language.",
             on_saved=ctx.on_saved,
+            adapter_key_filter=adapter_filter,
             **groups,
         )
 
-    def test_load_forwards_every_context_field_and_returns_the_result(self):
+    @pytest.mark.parametrize("adapter_only", [False, True])
+    def test_load_forwards_every_context_field_and_returns_the_result(self, adapter_only):
+        adapter_filter = (lambda key: ".adapter." in key) if adapter_only else None
         groups = {
             name: object()
             for name in ("tp_group", "pp_group", "dp_cp_group", "dp_group", "expt_dp_group")
@@ -207,12 +215,16 @@ class TestDefaultCheckpointManager:
             checkpoint_group=object(),
             rng_state_key_prefix="encoder.",
             model_sharded_state_dict_modifier=Mock(),
+            adapter_key_filter=adapter_filter,
             **groups,
         )
 
-        with patch(
-            "megatron.training.checkpointing.load_checkpoint", return_value=(5, 6)
-        ) as load_checkpoint:
+        with (
+            patch("megatron.training.peft.utils.adapter_checkpoint_exists", return_value=True),
+            patch(
+                "megatron.training.checkpointing.load_checkpoint", return_value=(5, 6)
+            ) as load_checkpoint,
+        ):
             result = cm.DefaultCheckpointManager(_config()).load(ctx)
 
         assert result == (5, 6)
@@ -228,8 +240,55 @@ class TestDefaultCheckpointManager:
             model_sharded_state_dict_modifier=ctx.model_sharded_state_dict_modifier,
             restore_training_state=True,
             record_finetune=True,
+            adapter_key_filter=adapter_filter,
+            **({"pretrained_checkpoint": None} if adapter_only else {}),
             **groups,
         )
+
+        # Adapter resume must not fall back to reloading the base; ordinary training
+        # must keep using the run's configured pretrained checkpoint.
+        if adapter_only:
+            assert load_checkpoint.call_args.kwargs["pretrained_checkpoint"] is None
+        else:
+            assert "pretrained_checkpoint" not in load_checkpoint.call_args.kwargs
+
+    @pytest.mark.parametrize(
+        "load,exit_on_missing",
+        [(None, True), ("/missing/adapters", False), ("/missing/adapters", True)],
+        ids=["new-run", "allow-fresh-adapters", "require-resume"],
+    )
+    def test_missing_adapter_checkpoint_honors_resume_policy(self, load, exit_on_missing):
+        config = _config()
+        config.load = load
+        config.exit_on_missing_checkpoint = exit_on_missing
+        config.pretrained_checkpoint = "/base/already-loaded-by-pre-wrap-hook"
+        state = SimpleNamespace(effective_finetune=False)
+        ctx = cm.CheckpointLoadContext(
+            model=[],
+            optimizer=None,
+            opt_param_scheduler=None,
+            adapter_key_filter=lambda key: ".adapter." in key,
+            train_state=state,
+            record_finetune=True,
+        )
+        with (
+            patch("megatron.training.peft.utils.adapter_checkpoint_exists", return_value=False),
+            patch(
+                "megatron.training.checkpointing.load_checkpoint", side_effect=SystemExit(1)
+            ) as load_checkpoint,
+        ):
+            if load is not None and exit_on_missing:
+                # The native loader owns the error, including its rank synchronization.
+                with pytest.raises(SystemExit) as error:
+                    cm.DefaultCheckpointManager(config).load(ctx)
+                assert error.value.code == 1
+                load_checkpoint.assert_called_once()
+                assert load_checkpoint.call_args.kwargs["pretrained_checkpoint"] is None
+                assert not state.effective_finetune
+            else:
+                assert cm.DefaultCheckpointManager(config).load(ctx) == (0, 0)
+                load_checkpoint.assert_not_called()
+                assert state.effective_finetune
 
     def test_contexts_carry_full_train_state_and_config(self):
         train_state, config = Mock(), Mock()
