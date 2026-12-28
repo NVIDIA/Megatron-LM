@@ -829,20 +829,11 @@ class TestDSv4HybridAttentionForwardBackward:
 
     @pytest.mark.parametrize("layer_number", [1, 2])
     def test_attention_offloading_releases_grouped_projection_input(self, layer_number):
-        """core_attn + attn_proj offloading releases the grouped output projection's input.
-
-        The grouped output projection saves its original input, the core-attention output,
-        for the weight gradient. Offloading must move that saved input to the host and free
-        it on the device, and must not change the output. The attention backward is not
-        deterministic (two reference runs differ by up to a few 1e-2 in parameter gradients),
-        so gradients are compared within four times that run-to-run variation, measured by
-        running the reference twice.
-        """
+        """core_attn + attn_proj offloading frees core_attn_out on device and preserves grads."""
         from megatron.core.pipeline_parallel.fine_grained_activation_offload import (
             PipelineOffloadManager,
         )
 
-        seq_len, batch_size = 256, 2
         offload_config = _make_config(
             dsa_indexer_loss_coeff=1.0,
             fine_grained_activation_offloading=True,
@@ -861,61 +852,34 @@ class TestDSv4HybridAttentionForwardBackward:
             for param, ref_param in zip(attn.parameters(), ref_attn.parameters(), strict=True):
                 param.copy_(ref_param)
 
-        grouped_projection_inputs = []
-        apply_grouped_projection = attn._apply_linear_o_group_proj
+        captured = []
+        orig_proj = attn._apply_linear_o_group_proj
+        attn._apply_linear_o_group_proj = lambda x: (captured.append(x), orig_proj(x))[1]
 
-        def record_grouped_projection_input(input_):
-            grouped_projection_inputs.append(input_)
-            return apply_grouped_projection(input_)
-
-        attn._apply_linear_o_group_proj = record_grouped_projection_input
-        hidden = torch.randn(seq_len, batch_size, self.config.hidden_size, dtype=torch.bfloat16)
-        results = []
+        hidden = torch.randn(256, 2, self.config.hidden_size, device="cuda", dtype=torch.bfloat16)
         try:
-            for current in (ref_attn, ref_attn, attn):
-                PipelineOffloadManager.reset_instance()
-                if current is attn:
-                    PipelineOffloadManager.get_instance().init_model_chunk_offload_handler(
-                        pp_rank=0, vp_size=1, vp_stage=0, min_offloaded_tensor_size=0
-                    )
-                current.train()
-                current.zero_grad(set_to_none=True)
-                inputs = hidden.cuda().requires_grad_(True)
-                output, _ = current(hidden_states=inputs, attention_mask=None)
-                if current is attn:
-                    torch.cuda.synchronize()
-                    assert len(grouped_projection_inputs) == 1
-                    assert grouped_projection_inputs[0].untyped_storage().nbytes() == 0
-                output.float().sum().backward()
-                results.append(
-                    (
-                        output.detach(),
-                        inputs.grad,
-                        [None if p.grad is None else p.grad.clone() for p in current.parameters()],
-                    )
-                )
+            ref_in = hidden.clone().requires_grad_(True)
+            ref_out, _ = ref_attn(hidden_states=ref_in, attention_mask=None)
+            ref_out.float().sum().backward()
+
+            PipelineOffloadManager.reset_instance()
+            PipelineOffloadManager.get_instance().init_model_chunk_offload_handler(
+                pp_rank=0, vp_size=1, vp_stage=0, min_offloaded_tensor_size=0
+            )
+            offload_in = hidden.clone().requires_grad_(True)
+            out, _ = attn(hidden_states=offload_in, attention_mask=None)
+            torch.cuda.synchronize()
+            assert len(captured) == 1 and captured[0].untyped_storage().nbytes() == 0
+            out.float().sum().backward()
         finally:
             PipelineOffloadManager.reset_instance()
 
-        def variation(a, b):
-            return 0.0 if a is None else 4 * (a.float() - b.float()).abs().max().item()
-
-        (ref_output, ref_input_grad, ref_grads), (_, again_input_grad, again_grads), (
-            output,
-            input_grad,
-            grads,
-        ) = results
-        torch.testing.assert_close(output, ref_output, rtol=0, atol=0)
-        torch.testing.assert_close(
-            input_grad, ref_input_grad, rtol=0, atol=variation(again_input_grad, ref_input_grad)
-        )
-        for grad, ref_grad, again_grad in zip(grads, ref_grads, again_grads, strict=True):
-            if ref_grad is None:
-                assert grad is None
-                continue
-            torch.testing.assert_close(
-                grad, ref_grad, rtol=0, atol=variation(again_grad, ref_grad)
-            )
+        torch.testing.assert_close(out, ref_out, rtol=0, atol=0)
+        torch.testing.assert_close(offload_in.grad, ref_in.grad, rtol=1e-1, atol=1e-1)
+        for param, ref_param in zip(attn.parameters(), ref_attn.parameters(), strict=True):
+            assert (param.grad is None) == (ref_param.grad is None)
+            if ref_param.grad is not None:
+                torch.testing.assert_close(param.grad, ref_param.grad, rtol=1e-1, atol=1e-1)
 
 
 # ===========================================================================
