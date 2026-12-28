@@ -1318,7 +1318,10 @@ def test_allgather_into_symmetric_view_keeps_surrounding_data(distributed_setup,
 
     sharded_buffer.allgather(0, out=destination)
 
-    torch.testing.assert_close(destination.local_buffer, reference.local_buffer, rtol=0, atol=0)
+    for index in range(len(tensors)):
+        torch.testing.assert_close(
+            destination.get_tensor_view(index), reference.get_tensor_view(index), rtol=0, atol=0
+        )
     untouched = torch.full((pad,), -1.0, dtype=base.dtype, device=device)
     torch.testing.assert_close(base[:pad], untouched, rtol=0, atol=0)
     torch.testing.assert_close(base[-pad:], untouched, rtol=0, atol=0)
@@ -1359,7 +1362,10 @@ def test_reduce_scatter_from_symmetric_view(distributed_setup, dtype, pad):
 
     sharded_buffer = partial_buffer.reduce_scatter(0, RowAtomic())
 
-    torch.testing.assert_close(sharded_buffer.local_buffer, reference.local_buffer, rtol=0, atol=0)
+    for index in range(len(tensors)):
+        torch.testing.assert_close(
+            sharded_buffer.get_tensor_view(index), reference.get_tensor_view(index), rtol=0, atol=0
+        )
 
 
 def test_replicate_view_to_tensor_atomic_rejects_split_tensors(distributed_setup):
