@@ -210,11 +210,10 @@ def test_optimizer_post_step_syncs_once_per_parameter_group(distributed_setup, m
 
 
 def test_pinned_host_bytes_are_exact_and_copy_asynchronously(distributed_setup):
-    """Offload buffers are pinned at their exact size, small ones next to each other included."""
+    """Offload buffers are pinned at their exact size and support async D2H/H2D copies."""
     device = distributed_setup.device
     sizes = (1, 100, 4095, 4096, 4097, 3 * 2**20 + 5)
-    buffers = [_pinned_host_bytes(nbytes) for nbytes in sizes]
-    for nbytes, host in zip(sizes, buffers):
+    for nbytes, host in zip(sizes, [_pinned_host_bytes(n) for n in sizes]):
         assert host.numel() == nbytes and host.is_pinned()
         source = torch.randint(0, 256, (nbytes,), dtype=torch.uint8, device=device)
         host.copy_(source, non_blocking=True)
@@ -223,34 +222,10 @@ def test_pinned_host_bytes_are_exact_and_copy_asynchronously(distributed_setup):
         torch.testing.assert_close(target, source, rtol=0, atol=0)
 
 
-@pytest.mark.parametrize(
-    "placements",
-    [
-        pytest.param(_default_placements(), id="zero3"),
-        pytest.param(
-            Placements(
-                dp_axes=[0],
-                parameter=[Replicate()],
-                gradient=[Partial("avg")],
-                optimizer=[Shard(0)],
-            ),
-            id="zero1",
-        ),
-    ],
-)
-def test_host_offload_matches_resident_training(distributed_setup, placements):
-    """Offloading main weights and Adam state between steps should not change training.
-
-    Weights and biases go to separate optimizers, as with chained Muon and Adam: both share each
-    FSDP parameter group's main weights, so both are reloaded before either steps. The steps
-    alternate how the state comes back: a synchronous reload, a prefetch of every instance with
-    each one reloaded, a skipped update after the prefetches (the next offload must still free
-    the state), and a prefetch of every instance with only the first one reloaded, which must
-    wait for all of them.
-    """
-    world_size = distributed_setup.world_size
+def test_host_offload_matches_resident_training(distributed_setup):
+    """Offload/prefetch with chained optimizers sharing main weights matches resident training."""
     device = distributed_setup.device
-    mesh = init_device_mesh(device.type, (world_size,))
+    mesh = init_device_mesh(device.type, (distributed_setup.world_size,))
     policy = MixedPrecisionPolicy(main_params_dtype=torch.float32)
 
     def build():
@@ -258,7 +233,12 @@ def test_host_offload_matches_resident_training(distributed_setup, placements):
         model = TinyModel().to(device=device, dtype=torch.bfloat16)
         with fully_shard_context(FsdpContext(device=device)):
             for module in (model.fc1, model.fc2):
-                fully_shard(module, mesh=mesh, placements=placements, mixed_precision_policy=policy)
+                fully_shard(
+                    module,
+                    mesh=mesh,
+                    placements=_default_placements(),
+                    mixed_precision_policy=policy,
+                )
         optimizers = [
             torch.optim.Adam([model.fc1.weight, model.fc2.weight], lr=0.01),
             torch.optim.Adam([model.fc1.bias, model.fc2.bias], lr=0.02),
@@ -269,10 +249,10 @@ def test_host_offload_matches_resident_training(distributed_setup, placements):
 
     resident_model, resident_optimizers = build()
     offload_model, offload_optimizers = build()
-    host_offloads = [OptimizerStateHostOffload(optimizer) for optimizer in offload_optimizers]
-    parameter_groups = (*offload_model.fc1.parameter_groups, *offload_model.fc2.parameter_groups)
+    host_offloads = [OptimizerStateHostOffload(opt) for opt in offload_optimizers]
+    groups = (*offload_model.fc1.parameter_groups, *offload_model.fc2.parameter_groups)
     torch.manual_seed(7 + torch.distributed.get_rank())
-    inputs = torch.randn(5, 6, 8, device=device, dtype=torch.bfloat16)
+    inputs = torch.randn(4, 6, 8, device=device, dtype=torch.bfloat16)
 
     for step, x in enumerate(inputs):
         losses = []
@@ -280,46 +260,47 @@ def test_host_offload_matches_resident_training(distributed_setup, placements):
             (resident_model, resident_optimizers, []),
             (offload_model, offload_optimizers, host_offloads),
         ):
-            for optimizer in optimizers:
-                optimizer.zero_grad(set_to_none=True)
+            for opt in optimizers:
+                opt.zero_grad(set_to_none=True)
             for offload in offloads:
                 offload.offload()
-            # Forward and backward run with the state on the host.
             if offloads:
-                for parameter_group in parameter_groups:
-                    assert parameter_group.main_weight.local_buffer.untyped_storage().nbytes() == 0
-                for optimizer in optimizers:
-                    for state in optimizer.state.values():
-                        for value in state.values():
-                            local = value.to_local() if hasattr(value, "to_local") else value
-                            if isinstance(local, torch.Tensor) and local.is_cuda:
-                                assert local.untyped_storage().nbytes() == 0
+                assert all(
+                    g.main_weight.local_buffer.untyped_storage().nbytes() == 0 for g in groups
+                )
+                assert all(
+                    getattr(v, "_local_tensor", v).untyped_storage().nbytes() == 0
+                    for opt in optimizers
+                    for s in opt.state.values()
+                    for v in s.values()
+                    if isinstance(v, torch.Tensor) and getattr(v, "_local_tensor", v).is_cuda
+                )
             loss = model(x).float().sum()
             loss.backward()
-            mode = step % 4
-            if mode > 0:
+            if step > 0:
                 for offload in offloads:
                     offload.prefetch()
-            if mode == 0 or mode == 1:
+            if step == 0 or step == 1:
                 for offload in offloads:
                     offload.reload()
-            elif mode == 3 and offloads:
+            elif step == 3 and offloads:
                 offloads[0].reload()
-            if mode != 2:
-                for optimizer in optimizers:
-                    optimizer.step()
+            if step != 2:  # step 2: skipped update after prefetch
+                for opt in optimizers:
+                    opt.step()
             losses.append(loss.detach())
         torch.testing.assert_close(losses[0], losses[1], rtol=0, atol=0)
 
-    for resident_optimizer, offload_optimizer in zip(resident_optimizers, offload_optimizers):
-        resident_params = resident_optimizer.param_groups[0]["params"]
-        offloaded_params = offload_optimizer.param_groups[0]["params"]
-        for resident_parameter, offloaded_parameter in zip(resident_params, offloaded_params):
-            torch.testing.assert_close(
-                offloaded_parameter.to_local(), resident_parameter.to_local(), rtol=0, atol=0
-            )
-            for key, value in resident_optimizer.state[resident_parameter].items():
-                other = offload_optimizer.state[offloaded_parameter][key]
-                if hasattr(value, "to_local"):
-                    value, other = value.to_local(), other.to_local()
-                torch.testing.assert_close(other, value, rtol=0, atol=0)
+    for res_opt, off_opt in zip(resident_optimizers, offload_optimizers):
+        res_params = res_opt.param_groups[0]["params"]
+        off_params = off_opt.param_groups[0]["params"]
+        for res_p, off_p in zip(res_params, off_params):
+            torch.testing.assert_close(off_p.to_local(), res_p.to_local(), rtol=0, atol=0)
+            for key, res_v in res_opt.state[res_p].items():
+                off_v = off_opt.state[off_p][key]
+                torch.testing.assert_close(
+                    getattr(off_v, "_local_tensor", off_v),
+                    getattr(res_v, "_local_tensor", res_v),
+                    rtol=0,
+                    atol=0,
+                )

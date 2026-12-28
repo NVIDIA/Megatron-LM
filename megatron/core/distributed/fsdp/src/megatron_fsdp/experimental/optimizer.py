@@ -153,6 +153,10 @@ def fully_shard_optimizer(
 _PAGE_BYTES = 4096
 
 
+def _unregister_host_bytes(cudart: Any, address: int, _backing: torch.Tensor) -> None:
+    cudart.cudaHostUnregister(address)
+
+
 def _pinned_host_bytes(nbytes: int) -> torch.Tensor:
     """Return ``nbytes`` of page-locked host memory, pinned in whole pages of its own.
 
@@ -172,8 +176,8 @@ def _pinned_host_bytes(nbytes: int) -> torch.Tensor:
         raise RuntimeError(
             f"cudaHostRegister of {size} bytes failed: {cudart.cudaGetErrorString(error)}"
         )
-    # Unregister before the bytes are freed: only the returned view holds them.
-    weakref.finalize(host, cudart.cudaHostUnregister, address)
+    # Keep backing alive until unregistered.
+    weakref.finalize(host, _unregister_host_bytes, cudart, address, backing)
     return host
 
 
@@ -221,7 +225,7 @@ class OptimizerStateHostOffload:
     def __init__(self, optimizer: torch.optim.Optimizer) -> None:
         self.optimizer = optimizer
         self.offloaded = False
-        self._copy_stream: torch.cuda.Stream | None = None
+        self._copy_stream = torch.cuda.Stream()
         self._offload_done: torch.cuda.Event | None = None
         # Set by prefetch() while its host-to-device copies are in flight on the side stream.
         self._reload_done: torch.cuda.Event | None = None
@@ -235,10 +239,7 @@ class OptimizerStateHostOffload:
 
         def add(tensor: torch.Tensor) -> None:
             # A DTensor's local tensor, without the autograd function behind to_local().
-            if hasattr(tensor, "_local_tensor"):
-                tensor = tensor._local_tensor
-            elif hasattr(tensor, "to_local"):
-                tensor = tensor.to_local()
+            tensor = getattr(tensor, "_local_tensor", tensor)
             if not tensor.is_cuda:
                 return
             storage = tensor.untyped_storage()
@@ -257,10 +258,11 @@ class OptimizerStateHostOffload:
                         add(value)
         return list(storages.values())
 
-    def _side_stream(self) -> torch.cuda.Stream:
-        if self._copy_stream is None:
-            self._copy_stream = torch.cuda.Stream()
-        return self._copy_stream
+    @classmethod
+    def _wait_prefetches(cls) -> None:
+        """Order the current stream after every in-flight prefetch across chained optimizers."""
+        for other in list(cls._prefetching):
+            other._finish_prefetch()
 
     @torch.no_grad()
     def offload(self) -> None:
@@ -270,14 +272,10 @@ class OptimizerStateHostOffload:
         kept small: each storage keeps its byte view and pinned buffer across steps, and one
         foreach call issues all copies.
         """
-        if self._reload_done is not None:
-            # Prefetched but never awaited (no update ran, for example a skipped step): the
-            # storages already hold the reloaded bytes. The copies below follow the prefetch
-            # on the same side stream.
-            self._finish_prefetch()
+        self._wait_prefetches()
         if self.offloaded:
             return
-        stream = self._side_stream()
+        stream = self._copy_stream
         stream.wait_stream(torch.cuda.current_stream())
         entries = []
         # State created since the last offload (for example by the first step) gets an entry.
@@ -320,7 +318,7 @@ class OptimizerStateHostOffload:
         """
         if not self.offloaded or self._reload_done is not None:
             return
-        stream = self._side_stream()
+        stream = self._copy_stream
         # The storages are reallocated in the current stream's order; the copies follow
         # both that and the last offload's device-to-host copies on the side stream.
         stream.wait_stream(torch.cuda.current_stream())
@@ -335,6 +333,7 @@ class OptimizerStateHostOffload:
 
     def _finish_prefetch(self) -> None:
         """Order the current stream after this instance's prefetch copies."""
+        assert self._reload_done is not None
         torch.cuda.current_stream().wait_event(self._reload_done)
         self._reload_done = None
         self.offloaded = False
@@ -347,8 +346,7 @@ class OptimizerStateHostOffload:
         Also waits for every other instance's prefetch still in flight, since chained
         optimizers may share FSDP main weights.
         """
-        for other in list(OptimizerStateHostOffload._prefetching):
-            other._finish_prefetch()
+        self._wait_prefetches()
         if not self.offloaded:
             return
         if self._offload_done is not None:
