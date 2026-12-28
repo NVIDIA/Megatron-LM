@@ -57,9 +57,6 @@ class GlobalLayout:
     tensor_to_offset: tuple[int, ...]
     size: int
     rank_to_offset: tuple[int, ...]
-    _equal_peer_sizes_cache: dict[tuple[DeviceMesh, tuple[Placement, ...], int], bool] = (
-        dataclasses.field(init=False, repr=False, compare=False)
-    )
 
     def __init__(
         self,
@@ -75,7 +72,6 @@ class GlobalLayout:
         object.__setattr__(self, "tensor_to_offset", tuple(tensor_to_offset))
         object.__setattr__(self, "size", size)
         object.__setattr__(self, "rank_to_offset", tuple(rank_to_offset))
-        object.__setattr__(self, "_equal_peer_sizes_cache", {})
         self.__post_init__()
 
     def __post_init__(self) -> None:
@@ -176,6 +172,10 @@ class GlobalLayout:
     def has_equal_shard_sizes(self) -> bool:
         """Whether every rank's segment has the same numel."""
         return len({self.rank_size(rank) for rank in range(self.dp_size)}) == 1
+
+    @functools.cached_property
+    def _equal_peer_sizes_cache(self) -> dict[tuple[DeviceMesh, tuple[Placement, ...], int], bool]:
+        return {}
 
     def has_equal_peer_sizes(
         self, mesh: DeviceMesh, placements: Iterable[Placement], axis: int
