@@ -701,7 +701,7 @@ class TransformerConfig(ModelParallelConfig):
     """Whether to use dense mode for compressed sparse attention. If True, the CSA indexer will be
     disabled."""
 
-    dsv4_cp_zigzag: bool = False
+    dsv4_cp_zigzag: bool = field(default=False, kw_only=True)
     """Run DSv4 hybrid THD context parallelism on MCore's per-sequence zigzag partition
     (cp_partition_mode='zigzag'): CP rank r holds chunks r and 2*CP-1-r of the sequence, which
     balances causal attention work across ranks. Off (default) keeps the contiguous partition.
@@ -3187,8 +3187,7 @@ class TransformerConfig(ModelParallelConfig):
                 if self.experimental_attention_variant == "dsv4_hybrid" and not self.dsv4_cp_zigzag:
                     raise ValueError(
                         "DSv4 Hybrid with context parallelism requires "
-                        "cp_partition_mode='contiguous', or dsv4_cp_zigzag=True for the zigzag "
-                        "partition."
+                        "cp_partition_mode='contiguous'."
                     )
         self._validate_dsv4_cp_zigzag(has_context_parallelism)
 
@@ -3494,10 +3493,14 @@ class TransformerConfig(ModelParallelConfig):
             assert (
                 self.tensor_model_parallel_size == 1
             ), "DSv4 Hybrid Attention only supports TP size 1."
-            if self.context_parallel_size > 1:
-                expected_layout = "zigzag" if self.dsv4_cp_zigzag else "contiguous"
-                if self.attention_cp_layout != expected_layout:
-                    raise ValueError(f"DSv4 CP requires attention_cp_layout='{expected_layout}'.")
+            if (
+                self.context_parallel_size > 1
+                and not self.dsv4_cp_zigzag
+                and self.attention_cp_layout != "contiguous"
+            ):
+                raise ValueError(
+                    "DSv4 context parallelism requires attention_cp_layout='contiguous'."
+                )
             if self.dynamic_context_parallel and not self.dsa_cp_balance_indexer:
                 # NOTE(nightly-sync 26_10_2026): main rejects DSv4 + dynamic CP outright
                 # ("not supported yet"), but dev has since implemented it for the balanced
