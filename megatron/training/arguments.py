@@ -1015,7 +1015,7 @@ def validate_args(args, defaults={}):
                 "--moe-expert-fake-quant requires --bf16 or --fp16 training with fp32 master weights."
             )
         if args.use_precision_aware_optimizer:
-            if args.main_params_dtype not in ('fp32', torch.float32):
+            if args.main_params_dtype not in ("fp32", torch.float32):
                 raise ValueError(
                     "--moe-expert-fake-quant requires fp32 master weights "
                     "(--main-params-dtype fp32)."

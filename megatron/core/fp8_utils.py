@@ -170,7 +170,7 @@ def requantize_whole_params_from_high_precision(
                 "Whole-parameter requantization supports plain MXFP8 and blockwise FP8 "
                 f"parameters only, got {type(_unwrap_parameter_data(param)).__name__}."
             )
-    copy_tensors_to_quantized_params(params, srcs, mutate_src_for_fake_quant=True)
+    copy_tensors_to_quantized_params(params, srcs)
     post_all_gather_processing(params)
 
 
@@ -246,11 +246,13 @@ def get_grouped_tensor_members(
 
 
 def copy_tensor_to_quantized_param(
-    param: torch.Tensor, src: torch.Tensor, *, mutate_src_for_fake_quant: bool = False
+    param: torch.Tensor,
+    src: torch.Tensor,
+    *,
+    apply_fake_quant: bool = True,
+    mutate_src_for_fake_quant: bool = False,
 ) -> None:
     """Copy high-precision values into TE quantized parameter storage."""
-    from megatron.core.quantization.fake_quant import maybe_fake_quantize_expert_weight
-
     dst = _unwrap_parameter_data(param)
 
     if is_grouped_tensor_with_quantized_storage(dst):
@@ -264,7 +266,10 @@ def copy_tensor_to_quantized_param(
                 "Copying into grouped quantized parameters requires uniform member shapes."
             )
 
-        src = maybe_fake_quantize_expert_weight(param, src, in_place=mutate_src_for_fake_quant)
+        if apply_fake_quant:
+            from megatron.core.quantization.fake_quant import maybe_fake_quantize_expert_weight
+
+            src = maybe_fake_quantize_expert_weight(param, src, in_place=mutate_src_for_fake_quant)
 
         # Grouped quantized tensors cannot use GroupedTensor.copy_ here because
         # the generic grouped path can rebuild member tensors through
@@ -282,16 +287,24 @@ def copy_tensor_to_quantized_param(
             dst.quantizer.update_quantized(src_member, dst_member)
         return
 
-    src = maybe_fake_quantize_expert_weight(
-        param, src.view(dst.shape), in_place=mutate_src_for_fake_quant
-    )
+    src_view = src.view(dst.shape)
+    if apply_fake_quant:
+        from megatron.core.quantization.fake_quant import maybe_fake_quantize_expert_weight
+
+        src_view = maybe_fake_quantize_expert_weight(
+            param, src_view, in_place=mutate_src_for_fake_quant
+        )
     # Plain TE quantized tensors override copy_ to requantize into their
     # backing storage.
-    dst.copy_(src)
+    dst.copy_(src_view)
 
 
 def copy_tensors_to_quantized_params(
-    params: List[torch.Tensor], srcs: List[torch.Tensor], *, mutate_src_for_fake_quant: bool = False
+    params: List[torch.Tensor],
+    srcs: List[torch.Tensor],
+    *,
+    apply_fake_quant: bool = False,
+    mutate_src_for_fake_quant: bool = False,
 ) -> None:
     """List form of :func:`copy_tensor_to_quantized_param`, for a whole bucket of params.
 
@@ -303,14 +316,14 @@ def copy_tensors_to_quantized_params(
     Args:
         params: quantized model params to write into.
         srcs: high-precision source values, one per param, in the same order.
-        mutate_src_for_fake_quant: If True, fake-quantization for tagged MoE expert params
-            rounds ``srcs`` in place when contiguous (safe for temporary gather buffers;
-            must stay False when ``srcs`` are optimizer master weights).
+        apply_fake_quant: If True, run fake quantization for tagged MoE expert params before
+            MXFP8 quantization. Defaults to False because pre-gather staging paths already
+            apply FP32-first fake quantization on owning ranks before all-gather.
+        mutate_src_for_fake_quant: When ``apply_fake_quant=True``, rounds contiguous ``srcs``
+            in place (safe for temporary gather buffers; must stay False for master weights).
     """
     if len(params) == 0:
         return
-
-    from megatron.core.quantization.fake_quant import maybe_fake_quantize_expert_weight
 
     srcs_to_cast = []
     dsts_to_cast = []
@@ -326,12 +339,19 @@ def copy_tensors_to_quantized_params(
             # Grouped storage quantizes per member; a missing quantizer has to be built. Both
             # cases are handled by the single-param path.
             copy_tensor_to_quantized_param(
-                param, src, mutate_src_for_fake_quant=mutate_src_for_fake_quant
+                param,
+                src,
+                apply_fake_quant=apply_fake_quant,
+                mutate_src_for_fake_quant=mutate_src_for_fake_quant,
             )
             continue
-        src_view = maybe_fake_quantize_expert_weight(
-            param, src.view(dst.shape), in_place=mutate_src_for_fake_quant
-        )
+        src_view = src.view(dst.shape)
+        if apply_fake_quant:
+            from megatron.core.quantization.fake_quant import maybe_fake_quantize_expert_weight
+
+            src_view = maybe_fake_quantize_expert_weight(
+                param, src_view, in_place=mutate_src_for_fake_quant
+            )
         srcs_to_cast.append(src_view)
         dsts_to_cast.append(dst)
         quantizers.append(quantizer)

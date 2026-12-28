@@ -1180,7 +1180,7 @@ class TransformerConfig(ModelParallelConfig):
     parameter via Transformer Engine's `GroupedTensor`. Requires ``moe_grouped_gemm=True``,
     ``moe_use_grouped_tensor=True``, and ``add_bias_linear=True``."""
 
-    moe_expert_fake_quant: Optional[Literal['mxfp4']] = None
+    moe_expert_fake_quant: Optional[Literal["mxfp4"]] = None
     """Fake-quantize routed MoE expert weights for quantization-aware training (QAT).
     ``"mxfp4"`` rounds routed MoE expert weights onto the OCP MXFP4 grid (E2M1 elements
     in 1x32 blocks with E8M0 power-of-two scales) at the parameter publication boundary

@@ -19,7 +19,9 @@ from megatron.core.quantization.fake_quant import (
     MXFP4_BLOCK_SIZE,
     MXFP4_MAX,
     _fake_quant_mxfp4_torch,
+    convert_main_param_to_model_param,
     fake_quant_mxfp4,
+    is_moe_expert_fake_quant_param,
     maybe_fake_quantize_expert_weight,
     tag_moe_expert_fake_quant_params,
 )
@@ -369,11 +371,16 @@ class TestParameterPublicationBoundary:
         assert torch.equal(master, master_orig)
         assert torch.equal(tagged_p.dequantize(dtype=torch.float32), fake_quant_mxfp4(master_orig))
 
-        # Batched copy with mutate_src_for_fake_quant=True rounds the temporary buffer in place.
+        # Batched copy defaults to apply_fake_quant=False (pre-gather staging already rounded).
+        src_pre = fake_quant_mxfp4(torch.randn(32, 128, dtype=torch.bfloat16, device="cuda") * 0.5)
+        copy_tensors_to_quantized_params([tagged_p], [src_pre.reshape(-1)])
+        assert torch.equal(tagged_p.dequantize(dtype=torch.bfloat16), src_pre)
+
+        # Opt-in apply_fake_quant=True with mutate_src_for_fake_quant=True rounds in place.
         src = torch.randn(32, 128, dtype=torch.bfloat16, device="cuda") * 0.5
         expected = fake_quant_mxfp4(src.clone())
         copy_tensors_to_quantized_params(
-            [tagged_p], [src.reshape(-1)], mutate_src_for_fake_quant=True
+            [tagged_p], [src.reshape(-1)], apply_fake_quant=True, mutate_src_for_fake_quant=True
         )
         assert torch.equal(src, expected)
         assert torch.equal(tagged_p.dequantize(dtype=torch.bfloat16), expected)
@@ -409,31 +416,110 @@ class TestParameterPublicationBoundary:
         assert torch.equal(mod.weight.detach(), expected_w)
         assert torch.equal(mod.other.detach(), expected_other)
 
-    def test_ddp_bucket_caches_and_rounds_bf16_params(self):
-        """_ParamAndGradBucket caches tagged BF16 params and _post_param_sync rounds only them."""
-        torch.manual_seed(30)
-        bf16_buf = torch.randn(2 * 32 * 128, dtype=torch.bfloat16) * 0.5
-        p_tagged = torch.nn.Parameter(bf16_buf[: 32 * 128].view(32, 128))
+    @pytest.mark.parametrize("device", ["cpu"] + (["cuda"] if torch.cuda.is_available() else []))
+    @pytest.mark.parametrize("out_dtype", [torch.bfloat16, torch.float16])
+    def test_convert_main_param_to_model_param_fp32_first_and_alignment(self, device, out_dtype):
+        """convert_main_param_to_model_param applies MXFP4 QDQ directly to FP32 masters
+        and casts directly to BF16/FP16 in one fused pass while enforcing 32-element alignment."""
+        # Boundary probe: with block amax=6.0 (scale=1.0), 0.2501 rounds to 0.5 in FP32-first
+        # QAT, whereas casting to BF16 first rounds 0.2501 -> 0.25 (midpoint) -> 0.0.
+        master = torch.zeros(4, 64, dtype=torch.float32, device=device)
+        master[:, 0] = 6.0
+        master[:, 1] = 0.2501
+        master_orig = master.clone()
+
+        param = torch.nn.Parameter(torch.empty_like(master, dtype=out_dtype))
+        setattr(param, MOE_EXPERT_FAKE_QUANT_ATTR, MOE_EXPERT_FAKE_QUANT_MXFP4)
+        assert is_moe_expert_fake_quant_param(param) is True
+
+        convert_main_param_to_model_param(master, param.data, param=param)
+
+        # FP32 master is untouched; destination matches FP32-first QDQ cast to out_dtype.
+        assert torch.equal(master, master_orig)
+        expected = _mxfp4_reference(master_orig).to(out_dtype)
+        assert torch.equal(param.data, expected)
+        assert param.data[0, 1].item() == 0.5
+        if out_dtype == torch.bfloat16:
+            # Verify BF16-first would have differed at 0.2501.
+            assert fake_quant_mxfp4(master_orig.to(torch.bfloat16))[0, 1].item() == 0.0
+
+        # Out-of-place shard conversion (1D FP32 shard -> 1D BF16/FP16 buffer).
+        shard_src = master.view(-1)[64:192].clone()
+        shard_dst = torch.empty(128, dtype=out_dtype, device=device)
+        convert_main_param_to_model_param(shard_src, shard_dst, param=param, shard_start=64)
+        assert torch.equal(shard_dst, expected.view(-1)[64:192])
+
+        # Misaligned shard boundaries must fail fast rather than corrupting 1x32 blocks.
+        with pytest.raises(ValueError, match="32-element block alignment"):
+            convert_main_param_to_model_param(shard_src, shard_dst, param=param, shard_start=16)
+        with pytest.raises(ValueError, match="32-element block alignment"):
+            convert_main_param_to_model_param(
+                shard_src[:48], shard_dst[:48], param=param, shard_start=0
+            )
+
+    def test_distopt_bucket_layout_enforces_32_element_shard_alignment(self):
+        """DistributedOptimizer pads buckets holding fake-quant experts so every DP rank's
+        shard is a multiple of 32 elements, while untagged buffers retain baseline padding."""
+        from megatron.core.optimizer.distrib_optimizer import DistributedOptimizer
+
+        ddp_cfg = DistributedDataParallelConfig(
+            use_distributed_optimizer=True, pad_buckets_for_high_nccl_busbw=False
+        )
+        for dp_size in (2, 3, 4, 6, 8, 16, 32):
+            p_expert = torch.nn.Parameter(torch.empty(64, 128, dtype=torch.bfloat16))
+            setattr(p_expert, MOE_EXPERT_FAKE_QUANT_ATTR, MOE_EXPERT_FAKE_QUANT_MXFP4)
+            p_other = torch.nn.Parameter(torch.empty(32, 64, dtype=torch.bfloat16))
+
+            layout = DistributedOptimizer._compute_per_buffer_param_layout(
+                params=[p_expert, p_other],
+                bucket_size=4096,
+                data_parallel_world_size=dp_size,
+                ddp_config=ddp_cfg,
+            )
+            for start, end in layout.bucket_indices:
+                bucket_numel = end - start
+                assert bucket_numel % (dp_size * MXFP4_BLOCK_SIZE) == 0
+                shard_size = bucket_numel // dp_size
+                assert shard_size % MXFP4_BLOCK_SIZE == 0
+
+            # Every tagged parameter's per-rank shard slice must start and end on a 32-element
+            # boundary.
+            p_start, p_end, bucket_id = layout.param_index_map[p_expert]
+            b_start, b_end = layout.bucket_indices[bucket_id]
+            shard_size = (b_end - b_start) // dp_size
+            for rank in range(dp_size):
+                s_lo = b_start + rank * shard_size
+                s_hi = s_lo + shard_size
+                ov_lo = max(p_start, s_lo)
+                ov_hi = min(p_end, s_hi)
+                if ov_hi > ov_lo:
+                    assert (ov_lo - p_start) % MXFP4_BLOCK_SIZE == 0
+                    assert (ov_hi - ov_lo) % MXFP4_BLOCK_SIZE == 0
+
+    def test_post_param_sync_skips_fake_quant_and_layerwise_compact_uses_fp32_first(self):
+        """Post-gather _post_param_sync does not re-run fake-quant on BF16 buckets, and
+        compact LayerWise quantized staging applies FP32-first QDQ before all-gather."""
+        from megatron.core.distributed.param_gather import _layerwise_gather_sources
+
+        # 1. _ParamAndGradBucket no longer caches or runs post-sync fake-quant on BF16 params.
+        bf16_buf = torch.zeros(32 * 64, dtype=torch.bfloat16)
+        bf16_buf[0] = 6.0
+        bf16_buf[1] = 0.875  # would round to 1.0 if _post_param_sync ran fake-quant
+        p_tagged = torch.nn.Parameter(bf16_buf.view(32, 64))
         setattr(p_tagged, MOE_EXPERT_FAKE_QUANT_ATTR, MOE_EXPERT_FAKE_QUANT_MXFP4)
-        p_untagged = torch.nn.Parameter(bf16_buf[32 * 128 :].view(32, 128))
-
-        expected_tagged = fake_quant_mxfp4(p_tagged.detach().clone())
-        expected_untagged = p_untagged.detach().clone()
-
         bucket = _ParamAndGradBucket(
-            params=[p_tagged, p_untagged],
+            params=[p_tagged],
             param_data=bf16_buf,
             grad_data=torch.zeros_like(bf16_buf),
             offset=0,
             numel_unpadded=bf16_buf.numel(),
             gradient_scaling_factor=1.0,
             bucket_id=0,
-            param_index_map={p_tagged: (0, 32 * 128, 0), p_untagged: (32 * 128, 2 * 32 * 128, 0)},
+            param_index_map={p_tagged: (0, bf16_buf.numel(), 0)},
             params_with_extra_main_grads=[],
         )
         bucket.uses_mxfp8_grad_buf_ag = False
-        assert bucket.fake_quant_high_precision_params == [p_tagged]
-
+        assert not hasattr(bucket, "fake_quant_high_precision_params")
         group = SimpleNamespace(
             buckets=[bucket],
             ddp_config=DistributedDataParallelConfig(),
@@ -441,9 +527,20 @@ class TestParameterPublicationBoundary:
             use_layer_wise_param_gather=False,
         )
         _ParamAndGradBucketGroup._post_param_sync(group)
+        # Value stays untouched because fake-quant now happens during pre-gather master->model copy.
+        assert p_tagged.data[0, 1].item() == 0.875
 
-        assert torch.equal(p_tagged.detach(), expected_tagged)
-        assert torch.equal(p_untagged.detach(), expected_untagged)
+        # 2. Compact LayerWise quantized staging uses FP32-first conversion from main_param.
+        p_lw = torch.nn.Parameter(torch.empty(4, 64, dtype=torch.bfloat16))
+        setattr(p_lw, MOE_EXPERT_FAKE_QUANT_ATTR, MOE_EXPERT_FAKE_QUANT_MXFP4)
+        p_lw.main_param = torch.zeros(4, 64, dtype=torch.float32)
+        p_lw.main_param[:, 0] = 6.0
+        p_lw.main_param[:, 1] = 0.2501
+        staged = _layerwise_gather_sources([p_lw], quantized=True)
+        assert len(staged) == 1
+        assert staged[0].dtype == torch.bfloat16
+        assert staged[0][0, 1].item() == 0.5
+        assert p_lw.main_param[0, 1].item() == pytest.approx(0.2501)
 
 
 class TestConfigAndArgumentValidation:
@@ -817,7 +914,9 @@ class TestConfigAndArgumentValidation:
         # 3. Runtime guard catches custom-frozen quantized TE parameters (e.g. LoRA).
         if torch.cuda.is_available() and HAVE_TE_MXFP8:
             w = torch.randn(32, 64, dtype=torch.bfloat16, device="cuda")
-            quantizer = MXFP8Quantizer(fp8_dtype=tex.DType.kFloat8E4M3, rowwise=True, columnwise=True)
+            quantizer = MXFP8Quantizer(
+                fp8_dtype=tex.DType.kFloat8E4M3, rowwise=True, columnwise=True
+            )
             q_param = torch.nn.Parameter(quantizer.quantize(w), requires_grad=False)
             setattr(q_param, MOE_EXPERT_FAKE_QUANT_ATTR, "mxfp4")
 
@@ -840,7 +939,7 @@ class TestConfigAndArgumentValidation:
 
         # Verify the guard checks cfg.model.transformer even when get_args() returns None.
         src = inspect.getsource(training_mod.setup_model_and_optimizer)
-        assert "cfg.model.transformer, 'moe_expert_fake_quant'" in src
+        assert 'cfg.model.transformer, "moe_expert_fake_quant"' in src
 
         # Directly exercise the exact predicate with args=None.
         cfg = SimpleNamespace(
@@ -871,38 +970,3 @@ class TestConfigAndArgumentValidation:
 
             initialize_moe_expert_fake_quant_weights([_M()], None)
         assert torch.equal(expert_w.detach(), fake_quant_mxfp4(orig))
-
-    def test_layerwise_bf16_param_skipped_in_bucket_post_sync_cache(self):
-        """BF16 routed experts managed by LayerWiseDistributedOptimizer are rounded once on
-        the owner before all-gather and must not be cached for a second post-sync pass."""
-        from megatron.core.distributed.param_and_grad_buffer import _ParamAndGradBucket
-
-        p_distopt = torch.nn.Parameter(torch.randn(4, 32, dtype=torch.bfloat16))
-        setattr(p_distopt, MOE_EXPERT_FAKE_QUANT_ATTR, "mxfp4")
-        p_distopt.is_managed_by_layer_wise_optimizer = False
-
-        p_layerwise = torch.nn.Parameter(torch.randn(4, 32, dtype=torch.bfloat16))
-        setattr(p_layerwise, MOE_EXPERT_FAKE_QUANT_ATTR, "mxfp4")
-        p_layerwise.is_managed_by_layer_wise_optimizer = True
-
-        total = p_distopt.numel() + p_layerwise.numel()
-        buf = torch.zeros(total, dtype=torch.bfloat16)
-        grad_buf = torch.zeros(total, dtype=torch.float32)
-        index_map = {
-            p_distopt: (0, p_distopt.numel(), 0),
-            p_layerwise: (p_distopt.numel(), total, 0),
-        }
-        bucket = _ParamAndGradBucket(
-            params=[p_distopt, p_layerwise],
-            param_data=buf,
-            grad_data=grad_buf,
-            offset=0,
-            numel_unpadded=total,
-            gradient_scaling_factor=1.0,
-            bucket_id=0,
-            param_index_map=index_map,
-            params_with_extra_main_grads=[],
-        )
-
-        cached_ids = [id(p) for p in bucket.fake_quant_high_precision_params]
-        assert cached_ids == [id(p_distopt)]

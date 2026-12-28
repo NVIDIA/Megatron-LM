@@ -557,7 +557,7 @@ def test_mxfp4_expert_fake_quant_master_copy_replays():
         return [expert.data, plain.data]
 
     got_expert, got_plain = copy(expert_master, plain_master)
-    assert bytes_equal(got_expert, fake_quant_mxfp4(expert_master.to(torch.bfloat16)))
+    assert bytes_equal(got_expert, fake_quant_mxfp4(expert_master).to(torch.bfloat16))
     assert bytes_equal(got_plain, plain_master.to(torch.bfloat16))
     assert_replays_bit_exact(
         copy,

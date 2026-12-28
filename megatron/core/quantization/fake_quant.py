@@ -157,6 +157,109 @@ def tag_moe_expert_fake_quant_params(experts_module: torch.nn.Module, mode: str)
     return tagged
 
 
+def is_moe_expert_fake_quant_param(param: torch.Tensor) -> bool:
+    """Return True if ``param`` is tagged for MoE expert fake quantization."""
+    return getattr(param, MOE_EXPERT_FAKE_QUANT_ATTR, None) == MOE_EXPERT_FAKE_QUANT_MXFP4
+
+
+def convert_main_param_to_model_param(
+    src: torch.Tensor,
+    dst: Optional[torch.Tensor] = None,
+    *,
+    param: torch.Tensor,
+    shard_start: int = 0,
+    out_dtype: Optional[torch.dtype] = None,
+) -> torch.Tensor:
+    """Convert an FP32 master tensor or aligned shard into a fake-quantized model/buffer tensor.
+
+    Applies OCP MXFP4 fake quantization directly to ``src`` (typically FP32 master values)
+    and casts directly to ``dst.dtype`` (or ``out_dtype``) in a single fused kernel launch
+    without modifying ``src``.
+
+    For sharded optimizers (e.g. ``DistributedOptimizer``), ``shard_start`` is the element
+    offset of ``src`` within the flattened logical ``param``; both ``shard_start`` and
+    ``src.numel()`` must be multiples of ``MXFP4_BLOCK_SIZE`` (32) so every 1x32 MXFP4 block
+    is owned completely by a single rank.
+    """
+    if not is_moe_expert_fake_quant_param(param):
+        raise ValueError(
+            "convert_main_param_to_model_param() called on a parameter not tagged for "
+            "MXFP4 fake quantization."
+        )
+    if hasattr(param, "__fsdp_param__"):
+        raise RuntimeError("MXFP4 fake QAT does not support Megatron FSDP weights.")
+
+    from megatron.core.fp4_utils import is_nvfp4tensor
+    from megatron.core.fp8_utils import (
+        is_float8tensor,
+        is_grouped_tensor,
+        is_grouped_tensor_with_quantized_storage,
+    )
+
+    if is_float8tensor(src) or is_nvfp4tensor(src) or is_grouped_tensor_with_quantized_storage(src):
+        raise RuntimeError(
+            "convert_main_param_to_model_param() expects a high-precision source tensor, "
+            f"got quantized TE tensor ({type(src).__name__})."
+        )
+    if shard_start % MXFP4_BLOCK_SIZE != 0 or src.numel() % MXFP4_BLOCK_SIZE != 0:
+        raise ValueError(
+            "Sharded MXFP4 fake quantization requires 32-element block alignment: "
+            f"got shard_start={shard_start}, shard_numel={src.numel()} "
+            f"(param shape={tuple(param.shape)})."
+        )
+
+    with torch.no_grad():
+        src_detached = src.detach().contiguous()
+        if src_detached.numel() == 0:
+            if dst is not None:
+                return dst
+            target_dtype = out_dtype if out_dtype is not None else src_detached.dtype
+            return torch.empty(src_detached.shape, dtype=target_dtype, device=src_detached.device)
+
+        src_blocks = src_detached.view(-1, MXFP4_BLOCK_SIZE)
+
+        if dst is None:
+            target_dtype = out_dtype if out_dtype is not None else src_detached.dtype
+            out = torch.empty(src_detached.shape, dtype=target_dtype, device=src_detached.device)
+            fake_quant_mxfp4(src_blocks, out=out.view(-1, MXFP4_BLOCK_SIZE))
+            return out
+
+        if (
+            is_float8tensor(dst)
+            or is_nvfp4tensor(dst)
+            or is_grouped_tensor_with_quantized_storage(dst)
+        ):
+            raise RuntimeError(
+                "convert_main_param_to_model_param() destination must be high-precision "
+                f"storage (BF16/FP16/FP32), got quantized TE tensor ({type(dst).__name__})."
+            )
+
+        if is_grouped_tensor(dst):
+            rowwise_data = getattr(dst, "rowwise_data", None)
+            if rowwise_data is None:
+                raise RuntimeError("High-precision GroupedTensor is missing rowwise_data.")
+            dst_buf = rowwise_data.detach()
+        else:
+            dst_buf = dst.detach()
+
+        if not dst_buf.is_contiguous():
+            raise ValueError(
+                "Destination tensor for MXFP4 master-to-model conversion must be contiguous."
+            )
+        if dst_buf.numel() != src_detached.numel():
+            raise ValueError(
+                f"Destination numel ({dst_buf.numel()}) does not match source numel "
+                f"({src_detached.numel()})."
+            )
+        if dst_buf.device != src_detached.device:
+            raise ValueError(
+                f"Destination device ({dst_buf.device}) does not match source device "
+                f"({src_detached.device})."
+            )
+        fake_quant_mxfp4(src_blocks, out=dst_buf.view(-1, MXFP4_BLOCK_SIZE))
+        return dst
+
+
 def maybe_fake_quantize_expert_weight(
     param: torch.Tensor, src: Optional[torch.Tensor] = None, *, in_place: bool = False
 ) -> Optional[torch.Tensor]:
@@ -244,7 +347,9 @@ __all__ = [
     "MXFP4_AMAX_FLOOR",
     "MXFP4_BLOCK_SIZE",
     "MXFP4_MAX",
+    "convert_main_param_to_model_param",
     "fake_quant_mxfp4",
+    "is_moe_expert_fake_quant_param",
     "maybe_fake_quantize_expert_weight",
     "tag_moe_expert_fake_quant_params",
 ]

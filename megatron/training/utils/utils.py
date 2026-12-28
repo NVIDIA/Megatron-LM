@@ -73,7 +73,7 @@ def initialize_moe_expert_fake_quant_weights(model, optimizer) -> None:
     )
 
     has_active_optimizer = optimizer is not None and not getattr(
-        optimizer, 'is_stub_optimizer', False
+        optimizer, "is_stub_optimizer", False
     )
     if has_active_optimizer:
         optimizer.quantize_and_sync_model_params_from_main_params()

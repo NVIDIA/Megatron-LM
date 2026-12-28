@@ -58,12 +58,26 @@ def _layerwise_gather_sources(
     """
     if not quantized:
         return params
+    from ..quantization.fake_quant import (
+        convert_main_param_to_model_param,
+        is_moe_expert_fake_quant_param,
+    )
+
+    sources = []
     for param in params:
         assert getattr(param, 'main_param', None) is not None, (
             "LayerWise quantized param gather needs the owner's FP32 main_param to stage the "
             "all-gather source."
         )
-    return [param.main_param.to(torch.bfloat16) for param in params]
+        if is_moe_expert_fake_quant_param(param):
+            sources.append(
+                convert_main_param_to_model_param(
+                    param.main_param, param=param, out_dtype=torch.bfloat16
+                )
+            )
+        else:
+            sources.append(param.main_param.to(torch.bfloat16))
+    return sources
 
 
 @torch.no_grad()

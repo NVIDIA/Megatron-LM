@@ -59,3 +59,36 @@ def test_fake_quant_mxfp4_triton_replays(dtype, shape, in_place):
     if in_place:
         ref = fake_quant_mxfp4(x.clone())
         assert bytes_equal(outputs["out"], ref)
+
+
+@pytest.mark.parametrize("out_dtype", [torch.bfloat16, torch.float16], ids=["bf16", "fp16"])
+def test_convert_main_param_to_model_param_fused_replays(out_dtype):
+    """Fused FP32 -> QDQ BF16/FP16 master-to-model conversion replays bit-exactly."""
+    from megatron.core.quantization.fake_quant import (
+        MOE_EXPERT_FAKE_QUANT_ATTR,
+        convert_main_param_to_model_param,
+    )
+
+    if not fake_quant.HAVE_TRITON:
+        pytest.skip("requires Triton")
+    seeded()
+    master = torch.randn(1024, 256, device="cuda", dtype=torch.float32)
+    master[:, 0] = 6.0
+    master[:, 1] = 0.2501  # probes FP32-first rounding (0.5 vs 0.0 under BF16-first)
+    param = torch.nn.Parameter(torch.empty_like(master, dtype=out_dtype))
+    setattr(param, MOE_EXPERT_FAKE_QUANT_ATTR, "mxfp4")
+
+    def run(src):
+        dst = torch.empty(src.shape, device=src.device, dtype=out_dtype)
+        return convert_main_param_to_model_param(src, dst, param=param)
+
+    outputs, _ = assert_replays_bit_exact(
+        run,
+        (master,),
+        replays=4,
+        backward=False,
+        contention=True,
+        what=f"convert_main_param_to_model_param[fp32->{out_dtype}]",
+    )
+    assert bytes_equal(outputs["out"], fake_quant_mxfp4(master).to(out_dtype))
+    assert outputs["out"][0, 1].item() == 0.5
