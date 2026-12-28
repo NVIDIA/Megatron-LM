@@ -145,6 +145,7 @@ class InferenceClient:
         self.abort_futures: dict[int, asyncio.Future] = {}
         # Background socket receiver for request, stream, and abort replies.
         self.listener_task: asyncio.Task | None = None
+        self._reader: tuple[asyncio.AbstractEventLoop, int] | None = None
         # Set when the receiver should re-check the socket; see _recv_task.
         self._recv_wakeup: asyncio.Event | None = None
         self.block_size_tokens = block_size_tokens
@@ -608,9 +609,17 @@ class InferenceClient:
         fd = self.socket.getsockopt(zmq.FD)
         self._recv_wakeup = asyncio.Event()
         loop.add_reader(fd, self._recv_wakeup.set)
+        self._reader = (loop, fd)
         try:
             await self._recv_loop()
         finally:
+            self._remove_reader()
+
+    def _remove_reader(self) -> None:
+        """Unregister once, even if stop() closes the socket before the listener unwinds."""
+        if self._reader is not None:
+            loop, fd = self._reader
+            self._reader = None
             loop.remove_reader(fd)
 
     async def _recv_loop(self):
@@ -807,8 +816,8 @@ class InferenceClient:
         """
         if self.listener_task is not None and not self.listener_task.done():
             self.listener_task.cancel()
-            # Unregister the socket's FD now: the cancelled task unwinds only after close().
-            self._loop.remove_reader(self.socket.getsockopt(zmq.FD))
+        # The FD may be reused as soon as the socket closes.
+        self._remove_reader()
         # Wake up any listeners.
         for future in self.completion_futures.values():
             if not future.done():

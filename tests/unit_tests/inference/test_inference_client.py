@@ -656,6 +656,37 @@ def _live_client():
         context.term()
 
 
+async def test_stop_twice_before_listener_unwinds():
+    """A second stop must not query the already closed ZMQ socket."""
+    with _live_client() as (client, _):
+        await asyncio.sleep(0)
+    # Exiting the context called stop() without yielding to the listener.
+    client.stop()
+    with pytest.raises(asyncio.CancelledError):
+        await client.listener_task
+
+
+async def test_listener_cleanup_preserves_reader_on_reused_fd():
+    """Simulate immediate FD reuse with the mock socket's always-readable pipe."""
+    client, _, socket = _make_client()
+    socket.recv_multipart.side_effect = [[msgpack.packb([Headers.CONNECT_ACK.value])], zmq.Again()]
+    client.start()
+    await asyncio.sleep(0)
+    fd = socket.getsockopt(zmq.FD)
+    client.stop()
+
+    # Install a new reader before the cancelled listener's finally block runs.
+    loop = asyncio.get_running_loop()
+    ready = asyncio.Event()
+    loop.add_reader(fd, ready.set)
+    try:
+        with pytest.raises(asyncio.CancelledError):
+            await client.listener_task
+        await asyncio.wait_for(ready.wait(), timeout=1)
+    finally:
+        loop.remove_reader(fd)
+
+
 async def test_reply_to_an_idle_client_is_delivered_promptly():
     """The receiver waits for the socket, not for a polling interval.
 
