@@ -1331,7 +1331,8 @@ class PagedStashRunner:
         if is_training:
             self._reset_qb_statistics()
             for core_attention in self.max_logit_core_attentions:
-                core_attention.current_max_attn_logits = None
+                if core_attention.current_max_attn_logits is not None:
+                    core_attention.current_max_attn_logits.fill_(float('-inf'))
 
         # Set grad to zero.
         for model_chunk in self.model:
