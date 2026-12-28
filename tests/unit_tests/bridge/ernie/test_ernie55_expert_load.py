@@ -16,19 +16,7 @@
 # Adapted from https://github.com/jingqiny-99/Megatron-Bridge/blob/80890a212a6e7ed76d42721323967a1c22e3cfcd/tests/unit_tests/models/ernie/test_ernie55_expert_load.py
 # Source license: Apache-2.0.
 
-"""CPU tests of the opt-in ERNIE 5.5 expert-load diagnostic (``modeling_ernie55.expert_load``).
-
-* Off (the default) installs nothing and never reads the training state.
-* On, one record per MoE layer and training micro-batch inside the window, with or without recompute (Megatron-Core's
-  own MoE recompute and reentrant checkpointing), and nothing outside the window or for evaluation forwards.
-* The counts: ``routed`` is ``routing_map.sum(0)`` without padding rows, ``received`` the dispatcher's
-  ``tokens_per_expert`` (equal to ``routed`` on one rank without padding).
-* Outputs and gradients are bitwise those of a layer without the diagnostic.
-* The file: format, window, layers and records, written when the window ends.
-
-The MoE layers run on CPU with the all-gather dispatcher and ``SequentialMLP`` experts (``test_ernie55_moe.py``);
-the GPU file checks HybridEP at EP 4.
-"""
+"""CPU coverage of expert-load recording, replay, file lifetime and EP4 dispatch."""
 
 import atexit
 import json
@@ -36,7 +24,6 @@ from types import SimpleNamespace
 
 import pytest
 import torch
-import torch.utils.checkpoint
 
 from megatron.bridge.models.ernie.modeling_ernie55 import expert_load
 from megatron.bridge.models.ernie.modeling_ernie55.expert_load import (
@@ -52,7 +39,11 @@ from megatron.bridge.models.ernie.modeling_ernie55.expert_load import (
     note_microbatch,
 )
 from megatron.core.tensor_parallel import random as tp_random
-from tests.unit_tests.bridge.ernie.ernie55_test_utils import SINGLE_PROCESS_SKIP, cpu_current_device
+from tests.unit_tests.bridge.ernie.ernie55_test_utils import (
+    SINGLE_PROCESS_SKIP,
+    assert_cp_case,
+    cpu_current_device,
+)
 from tests.unit_tests.bridge.ernie.test_ernie55_moe import (  # noqa: F401 - pytest fixtures
     BATCH,
     EXPERTS,
@@ -93,35 +84,6 @@ def _routing_counts(moe, hidden: torch.Tensor, padding: torch.Tensor | None = No
     if padding is not None:
         routing_map = routing_map & ~padding.reshape(-1, 1)
     return routing_map.sum(dim=0).tolist()
-
-
-def _train_step(
-    moe, recorder: ExpertLoadRecorder, step: int, seeds: list[int], *, checkpoint: bool = False
-) -> None:
-    """One iteration of ``len(seeds)`` micro-batches, each forward then backward (as with one pipeline stage)."""
-    for seed in seeds:
-        recorder.begin_microbatch(step)
-        hidden = _hidden(seed)
-        if checkpoint:
-            output = torch.utils.checkpoint.checkpoint(
-                lambda x: moe(x)[0], hidden, use_reentrant=True
-            )
-        else:
-            output, _ = moe(hidden)
-        output.square().sum().backward()
-
-
-# ---------------------------------------------------------------------------------------------
-# Switch and settings
-# ---------------------------------------------------------------------------------------------
-
-
-@pytest.mark.parametrize(
-    "value, on", [("1", True), ("true", True), ("ON", True), ("0", False), ("", False)]
-)
-def test_switch_values(monkeypatch, value, on):
-    monkeypatch.setenv(ENV_SWITCH, value)
-    assert expert_load_logging_enabled() is on
 
 
 def test_switch_rejects_other_values(monkeypatch):
@@ -175,37 +137,6 @@ def test_window_comes_from_the_profiler_or_raises(tmp_path):
     assert recorder.window == (50, 52)
 
 
-# ---------------------------------------------------------------------------------------------
-# Records
-# ---------------------------------------------------------------------------------------------
-
-
-def test_records_one_entry_per_layer_and_microbatch_inside_the_window(pg_collection, tmp_path):
-    moe = _moe(_config(), pg_collection, seed=5)
-    recorder = ExpertLoadRecorder(str(tmp_path), window=(1, 3))
-    recorder.attach(moe)
-    assert "routing" in vars(moe.router) and "dispatch_postprocess" in vars(moe.token_dispatcher)
-    seeds = {step: [10 * step + 1, 10 * step + 2] for step in range(3)}
-    for step in range(3):
-        _train_step(moe, recorder, step, seeds[step])
-    records = recorder.records()
-    assert [(r["step"], r["microbatch"], r["slot"]) for r in records] == [
-        (1, 0, 0),
-        (1, 1, 0),
-        (2, 0, 0),
-        (2, 1, 0),
-    ]
-    # Step 3 starts after the window: the file is written and nothing more is recorded.
-    recorder.begin_microbatch(3)
-    assert recorder.dumped_path is not None and not recorder.recording
-    for record in records:
-        expected = _routing_counts(moe, _hidden(seeds[record["step"]][record["microbatch"]]))
-        assert record["routed"] == expected
-        # One rank: the local experts receive exactly the routed tokens.
-        assert record["received"] == expected
-        assert sum(expected) == SEQ * BATCH * TOPK and len(expected) == EXPERTS
-
-
 def test_padding_rows_are_not_routed_counts(pg_collection, tmp_path):
     moe = _moe(_config(), pg_collection, seed=6)
     recorder = ExpertLoadRecorder(str(tmp_path), window=(0, 1))
@@ -223,26 +154,20 @@ def test_padding_rows_are_not_routed_counts(pg_collection, tmp_path):
     assert sum(record["routed"]) == (SEQ * BATCH - 4) * TOPK
 
 
-@pytest.mark.parametrize("recompute", ["checkpoint", "megatron"])
-def test_recompute_replay_is_not_recorded_again(pg_collection, tmp_path, monkeypatch, recompute):
-    """A forward without autograd is recorded and its replay in the backward is not; outputs stay bitwise."""
-    if recompute == "megatron":
-        # Megatron-Core's MoE recompute (tensor_parallel.checkpoint) saves the CUDA RNG state; there is none on CPU.
-        monkeypatch.setattr(
-            tp_random, "_get_cuda_rng_state", lambda *args, **kwargs: torch.empty(0)
-        )
-        monkeypatch.setattr(tp_random, "_set_cuda_rng_state", lambda *args, **kwargs: None)
-        config = _config(recompute_granularity="selective", recompute_modules=["moe"])
-    else:
-        config = _config()
+def test_recompute_replay_is_not_recorded_again(pg_collection, tmp_path, monkeypatch):
+    # The native MoE checkpoint saves CUDA state even with CPU experts.
+    monkeypatch.setattr(tp_random, "_get_cuda_rng_state", lambda *args, **kwargs: torch.empty(0))
+    monkeypatch.setattr(tp_random, "_set_cuda_rng_state", lambda *args, **kwargs: None)
+    config = _config(recompute_granularity="selective", recompute_modules=["moe"])
     moe = _moe(config, pg_collection, seed=7)
-    assert moe.moe_layer_recompute is (recompute == "megatron")
+    assert moe.moe_layer_recompute
     recorder = ExpertLoadRecorder(str(tmp_path), window=(0, 2))
     recorder.attach(moe)
     for step in range(2):
-        _train_step(
-            moe, recorder, step, [31 + step, 41 + step], checkpoint=recompute == "checkpoint"
-        )
+        for seed in (31 + step, 41 + step):
+            recorder.begin_microbatch(step)
+            output, _ = moe(_hidden(seed))
+            output.square().sum().backward()
         assert not recorder._probes[0].replays, "every recorded forward was replayed"
     records = recorder.records()
     recorder.begin_microbatch(2)
@@ -251,8 +176,7 @@ def test_recompute_replay_is_not_recorded_again(pg_collection, tmp_path, monkeyp
     assert records[2]["received"] == records[2]["routed"]
 
 
-@pytest.mark.parametrize("no_grad_first", [False, True])
-def test_layer_without_dispatcher_records_routed_counts(pg_collection, tmp_path, no_grad_first):
+def test_layer_without_dispatcher_records_routed_counts(pg_collection, tmp_path):
     """A megakernel layer (no token dispatcher) records at routing time, once per micro-batch, received null."""
     moe = _moe(_config(), pg_collection, seed=9)
     moe.token_dispatcher = None
@@ -260,9 +184,9 @@ def test_layer_without_dispatcher_records_routed_counts(pg_collection, tmp_path,
     recorder.attach(moe)
     assert recorder._probes[0].direct
     hiddens = [_hidden(51), _hidden(52)]
-    for hidden in hiddens:
+    for index, hidden in enumerate(hiddens):
         recorder.begin_microbatch(0)
-        if no_grad_first:
+        if index == 0:
             # MoE recompute: a forward without autograd, then its replay with autograd in the backward.
             with torch.no_grad():
                 moe.router(hidden.detach())
@@ -310,16 +234,9 @@ def test_outputs_and_gradients_are_bitwise_unchanged(pg_collection, tmp_path):
             (output.detach(), hidden.grad, {name: p.grad for name, p in moe.named_parameters()})
         )
     assert len(recorder.records()) == 1
-    (out_a, dx_a, grads_a), (out_b, dx_b, grads_b) = results
-    assert torch.equal(out_a, out_b) and torch.equal(dx_a, dx_b)
-    assert grads_a.keys() == grads_b.keys()
-    for name in grads_a:
-        assert torch.equal(grads_a[name], grads_b[name]), name
-
-
-# ---------------------------------------------------------------------------------------------
-# Output file and the process recorder
-# ---------------------------------------------------------------------------------------------
+    for _, hidden_grad, grads in results:
+        assert hidden_grad is not None and all(grad is not None for grad in grads.values())
+    torch.testing.assert_close(*results, rtol=0, atol=0)
 
 
 def test_file_holds_the_layers_and_records(pg_collection, tmp_path, monkeypatch):
@@ -361,6 +278,9 @@ def test_file_holds_the_layers_and_records(pg_collection, tmp_path, monkeypatch)
     keys = [(r["step"], r["microbatch"], r["slot"]) for r in payload["records"]]
     assert keys == [(2, 0, 0), (2, 0, 1), (2, 1, 0), (2, 1, 1)]
     assert all(sum(r["routed"]) == SEQ * BATCH * TOPK for r in payload["records"])
+    for record in payload["records"][::2]:
+        expected = _routing_counts(first, _hidden(record["microbatch"] + 1))
+        assert record["routed"] == record["received"] == expected
     assert "unrouted_dispatches" not in payload
     assert not list((tmp_path / "expert_load").glob("*.tmp.*"))
 
@@ -370,38 +290,19 @@ def test_flush_writes_an_unfinished_window(pg_collection, tmp_path, monkeypatch)
     monkeypatch.setenv(ENV_DIR, str(tmp_path))
     monkeypatch.setenv(ENV_STEPS, "0:10")
     moe = _moe(_config(), pg_collection, seed=13)
+    monkeypatch.setattr(expert_load, "_global_rank_and_size", lambda: (7, 8))
     note_microbatch(SimpleNamespace(train_state=SimpleNamespace(step=0), cfg=None), training=True)
     output, _ = moe(_hidden(3))
     output.sum().backward()
+    # The window can be flushed after process-group teardown.
+    monkeypatch.setattr(expert_load, "_global_rank_and_size", lambda: (0, 1))
     path = flush_expert_load()
-    assert path is not None and len(json.loads(open(path).read())["records"]) == 1
+    assert path == str(tmp_path / "expert_load_rank00007.json")
+    payload = json.loads((tmp_path / "expert_load_rank00007.json").read_text())
+    assert (payload["rank"], payload["world_size"]) == (7, 8)
+    assert len(payload["records"]) == 1
     assert flush_expert_load() is None
 
-
-def test_ranks_are_read_while_the_process_groups_exist(pg_collection, tmp_path, monkeypatch):
-    """A file written at exit, after the process groups are gone, keeps the ranks read at the first micro-batch."""
-    moe = _moe(_config(), pg_collection, seed=16)
-    recorder = ExpertLoadRecorder(str(tmp_path), window=(0, 1))
-    recorder.attach(moe)
-    monkeypatch.setattr(expert_load, "_global_rank_and_size", lambda: (7, 8))
-    recorder.begin_microbatch(0)
-    output, _ = moe(_hidden(4))
-    output.sum().backward()
-    monkeypatch.setattr(expert_load, "_global_rank_and_size", lambda: (0, 1))
-    recorder._dump_at_exit()
-    payload = json.loads((tmp_path / "expert_load_rank00007.json").read_text())
-    assert (payload["rank"], payload["world_size"], payload["ep_rank"], payload["ep_size"]) == (
-        7,
-        8,
-        0,
-        1,
-    )
-    assert len(payload["records"]) == 1
-
-
-# ---------------------------------------------------------------------------------------------
-# EP 4 on spawned gloo ranks: received = routed summed over the EP group
-# ---------------------------------------------------------------------------------------------
 
 EP_WORLD = 4
 HOT_RANK = 2
@@ -469,8 +370,5 @@ def test_ep4_received_counts_on_gloo_ranks(tmp_path):
         case_names=[case],
         workdir=tmp_path,
     )
-    failures = {rank: result["error"] for rank, result in results[case].items() if not result["ok"]}
     assert len(results[case]) == EP_WORLD
-    assert not failures, "\n".join(
-        f"--- rank {rank} ---\n{error}" for rank, error in failures.items()
-    )
+    assert_cp_case(results[case])

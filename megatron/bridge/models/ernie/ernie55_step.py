@@ -75,8 +75,9 @@ from megatron.core.utils import (
     get_model_config,
     get_pg_size,
 )
+from megatron.training.config import RerunStateMachineConfig
 from megatron.training.global_vars import get_run_config, get_timers, get_train_state
-from megatron.training.losses import language_model_loss, validate_local_loss
+from megatron.training.losses import _checked_loss, language_model_loss
 
 _stimer = StragglerDetector()
 
@@ -140,9 +141,9 @@ def _token_loss(
     loss_mask: Tensor, output: Tensor, **checks: Any
 ) -> tuple[Tensor, Tensor, dict[str, Tensor]]:
     """Apply the same per-rank checks to the ordinary native token loss."""
-    loss, count, report = language_model_loss(loss_mask, output)
-    validate_local_loss(loss, **checks)
-    return loss, count, report
+    return _checked_loss(
+        loss_mask, output, loss_func=language_model_loss, checks=RerunStateMachineConfig(**checks)
+    )
 
 
 def ernie55_loss_function(

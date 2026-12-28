@@ -537,6 +537,14 @@ products:
         scope: [unit-tests]
         n_repeat: [1]
         time_limit: [1800]
+  # Importing a replay suite pins process-wide CUDA settings. Keep it out of the general bucket.
+  - test_case: [tests/unit_tests/bridge/determinism/**/*.py]
+    products:
+      - environment: [lts, dev]
+        tag: [latest]
+        scope: [unit-tests]
+        n_repeat: [1]
+        time_limit: [1800]
   - test_case: [tests/unit_tests/determinism/kernels/**/*.py]
     products:
       # Operator-level bit-exact kernel tests. tag: [latest] only for the same

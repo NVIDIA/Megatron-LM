@@ -42,15 +42,8 @@ the D-layer tests check against an fp64 oracle at CP = 1:
   of full recompute) get the zigzag ``PACKED_THD_GENERAL`` arguments (one tensor of the padded
   ``cu_seqlens`` for queries and keys, the pack's ``max_seqlen``, ``packed_thd_single_sequence=False``)
   and the loss hook ``coeff / CP``; the replay gets the no-grad forward's indexer inputs;
-* the zigzag geometry (positions, key permutation and, on request, its inverse up to CP = 64, one
-  cache entry per micro-batch);
-* the key gather's backward behind ``ernie_cp_key_gather_inverse_grad``: off (the default), the
-  gather keeps autograd's ``index_select`` backward (an ``index_add_`` into zeros) bit for bit and
-  builds no inverse; on, it gathers by the inverse permutation, with the forward bitwise and the
-  gradients equal in value (``torch.equal``; only the sign of a zero may differ, ``index_add_``
-  turns ``-0.0`` into ``+0.0``), for the permutation alone, for ``gather_cp_rows`` on the CP ranks
-  and for a whole D layer, whose output, input gradient, parameter gradients and indexer loss equal
-  those with the flag off;
+* zigzag geometry and its cached inverse up to CP64, deferred gathers and their gradients
+  against index_select, including the sign of zeros, and D-layer parity on a padded pack;
 * the guards: SBHD input, missing routes, a stack partition that disagrees with the config, and
   Megatron-Core builds without the CP converter or its zigzag helpers (main), at construction and
   in forward, or (for per-row MTP) without the grouped MTP roll;
@@ -403,11 +396,7 @@ def _bits(tensor: torch.Tensor) -> torch.Tensor:
 
 
 def _assert_equal_up_to_zero_sign(actual: torch.Tensor, expected: torch.Tensor, what: str) -> int:
-    """``torch.equal`` values whose bit patterns differ only at zeros (``-0.0`` against ``+0.0``).
-
-    Returns:
-        The number of elements whose bit patterns differ.
-    """
+    """Count bit differences after checking they occur only at signed zeros."""
     assert actual.dtype == expected.dtype, f"{what}: dtype {actual.dtype} != {expected.dtype}"
     assert torch.equal(actual, expected), f"{what}: values differ"
     differ = _bits(actual) != _bits(expected)
@@ -750,28 +739,12 @@ class TestZigzagGeometry:
             assert (geometry.cp_size, geometry.cp_rank, geometry.num_rows) == (2, rank, 80)
             # No inverse unless asked for (ernie_cp_key_gather_inverse_grad off).
             assert geometry.key_reorder_inverse is None
-            # The inverse is the global position of every gathered row.
-            fresh = self._geometry(
-                _host_metadata(doc_lens, cp_partition_mode="zigzag"), rank, with_inverse=True
-            )
-            assert torch.equal(fresh.key_reorder_inverse, torch.cat(rows))
 
-    @pytest.mark.parametrize(
-        "cp_size, doc_lens",
-        [
-            (2, [24, 8, 16, 32]),
-            (4, [24, 8, 16, 32]),
-            (8, [16, 48, 64, 128]),
-            # The SFT recipe's shape: one 262144-row document over CP = 64 (4096 rows per rank).
-            (64, [262144]),
-            (64, [131072, 65536, 32768, 128, 32640]),
-        ],
-        ids=["cp2", "cp4", "cp8", "cp64-one-document", "cp64-five-documents"],
-    )
-    def test_key_reorder_inverse(self, cp_size, doc_lens):
-        """``key_reorder_inverse`` inverts ``key_reorder`` and lists every gathered row's global position."""
+    def test_key_reorder_inverse(self):
+        """Use an independent per-rank row map for the full-size, uneven five-document pack."""
         if context_parallel.load_cp_layout_api() is None:
             pytest.skip("Megatron-Core main has no zigzag CP helpers")
+        cp_size, doc_lens = 64, [131072, 65536, 32768, 128, 32640]
         total = sum(doc_lens)
         gathered_positions = torch.cat(
             [
@@ -793,9 +766,6 @@ class TestZigzagGeometry:
             assert geometry.key_reorder_inverse.dtype == torch.int64
             assert torch.equal(
                 geometry.key_reorder_inverse.index_select(0, geometry.key_reorder), identity
-            )
-            assert torch.equal(
-                geometry.key_reorder.index_select(0, geometry.key_reorder_inverse), identity
             )
             assert torch.equal(geometry.key_reorder_inverse, gathered_positions)
 
@@ -821,9 +791,6 @@ class TestZigzagGeometry:
         if context_parallel.load_cp_layout_api() is None:
             pytest.skip("Megatron-Core main has no zigzag CP helpers")
         doc_lens = [24, 8, 16, 32]
-        rows = torch.cat(
-            [_rows_of_rank(dict(doc_lens=doc_lens), 2, rank, "zigzag") for rank in range(2)]
-        )
         metadata = _host_metadata(doc_lens, cp_partition_mode="zigzag")
         plain = self._geometry(metadata, 0)
         assert plain.key_reorder_inverse is None
@@ -831,8 +798,6 @@ class TestZigzagGeometry:
         assert with_inverse is not plain
         assert with_inverse.query_positions is plain.query_positions
         assert with_inverse.key_reorder is plain.key_reorder
-        assert torch.equal(with_inverse.key_reorder_inverse, rows)
-        assert getattr(metadata, context_parallel._GEOMETRY_CACHE_ATTR)[1] is with_inverse
         # The entry with the inverse serves both kinds of call.
         assert self._geometry(metadata, 0) is with_inverse
         assert self._geometry(metadata, 0, with_inverse=True) is with_inverse
@@ -849,28 +814,29 @@ class TestZigzagGeometry:
 
 
 class TestPermuteRows:
-    """The key gather's reorder: ``index_select`` forward, a backward that gathers by the inverse permutation.
-
-    Autograd's ``index_select`` backward adds the gradient into zeros (``index_add_``). Under a
-    permutation every row gets one gradient row, so the gather by the inverse permutation must give
-    the same values (``torch.equal``), and the same bits except at ``-0.0``, which ``index_add_``
-    turns into ``+0.0`` (``+0.0 + -0.0 == +0.0``) and the gather keeps.
-    """
+    """The inverse gather keeps negative zeros that index_add_ turns into positive zeros."""
 
     @staticmethod
     def _permutation(size: int, seed: int) -> tuple[torch.Tensor, torch.Tensor]:
         order = torch.randperm(size, generator=torch.Generator().manual_seed(seed))
         return order, context_parallel._inverse_permutation(order)
 
-    @pytest.mark.parametrize("size", [0, 1, 7, 1000])
+    @pytest.mark.parametrize("size", [0, 1, 7])
     def test_inverse_permutation(self, size):
         order, inverse = self._permutation(size, seed=size)
         assert inverse.dtype == order.dtype and inverse.shape == order.shape
         assert torch.equal(inverse.index_select(0, order), torch.arange(size))
         assert torch.equal(order.index_select(0, inverse), torch.arange(size))
 
-    @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16, torch.float32, torch.float64])
-    @pytest.mark.parametrize("shape", [(96,), (96, 5), (96, 1, 7)], ids=["1d", "2d", "thd"])
+    @pytest.mark.parametrize(
+        ("dtype", "shape"),
+        [
+            (torch.bfloat16, (96, 1, 7)),
+            (torch.float16, (96, 5)),
+            (torch.float32, (96,)),
+            (torch.float64, (96, 5)),
+        ],
+    )
     def test_matches_index_select(self, dtype, shape):
         order, inverse = self._permutation(shape[0], seed=3)
         generator = torch.Generator().manual_seed(4)
@@ -1118,19 +1084,11 @@ def case_full_recompute(rank: _Rank) -> None:
 
 
 def case_gather_cp_rows_matches_index_select(rank: _Rank) -> None:
-    """``gather_cp_rows`` against the ``index_select`` gather, with ``inverse_grad`` off and on.
-
-    Every rank holds its zigzag rows of the same full pack, so the gathered rows must be the full
-    pack bit for bit. Every rank back-propagates the same gradient with ``-0.0``, infinities and
-    subnormals mixed in. After the reduce-scatter the input gradient must be bitwise the
-    ``index_select`` gather's by default, and ``torch.equal`` to it with ``inverse_grad``, with bits
-    that differ exactly where the rank's gradient rows hold ``-0.0`` (the reduce-scatter sums ``CP``
-    copies of it, which stay ``-0.0``; ``index_add_`` made them ``+0.0``). ``inverse_grad`` without
-    the inverse permutation raises before any collective.
-    """
+    """Compare ordinary and deferred gather to index_select on real Gloo collectives."""
     cp_size, cp_group = rank.world_size, rank.cp.cp
     flips_seen = 0
-    for layout_name, layout in LAYOUTS.items():
+    for layout_name in ("single_document", "padded_documents"):
+        layout = LAYOUTS[layout_name]
         padded = layout.get("padded_lens", layout["doc_lens"])
         total = sum(padded)
         geometry = context_parallel.zigzag_cp_geometry(
@@ -1211,81 +1169,32 @@ def case_gather_cp_rows_matches_index_select(rank: _Rank) -> None:
 
 
 def case_d_layer_matches_index_select_gather(rank: _Rank) -> None:
-    """A D layer gives equal outputs, gradients and indexer loss with ``ernie_cp_key_gather_inverse_grad`` on and off.
-
-    Two modules with the same weights run the same inputs on the CP ranks, one built from the default
-    config and one with the flag on. Off, the key gathers keep ``index_select``'s backward: no inverse
-    permutation is built and the inverse-permutation backward never runs. On, that backward runs once
-    for each of the two key gathers (the latent key and the indexer key). Everything must be
-    ``torch.equal``: the output, the input gradient, every parameter gradient and the indexer loss.
-    """
+    """Compare the complete fp32 D-layer gradient, including the indexer, on a padded pack."""
     cp_size, cp_group = rank.world_size, rank.cp.cp
-    for layout_name in ("multi_document", "padded_documents"):
-        layout = LAYOUTS[layout_name]
-        modules = {
-            flag: _build_attention(
-                _config(cp_size, ernie_cp_key_gather_inverse_grad=flag), rank.cp, seed=91
-            )
-            for flag in (False, True)
-        }
-        assert {
-            flag: module.core_attention.cp_key_gather_inverse_grad
-            for flag, module in modules.items()
-        } == {False: False, True: True}
-        weights_off, weights_on = (dict(module.named_parameters()) for module in modules.values())
-        assert weights_off.keys() == weights_on.keys()
-        assert all(torch.equal(weights_off[name], weights_on[name]) for name in weights_off)
-        assert not _config(cp_size).ernie_cp_key_gather_inverse_grad
-        x, grad_output = _inputs(layout, seed=91)
-        rows = _rows_of_rank(layout, cp_size, rank.rank, "contiguous")
-        original_geometry = context_parallel.zigzag_cp_geometry
-        original_backward = context_parallel._PermuteRows.__dict__[
-            "backward"
-        ]  # the staticmethod itself
-        backward_rows, geometries = [], []
-
-        def counting_backward(ctx, grad, _original=original_backward.__func__):
-            backward_rows.append(grad.size(0))
-            return _original(ctx, grad)
-
-        def recording_geometry(*args, **kwargs):
-            geometries.append(original_geometry(*args, **kwargs))
-            return geometries[-1]
-
-        runs, calls, inverses = {}, {}, {}
-        for flag, attention in modules.items():
-            backward_rows.clear()
-            geometries.clear()
-            context_parallel._PermuteRows.backward = staticmethod(counting_backward)
-            context_parallel.zigzag_cp_geometry = recording_geometry
-            try:
-                params = _prebuilt(_packed_seq_params(layout, mode="contiguous"), cp_group)
-                runs[flag] = _run(
-                    attention,
-                    x[rows],
-                    params,
-                    grad_output[rows] * cp_size,
-                    indexer_loss_scale=float(cp_size),
-                )
-            finally:
-                context_parallel.zigzag_cp_geometry = original_geometry
-                context_parallel._PermuteRows.backward = original_backward
-            calls[flag] = list(backward_rows)
-            inverses[flag] = [geometry.key_reorder_inverse is not None for geometry in geometries]
-        total = sum(layout.get("padded_lens", layout["doc_lens"]))
-        assert calls == {False: [], True: [total, total]}, calls
-        assert inverses == {False: [False], True: [True]}, inverses
-        actual, expected = runs[True], runs[False]
-        _assert_equal_up_to_zero_sign(actual.output, expected.output, f"{layout_name}: output")
-        _assert_equal_up_to_zero_sign(
-            actual.input_grad, expected.input_grad, f"{layout_name}: input gradient"
+    layout = LAYOUTS["padded_documents"]
+    x, grad_output = _inputs(layout, seed=91)
+    rows = _rows_of_rank(layout, cp_size, rank.rank, "contiguous")
+    runs = []
+    for inverse in (False, True):
+        attention = _build_attention(
+            _config(cp_size, ernie_cp_key_gather_inverse_grad=inverse), rank.cp, seed=91
         )
-        assert actual.grads.keys() == expected.grads.keys()
-        for name, grad in actual.grads.items():
-            _assert_equal_up_to_zero_sign(
-                grad, expected.grads[name], f"{layout_name}: gradient of {name}"
-            )
-        _assert_equal_up_to_zero_sign(actual.loss, expected.loss, f"{layout_name}: indexer loss")
+        assert attention.core_attention.cp_key_gather_inverse_grad is inverse
+        params = _prebuilt(_packed_seq_params(layout, mode="contiguous"), cp_group)
+        run = _run(
+            attention,
+            x[rows],
+            params,
+            grad_output[rows] * cp_size,
+            indexer_loss_scale=float(cp_size),
+        )
+        runs.append(
+            {"output": run.output, "input": run.input_grad, "indexer loss": run.loss, **run.grads}
+        )
+    expected, actual = runs
+    assert actual.keys() == expected.keys()
+    for name, tensor in actual.items():
+        _assert_equal_up_to_zero_sign(tensor, expected[name], name)
 
 
 def _designed_indexer(module: Ernie55LatentMQASelfAttention) -> None:

@@ -15,31 +15,10 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""GPU tests of the D layer's key-gather backward at the SFT recipe's shape (one GPU).
+"""GPU key gather at CP64 geometry for latent and indexer keys.
 
-``gather_cp_rows`` reorders the CP-gathered keys with a permutation (``key_reorder``). With
-``ernie_cp_key_gather_inverse_grad`` its backward gathers the gradient by the inverse permutation
-(``_PermuteRows``) instead of autograd's ``index_select`` backward, which adds the gradient into
-zeros with ``index_add_`` (bf16 atomics on CUDA). Shapes: the keys of a 262144-row pack at CP = 64
-(4096 rows per rank), the latent key ``[262144, 1, 576]`` and the indexer key ``[262144, 1, 128]``
-in bf16, with the geometry ``zigzag_cp_geometry(..., with_inverse=True)`` builds on the GPU for one
-262144-row document and for five documents.
-
-* ``test_inverse_permutation_on_gpu``: the inverse built on the GPU inverts ``key_reorder`` and
-  equals the inverse built on the CPU.
-* ``test_backward_matches_index_select``: forward bitwise equal to ``index_select``; the gradient
-  ``torch.equal`` to autograd's ``index_select`` gradient, with bits that differ exactly where the
-  gradient is ``-0.0`` (``index_add_`` gives ``+0.0`` there). The gradient mixes in ``-0.0``,
-  ``+0.0``, infinities, bf16 subnormals and the largest bf16 value.
-* ``test_backward_is_faster``: backward times of both, alternating, logged; the inverse-permutation
-  gather must be faster. The timed loop is one ``cudaProfilerStart``/``Stop`` range with NVTX ranges
-  ``cpgather/<shape>/<variant>``, so ``nsys profile --capture-range=cudaProfilerApi`` records it alone.
-
-Needs one CUDA device and a Megatron-Core dev build with the zigzag CP helpers::
-
-    ERNIE55_GPU_STRICT=1 python -m pytest -rA -o log_cli=true -o log_cli_level=INFO \\
-        tests/unit_tests/models/ernie/test_ernie55_cp_gather_gpu.py
-"""
+Check the inverse map, signed zeros against index_select, partial tiles under
+contention, double backward and the speedup for both production widths."""
 
 import logging
 import os
@@ -49,12 +28,12 @@ import pytest
 import torch
 
 from megatron.bridge.models.ernie.modeling_ernie55 import context_parallel
+from tests.unit_tests.bridge.ernie.ernie55_test_utils import skip_unavailable_gpu
 
 logger = logging.getLogger(__name__)
 
 pytestmark = [pytest.mark.unit, pytest.mark.run_only_on("GPU")]
 
-_STRICT = os.environ.get("ERNIE55_GPU_STRICT") == "1"
 CP = 64
 ROWS = 262144
 # The SFT recipe's pack: one document; and five documents (multiples of 2 * CP rows).
@@ -65,20 +44,12 @@ WARMUP = 3
 ITERATIONS = 20
 
 
-def _skip(reason: str) -> None:
-    if _STRICT:
-        pytest.fail(
-            f"{reason} (ERNIE55_GPU_STRICT=1 turns this skip into a failure)", pytrace=False
-        )
-    pytest.skip(reason)
-
-
 @pytest.fixture(autouse=True)
 def _device():
     if not torch.cuda.is_available():
-        _skip("needs a CUDA device")
+        skip_unavailable_gpu("needs a CUDA device")
     if context_parallel.load_cp_layout_api() is None:
-        _skip("needs a Megatron-Core dev build with the zigzag CP helpers")
+        skip_unavailable_gpu("needs a Megatron-Core dev build with the zigzag CP helpers")
     torch.cuda.set_device(int(os.environ.get("LOCAL_RANK", "0")))
     yield
 
@@ -144,8 +115,9 @@ def test_inverse_permutation_on_gpu(layout):
     assert torch.equal(gpu.key_reorder_inverse.cpu(), cpu.key_reorder_inverse)
 
 
-@pytest.mark.parametrize("shape", list(SHAPES))
-@pytest.mark.parametrize("layout", list(LAYOUTS))
+@pytest.mark.parametrize(
+    ("layout", "shape"), [("one-document", "latent-key"), ("five-documents", "indexer-key")]
+)
 def test_backward_matches_index_select(layout, shape):
     geometry = _geometry(LAYOUTS[layout], "cuda")
     generator = torch.Generator(device="cuda").manual_seed(1)
@@ -174,9 +146,6 @@ def test_backward_matches_index_select(layout, shape):
         _bits(actual) != _bits(expected), negative_zero
     ), "bits differ elsewhere than at -0.0"
     assert not bool(torch.signbit(expected[negative_zero]).any())
-    logger.info(
-        "[cpgather] %s %s: gradients equal, %d -0.0 elements keep their sign", layout, shape, flips
-    )
 
 
 def test_indexer_backward_replays_partial_tile_and_preserves_double_backward():

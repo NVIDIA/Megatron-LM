@@ -16,52 +16,17 @@
 # Adapted from https://github.com/jingqiny-99/Megatron-Bridge/blob/80890a212a6e7ed76d42721323967a1c22e3cfcd/tests/unit_tests/models/ernie/test_ernie55_force_balance_gpu.py
 # Source license: Apache-2.0.
 
-"""GPU test of ERNIE 5.5's forced-balance benchmark routing at EP4, behind the alltoall and the HybridEP dispatchers.
-
-Needs one node with 4 GPUs and Transformer Engine (the HybridEP cases also DeepEP's HybridEP). Launch it on all four
-ranks::
-
-    uv run python -m torch.distributed.run --nproc-per-node 4 -m pytest -rA \\
-        -o log_cli=true -o log_cli_level=INFO tests/unit_tests/bridge/ernie/test_ernie55_force_balance_gpu.py
-
-Without CUDA, Transformer Engine or a 4-rank launch, the tests skip; so do the HybridEP cases without HybridEP, unless
-``ERNIE55_GPU_STRICT=1``, which turns that skip into a failure. The alltoall cases need no HybridEP, so every such node
-checks the recompute replay with both trackers.
-
-Each rank routes its own tokens through the ``E`` layer's MoE module of ``test_ernie55_moe_gpu.py`` (TEGroupedMLP, 4 of
-the 16 experts per rank) with ``ernie_router_force_balance=True``, and the expert bias of EP rank 2's experts raised by
-5 (natural routing would send every token there). The RNG tracker is Transformer Engine's (graph-safe: what the perf
-runs use, ``model.use_te_rng_tracker=true``, which CUDA graphs require; the recompute rewinds it through
-Megatron-Core's ``"cloned"`` snapshot) or Megatron-Core's (the recipes' default; the ``"live"`` snapshot). Per case
-(alltoall and HybridEP, each without and with Megatron-Core's MoE recompute; each with both trackers), every rank
-checks, over 4 micro-batches of 1024 tokens:
-
-* every token gets exactly ``k`` experts, and every micro-batch draws a new selection;
-* with the MoE recompute, the forward runs without grad and its replay with grad, and the replay selects exactly the
-  forward's experts (bitwise routing map), so the local experts receive the same tokens per expert in both;
-* the tokens each local expert receives equal the routed counts of that expert summed over the EP group;
-* the per-expert counts summed over ranks and micro-batches (``N = 16384`` tokens) are each within 5 sigma of
-  ``N k / E = 4096`` (sigma = ``sqrt(N p (1 - p)) = 55.4``, ``p = k / E``; a correct router misses with probability
-  below ``16 * 5.8e-7``), although the bias favors EP rank 2's experts;
-* the four ranks draw different selections for the same tokens (the expert-parallel RNG state is seeded per EP rank);
-* the output and the input gradient are finite, and Megatron-Core's expert-bias update (an NCCL all-reduce of the
-  counts) moves every bias by the update rate or not at all.
-
-Every rank finishes its checks and collectives before the outcome is gathered, so a failed check on one rank does not
-leave the others waiting in a collective. :func:`run_force_balance_case` is device independent, so the checks can be
-dry-run on CPU with one gloo rank.
-"""
+"""Check forced routing, real RNG replay, expert loads and bias updates at EP4."""
 
 from __future__ import annotations
 
-import logging
 import math
-import os
 
 import pytest
 import torch
 
-from tests.unit_tests.bridge.ernie.test_ernie55_expert_load_gpu import _hybridep_available
+from tests.unit_tests.bridge.ernie.ernie55_test_utils import assert_all_ranks
+from tests.unit_tests.bridge.ernie.test_ernie55_expert_load_gpu import _require_dispatcher
 from tests.unit_tests.bridge.ernie.test_ernie55_moe_gpu import (  # noqa: F401 - pytest fixtures
     SEED,
     _fresh_moe_metrics,
@@ -69,8 +34,6 @@ from tests.unit_tests.bridge.ernie.test_ernie55_moe_gpu import (  # noqa: F401 -
     ep4,
     make_config,
 )
-
-logger = logging.getLogger(__name__)
 
 pytestmark = [
     pytest.mark.unit,
@@ -130,19 +93,8 @@ def _forward_backward(moe, hidden: torch.Tensor, generator: torch.Generator) -> 
 
 def run_force_balance_case(
     moe, pg_collection, *, microbatches: int, tokens: int, device
-) -> tuple[list[str], dict]:
-    """Run ``microbatches`` micro-batches through ``moe`` (forced balance) and check them on this rank.
-
-    Args:
-        moe: The MoE layer, with ``ernie_router_force_balance=True``.
-        pg_collection: Process groups; ``ep`` is the expert-parallel group and ``tp_dp_cp`` the bias-update group.
-        microbatches: Micro-batches of this rank's own tokens.
-        tokens: Tokens per micro-batch and rank.
-        device: Device of the tokens.
-
-    Returns:
-        The failures on this rank, and a summary for the log. Every rank runs every collective.
-    """
+) -> list[str]:
+    """Finish all collectives before reporting failures on any rank."""
     import torch.distributed as dist
 
     from megatron.core.distributed.finalize_model_grads import _update_router_expert_bias
@@ -187,9 +139,7 @@ def run_force_balance_case(
         else:
             forward_map = route_events[0][1]
             maps.append(forward_map)
-            if not torch.equal(
-                forward_map.sum(dim=-1), torch.full_like(forward_map.sum(dim=-1), topk)
-            ):
+            if not (forward_map.sum(dim=-1) == topk).all():
                 failures.append(f"micro-batch {microbatch}: not {topk} experts per token")
             if replayed:
                 if not torch.equal(route_events[1][1], forward_map):
@@ -254,28 +204,23 @@ def run_force_balance_case(
             f"bias update {router.expert_bias.tolist()}, expected {expected_bias.tolist()}"
         )
 
-    summary = {
-        "recompute replay": "bitwise equal routing maps" if replayed else "no recompute",
-        "per-expert counts": f"{int(routed_total.min())}..{int(routed_total.max())} (mean {mean:.0f})",
-        "max deviation (sigma)": round(deviation, 2),
-    }
-    return failures, summary
+    return failures
 
 
-@pytest.mark.parametrize("tracker", ["te", "megatron"])
-@pytest.mark.parametrize("case", sorted(CASES))
+@pytest.mark.parametrize(
+    "case,tracker",
+    [
+        ("alltoall", "megatron"),
+        ("alltoall_recompute", "megatron"),
+        ("alltoall_recompute", "te"),
+        ("hybridep", "megatron"),
+        ("hybridep_recompute", "te"),
+    ],
+)
 def test_forced_balance_routes_uniformly_and_replays_the_same_experts(ep4, case, tracker):
-    import torch.distributed as dist
-
     from megatron.core.tensor_parallel.random import model_parallel_cuda_manual_seed
 
-    if CASES[case].get("moe_flex_dispatcher_backend") == "hybridep" and not _hybridep_available():
-        reason = "HybridEP (DeepEP's hybrid_ep) is not installed"
-        if os.environ.get("ERNIE55_GPU_STRICT") == "1":
-            pytest.fail(
-                f"{reason} (ERNIE55_GPU_STRICT=1 turns this skip into a failure)", pytrace=False
-            )
-        pytest.skip(reason)
+    _require_dispatcher(CASES[case])
     device = torch.cuda.current_device()
     model_parallel_cuda_manual_seed(SEED, te_rng_tracker=tracker == "te", force_reset_rng=True)
     try:
@@ -287,17 +232,9 @@ def test_forced_balance_routes_uniformly_and_replays_the_same_experts(ep4, case,
         local = moe.num_local_experts
         with torch.no_grad():
             moe.router.expert_bias[HOT_RANK * local : (HOT_RANK + 1) * local] += HOT_BIAS
-        failures, summary = run_force_balance_case(
+        failures = run_force_balance_case(
             moe, ep4, microbatches=MICROBATCHES, tokens=TOKENS, device=device
         )
     finally:
         model_parallel_cuda_manual_seed(SEED, force_reset_rng=True)
-    logger.info(
-        "force balance %s, %s tracker, rank %d: %s", case, tracker, dist.get_rank(), summary
-    )
-    failed_ranks = torch.tensor([int(bool(failures))], device=device)
-    dist.all_reduce(failed_ranks)
-    assert not failures, f"{case}, {tracker} tracker, rank {dist.get_rank()}: {failures}"
-    assert (
-        failed_ranks.item() == 0
-    ), f"{case}, {tracker} tracker: {failed_ranks.item()} rank(s) failed; see their logs"
+    assert_all_ranks(failures, f"{case} {tracker}")

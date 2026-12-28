@@ -233,5 +233,9 @@ def test_strict_mtp_logits_gradient_replay():
     )
     grad = outputs["out"]
     assert grad.dtype == torch.bfloat16 and grad.shape == corrected.shape
+    # A short final tile must leave the next full projection unchanged.
+    _corrected_logits_gradient(corrected[:32], labels[:32], upstream[:32])
+    replay = _corrected_logits_gradient(corrected, labels, upstream)
+    torch.testing.assert_close(replay, grad, rtol=0, atol=0)
     assert grad[0].min() >= 0
     assert (grad[1:].gather(1, labels[1:, None]) < 0).all()

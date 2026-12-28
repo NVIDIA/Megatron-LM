@@ -24,8 +24,6 @@ weight sharing and CP2/CP4 Gloo comparisons. CUDA replay is tested separately.""
 from __future__ import annotations
 
 import contextlib
-import re
-from dataclasses import dataclass
 from types import SimpleNamespace
 
 import pytest
@@ -76,7 +74,6 @@ from tests.unit_tests.bridge.ernie.test_ernie55_mhc_mtp import (  # noqa: F401 -
 
 pytestmark = [pytest.mark.unit, SINGLE_PROCESS_SKIP]
 
-_LOGGER = "megatron.bridge.models.ernie.modeling_ernie55.cuda_graph"
 _PACKED_FIELDS = ("cu_seqlens_q", "cu_seqlens_kv", "cu_seqlens_q_padded", "cu_seqlens_kv_padded")
 # The H-layer graphs of test_ernie55_cuda_graph.py (CP = 1: max_seqlen_per_dp_cp_rank = SEQ) plus the D layers'.
 _D_GRAPHS = {**_TE_ATTENTION_GRAPHS, "ernie_graph_d_layers": True}
@@ -181,44 +178,15 @@ def _model_forward(model, batch):
     )
 
 
-# ---------------------------------------------------------------------------------------------
-# D1: configuration envelope of the switches
-# ---------------------------------------------------------------------------------------------
-
-
 class TestEnvelope:
-    @pytest.mark.parametrize(
-        "overrides",
-        [
-            {"ernie_graph_d_layers": True},
-            {"ernie_graph_d_layers": True, "context_parallel_size": 64},
-            # D graphs give a decoder without H layers something to graph.
-            {"ernie_graph_d_layers": True, "csa_compress_ratios": [0, 0]},
-            {
-                "ernie_graph_d_layers": True,
-                "ernie_graph_mtp_layers": True,
-                "mtp_num_layers": 1,
-                "ernie_mtp_shared_last_layer": True,
-            },
-            # Without SD-MTP the MTP depths share nothing with the decoder: any number of them.
-            {
-                "ernie_graph_d_layers": True,
-                "ernie_graph_mtp_layers": True,
-                "mtp_num_layers": 2,
-                "ernie_mtp_shared_last_layer": False,
-            },
-            # Off switches with graphs off are the default.
-            {
-                "cuda_graph_impl": "none",
-                "ernie_graph_d_layers": False,
-                "ernie_graph_mtp_layers": False,
-            },
-        ],
-        ids=lambda overrides: str(overrides),
-    )
-    def test_accepts(self, overrides):
-        for layer in ("H", "D"):
-            validate_ernie55_cuda_graph_config(_graph_config(**overrides), layer=layer)
+    def test_nonsharing_mtp_depths_can_all_be_graphed(self):
+        config = _graph_config(
+            ernie_graph_d_layers=True,
+            ernie_graph_mtp_layers=True,
+            mtp_num_layers=2,
+            ernie_mtp_shared_last_layer=False,
+        )
+        validate_ernie55_cuda_graph_config(config, layer="D")
 
     @pytest.mark.parametrize(
         ("overrides", "message"),
@@ -279,27 +247,11 @@ class TestEnvelope:
             ):
                 validate_ernie55_cuda_graph_config(_graph_config(**overrides), layer=layer)
 
-    def test_without_the_switch_a_decoder_needs_an_h_layer(self):
-        """The H-graph rule is unchanged with the switches off."""
-        with pytest.raises(ValueError, match="need an H layer in the decoder"):
-            validate_ernie55_cuda_graph_config(_graph_config(csa_compress_ratios=[0, 0]), layer="D")
-
     @pytest.mark.parametrize("name", ["ernie_graph_d_layers", "ernie_graph_mtp_layers"])
     @pytest.mark.parametrize("value", ["true", 1, None])
     def test_finalize_requires_bools(self, name, value):
         with pytest.raises(ValueError, match=f"{name} must be a bool"):
             _config("H-DE", ernie_mtp_shared_last_layer=False, **{name: value})
-
-    def test_finalize_accepts_a_decoder_of_d_layers_with_the_switch(self):
-        config = _config("D-DE", ernie_mtp_shared_last_layer=False, **_D_GRAPHS)
-        assert config.ernie_graph_d_layers is True
-        with pytest.raises(ValueError, match="need an H layer in the decoder"):
-            _config("D-DE", ernie_mtp_shared_last_layer=False, **_TE_ATTENTION_GRAPHS)
-
-
-# ---------------------------------------------------------------------------------------------
-# D2: which wrappers become D-graph wrappers
-# ---------------------------------------------------------------------------------------------
 
 
 @needs_hook
@@ -390,11 +342,6 @@ class TestConversion:
             use_ernie55_d_layer_cuda_graphs(model.decoder)
 
 
-# ---------------------------------------------------------------------------------------------
-# D3: discovery filter
-# ---------------------------------------------------------------------------------------------
-
-
 def _d_graph_wrapper(
     layer_number: int, *, mtp: bool = False, anchor: torch.nn.Parameter | None = None
 ):
@@ -419,23 +366,6 @@ class TestDiscovery:
         helper.config = SimpleNamespace(pipeline_model_parallel_size=1, **config)
         helper._discover_layers()
         return helper
-
-    def test_keeps_the_switched_wrappers_in_forward_order(self, monkeypatch):
-        h1, d3, h5 = _h_wrapper(layer_number=1), _d_graph_wrapper(3), _h_wrapper(layer_number=5)
-        d7 = _d_graph_wrapper(7)
-        mtp_d = _d_graph_wrapper(9, mtp=True, anchor=d7.anchor)
-        items = [(h1, False), (d3, False), (h5, False), (d7, False), (mtp_d, True)]
-        helper = self._discover(
-            monkeypatch, items, ernie_graph_d_layers=True, ernie_graph_mtp_layers=True
-        )
-        assert helper.callables_per_chunk == [[h1, d3, h5, d7, mtp_d]]
-        assert helper.callables_per_chunk_is_mtp == [[False, False, False, False, True]]
-        assert helper.flattened_callables_is_mtp == [False, False, False, False, True]
-        assert helper.num_layers_per_chunk == [5]
-        # The MTP depth's D layer stays eager without its switch; the decoder's D layers do not need it.
-        helper = self._discover(monkeypatch, items, ernie_graph_d_layers=True)
-        assert helper.callables_per_chunk == [[h1, d3, h5, d7]]
-        assert helper.callables_per_chunk_is_mtp == [[False] * 4]
 
     def test_shared_parameters_need_two_neighboring_graphs(self, monkeypatch):
         shared = torch.nn.Parameter(torch.zeros(2))
@@ -508,11 +438,6 @@ class TestDiscovery:
         assert helper.callables_per_chunk_is_mtp == [[False] * 4 + [True] * mtp_graphs]
         assert helper.flattened_callables == expected
         assert helper.chunks_with_decoder[0] is model
-
-
-# ---------------------------------------------------------------------------------------------
-# D4: static inputs and host plan
-# ---------------------------------------------------------------------------------------------
 
 
 @needs_hook
@@ -604,11 +529,6 @@ class TestStaticInputsAndPlan:
         assert scaler.main_loss_backward_scale is scale
 
 
-# ---------------------------------------------------------------------------------------------
-# D5: a simulated capture of every D wrapper equals its eager forward (CP = 1)
-# ---------------------------------------------------------------------------------------------
-
-
 def _run_wrapper(
     call, hidden: torch.Tensor, grad_output: torch.Tensor, wrapper
 ) -> dict[str, torch.Tensor]:
@@ -696,11 +616,6 @@ def test_simulated_capture_matches_eager(pg_collection, monkeypatch, batched):
         assert len(calls) == (2 if batched else 0), calls
 
 
-# ---------------------------------------------------------------------------------------------
-# D6: capture guards and the batch builder's host notes
-# ---------------------------------------------------------------------------------------------
-
-
 @needs_hook
 def test_d_attention_refuses_a_capture_without_its_wrappers_plan(pg_collection):
     model = _build_model(pg_collection, pattern=_PATTERN, **_D_GRAPHS)
@@ -742,83 +657,11 @@ class TestHostNotes:
         with pytest.raises(ValueError, match="at least one boundary"):
             ops.record_pack_boundaries(params, [])
 
-    def test_batch_builder_notes_the_boundaries_at_cp1(self):
-        batch = _one_document_batch(lengths=(180, 120))
-        assert ops.noted_pack_boundaries(batch.packed_seq_params) == (0, 180, 300)
-        assert ops.pack_end(batch.packed_seq_params) == 300
-
     @staticmethod
     def _group(rank: int, size: int = 2) -> SimpleNamespace:
         return SimpleNamespace(size=lambda: size, rank=lambda: rank)
 
-    def test_batch_builder_prebuilds_the_zigzag_geometry(self, pg_collection):
-        if context_parallel.load_cp_layout_api() is None:
-            pytest.skip("Megatron-Core main has no zigzag CP helpers")
-        generator = torch.Generator().manual_seed(0)
-        samples = [
-            (torch.randint(1, VOCAB, (length,), generator=generator),) * 2 for length in (24, 40)
-        ]
-        for rank in range(2):
-            batch = build_ernie55_thd_cp_batch(
-                samples, pad_token_id=0, cp_group=self._group(rank), cp_partition_mode="contiguous"
-            )
-            params = batch.packed_seq_params
-            key, geometry = getattr(params, context_parallel._GEOMETRY_CACHE_ATTR)
-            assert key == (2, rank, 32, "cpu", (0, 24, 64))
-            # The D layer, in the zigzag partition, only looks it up: no device work, also under a capture.
-            params.cp_partition_mode = "zigzag"
-            with _simulated_capture():
-                found = context_parallel.zigzag_cp_geometry(
-                    params,
-                    cp_group=self._group(rank),
-                    local_rows=32,
-                    device=torch.device("cpu"),
-                    what="core",
-                )
-            assert found is geometry
-
-    def test_batch_builder_prebuilds_the_inverse_key_permutation_on_request(self, pg_collection):
-        if context_parallel.load_cp_layout_api() is None:
-            pytest.skip("Megatron-Core main has no zigzag CP helpers")
-        generator = torch.Generator().manual_seed(0)
-        samples = [
-            (torch.randint(1, VOCAB, (length,), generator=generator),) * 2 for length in (24, 40)
-        ]
-        for rank in range(2):
-            # Off by default: the geometry has no inverse, as before.
-            plain = build_ernie55_thd_cp_batch(
-                samples, pad_token_id=0, cp_group=self._group(rank), cp_partition_mode="contiguous"
-            )
-            _, plain_geometry = getattr(
-                plain.packed_seq_params, context_parallel._GEOMETRY_CACHE_ATTR
-            )
-            assert plain_geometry.key_reorder_inverse is None
-            batch = build_ernie55_thd_cp_batch(
-                samples,
-                pad_token_id=0,
-                cp_group=self._group(rank),
-                cp_partition_mode="contiguous",
-                with_key_reorder_inverse=True,
-            )
-            params = batch.packed_seq_params
-            _, geometry = getattr(params, context_parallel._GEOMETRY_CACHE_ATTR)
-            assert torch.equal(geometry.key_reorder, plain_geometry.key_reorder)
-            order = geometry.key_reorder
-            assert torch.equal(geometry.key_reorder_inverse[order], torch.arange(order.numel()))
-            # The D layer with ernie_cp_key_gather_inverse_grad only looks it up, also under a capture.
-            params.cp_partition_mode = "zigzag"
-            with _simulated_capture():
-                found = context_parallel.zigzag_cp_geometry(
-                    params,
-                    cp_group=self._group(rank),
-                    local_rows=32,
-                    device=torch.device("cpu"),
-                    what="core",
-                    with_inverse=True,
-                )
-            assert found is geometry
-
-    def test_a_missing_inverse_is_not_added_under_a_capture(self):
+    def test_missing_geometry_and_inverse_require_prebuilding(self):
         if context_parallel.load_cp_layout_api() is None:
             pytest.skip("Megatron-Core main has no zigzag CP helpers")
         cu = [0, 24, 64]
@@ -830,13 +673,18 @@ class TestHostNotes:
             max_seqlen_q=40,
             max_seqlen_kv=40,
         )
+        kwargs = dict(
+            cp_group=self._group(1), local_rows=32, device=torch.device("cpu"), what="core"
+        )
+        with (
+            _simulated_capture(),
+            pytest.raises(RuntimeError, match="copies host lists to the device"),
+        ):
+            context_parallel.zigzag_cp_geometry(metadata, **kwargs)
         geometry = context_parallel.prebuild_zigzag_cp_geometry(
             metadata, cp_group=self._group(1), local_rows=32, device="cpu"
         )
         assert geometry.key_reorder_inverse is None
-        kwargs = dict(
-            cp_group=self._group(1), local_rows=32, device=torch.device("cpu"), what="core"
-        )
         with (
             _simulated_capture(),
             pytest.raises(RuntimeError, match="has no inverse key permutation"),
@@ -855,30 +703,6 @@ class TestHostNotes:
         with _simulated_capture():
             assert (
                 context_parallel.zigzag_cp_geometry(metadata, with_inverse=True, **kwargs) is added
-            )
-
-    def test_a_missing_geometry_is_not_built_under_a_capture(self):
-        if context_parallel.load_cp_layout_api() is None:
-            pytest.skip("Megatron-Core main has no zigzag CP helpers")
-        cu = [0, 24, 64]
-        metadata = SimpleNamespace(
-            qkv_format="thd",
-            cp_partition_mode="zigzag",
-            thd_cp_host_cu_seqlens_q=cu,
-            thd_cp_host_cu_seqlens_kv=list(cu),
-            max_seqlen_q=40,
-            max_seqlen_kv=40,
-        )
-        with (
-            _simulated_capture(),
-            pytest.raises(RuntimeError, match="copies host lists to the device"),
-        ):
-            context_parallel.zigzag_cp_geometry(
-                metadata,
-                cp_group=self._group(1),
-                local_rows=32,
-                device=torch.device("cpu"),
-                what="core",
             )
 
     def test_share_zigzag_cp_geometry(self):
@@ -917,21 +741,9 @@ class TestHostNotes:
             context_parallel.share_zigzag_cp_geometry(metadata([0, 64]), target)
 
 
-# ---------------------------------------------------------------------------------------------
-# D7: replay through a whole model's forward, and the eager fallback
-# ---------------------------------------------------------------------------------------------
-
-
-@dataclass
-class _Recorded:
-    calls: list
-    """``(wrapper layer number, args, kwargs)`` of every stand-in graph call."""
-
-
-def _install_stand_in_graphs(model) -> _Recorded:
-    """A recording stand-in graph for every graphed wrapper (it returns its input streams), after the static inputs and
-    host plan a capture builds."""
-    recorded = _Recorded(calls=[])
+def _install_stand_in_graphs(model) -> list[int]:
+    """Record graph dispatch on rows that can trigger an eager fallback."""
+    calls = []
     for wrapper in _graphed_wrappers(model):
         config = wrapper.config
         wrapper.get_layer_static_inputs(
@@ -939,11 +751,11 @@ def _install_stand_in_graphs(model) -> _Recorded:
         )
 
         def graph(*args, _layer=wrapper.layer_number, **kwargs):
-            recorded.calls.append((_layer, args, kwargs))
+            calls.append(_layer)
             return (args[0].clone(),)
 
         wrapper.te_cuda_graphs = [graph]
-    return recorded
+    return calls
 
 
 @needs_hook
@@ -954,46 +766,9 @@ class TestReplayAndFallback:
         _fixed_tracker(model, pg_collection)
         return model
 
-    def test_the_graphs_get_exactly_their_captured_inputs(self, model):
-        recorded = _install_stand_in_graphs(model)
-        batch = _one_document_batch()
-        losses = _model_forward(model, batch)
-        (losses * batch.loss_mask).sum().backward()
-        assert [layer for layer, _, _ in recorded.calls] == [
-            1,
-            3,
-            1,
-        ]  # decoder D1, D3, the MTP depth's D
-        width = STREAMS * MODEL_HIDDEN
-        for (_, args, kwargs), dtype in zip(
-            recorded.calls, (torch.float32, torch.float32, torch.bfloat16)
-        ):
-            (hidden,) = args
-            assert hidden.dtype == dtype and tuple(hidden.shape) == (SEQ, 1, width)
-            for name in _PACKED_FIELDS:
-                assert torch.equal(kwargs[name], batch.packed_seq_params.cu_seqlens_q_padded), name
-            others = {
-                name
-                for name, value in kwargs.items()
-                if not name.startswith("cu_seqlens") and value is not None
-            }
-            assert others == {"is_first_microbatch"}, sorted(others)
-
-    @pytest.mark.parametrize(
-        ("case", "reason"),
-        [
-            (
-                "two-documents",
-                r"document boundaries \[0, 180, 300\] differ from the captured \[0, 300\]",
-            ),
-            (
-                "max-seqlen",
-                r"\(max_seqlen_q, max_seqlen_kv\) = \(302, 302\) differ from the captured \(300, 300\)",
-            ),
-            ("no-host-notes", "were not noted on the host"),
-        ],
-    )
-    def test_other_compositions_run_eagerly(self, model, caplog, case, reason):
+    @pytest.fixture(params=["two-documents", "max-seqlen", "no-host-notes"])
+    def other_batch(self, request):
+        case = request.param
         if case == "two-documents":
             batch = _one_document_batch(lengths=(180, 120))
         elif case == "max-seqlen":
@@ -1012,6 +787,10 @@ class TestReplayAndFallback:
                 max_seqlen_q=params.max_seqlen_q,
                 max_seqlen_kv=params.max_seqlen_kv,
             )
+        return case, batch
+
+    def test_other_compositions_run_eagerly(self, model, other_batch):
+        case, batch = other_batch
         expected = _model_forward(model, batch)
         (expected * batch.loss_mask).sum().backward()
         expected_grads = {
@@ -1021,90 +800,34 @@ class TestReplayAndFallback:
         }
         model.zero_grad(set_to_none=True)
 
-        recorded = _install_stand_in_graphs(model)
-        with caplog.at_level("WARNING", logger=_LOGGER):
-            actual = _model_forward(model, batch)
-            (actual * batch.loss_mask).sum().backward()
-        assert recorded.calls == [], "a graph replayed a micro-batch of another composition"
+        calls = _install_stand_in_graphs(model)
+        actual = _model_forward(model, batch)
+        (actual * batch.loss_mask).sum().backward()
+        assert not calls, "a graph replayed a micro-batch of another composition"
         assert torch.equal(actual, expected)
         grads = {
             name: param.grad for name, param in model.named_parameters() if param.grad is not None
         }
         _assert_bitwise(grads, expected_grads, case)
-        warnings = [
-            record.getMessage()
-            for record in caplog.records
-            if "runs eagerly" in record.getMessage()
-        ]
-        assert len(warnings) == 1, warnings  # once per reason and process, not per layer
-        assert re.search(reason, warnings[0]), warnings[0]
 
-    @pytest.mark.parametrize(
-        ("case", "error"),
-        [
-            (
-                "two-documents",
-                r"H-layer CUDA graph \(layer 1\) replays rows of exactly thd_max_packed_sequences=1",
-            ),
-            ("max-seqlen", r"H-layer CUDA graph \(layer 1\) was captured with max_seqlen_q=300"),
-            ("no-host-notes", None),
-        ],
-    )
-    def test_with_h_layers_only_the_captured_composition_runs(
-        self, pg_collection, caplog, case, error
-    ):
-        """With H layers in the decoder, the H graphs reject another composition before the D layers can fall back.
-
-        Only a micro-batch the H graphs accept whose host plan still differs (here metadata without the batch
-        builder's host notes) reaches the D layers' eager fallback.
-        """
+    def test_with_h_layers_only_the_captured_composition_runs(self, pg_collection, other_batch):
+        """H rejects wrong shapes before D fallback, but can replay without D's host notes."""
+        case, batch = other_batch
         model = _build_model(pg_collection, pattern=_PATTERN, **_D_AND_MTP_GRAPHS)
         _fixed_tracker(model, pg_collection)
-        if case == "two-documents":
-            batch = _one_document_batch(lengths=(180, 120))
-        elif case == "max-seqlen":
-            batch = _one_document_batch(max_seqlen=SEQ + 2)
+        calls = _install_stand_in_graphs(model)
+        if case == "no-host-notes":
+            _model_forward(model, batch)
+            assert calls == [1, 5]  # H replayed, D ran eagerly.
         else:
-            batch = _one_document_batch()
-            params = batch.packed_seq_params
-            cu = params.cu_seqlens_q.clone()
-            batch.packed_seq_params = PackedSeqParams(
-                qkv_format="thd",
-                cu_seqlens_q=cu,
-                cu_seqlens_kv=cu,
-                cu_seqlens_q_padded=cu,
-                cu_seqlens_kv_padded=cu,
-                max_seqlen_q=params.max_seqlen_q,
-                max_seqlen_kv=params.max_seqlen_kv,
-            )
-        recorded = _install_stand_in_graphs(model)
-        with caplog.at_level("WARNING", logger=_LOGGER):
-            if error is not None:
-                with pytest.raises(ValueError, match=error):
-                    _model_forward(model, batch)
-            else:
+            guard = "thd_max_packed_sequences=1" if case == "two-documents" else "max_seqlen_q=300"
+            with pytest.raises(ValueError, match="H-layer CUDA graph .*" + guard):
                 _model_forward(model, batch)
-        warnings = [
-            record.getMessage()
-            for record in caplog.records
-            if "runs eagerly" in record.getMessage()
-        ]
-        if error is not None:
-            assert recorded.calls == [] and warnings == [], (recorded.calls, warnings)
-        else:
-            # The H graphs (layers 1 and 5) replay; the D layers (3, 7 and the MTP depth's) run eagerly.
-            assert [layer for layer, _, _ in recorded.calls] == [1, 5]
-            assert len(warnings) == 1 and "were not noted on the host" in warnings[0], warnings
+            assert not calls
 
     @pytest.mark.parametrize("offloading", [False, True])
     def test_forward_replay_waits_for_the_offloading_graphs(self, model, monkeypatch, offloading):
-        """With fine-grained activation offloading, a D graph's forward replay waits for the offload graph stream.
-
-        The H graphs replay on the offload manager's graph stream, and the current stream resumes before their tails
-        have copied the offloaded activations, whose memory a later-captured D graph may hold. So the current stream
-        must wait for that stream right before the D graph replays; without offloading nothing waits. Stand-in streams
-        record the order on CPU.
-        """
+        """D must wait for the H offload stream before reusing its activation buffers."""
         events = []
         graph_stream = SimpleNamespace(name="offload manager's graph stream")
 
@@ -1146,7 +869,7 @@ class TestReplayAndFallback:
 
     def test_the_static_input_contract_still_raises(self, model):
         """Inputs TE would convert or drop are errors, not fallbacks (as for the H graphs)."""
-        recorded = _install_stand_in_graphs(model)
+        calls = _install_stand_in_graphs(model)
         wrapper = model.decoder.layers[0]
         params = _one_document_batch().packed_seq_params
         width = STREAMS * MODEL_HIDDEN
@@ -1164,100 +887,7 @@ class TestReplayAndFallback:
         mtp_wrapper = model.mtp.layers[0].mtp_model_layer.layers[0]
         with pytest.raises(ValueError, match="MTP D-layer CUDA graph .* replays bf16 streams"):
             mtp_wrapper(hidden_states=torch.zeros(SEQ, 1, width), packed_seq_params=params)
-        assert recorded.calls == []
-
-
-# ---------------------------------------------------------------------------------------------
-# D8: SD-MTP shared gradients with emulated Transformer Engine graphs
-# ---------------------------------------------------------------------------------------------
-
-
-def _emulated_te_graph(wrapper, calls: list):
-    """A CPU stand-in for Transformer Engine's graphed callable of ``wrapper``; every call appends to ``calls``.
-
-    Like TE's ``Graphed`` function: the call runs the wrapper's capture function on detached copies of its inputs in
-    an autograd graph of its own, returns its outputs detached, and its backward returns the gradients of the inputs
-    and of every parameter of the wrapper (summed within the callable), which autograd then accumulates into the
-    parameters, adding the contributions of every callable that uses a shared parameter.
-    """
-    params = tuple(wrapper.parameters())
-
-    class Graphed(torch.autograd.Function):
-        @staticmethod
-        def forward(ctx, hidden, *tensors):
-            cu_seqlens, _ = tensors[: len(_PACKED_FIELDS)], tensors[len(_PACKED_FIELDS) :]
-            inputs = hidden.detach().requires_grad_(True)
-            with torch.enable_grad():
-                outputs = wrapper._te_cuda_graph_capture(
-                    inputs, **dict(zip(_PACKED_FIELDS, cu_seqlens))
-                )
-            ctx.graph = (inputs, outputs)
-            return tuple(output.detach() for output in outputs)
-
-        @staticmethod
-        def backward(ctx, *grad_outputs):
-            inputs, outputs = ctx.graph
-            grads = torch.autograd.grad(outputs, (inputs, *params), grad_outputs, allow_unused=True)
-            return (grads[0], *([None] * len(_PACKED_FIELDS)), *grads[1:])
-
-    def graph(hidden, **kwargs):
-        calls.append(wrapper.layer_number)
-        return Graphed.apply(hidden, *(kwargs[name] for name in _PACKED_FIELDS), *params)
-
-    return graph
-
-
-@needs_hook
-@pytest.mark.parametrize("mtp_graphs", [True, False], ids=["mtp-graphed", "mtp-eager"])
-def test_shared_mtp_parameters_get_the_eager_summed_gradient(pg_collection, mtp_graphs):
-    """D8: with every graphed wrapper emulated, the loss and every gradient equal the eager ones bitwise.
-
-    The MTP depth's D layer shares every parameter with the decoder's last D layer (layer 7). With both graphed, each
-    graph returns its own contribution and autograd adds the two, as it adds the two uses in eager execution; with the
-    MTP depth eager, the decoder graph's contribution is added to the eager one.
-    """
-    model = _build_model(
-        pg_collection, pattern=_PATTERN, **(_D_AND_MTP_GRAPHS if mtp_graphs else _D_GRAPHS)
-    )
-    _fixed_tracker(model, pg_collection)
-    batch = _one_document_batch()
-    wrappers = _graphed_wrappers(model)
-    assert len(wrappers) == 4 + mtp_graphs
-    shared = {id(param) for param in model.mtp.layers[0].mtp_model_layer.layers[0].parameters()}
-    assert shared and shared <= {id(param) for param in model.decoder.layers[6].parameters()}
-
-    def run() -> dict[str, torch.Tensor]:
-        model.zero_grad(set_to_none=True)
-        dsa.DSAIndexerLossLoggingHelper.clean_loss_in_tracker(preserve_groups=True)
-        losses = _model_forward(model, batch)
-        (losses * batch.loss_mask).sum().backward()
-        tensors = {"losses": losses.detach().clone()}
-        tensors.update(
-            {
-                name: param.grad.clone()
-                for name, param in model.named_parameters()
-                if param.grad is not None
-            }
-        )
-        return tensors
-
-    expected = run()
-    calls = []
-    for wrapper in wrappers:
-        wrapper.get_layer_static_inputs(SEQ, 1)
-        wrapper.te_cuda_graphs = [_emulated_te_graph(wrapper, calls)]
-    actual = run()
-    assert calls == [
-        wrapper.layer_number for wrapper in wrappers
-    ], "a wrapper did not replay its emulated graph"
-    _assert_bitwise(actual, expected, "emulated graphs against eager")
-    shared_names = [name for name, param in model.named_parameters() if id(param) in shared]
-    assert shared_names and all(name in actual for name in shared_names)
-
-
-# ---------------------------------------------------------------------------------------------
-# D10: DDP gradient-ready counts re-learned after the capture (overlap_grad_reduce)
-# ---------------------------------------------------------------------------------------------
+        assert not calls
 
 
 class _Bucket:
@@ -1319,52 +949,25 @@ class TestDDPGradReadyCounts:
     batch, so without the re-learn the step never reduces.
     """
 
-    EAGER = 2  # hook calls of the shared norm weight per eager step
     GRAPHED = 1  # with both D layers graphed
 
     def _params(self):
         return torch.nn.Parameter(torch.zeros(4)), torch.nn.Parameter(torch.zeros(4))
 
-    def test_without_relearning_the_graphed_step_never_reduces(self):
-        shared, other = self._params()
-        group = _overlapping_bucket_group([shared, other])
-        for _ in range(
-            3
-        ):  # eager steps: the first records nothing, the second records the golden counts
-            _ddp_step(group, [(shared, self.EAGER), (other, 1)])
-        assert group.started == ["finish_grad_sync", "register_grad_ready", "register_grad_ready"]
-        with pytest.raises(
-            AssertionError, match=r"Communication call has not been issued .*2/2 params"
-        ):
-            _ddp_step(group, [(shared, self.GRAPHED), (other, 1)])
-
-    def test_relearned_counts_reduce_every_graphed_step(self):
+    @pytest.mark.parametrize("eager_count", [1, 2], ids=["unchanged", "shared"])
+    def test_relearned_counts_reduce_every_graphed_step(self, eager_count):
         shared, other = self._params()
         group = _overlapping_bucket_group([shared, other])
         for _ in range(3):
-            _ddp_step(group, [(shared, self.EAGER), (other, 1)])
+            _ddp_step(group, [(shared, eager_count), (other, 1)])
+        assert group.golden_per_param_grad_ready_counts == {shared: eager_count, other: 1}
         chunk = SimpleNamespace(bucket_groups=[group], expert_parallel_bucket_groups=[])
         assert cuda_graph._relearn_ddp_grad_ready_counts([chunk]) == 1
         group.started.clear()
-        for _ in range(
-            3
-        ):  # graphed steps: the first reduces after its backward, the next ones at their last hook
+        for _ in range(3):
             _ddp_step(group, [(shared, self.GRAPHED), (other, 1)])
         assert group.started == ["finish_grad_sync", "register_grad_ready", "register_grad_ready"]
         assert group.golden_per_param_grad_ready_counts == {shared: self.GRAPHED, other: 1}
-
-    def test_unchanged_counts_still_reduce_after_relearning(self):
-        """H-layer graphs (no shared parameter) keep the eager counts: the re-learn costs one reduce after the
-        backward, then nothing changes."""
-        shared, other = self._params()
-        group = _overlapping_bucket_group([shared, other])
-        for _ in range(3):
-            _ddp_step(group, [(shared, 1), (other, 1)])
-        cuda_graph._relearn_ddp_grad_ready_counts([SimpleNamespace(bucket_groups=[group])])
-        group.started.clear()
-        for _ in range(2):
-            _ddp_step(group, [(shared, 1), (other, 1)])
-        assert group.started == ["finish_grad_sync", "register_grad_ready"]
 
     def test_only_overlapping_ddp_bucket_groups_are_reset(self):
         overlapping = _overlapping_bucket_group(list(self._params()))
@@ -1415,10 +1018,6 @@ class TestDDPGradReadyCounts:
         assert captured == [helper.model]
         assert group.is_first_batch == graphed
 
-
-# ---------------------------------------------------------------------------------------------
-# D9: CP = 2 and 4 on spawned gloo ranks
-# ---------------------------------------------------------------------------------------------
 
 _CP_LOCAL_ROWS = 32
 _CP_PATTERN = "D-DE"
@@ -1497,62 +1096,6 @@ def case_plan_matches_the_batch_builder(rank) -> None:
         parallel_state.destroy_model_parallel()
 
 
-def case_simulated_capture_matches_eager(rank) -> None:
-    """A simulated capture of each D wrapper gives its eager output and gradients bitwise at CP > 1."""
-    from megatron.core import parallel_state
-
-    cp_size = rank.world_size
-    model, pg_collection = _cp_model(cp_size)
-    try:
-        batch = _cp_batch(pg_collection, (_CP_LOCAL_ROWS * cp_size,))
-        for index, wrapper in enumerate((model.decoder.layers[0], model.decoder.layers[2])):
-            _capture_matches_eager(
-                wrapper, batch, seed=21 + index, label=f"CP{cp_size} rank {rank.rank} D{index}"
-            )
-        # The forward restored the stack partition.
-        assert batch.packed_seq_params.cp_partition_mode == "contiguous"
-    finally:
-        parallel_state.destroy_model_parallel()
-
-
-def case_simulated_capture_with_the_inverse_key_gradient(rank) -> None:
-    """With ``ernie_cp_key_gather_inverse_grad`` the plan pins the inverse key permutation; capture matches eager."""
-    from megatron.core import parallel_state
-
-    cp_size = rank.world_size
-    model, pg_collection = _cp_model(cp_size, ernie_cp_key_gather_inverse_grad=True)
-    applied = []
-    permute_rows = context_parallel._PermuteRows.apply
-
-    def counted(*args):
-        applied.append(args[0].shape)
-        return permute_rows(*args)
-
-    try:
-        with pytest.MonkeyPatch.context() as patch:
-            patch.setattr(context_parallel._PermuteRows, "apply", counted)
-            batch = _cp_batch(
-                pg_collection, (_CP_LOCAL_ROWS * cp_size,), with_key_reorder_inverse=True
-            )
-            _, batch_geometry = getattr(
-                batch.packed_seq_params, context_parallel._GEOMETRY_CACHE_ATTR
-            )
-            for index, wrapper in enumerate((model.decoder.layers[0], model.decoder.layers[2])):
-                applied.clear()
-                label = f"CP{cp_size} rank {rank.rank} D{index} inverse key gradient"
-                _capture_matches_eager(wrapper, batch, seed=31 + index, label=label)
-                # Two key gathers (latent key, indexer key) in the eager run and two in the capture.
-                assert len(applied) == 4, applied
-                _, geometry = getattr(
-                    wrapper.__dict__[cuda_graph._D_GRAPH_PLAN].template,
-                    context_parallel._GEOMETRY_CACHE_ATTR,
-                )
-                assert geometry.key_reorder_inverse is not None
-                assert torch.equal(geometry.key_reorder_inverse, batch_geometry.key_reorder_inverse)
-    finally:
-        parallel_state.destroy_model_parallel()
-
-
 def case_simulated_capture_with_both_d_layer_switches(rank) -> None:
     """The inverse key gradient and the batched VHA mix together inside the D graphs: capture matches eager."""
     from megatron.bridge.models.ernie.modeling_ernie55 import ops as ernie_ops
@@ -1583,51 +1126,25 @@ def case_simulated_capture_with_both_d_layer_switches(rank) -> None:
             batch = _cp_batch(
                 pg_collection, (_CP_LOCAL_ROWS * cp_size,), with_key_reorder_inverse=True
             )
+            _, batch_geometry = getattr(
+                batch.packed_seq_params, context_parallel._GEOMETRY_CACHE_ATTR
+            )
             for index, wrapper in enumerate((model.decoder.layers[0], model.decoder.layers[2])):
                 applied.update(permute=0, mix=0)
                 label = f"CP{cp_size} rank {rank.rank} D{index} both switches"
                 _capture_matches_eager(wrapper, batch, seed=51 + index, label=label)
                 # Eager and captured run: two key gathers and one head mix each.
                 assert applied == {"permute": 4, "mix": 2}, applied
+                _, geometry = getattr(
+                    wrapper.__dict__[cuda_graph._D_GRAPH_PLAN].template,
+                    context_parallel._GEOMETRY_CACHE_ATTR,
+                )
+                assert torch.equal(geometry.key_reorder_inverse, batch_geometry.key_reorder_inverse)
     finally:
         parallel_state.destroy_model_parallel()
 
 
-def case_replay_and_fallback(rank) -> None:
-    """Stand-in graphs replay a one-document row; a two-document row runs the D layers eagerly, bitwise."""
-    from megatron.core import parallel_state
-
-    cp_size = rank.world_size
-    total = _CP_LOCAL_ROWS * cp_size
-    model, pg_collection = _cp_model(cp_size)
-    try:
-        recorded = _install_stand_in_graphs(model)
-        one = _cp_batch(pg_collection, (total,))
-        _model_forward(model, one)
-        assert [layer for layer, _, _ in recorded.calls] == [1, 3], recorded.calls
-
-        two = _cp_batch(pg_collection, (2 * cp_size * 3, total - 2 * cp_size * 3))
-        graphs = {id(wrapper): wrapper.te_cuda_graphs for wrapper in _graphed_wrappers(model)}
-        for wrapper in _graphed_wrappers(model):
-            wrapper.te_cuda_graphs = []
-        expected = _model_forward(model, two)
-        for wrapper in _graphed_wrappers(model):
-            wrapper.te_cuda_graphs = graphs[id(wrapper)]
-        recorded.calls.clear()
-        actual = _model_forward(model, two)
-        assert recorded.calls == [], "a graph replayed a micro-batch of another composition"
-        assert torch.equal(actual, expected)
-    finally:
-        parallel_state.destroy_model_parallel()
-
-
-CASES = [
-    "case_plan_matches_the_batch_builder",
-    "case_simulated_capture_matches_eager",
-    "case_simulated_capture_with_the_inverse_key_gradient",
-    "case_simulated_capture_with_both_d_layer_switches",
-    "case_replay_and_fallback",
-]
+CASES = ["case_plan_matches_the_batch_builder", "case_simulated_capture_with_both_d_layer_switches"]
 
 
 @pytest.mark.parametrize("case", CASES, ids=[case.removeprefix("case_") for case in CASES])

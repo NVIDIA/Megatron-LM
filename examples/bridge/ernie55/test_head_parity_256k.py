@@ -4,14 +4,11 @@
 # Copyright (c) 2026, NVIDIA CORPORATION. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-import json
-import sys
-from types import SimpleNamespace
 
 import numpy as np
 import pytest
 from head_parity_256k import compare
-from swift_head_parity_256k import physical_rows, time_training
+from swift_head_parity_256k import physical_rows
 
 
 @pytest.mark.parametrize("cp_size", [16, 64])
@@ -70,53 +67,3 @@ def test_swift_cp64_positions_match_both_supported_contiguous_partitions():
         np.testing.assert_array_equal(physical_rows(bounds, positions, cp, 64), rows)
     with pytest.raises(ValueError, match="Local positions"):
         physical_rows(bounds, np.zeros(16383), cp, 64)
-
-
-def test_original_timing_covers_each_update_and_releases_cache_once(tmp_path, monkeypatch):
-    calls = []
-
-    class DDP:
-        def finish_grad_sync(self):
-            calls.append("sync_grad")
-
-    class Trainer:
-        def run_train_step(self, value):
-            DDP().finish_grad_sync()
-            self.state.iteration += 1
-            return value
-
-    cuda = SimpleNamespace(
-        synchronize=lambda: calls.append("sync_gpu"),
-        empty_cache=lambda: calls.append("release"),
-        reset_peak_memory_stats=lambda: calls.append("reset"),
-        max_memory_allocated=lambda: 10,
-        max_memory_reserved=lambda: 20,
-    )
-    monkeypatch.setenv("RANK", "1")
-    monkeypatch.setitem(sys.modules, "torch", SimpleNamespace(cuda=cuda))
-    monkeypatch.setitem(
-        sys.modules, "megatron.core.distributed", SimpleNamespace(DistributedDataParallel=DDP)
-    )
-    monkeypatch.setitem(
-        sys.modules, "swift.megatron.trainers.base", SimpleNamespace(BaseMegatronTrainer=Trainer)
-    )
-    trainer = Trainer()
-    trainer.state = SimpleNamespace(iteration=0)
-    originals = DDP.finish_grad_sync, Trainer.run_train_step
-
-    def train():
-        for step in (1, 2):
-            assert trainer.run_train_step(step) == step
-
-    time_training(tmp_path, train)
-    assert (DDP.finish_grad_sync, Trainer.run_train_step) == originals
-    assert calls[:5] == ["sync_gpu", "reset", "release", "sync_grad", "sync_gpu"]
-    assert calls[5:] == ["sync_gpu", "reset", "sync_grad", "sync_gpu"]
-    rows = [json.loads(line) for line in (tmp_path / "steps-01.jsonl").read_text().splitlines()]
-    assert [row["iteration"] for row in rows] == [1, 2]
-    assert all(
-        row["rank"] == 1 and row["peak_allocated"] == 10 and row["peak_reserved"] == 20
-        for row in rows
-    )
-    with pytest.raises(FileExistsError):
-        time_training(tmp_path, train)

@@ -427,7 +427,7 @@ def ernie55_topk_routing(
 
     Steps 2-4 of the module docstring. The learned scale is read as ``routed_scaling_factor[I]``, so its
     gradient accumulates over every token that picked an expert (an accumulating ``index_put_``);
-    ``tests/unit_tests/determinism/kernels/test_ernie55_kernels.py`` replays that gradient bit for bit.
+    ``tests/unit_tests/bridge/determinism/test_ernie55_kernels.py`` replays that gradient bit for bit.
 
     Args:
         scores: fp32 split-feature scores ``[tokens, num_experts]``.

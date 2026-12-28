@@ -17,7 +17,6 @@ from megatron.bridge.models.ernie.recipes import (
     ernie55_sft_128gpu_h100_bf16_config,
 )
 from megatron.bridge.models.ernie.training import _Ernie55Training, apply_overrides, pretrain
-from megatron.training.config import PretrainConfigContainer
 from tests.unit_tests.bridge.ernie.ernie55_hf_configs import full_size_config
 
 pytestmark = pytest.mark.unit
@@ -81,7 +80,6 @@ def test_reject_overrides_of_unknown_or_noneditable_fields(recipe, override):
 def test_finetune_requires_model_weights(monkeypatch):
     monkeypatch.delenv(ERNIE55_HF_PATH_ENV, raising=False)
     cfg = ernie55_sft_64gpu_gb300_bf16_config()
-    assert isinstance(cfg, PretrainConfigContainer)
     with pytest.raises(ValueError, match="converted checkpoint"):
         pretrain(cfg)
 
@@ -238,36 +236,12 @@ def cpu_recipe(monkeypatch, tmp_path):
     return cfg
 
 
-def test_runtime_args_use_native_config_and_ignore_launcher_argv(cpu_recipe, monkeypatch):
-    """This branch still reads selected CLI fields even when training from a native config."""
-    import sys
-
-    from megatron.bridge.models.ernie.training import _runtime_args
-    from megatron.core._rank_utils import safe_get_rank, safe_get_world_size
-
-    monkeypatch.setattr(
-        sys, "argv", ["run_recipe.py", "--recipe", "custom", "dataset.seq_length=7"]
-    )
-    cpu_recipe.finalize()
-    args = _runtime_args(cpu_recipe)
-    assert (args.rank, args.world_size) == (safe_get_rank(), safe_get_world_size())
-    assert args.data_parallel_size == args.world_size
-    assert args.seq_length == 256
-    assert args.max_position_embeddings == cpu_recipe.model.seq_length
-    assert args.num_experts == cpu_recipe.model.num_moe_experts
-    assert args.dsa_indexer_loss_coeff == cpu_recipe.model.dsa_indexer_loss_coeff
-    assert args.pretrained_checkpoint == cpu_recipe.checkpoint.pretrained_checkpoint
-    assert args.use_dist_ckpt
-    assert args.no_save_optim and args.no_save_rng
-    assert args.use_distributed_optimizer == cpu_recipe.optimizer.use_distributed_optimizer
-    assert args.train_full_dataset is False
-    assert args.phase_transition_iterations is None
-
-
 def test_pretrain_registers_native_config_and_supplies_distributed_batches(cpu_recipe, monkeypatch):
     """Stop at the GPU loop boundary, binding the arguments to its actual signature."""
     import inspect
+    import sys
 
+    from megatron.core._rank_utils import safe_get_rank, safe_get_world_size
     from megatron.core.enums import ModelType
     from megatron.training import global_vars, training
     from megatron.training.callbacks import Callback
@@ -281,10 +255,23 @@ def test_pretrain_registers_native_config_and_supplies_distributed_batches(cpu_r
     monkeypatch.setattr(global_vars, "_GLOBAL_ARGS", None)
     monkeypatch.setattr(global_vars, "_GLOBAL_RUN_CONFIG", None)
     monkeypatch.setattr(training, "pretrain", bind_loop)
+    # Runtime args must come from the finalized recipe, independent of the launcher.
+    monkeypatch.setattr(
+        sys, "argv", ["run_recipe.py", "--recipe", "custom", "dataset.seq_length=7"]
+    )
     observer = Callback()
     pretrain(cpu_recipe, callbacks=[observer])
     assert global_vars.get_run_config() is received["cfg_container"] is cpu_recipe
-    assert global_vars.get_args().seq_length == 256
+    args = global_vars.get_args()
+    assert (args.rank, args.world_size) == (safe_get_rank(), safe_get_world_size())
+    assert args.data_parallel_size == args.world_size
+    assert args.seq_length == 256
+    assert args.max_position_embeddings == cpu_recipe.model.seq_length
+    assert args.num_experts == cpu_recipe.model.num_moe_experts
+    assert args.dsa_indexer_loss_coeff == cpu_recipe.model.dsa_indexer_loss_coeff
+    assert args.pretrained_checkpoint == cpu_recipe.checkpoint.pretrained_checkpoint
+    assert args.use_dist_ckpt and args.no_save_optim and args.no_save_rng
+    assert args.use_distributed_optimizer == cpu_recipe.optimizer.use_distributed_optimizer
     assert received["forward_step_func"] is ernie55_step.forward_step
     assert received["model_type"] == ModelType.encoder_or_decoder
     assert isinstance(received["callbacks"][0], _Ernie55Training)

@@ -49,7 +49,8 @@ CASES = json.loads(
 )["cases"]
 
 
-def _toy_tokenizer(tmp_path: Path | None = None):
+@pytest.fixture(scope="module")
+def tokenizer():
     """The reference test's byte-level tokenizer: one id per byte, no merges."""
     from tokenizers import Tokenizer, decoders, models, pre_tokenizers
     from transformers import PreTrainedTokenizerFast
@@ -58,12 +59,9 @@ def _toy_tokenizer(tmp_path: Path | None = None):
     backend = Tokenizer(models.BPE(vocab=vocab, merges=[]))
     backend.pre_tokenizer = pre_tokenizers.ByteLevel(add_prefix_space=False)
     backend.decoder = decoders.ByteLevel()
-    tokenizer = PreTrainedTokenizerFast(
+    return PreTrainedTokenizerFast(
         tokenizer_object=backend, eos_token="<|ernie:im_end|>", pad_token="<|ernie:im_end|>"
     )
-    if tmp_path is not None:
-        tokenizer.save_pretrained(tmp_path)
-    return tokenizer
 
 
 def _supervised_text(tokenizer, sample):
@@ -71,8 +69,7 @@ def _supervised_text(tokenizer, sample):
 
 
 @pytest.mark.parametrize("case", CASES, ids=[case["name"] for case in CASES])
-def test_reference_template_cases(case):
-    tokenizer = _toy_tokenizer()
+def test_reference_template_cases(case, tokenizer):
     row = {"messages": case["messages"], **({"tools": case["tools"]} if case.get("tools") else {})}
     sample = encode_ernie55_sft_row(tokenizer, row, chat_template_kwargs=case.get("kwargs", {}))
     assert tokenizer.decode(sample["input_ids"]) == case["text"]
@@ -82,11 +79,10 @@ def test_reference_template_cases(case):
         assert _supervised_text(tokenizer, sample) == case["supervised_text"]
 
 
-def test_string_tool_arguments_are_decoded():
+def test_string_tool_arguments_are_decoded(tokenizer):
     case = deepcopy(next(case for case in CASES if case["name"] == "tools_xml"))
     call = case["messages"][1]["tool_calls"][0]["function"]
     call["arguments"] = json.dumps(call["arguments"])
-    tokenizer = _toy_tokenizer()
     sample = encode_ernie55_sft_row(
         tokenizer, {"messages": case["messages"], "tools": case["tools"]}
     )
@@ -95,33 +91,21 @@ def test_string_tool_arguments_are_decoded():
     assert isinstance(call["arguments"], str), "the caller's row must not be modified"
 
 
-def test_prompt_completion_row_is_one_user_and_one_assistant_turn():
-    tokenizer = _toy_tokenizer()
-    as_text = encode_ernie55_sft_row(
-        tokenizer, {"input": "What is SFT?", "output": "Supervised fine-tuning."}
+def test_prompt_completion_row_is_one_user_and_one_assistant_turn(tokenizer):
+    row = TEXT_ROWS[0]
+    messages = [
+        {"role": "user", "content": row["input"]},
+        {"role": "assistant", "content": row["output"]},
+    ]
+    sample = encode_ernie55_sft_row(tokenizer, row)
+    assert sample == encode_ernie55_sft_row(tokenizer, {"messages": messages})
+    assert _supervised_text(tokenizer, sample).endswith(row["output"] + "<|ernie:im_end|>")
+    assert sample == encode_ernie55_sft_row(
+        tokenizer, {"q": row["input"], "a": row["output"]}, prompt_column="q", completion_column="a"
     )
-    as_chat = encode_ernie55_sft_row(
-        tokenizer,
-        {
-            "messages": [
-                {"role": "user", "content": "What is SFT?"},
-                {"role": "assistant", "content": "Supervised fine-tuning."},
-            ]
-        },
-    )
-    assert as_text == as_chat
-    assert _supervised_text(tokenizer, as_text).endswith("Supervised fine-tuning.<|ernie:im_end|>")
-    custom = encode_ernie55_sft_row(
-        tokenizer,
-        {"q": "What is SFT?", "a": "Supervised fine-tuning."},
-        prompt_column="q",
-        completion_column="a",
-    )
-    assert custom == as_text
 
 
-def test_loss_all_supervises_every_token_but_the_first():
-    tokenizer = _toy_tokenizer()
+def test_loss_all_supervises_every_token_but_the_first(tokenizer):
     sample = encode_ernie55_sft_row(tokenizer, {"input": "a", "output": "b"}, loss="all")
     assert sample["labels"] == [-100, *sample["input_ids"][1:]]
 
@@ -145,53 +129,42 @@ TEXT_ROWS = [
 
 
 @pytest.mark.parametrize("pack", [False, True])
-def test_dataset_encodes_text_rows(tmp_path, pack):
-    tokenizer = _toy_tokenizer(tmp_path / "tok")
+def test_dataset_encodes_text_rows(tmp_path, tokenizer, pack):
+    """Mixed text and token IDs must yield the same documents as offline encoding."""
+    tokenizer.save_pretrained(tmp_path / "tok")
+    kwargs = {"enable_thinking": False} if pack else {}
     pretokenized = encode_ernie55_sft_row(tokenizer, {"input": "Mixed in", "output": "as ids"})
-    path = _write_jsonl(tmp_path / "train.jsonl", [*TEXT_ROWS, pretokenized])
-    config = Ernie55SFTDatasetConfig(
-        seq_length=4096,
-        pad_token_id=tokenizer.pad_token_id,
-        path=str(path),
+    encoded = [
+        encode_ernie55_sft_row(tokenizer, row, chat_template_kwargs=kwargs) for row in TEXT_ROWS
+    ]
+    encoded.append(pretokenized)
+
+    def dataset(name, rows, **options):
+        config = Ernie55SFTDatasetConfig(
+            seq_length=4096,
+            pad_token_id=tokenizer.pad_token_id,
+            path=str(_write_jsonl(tmp_path / name, rows)),
+            pack=pack,
+            **options,
+        )
+        config.finalize()
+        return config.build_datasets((len(rows), 0, 0))[0]
+
+    online = dataset(
+        "train.jsonl",
+        [*TEXT_ROWS, pretokenized],
         hf_tokenizer=str(tmp_path / "tok"),
-        pack=pack,
+        chat_template_kwargs=kwargs,
     )
-    config.finalize()
-    train, _, _ = config.build_datasets((3, 0, 0))
-    expected = [encode_ernie55_sft_row(tokenizer, row) for row in TEXT_ROWS] + [pretokenized]
-    wanted = {tuple(sample["input_ids"]): sample["labels"][1:] + [-100] for sample in expected}
-    seen = set()
-    for index in range(1 if pack else 3):
-        batch = collate_ernie55_rows([train[index]], pad_token_id=tokenizer.pad_token_id)
+    offline = dataset("ids.jsonl", encoded)
+    expected = {tuple(row["input_ids"]): row["labels"][1:] + [-100] for row in encoded}
+    for index in range(1 if pack else len(encoded)):
+        row = online[index]
+        assert row == offline[index]
+        batch = collate_ernie55_rows([row], pad_token_id=tokenizer.pad_token_id)
         for ids, labels in ernie55_documents_from_batch(batch):
-            key = tuple(ids.tolist())
-            assert labels.tolist() == wanted[key]
-            seen.add(key)
-    assert seen == set(wanted)
-
-
-def test_dataset_matches_offline_pretokenization(tmp_path):
-    tokenizer = _toy_tokenizer(tmp_path / "tok")
-    text = _write_jsonl(tmp_path / "text.jsonl", TEXT_ROWS)
-    ids = _write_jsonl(
-        tmp_path / "ids.jsonl",
-        [
-            encode_ernie55_sft_row(tokenizer, row, chat_template_kwargs={"enable_thinking": False})
-            for row in TEXT_ROWS
-        ],
-    )
-    common = dict(seq_length=4096, pad_token_id=tokenizer.pad_token_id)
-    online = Ernie55SFTDatasetConfig(
-        **common,
-        path=str(text),
-        hf_tokenizer=str(tmp_path / "tok"),
-        chat_template_kwargs={"enable_thinking": False},
-    )
-    offline = Ernie55SFTDatasetConfig(**common, path=str(ids))
-    context = (2, 0, 0)
-    a, _, _ = online.build_datasets(context)
-    b, _, _ = offline.build_datasets(context)
-    assert [a[i] for i in range(2)] == [b[i] for i in range(2)]
+            assert labels.tolist() == expected.pop(tuple(ids.tolist()))
+    assert not expected
 
 
 def test_text_rows_without_a_tokenizer_are_rejected(tmp_path):

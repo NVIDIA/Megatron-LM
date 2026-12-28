@@ -15,17 +15,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Shapes, inputs and timing helpers for the ERNIE 5.5 VHA head-mix GPU tests (``test_ernie55_vha_gpu.py``).
-
-``ernie_vha_batched_mix`` applies the D and H layers' head mix ``M = I + V U^T`` (64 x 64, bf16) as one
-strided-batched GEMM over the tokens instead of ``torch.matmul(M, out)``
-(:func:`~megatron.bridge.models.ernie.modeling_ernie55.ops.vha_postmix`). These helpers build one forward and
-backward of both at the shapes of one context-parallel rank of the 64-GPU SFT recipe (4096 rows), eagerly and
-replayed from a CUDA graph, and time them with CUDA events.
-
-Cases: ``h`` is the H core output ``[4096, 1, 64, 512]`` (contiguous); ``d`` is the D layer's V-up result
-``[4096, 1, 64, 256]``, made by the same ``torch.einsum`` the D core runs, so it has that einsum's head-major layout.
-"""
+"""Build and time 4096-row VHA steps. H inputs are contiguous, D uses the V-up einsum layout."""
 
 from __future__ import annotations
 
@@ -110,16 +100,6 @@ def capture_graph(fn, *, warmup: int = 3) -> tuple[torch.cuda.CUDAGraph, object]
     return graph, static_result
 
 
-def bf16_ulp_distance(actual: torch.Tensor, expected: torch.Tensor) -> float:
-    """Largest ``|actual - expected|`` in units of the bf16 spacing at ``max(|actual|, |expected|)``."""
-    actual, expected = actual.float(), expected.float()
-    magnitude = torch.maximum(actual.abs(), expected.abs()).clamp_min(
-        torch.finfo(torch.bfloat16).tiny
-    )
-    spacing = torch.exp2(torch.floor(torch.log2(magnitude)) - 7)
-    return ((actual - expected).abs() / spacing).max().item()
-
-
 def mix_gradients(
     out: torch.Tensor, *, u: torch.Tensor, v: torch.Tensor, grad: torch.Tensor
 ) -> dict[str, torch.Tensor]:
@@ -160,7 +140,7 @@ def _time(run, *, iters: int, label: str) -> list[float]:
 
 
 def _prepare(case: str, impl: str, *, device: torch.device, warmup: int) -> dict[str, object]:
-    """Inputs, a warmed-up eager step, its captured graph, and the peak extra memory of one eager step."""
+    """Keep both warmed-up callables alive until the last alternating timing pass."""
     inputs = make_inputs(case, device=device, seed=1)
     batched_mix = IMPLEMENTATIONS[impl]
 
@@ -170,20 +150,10 @@ def _prepare(case: str, impl: str, *, device: torch.device, warmup: int) -> dict
     for _ in range(warmup):
         eager()
     torch.cuda.synchronize()
-    torch.cuda.reset_peak_memory_stats(device)
-    resident = torch.cuda.memory_allocated(device)
-    eager()
-    torch.cuda.synchronize()
-    peak_extra = torch.cuda.max_memory_allocated(device) - resident
     graph, _ = capture_graph(lambda: vha_step(*inputs, batched_mix=batched_mix))
     for _ in range(warmup):
         graph.replay()
-    return {
-        "inputs": inputs,
-        "eager": eager,
-        "graph": graph,
-        "eager_peak_extra_mib": peak_extra / 2**20,
-    }
+    return {"eager": eager, "graph": graph}
 
 
 def benchmark(
@@ -203,32 +173,27 @@ def benchmark(
     times = {key: {"eager": [], "graph": []} for key in prepared}
     half = max(1, iters // 2)
     torch.cuda.profiler.start()
-    for case in cases:
-        for impl in ("matmul", "batched", "batched", "matmul"):
-            state = prepared[case, impl]
-            times[case, impl]["eager"] += _time(
-                state["eager"], iters=half, label=f"vha/{case}/{impl}/eager"
-            )
-            times[case, impl]["graph"] += _time(
-                state["graph"].replay, iters=half, label=f"vha/{case}/{impl}/graph"
-            )
-    torch.cuda.profiler.stop()
+    try:
+        for case in cases:
+            for impl in ("matmul", "batched", "batched", "matmul"):
+                state = prepared[case, impl]
+                for mode, run in (("eager", state["eager"]), ("graph", state["graph"].replay)):
+                    times[case, impl][mode] += _time(
+                        run, iters=half, label=f"vha/{case}/{impl}/{mode}"
+                    )
+    finally:
+        torch.cuda.profiler.stop()
     results = {}
     for case in cases:
-        result = {}
-        for impl in IMPLEMENTATIONS:
-            measured = times[case, impl]
-            result[impl] = {
-                "eager_ms_median": statistics.median(measured["eager"]),
-                "eager_ms_min": min(measured["eager"]),
-                "graph_ms_median": statistics.median(measured["graph"]),
-                "graph_ms_min": min(measured["graph"]),
-                "iterations": len(measured["eager"]),
-                "eager_peak_extra_mib": prepared[case, impl]["eager_peak_extra_mib"],
+        result = {
+            impl: {
+                f"{mode}_ms_median": statistics.median(samples)
+                for mode, samples in times[case, impl].items()
             }
+            for impl in IMPLEMENTATIONS
+        }
         for mode in ("eager", "graph"):
-            result[f"{mode}_speedup"] = (
-                result["matmul"][f"{mode}_ms_median"] / result["batched"][f"{mode}_ms_median"]
-            )
+            key = f"{mode}_ms_median"
+            result[f"{mode}_speedup"] = result["matmul"][key] / result["batched"][key]
         results[case] = result
     return results

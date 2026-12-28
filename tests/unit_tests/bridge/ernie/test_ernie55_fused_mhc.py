@@ -15,10 +15,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Verify mHC dispatch, CPU fallback and an independent float64 backward oracle.
-
-The GPU suite compares the actual Triton forward and backward against eager at
-one and twenty iterations, including the multi-iteration Sinkhorn carry regression."""
+"""mHC dispatch and CPU fallback. test_ernie55_mhc_mtp covers the FP64 math."""
 
 import dataclasses
 import math
@@ -44,7 +41,6 @@ pytestmark = pytest.mark.unit
 HIDDEN = 32
 STREAMS = 4
 ITERATIONS = 20
-EPS = 1e-6
 
 
 @dataclasses.dataclass
@@ -54,14 +50,14 @@ class _MhcConfig(TransformerConfig):
     ernie_fused_mhc: bool = False
 
 
-def _module(*, fused: bool, seed: int = 0, convert: bool = True) -> HyperConnectionModule:
+def _module(*, fused: bool, seed: int = 0, channels=HIDDEN, iterations=ITERATIONS):
     config = _MhcConfig(
         num_layers=1,
-        hidden_size=HIDDEN,
+        hidden_size=channels,
         num_attention_heads=4,
         enable_mhc_connections=True,
         mhc_num_residual_streams=STREAMS,
-        mhc_sinkhorn_iterations=ITERATIONS,
+        mhc_sinkhorn_iterations=iterations,
         use_cpu_initialization=True,
         ernie_fused_mhc=fused,
     )
@@ -73,14 +69,8 @@ def _module(*, fused: bool, seed: int = 0, convert: bool = True) -> HyperConnect
         module.bias.copy_(torch.randn(module.bias.shape, generator=generator))
         for alpha in (module.alpha_pre, module.alpha_post, module.alpha_res):
             alpha.copy_(0.6 + 0.3 * torch.rand(1, generator=generator))
-    if convert:
-        use_ernie55_hyper_connections(module)
+    use_ernie55_hyper_connections(module)
     return module
-
-
-# ---------------------------------------------------------------------------------------------
-# Config and wiring
-# ---------------------------------------------------------------------------------------------
 
 
 @pytest.mark.parametrize("fused", [False, True])
@@ -168,115 +158,3 @@ def test_flag_on_cpu_runs_the_eager_operations_bitwise(monkeypatch, stream_dtype
     for eager, fused in zip(*results, strict=True):
         assert torch.equal(eager, fused)
     assert not any(key.startswith("mhc_") for key in dispatch.FUSED_OP_CALLS)
-
-
-# ---------------------------------------------------------------------------------------------
-# The backward algorithm of the kernels, in float64
-# ---------------------------------------------------------------------------------------------
-
-
-def _col(mat: torch.Tensor) -> torch.Tensor:
-    return mat / (mat.sum(dim=-2, keepdim=True) + EPS)
-
-
-def _row(mat: torch.Tensor) -> torch.Tensor:
-    return mat / (mat.sum(dim=-1, keepdim=True) + EPS)
-
-
-def _sinkhorn_vjp(logits: torch.Tensor, grad: torch.Tensor, iterations: int) -> torch.Tensor:
-    """``_mhc_map_bwd``'s Sinkhorn VJP: per reverse step, the forward states are re-derived from ``M0``."""
-    column_steps = max(iterations, 1)
-    p = logits.softmax(dim=-1)
-    m0 = p + EPS
-    g = grad
-    for t in range(column_steps - 1, 0, -1):
-        a_prev = _col(m0)
-        for _ in range(1, t):
-            a_prev = _col(_row(a_prev))
-        b_t = _row(a_prev)
-        a_t = _col(b_t)
-        g = g / (b_t.sum(dim=-2, keepdim=True) + EPS)
-        g = g - (g * a_t).sum(dim=-2, keepdim=True)
-        g = g / (a_prev.sum(dim=-1, keepdim=True) + EPS)
-        g = g - (g * b_t).sum(dim=-1, keepdim=True)
-    g = g / (m0.sum(dim=-2, keepdim=True) + EPS)
-    g = g - (g * _col(m0)).sum(dim=-2, keepdim=True)
-    return p * (g - (g * p).sum(dim=-1, keepdim=True))
-
-
-@pytest.mark.parametrize("iterations", [0, 1, 2, 5, 20])
-@pytest.mark.parametrize("scale", [0.5, 6.0])
-def test_sinkhorn_vjp_matches_autograd_in_float64(iterations, scale):
-    generator = torch.Generator().manual_seed(iterations)
-    logits = (
-        scale * torch.randn(7, 3, STREAMS, STREAMS, generator=generator, dtype=torch.float64)
-    ).requires_grad_()
-    cotangent = torch.randn(logits.shape, generator=generator, dtype=torch.float64)
-    (ernie55_sinkhorn(logits, iterations, EPS) * cotangent).sum().backward()
-    torch.testing.assert_close(
-        _sinkhorn_vjp(logits.detach(), cotangent, iterations), logits.grad, rtol=1e-10, atol=0
-    )
-
-
-def test_mapping_backward_matches_autograd_in_float64():
-    """The whole ``_mhc_map_bwd`` + host algorithm: projection, norm, alpha and bias gradients, a zero-norm row."""
-    n, width, rows = STREAMS, STREAMS * 16, 9
-    num_proj = n * n + 2 * n
-    generator = torch.Generator().manual_seed(5)
-
-    def draw(*shape, scale=1.0):
-        return scale * torch.randn(*shape, generator=generator, dtype=torch.float64)
-
-    x = draw(rows, width, scale=3.0)
-    x[3] = 0.0  # torch's norm backward is 0 at a zero norm; the kernel's coefficient must be too
-    weight = draw(num_proj, width, scale=1 / math.sqrt(width))
-    alphas = [0.6 + 0.3 * torch.rand(1, generator=generator, dtype=torch.float64) for _ in range(3)]
-    bias = draw(num_proj)
-    g_pre, g_post, g_res = draw(rows, n), draw(rows, n), draw(rows, n, n)
-
-    # Autograd through the eager formulas (hyper_connection.compute_mappings, in float64).
-    leaves = [t.clone().requires_grad_() for t in (x, weight, *alphas, bias)]
-    lx, lw, la_pre, la_post, la_res, lb = leaves
-    proj = torch.matmul(lx, lw.T.contiguous())
-    r = 1.0 / (lx.norm(dim=-1, keepdim=True) / math.sqrt(width) + EPS)
-    alpha = torch.cat([la_pre.expand(n), la_post.expand(n), la_res.expand(n * n)])
-    h = r * proj * alpha + lb
-    h_pre = h[:, :n].sigmoid() + EPS
-    h_post = h[:, n : 2 * n].sigmoid() * 2
-    h_res = ernie55_sinkhorn(h[:, 2 * n :].reshape(rows, n, n), ITERATIONS, EPS)
-    ((h_pre * g_pre).sum() + (h_post * g_post).sum() + (h_res * g_res).sum()).backward()
-
-    # The kernel's algorithm: recompute from proj and the norm, then the per-row terms and the GEMMs.
-    proj = x @ weight.T
-    nrm = x.norm(dim=-1)
-    inv_sqrt_width = 1.0 / math.sqrt(width)
-    r = 1.0 / (nrm * inv_sqrt_width + EPS)
-    alpha = torch.cat([alphas[0].expand(n), alphas[1].expand(n), alphas[2].expand(n * n)])
-    rp = r[:, None] * proj
-    logits = rp * alpha + bias
-    s_pre, s_post = logits[:, :n].sigmoid(), logits[:, n : 2 * n].sigmoid()
-    g_h = torch.cat(
-        [
-            g_pre * (1 - s_pre) * s_pre,
-            (g_post * 2) * (1 - s_post) * s_post,
-            _sinkhorn_vjp(logits[:, 2 * n :].reshape(rows, n, n), g_res, ITERATIONS).reshape(
-                rows, n * n
-            ),
-        ],
-        dim=1,
-    )
-    g_rp = g_h * alpha
-    g_proj = g_rp * r[:, None]
-    g_nrm = -(g_rp * proj).sum(dim=1) * r * r * inv_sqrt_width
-    coef = torch.where(nrm > 0, g_nrm / nrm, torch.zeros_like(nrm))
-    g_alpha = g_h * rp
-    expected = {
-        "x": g_proj @ weight + coef[:, None] * x,
-        "weight": g_proj.T @ x,
-        "alpha_pre": g_alpha[:, :n].sum().view(1),
-        "alpha_post": g_alpha[:, n : 2 * n].sum().view(1),
-        "alpha_res": g_alpha[:, 2 * n :].sum().view(1),
-        "bias": g_h.sum(dim=0),
-    }
-    for (name, value), leaf in zip(expected.items(), leaves, strict=True):
-        torch.testing.assert_close(value, leaf.grad, rtol=1e-10, atol=1e-12, msg=name)

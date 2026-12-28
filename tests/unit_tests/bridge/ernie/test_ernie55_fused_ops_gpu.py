@@ -215,15 +215,11 @@ def test_fused_thd_cp_local_rope_matches_unfused(inverse, shape, dtype):
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
 def test_fused_thd_cp_local_rope_with_zigzag_positions_matches_unfused(inverse, dtype):
     """The H layers' zigzag partition (``dsv4_cp_zigzag``) rotates two chunks by explicit positions, bit-exact."""
-    import inspect
-
     from megatron.bridge.models.ernie.modeling_ernie55.fused_ops import fused_thd_cp_local_rope
     from megatron.core.models.common.embeddings import RotaryEmbedding
     from megatron.core.transformer.experimental_attention_variant.csa_utils import cp_utils
 
     unfused = _unfused_rope()
-    if "position_ids" not in inspect.signature(unfused).parameters:
-        pytest.skip("Megatron-Core without dsv4_cp_zigzag (explicit THD CP RoPE positions)")
     torch.manual_seed(1)
     heads, dim, pos_dim, total, cp_size, cp_rank = 64, 512, 64, 8192, 4, 1
     chunk = total // (2 * cp_size)
@@ -240,38 +236,15 @@ def test_fused_thd_cp_local_rope_with_zigzag_positions_matches_unfused(inverse, 
     x = (torch.randn(rows.numel(), heads, dim, device="cuda") * 3).to(dtype)
     grad = torch.randn(x.shape, device="cuda").to(dtype)
     config = SimpleNamespace(rotary_interleaved=False)
+    args = (freqs, dim - pos_dim, pos_dim, cu_seqlens, None)
 
-    def run(fn):
+    def run(fn, *extra):
         xi = x.clone().requires_grad_(True)
-        out = fn(xi)
-        out.backward(grad)
-        return out, xi.grad
+        out = fn(xi, *args, *extra, inverse=inverse, position_ids=positions)
+        return out, torch.autograd.grad(out, xi, grad)[0]
 
-    out_ref, gx_ref = run(
-        lambda t: unfused(
-            t,
-            freqs,
-            dim - pos_dim,
-            pos_dim,
-            cu_seqlens,
-            None,
-            config,
-            inverse=inverse,
-            position_ids=positions,
-        )
-    )
-    out, gx = run(
-        lambda t: fused_thd_cp_local_rope(
-            t,
-            freqs,
-            dim - pos_dim,
-            pos_dim,
-            cu_seqlens,
-            None,
-            inverse=inverse,
-            position_ids=positions,
-        )
-    )
+    out_ref, gx_ref = run(unfused, config)
+    out, gx = run(fused_thd_cp_local_rope)
     torch.testing.assert_close(out, out_ref, rtol=0, atol=0)
     torch.testing.assert_close(gx, gx_ref, rtol=0, atol=0)
 

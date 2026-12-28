@@ -16,31 +16,7 @@
 # Adapted from https://github.com/jingqiny-99/Megatron-Bridge/blob/80890a212a6e7ed76d42721323967a1c22e3cfcd/tests/unit_tests/models/ernie/test_ernie55_batched_muon_gpu.py
 # Source license: Apache-2.0.
 
-"""GPU tests of :class:`Ernie55BatchedMuon` (``ernie_muon_ns_batch_size``) on full-size ERNIE 5.5 shapes.
-
-The reference is Megatron-Core's ``TensorParallelMuon`` with the ERNIE 5.5 recipe's Muon settings (bf16 Newton-Schulz,
-``fp32_matmul_prec="medium"``, quintic, 5 steps, spectral scale times 0.2, blockwise, split QKV, Nesterov, decoupled
-weight decay) on copies of the same fp32 weights, tagged as Megatron-Core tags the ERNIE 5.5 row blocks at TP 1:
-
-* routed experts: fc1 ``[4096, 2048]`` as gate and up halves, fc2 ``[2048, 2048]`` whole (2048 x 2048 blocks);
-* the D layers' ``k_b_proj`` per head (``512 x 448`` blocks, more rows than columns) and ``q_up`` with the no-RoPE and
-  RoPE rows of every head apart (``448`` and ``64`` rows on 1024 columns);
-* the H layers' ``q_up`` per head (``512 x 1024``);
-* the dense MLP's fc1 as gate and up halves (``14336 x 4096``, tall) and a whole tall matrix.
-
-Pass criteria:
-
-* chunks of one block (the batched code path with 2-D Newton-Schulz) and ``ns_batch_size=1``: weights and momentum
-  bitwise equal to the reference after 3 steps;
-* ``ns_batch_size=32``: momentum bitwise equal after 3 steps; every parameter's update (weight change of one step)
-  within a relative Frobenius difference of 1e-3 of the reference's, at every step; every block's update with a
-  cosine similarity of at least 0.999 to the reference's (a block in the wrong place would fail it);
-* the optimizer state dicts have the same keys, shapes and dtypes.
-
-The step times of both optimizers on these shapes are printed (not asserted). Needs one CUDA device::
-
-    ERNIE55_GPU_STRICT=1 python -m pytest -rA -s tests/unit_tests/bridge/ernie/test_ernie55_batched_muon_gpu.py
-"""
+"""Full-size BF16 Muon updates, momentum and checkpoint compatibility on CUDA."""
 
 import inspect
 import os
@@ -139,57 +115,63 @@ def _grads(step: int, params) -> list[torch.Tensor]:
     return [torch.randn(param.shape, device="cuda", generator=generator) for _, param, _ in params]
 
 
-def _timed_step(optimizer) -> float:
-    start, end = torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True)
-    torch.cuda.synchronize()
-    start.record()
-    optimizer.step()
-    end.record()
-    torch.cuda.synchronize()
-    return start.elapsed_time(end)
+def _check_update(name, step, blocks, ref_update, bat_update):
+    relative = ((bat_update - ref_update).norm() / ref_update.norm()).item()
+    assert relative <= 1e-3, f"{step=} {name}: relative update difference {relative:.3e}"
+    sizes = blocks or [ref_update.shape[0]]
+    for index, (ref, actual) in enumerate(zip(ref_update.split(sizes), bat_update.split(sizes))):
+        cosine = torch.nn.functional.cosine_similarity(
+            ref.flatten(), actual.flatten(), dim=0
+        ).item()
+        assert cosine >= 0.999, f"{step=} {name} block {index}: cosine {cosine:.6f}"
 
 
-def _run(ns_batch_size: int, *, chunks_of_one: bool = False):
-    """Three steps of the reference and the batched optimizer from the same weights and gradients."""
+@pytest.mark.parametrize("ns_batch_size,chunks_of_one", [(32, True), (1, False), (32, False)])
+@torch.no_grad()
+def test_batched_updates_match_the_reference(ns_batch_size, chunks_of_one):
     params = _params()
     twins = _twin(params)
     reference = TensorParallelMuon([p for _, p, _ in params], **MUON)
     batched = Ernie55BatchedMuon([p for _, p, _ in twins], ns_batch_size=ns_batch_size, **MUON)
-    updates, times = [], []
+    exact = chunks_of_one or ns_batch_size == 1
     for step in range(STEPS):
         grads = _grads(step, params)
-        before = [
-            (p.detach().clone(), t.detach().clone()) for (_, p, _), (_, t, _) in zip(params, twins)
-        ]
+        if not exact:
+            before = [(p.clone(), t.clone()) for (_, p, _), (_, t, _) in zip(params, twins)]
         for grad, (_, p, _), (_, t, _) in zip(grads, params, twins):
             p.grad, t.grad = grad.clone(), grad
-        reference_ms = _timed_step(reference)
+        reference.step()
         if chunks_of_one:
-            with torch.no_grad():
-                batched._batched_step(1)
-            batched_ms = float("nan")
+            batched._batched_step(1)
         else:
-            batched_ms = _timed_step(batched)
-        times.append((reference_ms, batched_ms))
-        updates.append(
-            [
-                (b_ref - p.detach(), b_bat - t.detach())
-                for (b_ref, b_bat), (_, p, _), (_, t, _) in zip(before, params, twins)
-            ]
-        )
-    return params, twins, reference, batched, updates, times
-
-
-def test_chunks_of_one_and_batch_size_one_are_bitwise():
-    for chunks_of_one, ns_batch_size in ((True, 32), (False, 1)):
-        params, twins, reference, batched, _, _ = _run(ns_batch_size, chunks_of_one=chunks_of_one)
-        for (name, p, _), (_, t, _) in zip(params, twins):
-            assert torch.equal(
-                p, t
-            ), f"{name} (chunks_of_one={chunks_of_one}, ns_batch_size={ns_batch_size})"
+            batched.step()
+        for index, ((name, p, blocks), (_, t, _)) in enumerate(zip(params, twins)):
+            if exact:
+                assert torch.equal(p, t), name
+            else:
+                ref_start, bat_start = before[index]
+                _check_update(name, step, blocks, ref_start - p, bat_start - t)
             assert torch.equal(
                 reference.state[p]["momentum_buffer"], batched.state[t]["momentum_buffer"]
             ), name
+
+    if exact:
+        return
+    # Reuse the same three-step run for the checkpoint format comparison.
+    ref_state, bat_state = reference.state_dict(), batched.state_dict()
+    assert ref_state["state"].keys() == bat_state["state"].keys()
+    for key, state in ref_state["state"].items():
+        assert state.keys() == bat_state["state"][key].keys()
+        for name, value in state.items():
+            other = bat_state["state"][key][name]
+            assert (value.shape, value.dtype) == (other.shape, other.dtype), (key, name)
+    ref_groups = [
+        {k: v for k, v in group.items() if k != "params"} for group in ref_state["param_groups"]
+    ]
+    bat_groups = [
+        {k: v for k, v in group.items() if k != "params"} for group in bat_state["param_groups"]
+    ]
+    assert ref_groups == bat_groups
 
 
 def test_expert_stack_matches_scalar_bf16_inputs():
@@ -211,51 +193,3 @@ def test_expert_stack_matches_scalar_bf16_inputs():
     )
     actual = _normalized_bf16_stack(pieces, eps)
     assert torch.equal(actual, expected)
-
-
-def test_batched_updates_match_the_reference():
-    params, twins, reference, batched, updates, times = _run(32)
-    worst_relative, worst_cosine = 0.0, 1.0
-    for step, step_updates in enumerate(updates):
-        for (name, _, blocks), (ref_update, bat_update) in zip(params, step_updates):
-            relative = ((bat_update - ref_update).norm() / ref_update.norm()).item()
-            worst_relative = max(worst_relative, relative)
-            assert (
-                relative <= 1e-3
-            ), f"step {step + 1} {name}: relative update difference {relative:.3e}"
-            for index, (ref_block, bat_block) in enumerate(
-                zip(
-                    torch.split(ref_update, blocks or [ref_update.shape[0]]),
-                    torch.split(bat_update, blocks or [ref_update.shape[0]]),
-                )
-            ):
-                cosine = torch.nn.functional.cosine_similarity(
-                    ref_block.flatten(), bat_block.flatten(), dim=0
-                ).item()
-                worst_cosine = min(worst_cosine, cosine)
-                assert cosine >= 0.999, f"step {step + 1} {name} block {index}: cosine {cosine:.6f}"
-    for (name, p, _), (_, t, _) in zip(params, twins):
-        assert torch.equal(
-            reference.state[p]["momentum_buffer"], batched.state[t]["momentum_buffer"]
-        ), name
-    print(
-        f"\n[batched-muon] ns_batch_size=32: worst relative update difference {worst_relative:.3e}, worst block cosine "
-        f"{worst_cosine:.6f}; step ms (TensorParallelMuon, Ernie55BatchedMuon): "
-        + ", ".join(f"({ref:.1f}, {bat:.1f})" for ref, bat in times)
-    )
-
-    # Reuse the same three-step run for the checkpoint format comparison.
-    ref_state, bat_state = reference.state_dict(), batched.state_dict()
-    assert ref_state["state"].keys() == bat_state["state"].keys()
-    for key, state in ref_state["state"].items():
-        assert state.keys() == bat_state["state"][key].keys()
-        for name, value in state.items():
-            other = bat_state["state"][key][name]
-            assert (value.shape, value.dtype) == (other.shape, other.dtype), (key, name)
-    ref_groups = [
-        {k: v for k, v in group.items() if k != "params"} for group in ref_state["param_groups"]
-    ]
-    bat_groups = [
-        {k: v for k, v in group.items() if k != "params"} for group in bat_state["param_groups"]
-    ]
-    assert ref_groups == bat_groups

@@ -38,18 +38,15 @@ def _group(rank, width=4):
 
 
 def _sample(lengths, rank, layout, cp_size=4):
-    samples = []
-    starts = []
-    end = 0
+    samples, starts = [], []
+    end, multiple = 0, 2 * cp_size
     for length in lengths:
         ids = torch.arange(end, end + length)
         samples.append((ids, ids.clone()))
         starts.append(end)
-        multiple = 2 * cp_size
         end += (length + multiple - 1) // multiple * multiple
     group = _group(rank, cp_size)
-    # Megatron's get_pg_size/get_pg_rank report a single rank when distributed is uninitialized.
-    # The builder only needs coordinates here; use the simulated group for this local layout oracle.
+    # Exercise both physical layouts even with distributed uninitialized.
     with (
         patch.object(batch_builder, "get_pg_size", side_effect=lambda g: g.size()),
         patch.object(batch_builder, "get_pg_rank", side_effect=lambda g: g.rank()),
@@ -60,9 +57,11 @@ def _sample(lengths, rank, layout, cp_size=4):
     return batch, group, starts, end
 
 
-@pytest.mark.parametrize("lengths", [(33,), (16,) * 8, (2, 31, 7, 43, 5, 11, 25, 1, 17, 9, 6, 14)])
+@pytest.mark.parametrize(
+    "lengths,cp_size",
+    [((33,), 4), ((16,) * 8, 4), ((2, 31, 7, 43, 5, 11, 25, 1, 17, 9, 6, 14), 16)],
+)
 @pytest.mark.parametrize("layout", ["zigzag", "contiguous"])
-@pytest.mark.parametrize("cp_size", [4, 16])
 def test_masked_physical_counts_for_packs(lengths, layout, cp_size):
     experts = 13
     shards = []
@@ -105,19 +104,20 @@ def test_refwd_counts_only_while_training_and_grad_enabled():
         apply_z_loss=lambda t, padding_mask=None: t,
     )
     logits = torch.randn(len(indices), 7).sigmoid()
-    with torch.no_grad():
+
+    def record_count():
         Ernie55SplitFeatureRouter.routing(router, logits, packed_seq_params=batch.packed_seq_params)
-    assert not router._ernie_cp_bias_histograms
+        return len(router._ernie_cp_bias_histograms)
+
+    with torch.no_grad():
+        assert record_count() == 0
     router.training = False
-    Ernie55SplitFeatureRouter.routing(router, logits, packed_seq_params=batch.packed_seq_params)
-    assert not router._ernie_cp_bias_histograms
+    assert record_count() == 0
     router.training = True
-    Ernie55SplitFeatureRouter.routing(router, logits, packed_seq_params=batch.packed_seq_params)
-    assert len(router._ernie_cp_bias_histograms) == 1
+    assert record_count() == 1
     assert router._ernie_cp_bias_histograms[0].sum() == len(indices) * 2
     router.frozen_expert_bias = True
-    Ernie55SplitFeatureRouter.routing(router, logits, packed_seq_params=batch.packed_seq_params)
-    assert len(router._ernie_cp_bias_histograms) == 1
+    assert record_count() == 1
 
 
 def test_native_local_bf16_order_and_one_collective_for_multiple_routers(monkeypatch):

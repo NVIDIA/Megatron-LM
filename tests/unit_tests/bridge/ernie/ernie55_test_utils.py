@@ -28,6 +28,8 @@
 
 from __future__ import annotations
 
+import contextlib
+import dataclasses
 import importlib
 import os
 import sys
@@ -379,19 +381,7 @@ def isolate_fused_dispatch(monkeypatch) -> types.ModuleType:
 
 
 def record_batched_vha_mixes(monkeypatch) -> list[tuple[int, ...]]:
-    """Record every call of the batched VHA head mix; returns the list of the mixed rows' ``[tokens, H, D]`` shapes.
-
-    ``ernie_vha_batched_mix`` reaches ``ops._TokenBatchedHeadMix`` only through ``vha_postmix(..., batched_mix=True)``,
-    so a D or H core that took the flag from its config records one call per forward, and none with the flag off;
-    the outputs alone cannot tell, since ``torch.matmul`` computes the same mix. The recorder wraps the Function's
-    ``apply`` in Python, so it also sees the forwards run while a CUDA graph is captured (not its replays).
-
-    Args:
-        monkeypatch: The test's ``monkeypatch`` fixture, which restores ``apply`` afterwards.
-
-    Returns:
-        The list the recorder appends to; clear it to count a later phase on its own.
-    """
+    """Observe dispatch during forward and capture. Both paths can produce identical outputs."""
     from megatron.bridge.models.ernie.modeling_ernie55 import ops
 
     calls: list[tuple[int, ...]] = []
@@ -508,6 +498,171 @@ def compare_mhc_gate_samples(
     return failures, names
 
 
+def graph_row(setup, wrapper, *, seed: int) -> tuple[torch.Tensor, torch.Tensor]:
+    """Build a reproducible global fp32 row and return this CP rank's slice."""
+    local_rows = wrapper.config.max_seqlen_per_dp_cp_rank
+    shape = (
+        local_rows * setup.cp,
+        1,
+        wrapper.config.mhc_num_residual_streams * wrapper.config.hidden_size,
+    )
+    device = torch.device("cuda", torch.cuda.current_device())
+    generator = torch.Generator(device=device).manual_seed(seed)
+    hidden = 0.02 * torch.randn(shape, device=device, generator=generator)
+    grad_output = torch.randn(shape, device=device, generator=generator)
+    rows = slice(setup.cp_rank * local_rows, (setup.cp_rank + 1) * local_rows)
+    return hidden[rows].contiguous(), grad_output[rows].contiguous()
+
+
+def run_graph_wrapper(wrapper, hidden, grad_output, params):
+    """Copy outputs and gradients before another replay overwrites the graph buffers."""
+    wrapper.zero_grad(set_to_none=True)
+    inputs = hidden.detach().clone().requires_grad_(True)
+    output, context = wrapper(hidden_states=inputs, attention_mask=None, packed_seq_params=params)
+    assert context is None
+    output.backward(grad_output)
+    # Clone everything: a replay's output and gradients live in the graph's static buffers.
+    tensors = {"output": output.detach().clone(), "input": inputs.grad.detach().clone()}
+    tensors.update(
+        {
+            name: param.grad.detach().float().clone()
+            for name, param in wrapper.named_parameters()
+            if param.grad is not None
+        }
+    )
+
+    return tensors
+
+
+@contextlib.contextmanager
+def eager_wrappers(*wrappers):
+    """Run the wrappers eagerly while they have graphs (Megatron-Core replays whenever ``te_cuda_graphs`` is set)."""
+    graphs = [wrapper.te_cuda_graphs for wrapper in wrappers]
+    for wrapper in wrappers:
+        wrapper.te_cuda_graphs = []
+    try:
+        yield
+    finally:
+        for wrapper, graph in zip(wrappers, graphs):
+            wrapper.te_cuda_graphs = graph
+
+
+@dataclasses.dataclass
+class GraphRecord:
+    graph: object
+    replays: list[int]
+
+
+def capture_graphs(setup, wrappers, *, wrap=None, track_indexer=False) -> list[GraphRecord]:
+    """Capture the TE callables as at PP1. Count replays, including optional contribution hooks."""
+    from transformer_engine.pytorch.graph import make_graphed_callables
+
+    from megatron.core.transformer import cuda_graphs
+
+    sample_args, sample_kwargs = [], []
+    for wrapper in wrappers:
+        static_inputs = wrapper.get_layer_static_inputs(
+            wrapper.config.max_seqlen_per_dp_cp_rank * setup.cp, 1
+        )
+        sample_args.append((static_inputs.pop("hidden_states"),))
+        sample_kwargs.append(static_inputs)
+    torch.cuda.synchronize()
+    cuda_graphs._set_capture_start()
+    try:
+        graphs = make_graphed_callables(
+            tuple(wrappers),
+            sample_args,
+            num_warmup_iters=2,
+            allow_unused_input=True,
+            sample_kwargs=sample_kwargs,
+            fp8_enabled=False,
+            _order=[1, -1],
+            _num_layers_per_chunk=[len(wrappers)],
+            _reuse_graph_input_output_buffers=True,
+        )
+    finally:
+        cuda_graphs._set_capture_end()
+    torch.cuda.synchronize()
+    if track_indexer:
+        from megatron.core.transformer.experimental_attention_variant import dsa
+
+        # Discard capture warmups, preserving the reduction groups.
+        dsa.DSAIndexerLossLoggingHelper.clean_loss_in_tracker(preserve_groups=True)
+    captured = []
+    for wrapper, graph in zip(wrappers, graphs):
+        record = GraphRecord(graph=graph, replays=[])
+        target = wrap(wrapper, graph) if wrap is not None else graph
+
+        def replay(*args, _record=record, _target=target, **kwargs):
+            _record.replays.append(1)
+            return _target(*args, **kwargs)
+
+        wrapper.te_cuda_graphs = [replay]
+        captured.append(record)
+    return captured
+
+
+def release_graphs(wrappers: list, captured: list[GraphRecord]) -> None:
+    """Drop the graphs as Megatron-Core's ``delete_cuda_graphs`` does: reset them, then release what they kept."""
+    for wrapper, record in zip(wrappers, captured):
+        wrapper.te_cuda_graphs = []
+        reset = getattr(record.graph, "reset", None)
+        if callable(reset):
+            reset()
+        wrapper.clear_te_cuda_graph_static_hidden_inputs()
+    torch.cuda.synchronize()
+
+
+def _cosine(a: torch.Tensor, b: torch.Tensor) -> float:
+    a, b = a.detach().double().flatten(), b.detach().double().flatten()
+    denominator = a.norm() * b.norm()
+    if denominator == 0:
+        return 1.0 if torch.equal(a, b) else 0.0
+    return (a @ b / denominator).item()
+
+
+def _rel_err(actual: torch.Tensor, expected: torch.Tensor) -> float:
+    actual, expected = actual.detach().double(), expected.detach().double()
+    return ((actual - expected).norm() / expected.norm().clamp_min(1e-300)).item()
+
+
+def compare_graph_tensors(graph, eager, rerun, label, *, bitwise=("output",)) -> list[str]:
+    """Gate replay errors against repeated eager runs, including reproducible exact outputs."""
+    failures = []
+    if set(graph) != set(eager):
+        failures.append(f"{label} tensors differ in presence: {sorted(set(graph) ^ set(eager))}")
+    for run, kind in ((graph, "graph"), (eager, "eager")):
+        if any(run[key].dtype != torch.float32 for key in ("input", "output") if key in run):
+            failures.append(f"{label} {kind}: output and input gradient must be fp32")
+    for name in sorted(set(graph) & set(eager)):
+        actual, expected = graph[name], eager[name]
+        if name not in rerun:
+            failures.append(f"{label} {name}: missing in the second eager run")
+            continue
+        if not all(torch.isfinite(t).all() for t in (actual, expected, rerun[name])):
+            failures.append(f"{label} {name}: non-finite graph or eager value")
+            continue
+        if name in bitwise and torch.equal(expected, rerun[name]):
+            if not torch.equal(actual, expected):
+                failures.append(f"{label} {name}: eager runs agree bitwise, the graph differs")
+            continue
+        if expected.abs().max() == 0:
+            if actual.abs().max() != 0:
+                failures.append(f"{label} {name}: eager gives exactly zero, the graph does not")
+            continue
+        cosine, rel_err = _cosine(actual, expected), _rel_err(actual, expected)
+        cosine_noise = max(0.0, 1.0 - _cosine(rerun[name], expected))
+        rel_noise = _rel_err(rerun[name], expected)
+        min_cosine = min(0.9999, 1.0 - 3.0 * cosine_noise)
+        max_rel_err = max(1e-2, 3.0 * rel_noise)
+        if cosine < min_cosine or rel_err > max_rel_err:
+            failures.append(
+                f"{label} {name}: cosine {cosine:.7f} (bar {min_cosine:.7f}), relative L2 {rel_err:.3e} "
+                f"(bar {max_rel_err:.3e}, eager run-to-run {rel_noise:.3e})"
+            )
+    return failures
+
+
 def graph_model_config(*, local_rows: int, streams: int) -> dict[str, Any]:
     """Build a fresh graph configuration with the same H and D geometry in both GPU suites."""
     return dict(
@@ -563,6 +718,15 @@ def graph_model_config(*, local_rows: int, streams: int) -> dict[str, Any]:
         dsa_indexer_head_dim=128,
         dsa_indexer_topk=2048,
     )
+
+
+def skip_unavailable_gpu(reason: str) -> None:
+    """A missing dependency must fail strict GPU jobs."""
+    if os.environ.get("ERNIE55_GPU_STRICT") == "1":
+        pytest.fail(
+            f"{reason} (ERNIE55_GPU_STRICT=1 turns this skip into a failure)", pytrace=False
+        )
+    pytest.skip(reason)
 
 
 def missing_graph_dependencies(world_size: int, *, require_hadamard: bool) -> tuple[str, ...]:

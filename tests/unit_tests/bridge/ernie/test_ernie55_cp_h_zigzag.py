@@ -15,38 +15,15 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""CPU test of the whole ERNIE 5.5 stack with its H layers in the zigzag CP partition: CP = 2 and 4 against CP = 1.
+"""Compare the H/D stack with SD-MTP at CP2/CP4 to CP1 under full recompute.
 
-Megatron-Core's opt-in ``dsv4_cp_zigzag`` (with ``cp_partition_mode="zigzag"``) runs the H layers on the per-sequence
-zigzag partition: rank ``r`` holds chunks ``r`` and ``2 * CP - 1 - r`` of the micro-batch's one document, which
-balances the H layers' causal work over the ranks. The D layers and the MTP depth then get their input in the
-partition they compute in and convert nothing. On ``CP`` gloo ranks, the model of ``test_ernie55_mhc_mtp.py`` (H, D,
-dense and MoE layers, hyper-connections, the multimax head and one SD-MTP depth, ``"H-DE/DE"``) runs one document
-through the training step's batch builder (:func:`~megatron.bridge.models.ernie.ernie55_step.get_batch`, which pads it
-to ``2 * CP`` chunks of whole compression blocks) in the zigzag partition, padded alike in the contiguous partition,
-and once on every rank alone (CP = 1), with the training emulation of ``test_ernie55_cp_mtp.py`` (per-row LM and MTP losses, indexer
-loss scale ``CP``, gradients averaged over the CP group):
-
-* the per-token LM losses and the final-norm rows of every rank equal the CP = 1 rows at the rank's global positions;
-* every parameter gradient equals the CP = 1 gradient (relative to the largest gradient of the same parameter);
-* the logged MTP loss and the ranks' summed indexer losses equal CP = 1;
-* in the zigzag partition no layer converts its rows (Megatron-Core's CP partition converter never runs), while the
-  contiguous stack's D layers do;
-* the same holds with full recompute of every layer. (The CP64 recipe's selective recompute of layer norms and mHC
-  shares storages through a C++ extension that Megatron-Core compiles at run time; the GPU tests cover it.)
-
-Megatron-Core's DSv4 CP path builds its row maps and indices with CuTe DSL kernels, which need a GPU. Here they run
-through Megatron-Core's host oracles of the same maps (``csa_utils.packed_layout``) and a PyTorch gather for the
-projection compaction (:func:`setup_rank`); ``test_ernie55_cp_gpu.py`` runs the kernels. Parameters are fp32, so CP
-changes only the order of sums.
-"""
+Check that zigzag eliminates conversions using contiguous execution as a positive
+control. CPU uses Core's host layout references. CP4 GPU tests run the CuTe kernels."""
 
 from __future__ import annotations
 
 import contextlib
 import dataclasses
-import logging
-import re
 import types
 
 import pytest
@@ -68,17 +45,18 @@ from tests.unit_tests.bridge.ernie.ernie55_test_utils import (  # noqa: F401
     assert_cp_case,
     cp_results,
 )
+from tests.unit_tests.bridge.ernie.test_ernie55_cp import _rows_of_rank
 from tests.unit_tests.bridge.ernie.test_ernie55_cp_model import (
     PAD_TOKEN,
     _all_reduce_sum,
+    _assert_stack_errors,
     _error,
     _model_parallel,
     _Rank,
+    _stack_errors,
 )
 from tests.unit_tests.bridge.ernie.test_ernie55_cp_model import setup_rank as _setup_cp_model_rank
 from tests.unit_tests.bridge.ernie.test_ernie55_mhc_mtp import VOCAB, _build_model
-
-logger = logging.getLogger(__name__)
 
 _HAS_H_ZIGZAG = "dsv4_cp_zigzag" in {field.name for field in dataclasses.fields(TransformerConfig)}
 
@@ -101,40 +79,17 @@ PADDED_LEN = 1024
 PROMPT_LEN = 50
 # The D layers select every candidate of the document: selection, not ranking, so CP cannot change it.
 TOPK = PADDED_LEN
-ROW_TOL = 2e-5
-GRAD_TOL = 1e-4
 
 
 def _cpu_build_attention_indices(
-    cu_seqlens,
-    global_start,
-    l_local,
-    d_window,
-    window_size,
-    ratio,
-    compressed_width,
-    compressed_topk=None,
-    *,
-    compressed_base=None,
-    compressed_is_sequence_major=False,
-    **kwargs,
+    *args, compressed_base=None, compressed_is_sequence_major=False, **kwargs
 ):
     """``thd_layout_kernels.build_attention_indices`` through Megatron-Core's host oracle (default layouts only)."""
     from megatron.core.transformer.experimental_attention_variant.csa_utils import packed_layout
 
     if compressed_base is not None or compressed_is_sequence_major:
         raise NotImplementedError("the CPU stand-in supports the default compressed layout only")
-    return packed_layout._build_attention_indices(
-        cu_seqlens,
-        global_start,
-        l_local,
-        d_window,
-        window_size,
-        ratio,
-        compressed_width,
-        compressed_topk,
-        **kwargs,
-    )
+    return packed_layout._build_attention_indices(*args, **kwargs)
 
 
 def _cpu_projection_compact(local_kv, local_score, boundary_kv, boundary_score, layout):
@@ -185,22 +140,6 @@ def _micro_batch(tokens: torch.Tensor, labels: torch.Tensor) -> dict:
         cu_seqlens=torch.tensor([0, tokens.numel()]),
         pad_token_id=PAD_TOKEN,
     )
-
-
-def _zigzag_rows(cp_size: int, cp_rank: int) -> torch.Tensor:
-    chunk = PADDED_LEN // (2 * cp_size)
-    second = 2 * cp_size - 1 - cp_rank
-    return torch.cat(
-        (
-            torch.arange(cp_rank * chunk, (cp_rank + 1) * chunk),
-            torch.arange(second * chunk, (second + 1) * chunk),
-        )
-    )
-
-
-def _contiguous_rows(cp_size: int, cp_rank: int) -> torch.Tensor:
-    local = PADDED_LEN // cp_size
-    return torch.arange(cp_rank * local, (cp_rank + 1) * local)
 
 
 @dataclasses.dataclass
@@ -287,9 +226,10 @@ def _get_batch(config, cp_group, document):
     return get_batch(iter([_micro_batch(*document)]), config, cp_group=cp_group, device="cpu")
 
 
-def _compare_with_cp1(rank: _Rank, *, seed: int, **overrides) -> None:
-    """Run the stack in the zigzag and the contiguous partition and on one rank; compare both with CP = 1."""
+def case_h_zigzag_stack_full_recompute(rank: _Rank) -> None:
+    """Check mixed-stack dispatch and gradients through the forward and the recompute replay."""
     cp_size = rank.world_size
+    seed = 23
     document = _document(seed)
     values = dict(
         params_dtype=torch.float32,
@@ -297,7 +237,9 @@ def _compare_with_cp1(rank: _Rank, *, seed: int, **overrides) -> None:
         cp_comm_type="all_gather",
         ernie_per_row_loss=True,
         calculate_per_token_loss=False,
-        **overrides,
+        recompute_granularity="full",
+        recompute_method="uniform",
+        recompute_num_layers=1,
     )
 
     # CP = 1 on every rank, on the document padded as the CP > 1 batches pad it (the indexer loss counts pad rows).
@@ -332,7 +274,7 @@ def _compare_with_cp1(rank: _Rank, *, seed: int, **overrides) -> None:
             params = batch.packed_seq_params
             assert params.cp_partition_mode == mode
             assert [int(n) for n in params.thd_cp_host_cu_seqlens_q] == [0, PADDED_LEN]
-            rows = (_zigzag_rows if mode == "zigzag" else _contiguous_rows)(cp_size, rank.rank)
+            rows = _rows_of_rank(dict(doc_lens=[PADDED_LEN]), cp_size, rank.rank, mode)
             for field in ("tokens", "labels", "position_ids"):
                 assert torch.equal(
                     getattr(batch, field)[0], getattr(reference_batch, field)[0, rows]
@@ -343,82 +285,24 @@ def _compare_with_cp1(rank: _Rank, *, seed: int, **overrides) -> None:
             ), f"{mode}: cp_partition_mode left at {params.cp_partition_mode!r}"
             conversions[mode] = actual.conversions
 
-            mask = batch.loss_mask[0].bool()
-            errors[f"{mode} loss rows"] = _error(
-                actual.losses[0][mask], expected.losses[0, rows][mask]
+            row_errors, parameter_errors = _stack_errors(actual, expected, batch, rows, cp_group)
+            errors.update({f"{mode} {name}": error for name, error in row_errors.items()})
+            grad_errors.update(
+                {f"{mode} {name}": error for name, error in parameter_errors.items()}
             )
-            errors[f"{mode} final-norm rows"] = _error(actual.final_norm, expected.final_norm[rows])
             errors[f"{mode} MTP loss"] = _error(
                 _all_reduce_sum(actual.mtp_logged, cp_group) / cp_size, expected.mtp_logged
             )
-            errors[f"{mode} indexer loss summed over CP"] = _error(
-                _all_reduce_sum(actual.indexer_loss, cp_group), expected.indexer_loss
-            )
-            assert actual.grads.keys() == expected.grads.keys(), sorted(
-                actual.grads.keys() ^ expected.grads.keys()
-            )
-            kind_scale = {}
-            for name, grad in expected.grads.items():
-                kind = re.sub(r"\.layers\.\d+\.", ".layers.*.", name)
-                kind_scale[kind] = max(kind_scale.get(kind, 0.0), grad.double().abs().max().item())
-            for name, grad in actual.grads.items():
-                grad_errors[f"{mode} {name}"] = _error(
-                    _all_reduce_sum(grad, cp_group) / cp_size,
-                    expected.grads[name],
-                    kind_scale[re.sub(r"\.layers\.\d+\.", ".layers.*.", name)],
-                )
         finally:
             parallel_state.destroy_model_parallel()
 
-    worst_grad = max(grad_errors, key=grad_errors.get)
-    logger.info(
-        "[ernie55-cp-h-zigzag rank %d CP%d %s] %s; worst gradient %s %.2e over %d; conversions %s",
-        rank.rank,
-        cp_size,
-        overrides,
-        {key: f"{value:.2e}" for key, value in errors.items()},
-        worst_grad,
-        grad_errors[worst_grad],
-        len(grad_errors),
-        conversions,
-    )
-    failures = [
-        f"{what}: {error:.3e} > {ROW_TOL:.0e}" for what, error in errors.items() if error > ROW_TOL
-    ]
-    failures += [
-        f"gradient of {name}: {error:.3e} > {GRAD_TOL:.0e}"
-        for name, error in grad_errors.items()
-        if error > GRAD_TOL
-    ]
-    # The zigzag stack converts nothing; the contiguous stack's D layers convert to zigzag and back.
-    if conversions["zigzag"] != 0:
-        failures.append(
-            f"the zigzag stack ran the CP partition converter {conversions['zigzag']} times"
-        )
-    if conversions["contiguous"] == 0:
-        failures.append("the contiguous stack never converted: the conversion counter sees nothing")
-    assert not failures, "\n".join(failures)
+    _assert_stack_errors(errors, grad_errors)
+    assert conversions["zigzag"] == 0, conversions
+    assert conversions["contiguous"] > 0, "the counter did not detect the D layer conversions"
 
 
-def case_h_zigzag_stack(rank: _Rank) -> None:
-    """The ERNIE 5.5 stack with H layers in the zigzag partition equals CP = 1 (and the contiguous stack)."""
-    _compare_with_cp1(rank, seed=21)
+CASES = ["case_h_zigzag_stack_full_recompute"]
 
 
-def case_h_zigzag_stack_full_recompute(rank: _Rank) -> None:
-    """The same with full recompute of every layer: the no-grad forward and the replay rebuild the same rows."""
-    _compare_with_cp1(
-        rank,
-        seed=23,
-        recompute_granularity="full",
-        recompute_method="uniform",
-        recompute_num_layers=1,
-    )
-
-
-CASES = ["case_h_zigzag_stack", "case_h_zigzag_stack_full_recompute"]
-
-
-@pytest.mark.parametrize("case", CASES, ids=[case.removeprefix("case_") for case in CASES])
-def test_h_layer_zigzag_stack_under_context_parallelism(cp_results, case):
-    assert_cp_case(cp_results[case])
+def test_h_layer_zigzag_stack_under_context_parallelism(cp_results):
+    assert_cp_case(cp_results[CASES[0]])

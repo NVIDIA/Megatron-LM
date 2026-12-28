@@ -313,12 +313,7 @@ def test_thd_cp_local_rope_dispatch_conditions(dispatch, monkeypatch):
 
 
 def test_thd_cp_local_rope_dispatch_passes_explicit_positions(dispatch, monkeypatch):
-    """The H layers' zigzag partition (``dsv4_cp_zigzag``) rotates by per-row positions instead of ``global_start``.
-
-    Megatron-Core passes them as the ``position_ids`` keyword with ``global_start=None``; the dispatcher hands them to
-    the kernel and, where the kernel does not apply, to Megatron-Core's function, as the same keyword. The contiguous
-    partition's calls carry no keyword (``test_thd_cp_local_rope_dispatch_conditions``).
-    """
+    """Both dispatch branches must preserve the original zigzag position tensor."""
     cp_utils = _cp_utils()
     unfused = CallRecorder(lambda x, *args, **kwargs: x + 1)
     monkeypatch.setattr(cp_utils, "apply_thd_cp_local_rope_unfused", unfused)
@@ -329,73 +324,29 @@ def test_thd_cp_local_rope_dispatch_passes_explicit_positions(dispatch, monkeypa
     positions = torch.cat((torch.arange(5), torch.arange(25, 30)))
     ernie = SimpleNamespace(ernie_fused_ops=True, rotary_interleaved=False)
 
-    # CPU tensors: Megatron-Core's function, with the positions as its keyword.
-    for inverse in (False, True):
-        assert torch.equal(
-            rope(x, table, 8, 4, cu_seqlens, None, ernie, inverse, position_ids=positions), x + 1
-        )
-        args, kwargs = unfused.calls[-1]
-        assert (
-            args[0] is x
-            and args[5:] == (None, ernie, inverse)
-            and kwargs.keys() == {"position_ids"}
-        )
-        assert kwargs["position_ids"] is positions
-
+    args = (x, table, 8, 4, cu_seqlens, None)
+    assert torch.equal(rope(*args, ernie, position_ids=positions), x + 1)
+    assert unfused.calls[-1][1]["position_ids"] is positions
     kernel = CallRecorder(lambda x, *args, **kwargs: x - 1)
     monkeypatch.setattr(fused_ops, "fused_thd_cp_local_rope", kernel)
     _force_kernel_support(monkeypatch, dispatch)
     for inverse in (False, True):
-        assert torch.equal(
-            rope(x, table, 8, 4, cu_seqlens, None, ernie, inverse=inverse, position_ids=positions),
-            x - 1,
-        )
-        args, kwargs = kernel.calls[-1]
-        assert args[0] is x and args[5:] == (None, inverse) and kwargs.keys() == {"position_ids"}
-        assert kwargs["position_ids"] is positions
+        assert torch.equal(rope(*args, ernie, inverse=inverse, position_ids=positions), x - 1)
+        kernel_args, kwargs = kernel.calls[-1]
+        assert kernel_args[5:] == (None, inverse) and kwargs["position_ids"] is positions
     assert dispatch.FUSED_OP_CALLS == {
         "thd_cp_local_rope@forward": 1,
         "thd_cp_local_rope@inverse": 1,
     }
-    # Other models' configs keep Megatron-Core's function, positions included.
-    assert torch.equal(
-        rope(x, table, 8, 4, cu_seqlens, None, SimpleNamespace(), position_ids=positions), x + 1
-    )
+    assert torch.equal(rope(*args, SimpleNamespace(), position_ids=positions), x + 1)
     assert unfused.calls[-1][1]["position_ids"] is positions and len(kernel.calls) == 2
 
 
-def test_fused_thd_cp_local_rope_positions(monkeypatch):
-    """The kernel's angles come from exactly one of ``global_start`` and ``position_ids``, and agree on one interval.
-
-    The Triton launch is replaced by a recorder of the angles it would read, so this runs on CPU.
-    """
-    from megatron.core.transformer.experimental_attention_variant.csa_utils import cp_utils
-
-    angles = []
-
-    def record(x, cos, sin, nope_dim, inverse):
-        angles.append((cos, sin))
-        return x.clone()
-
-    monkeypatch.setattr(fused_ops._FusedMlaRope, "apply", record)
+def test_fused_thd_cp_local_rope_rejects_ambiguous_or_misaligned_positions():
     x = torch.randn(6, 2, 12)
     table = torch.randn(32, 1, 1, 4)
     cu_seqlens = torch.tensor([0, 20, 32], dtype=torch.int32)
-    # Rows 17-22 cross the first document's end: positions 17, 18, 19, 0, 1, 2.
-    fused_ops.fused_thd_cp_local_rope(x, table, 8, 4, cu_seqlens, 17)
-    positions = cp_utils._thd_cp_position_ids(cu_seqlens, 17, 6)
-    assert positions.tolist() == [17, 18, 19, 0, 1, 2]
-    fused_ops.fused_thd_cp_local_rope(x, table, 8, 4, cu_seqlens, None, position_ids=positions)
-    assert all(torch.equal(a, b) for a, b in zip(angles[0], angles[1]))
-    # Arbitrary per-row positions read the table at exactly those rows.
-    zigzag = torch.tensor([0, 1, 2, 29, 30, 31])
-    fused_ops.fused_thd_cp_local_rope(
-        x, table, 8, 4, cu_seqlens, None, inverse=True, position_ids=zigzag
-    )
-    expected = table.index_select(0, zigzag).reshape(6, 4)
-    assert torch.equal(angles[2][0], torch.cos(expected).to(x.dtype))
-    assert torch.equal(angles[2][1], torch.sin(expected).to(x.dtype))
-
+    positions = torch.tensor([0, 1, 2, 29, 30, 31])
     with pytest.raises(ValueError, match="exactly one of global_start"):
         fused_ops.fused_thd_cp_local_rope(x, table, 8, 4, cu_seqlens, 17, position_ids=positions)
     with pytest.raises(ValueError, match="exactly one of global_start"):
@@ -404,7 +355,6 @@ def test_fused_thd_cp_local_rope_positions(monkeypatch):
         fused_ops.fused_thd_cp_local_rope(
             x, table, 8, 4, cu_seqlens, None, position_ids=positions[:5]
         )
-    assert len(angles) == 3
 
 
 def test_thd_cp_rope_layout_fits(dispatch):

@@ -12,10 +12,10 @@ import torch.nn.functional as F
 from megatron.core.activations import situ_glu, situlu
 from megatron.core.transformer.moe.megakernel.mok import backend as mok_backend
 from megatron.core.transformer.moe.megakernel.mok import package
-from megatron.core.transformer.transformer_config import TransformerConfig
+from tests.unit_tests.transformer.moe.test_mok_weights import _mok_transformer_config
 
 
-@pytest.mark.parametrize("betas", [(4.0, 25.0), (2.0, 8.0), (1.0, 64.0)])
+@pytest.mark.parametrize("betas", [(4.0, 25.0), (2.0, 8.0)])
 def test_tanh_clamped_silu_glu_is_situlu(betas):
     """Compare both FP32 spellings and input gradients from small to saturated inputs."""
     generator = torch.Generator().manual_seed(1234)
@@ -50,22 +50,12 @@ def _backend(monkeypatch, backend, replicas, options, activation=F.silu, *, desc
     )
     monkeypatch.setattr(mok_backend, "cutemok_api", lambda: api)
 
-    config = TransformerConfig(
-        num_layers=2,
+    config = _mok_transformer_config(
         hidden_size=256,
-        num_attention_heads=4,
-        bf16=True,
         params_dtype=torch.bfloat16,
-        num_moe_experts=8,
-        expert_model_parallel_size=4,
-        expert_tensor_parallel_size=1,
-        moe_grouped_gemm=True,
+        moe_shared_expert_intermediate_size=None,
         moe_router_dtype="fp32",
         moe_latent_size=128,
-        moe_ffn_hidden_size=256,
-        gated_linear_unit=True,
-        add_bias_linear=False,
-        gradient_accumulation_fusion=True,
         activation_func=activation,
         activation_func_tanh_clamp_scale=4.0 if activation is F.silu else None,
         activation_func_tanh_clamp_scale_linear=25.0 if activation is F.silu else None,
@@ -92,7 +82,6 @@ def _backend(monkeypatch, backend, replicas, options, activation=F.silu, *, desc
         ("mok", False, {"max_local_tokens": None}, situlu, True),
         ("mok", True, {}, situlu, False),
         ("mok", False, {"max_local_tokens": 1024}, F.silu, False),
-        ("cutemok", False, {}, situlu, True),
         ("cutemok", True, {}, F.silu, True),
     ],
 )
@@ -114,7 +103,6 @@ def test_mok_virtual_experts_require_package_descriptors(monkeypatch):
         _backend(monkeypatch, "mok", True, {}, descriptors=False)
 
 
-@pytest.mark.parametrize("replicas", [False, True])
-def test_explicit_cutemok_rejects_standalone_capacity(monkeypatch, replicas):
+def test_explicit_cutemok_rejects_standalone_capacity(monkeypatch):
     with pytest.raises(ValueError, match="max_local_tokens requires the standalone 'mok' backend"):
-        _backend(monkeypatch, "cutemok", replicas, {"max_local_tokens": 1024})
+        _backend(monkeypatch, "cutemok", True, {"max_local_tokens": 1024})

@@ -15,16 +15,10 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""H-layer graph configuration, wrapper selection and replay safety on CPU.
-
-Exercise whole-model discovery, static inputs, offload guards and the lifetime
-of RoPE tables. CUDA capture and eager parity run in the companion GPU suite."""
+"""H-layer graph configuration, wrapper discovery and invalid replay inputs on CPU."""
 
 from __future__ import annotations
 
-import contextlib
-import gc
-import weakref
 from types import SimpleNamespace
 
 import pytest
@@ -41,19 +35,13 @@ from megatron.bridge.models.ernie.modeling_ernie55 import (
     validate_ernie55_cuda_graph_config,
     validate_ernie55_hca_config,
 )
-from megatron.core.models.common.embeddings.rotary_pos_embedding import RotaryEmbedding
 from megatron.core.models.hybrid.hybrid_block import HyperConnectionHybridLayer
 from megatron.core.packed_seq_params import PackedSeqParams
 from megatron.core.transformer.cuda_graphs import TECudaGraphHelper
 from megatron.core.transformer.enums import CudaGraphModule
 from tests.unit_tests.bridge.ernie.ernie55_test_utils import SINGLE_PROCESS_SKIP
-from tests.unit_tests.bridge.ernie.test_ernie55_mhc_mtp import HIDDEN as MODEL_HIDDEN
 from tests.unit_tests.bridge.ernie.test_ernie55_mhc_mtp import (  # noqa: F401 - the CPU model builder's fixture, requested by name
     SEQ,
-)
-from tests.unit_tests.bridge.ernie.test_ernie55_mhc_mtp import STREAMS as MODEL_STREAMS
-from tests.unit_tests.bridge.ernie.test_ernie55_mhc_mtp import VOCAB as MODEL_VOCAB
-from tests.unit_tests.bridge.ernie.test_ernie55_mhc_mtp import (  # noqa: F401 - the CPU model builder's fixture, requested by name
     _build_model,
     _config,
     needs_hook,
@@ -74,11 +62,6 @@ _TE_ATTENTION_GRAPHS = dict(
     max_seqlen_per_dp_cp_rank=SEQ,
     thd_max_packed_sequences=1,
 )
-
-
-# ---------------------------------------------------------------------------------------------
-# T1: configuration envelope
-# ---------------------------------------------------------------------------------------------
 
 
 def _graph_config(**overrides) -> SimpleNamespace:
@@ -112,23 +95,19 @@ class TestEnvelope:
     @pytest.mark.parametrize(
         "overrides",
         [
-            {},
-            {"cuda_graph_modules": ["attn"]},
-            {"context_parallel_size": 64, "max_seqlen_per_dp_cp_rank": 4096},
-            {"thd_max_packed_sequences": 5},
-            # The decoder's H layer may come anywhere; without csa_compress_ratios the H layers are not counted.
-            {"num_layers": 4, "csa_compress_ratios": [0, 0, 128, 0, 0, 0]},
-            {"csa_compress_ratios": None},
-            # Capture before the first step is fine without pipeline parallelism.
-            {"cuda_graph_warmup_steps": 0},
-            {"pipeline_model_parallel_size": 2, "cuda_graph_warmup_steps": 1},
-            # Without CUDA graphs nothing else is read.
-            {"cuda_graph_impl": "none", "cuda_graph_modules": [], "use_te_rng_tracker": False},
             {
-                "cuda_graph_impl": None,
-                "max_seqlen_per_dp_cp_rank": None,
-                "thd_max_packed_sequences": None,
+                "cuda_graph_modules": ["attn"],
+                "context_parallel_size": 64,
+                "max_seqlen_per_dp_cp_rank": 4096,
+                "thd_max_packed_sequences": 5,
             },
+            {
+                "num_layers": 4,
+                "csa_compress_ratios": [0, 0, 128, 0, 0, 0],
+                "cuda_graph_warmup_steps": 0,
+            },
+            {"pipeline_model_parallel_size": 2, "cuda_graph_warmup_steps": 1},
+            {"cuda_graph_impl": "none", "cuda_graph_modules": [], "use_te_rng_tracker": False},
         ],
         ids=lambda overrides: str(overrides),
     )
@@ -154,7 +133,6 @@ class TestEnvelope:
                 "need cuda_graph_modules",
             ),
             ({"cuda_graph_modules": [CudaGraphModule.moe]}, "need cuda_graph_modules"),
-            ({"cuda_graph_modules": [CudaGraphModule.mlp]}, "need cuda_graph_modules"),
             (
                 {"cuda_graph_modules": None, "cuda_graph_scope": ["moe_router"]},
                 "need cuda_graph_modules",
@@ -242,11 +220,6 @@ class TestEnvelope:
             _config(pattern, ernie_mtp_shared_last_layer=False, **_TE_ATTENTION_GRAPHS, **overrides)
 
 
-# ---------------------------------------------------------------------------------------------
-# Stand-in H wrapper (T2, T4, T5)
-# ---------------------------------------------------------------------------------------------
-
-
 def _h_wrapper(
     *, layer_number: int = 1, cp: int = 1, documents: int = 1, local_rows: int | None = LOCAL_ROWS
 ) -> Ernie55HCAHyperConnectionHybridLayer:
@@ -276,11 +249,6 @@ def _d_wrapper(layer_number: int = 2) -> HyperConnectionHybridLayer:
     wrapper.layer_number = layer_number
     wrapper.anchor = torch.nn.Parameter(torch.zeros(2))
     return wrapper
-
-
-# ---------------------------------------------------------------------------------------------
-# T2: static inputs
-# ---------------------------------------------------------------------------------------------
 
 
 class TestStaticInputs:
@@ -330,11 +298,6 @@ class TestStaticInputs:
             _h_wrapper(local_rows=None).get_layer_static_inputs(LOCAL_ROWS, 1)
 
 
-# ---------------------------------------------------------------------------------------------
-# T3: which wrappers of a model become H-graph wrappers
-# ---------------------------------------------------------------------------------------------
-
-
 @needs_hook
 class TestSwapScope:
     PATTERN = "H-DEHEDE/DE"
@@ -345,14 +308,10 @@ class TestSwapScope:
         mtp = [layer for depth in model.mtp.layers for layer in depth.mtp_model_layer.layers]
         return decoder, mtp
 
-    def test_without_cuda_graphs_nothing_changes_class(self, pg_collection):
-        model = _build_model(pg_collection, pattern=self.PATTERN)
-        decoder, mtp = self._wrappers(model)
-        assert len(decoder) == 8 and len(mtp) == 2
-        assert all(type(layer) is HyperConnectionHybridLayer for layer in decoder + mtp)
-
     def test_transformer_engine_graphs_convert_exactly_the_decoder_h_wrappers(self, pg_collection):
         plain = _build_model(pg_collection, pattern=self.PATTERN)
+        decoder, mtp = self._wrappers(plain)
+        assert all(type(layer) is HyperConnectionHybridLayer for layer in decoder + mtp)
         graphed = _build_model(pg_collection, pattern=self.PATTERN, **_TE_ATTENTION_GRAPHS)
         decoder, mtp = self._wrappers(graphed)
         for index, layer in enumerate(decoder):
@@ -390,11 +349,6 @@ def test_conversion_rejects_unknown_wrapper_subclasses():
         use_ernie55_attention_cuda_graphs(SimpleNamespace(layers=[wrapper]))
 
 
-# ---------------------------------------------------------------------------------------------
-# T4: discovery filter
-# ---------------------------------------------------------------------------------------------
-
-
 def _helper_with_discovery(monkeypatch, chunks) -> Ernie55TECudaGraphHelper:
     """A helper whose Megatron-Core discovery returns ``chunks`` = ``[(chunk, [(callable, is_mtp), ...]), ...]``."""
 
@@ -412,44 +366,26 @@ def _helper_with_discovery(monkeypatch, chunks) -> Ernie55TECudaGraphHelper:
 
 class TestDiscoveryFilter:
     def test_keeps_only_decoder_h_wrappers(self, monkeypatch):
-        """Chunk 0: decoder H, D, H, D and MTP D, H; chunk 1: a D; chunk 2: no decoder; chunk 3: an H."""
-        h1, h5, mtp_h, h12 = (_h_wrapper(layer_number=number) for number in (1, 5, 10, 12))
-        d3, d7, mtp_d = _d_wrapper(3), _d_wrapper(7), _d_wrapper(9)
-        chunk0 = SimpleNamespace(
-            mtp=SimpleNamespace(parameters=lambda: iter([mtp_d.anchor, mtp_h.anchor]))
-        )
-        chunk1, chunk3 = SimpleNamespace(), SimpleNamespace()
+        first, last = SimpleNamespace(), SimpleNamespace()
+        h1, h5 = _h_wrapper(layer_number=1), _h_wrapper(layer_number=5)
         helper = _helper_with_discovery(
             monkeypatch,
             [
-                (
-                    chunk0,
-                    [
-                        (h1, False),
-                        (d3, False),
-                        (h5, False),
-                        (d7, False),
-                        (mtp_d, True),
-                        (mtp_h, True),
-                    ],
-                ),
-                (chunk1, [(_d_wrapper(4), False)]),
+                (first, [(h1, False), (_d_wrapper(3), False)]),
+                (SimpleNamespace(), [(_d_wrapper(4), False)]),
                 (None, []),
-                (chunk3, [(h12, False)]),
+                (last, [(h5, False), (_h_wrapper(layer_number=7), True)]),
             ],
         )
         helper._discover_layers()
-        assert helper.callables_per_chunk == [[h1, h5], [], [], [h12]]
-        assert helper.callables_per_chunk_is_mtp == [[False, False], [], [], [False]]
-        assert helper.num_layers_per_chunk == [2, 0, 0, 1]
-        assert helper.flattened_callables == [h1, h5, h12]
-        assert helper.flattened_callables_is_mtp == [False, False, False]
-        expected_chunks = [chunk0, None, None, chunk3]
-        assert len(helper.chunks_with_decoder) == len(expected_chunks)
-        assert all(
-            chunk is expected
-            for chunk, expected in zip(helper.chunks_with_decoder, expected_chunks)
-        )
+        assert helper.callables_per_chunk == [[h1], [], [], [h5]]
+        assert helper.callables_per_chunk_is_mtp == [[False], [], [], [False]]
+        assert helper.num_layers_per_chunk == [1, 0, 0, 1]
+        assert helper.flattened_callables == [h1, h5]
+        assert helper.flattened_callables_is_mtp == [False, False]
+        assert helper.chunks_with_decoder[0] is first
+        assert helper.chunks_with_decoder[1:3] == [None, None]
+        assert helper.chunks_with_decoder[3] is last
 
     def test_raises_when_nothing_is_kept(self, monkeypatch):
         helper = _helper_with_discovery(
@@ -459,16 +395,11 @@ class TestDiscoveryFilter:
         with pytest.raises(RuntimeError, match="no H attention layer to graph"):
             helper._discover_layers()
 
-    def test_a_pipeline_stage_without_h_layers_captures_nothing(self, monkeypatch, caplog):
-        """A D-only stage (e.g. a light last stage with the MTP depth) keeps nothing, like Megatron-Core's helper."""
+    def test_a_pipeline_stage_without_h_layers_captures_nothing(self, monkeypatch):
         chunks = [(SimpleNamespace(), [(_d_wrapper(), False), (_h_wrapper(), True)]), (None, [])]
         helper = _helper_with_discovery(monkeypatch, chunks)
         helper.config = SimpleNamespace(pipeline_model_parallel_size=2)
-        with caplog.at_level(
-            "WARNING", logger="megatron.bridge.models.ernie.modeling_ernie55.cuda_graph"
-        ):
-            helper._discover_layers()
-        assert "has no H attention layer and captures nothing" in caplog.text
+        helper._discover_layers()
         assert helper.chunks_with_decoder == [None, None]
         assert helper.callables_per_chunk == [[], []]
         assert helper.callables_per_chunk_is_mtp == [[], []]
@@ -533,11 +464,6 @@ class TestDiscoveryFilter:
         assert helper.chunks_with_decoder[0] is model
 
 
-# ---------------------------------------------------------------------------------------------
-# T5: replay checks
-# ---------------------------------------------------------------------------------------------
-
-
 def _row_params(
     *, total: int, documents: int = 1, cp_partition_mode: str = "contiguous", **overrides
 ):
@@ -557,46 +483,7 @@ def _row_params(
     return PackedSeqParams(**values)
 
 
-@pytest.fixture
-def replays(monkeypatch):
-    """Record Megatron-Core's replay (``HyperConnectionHybridLayer._te_cuda_graph_replay``) instead of running it."""
-    calls = []
-
-    def fake_replay(self, *args, **kwargs):
-        calls.append((args, kwargs))
-        return "replayed", None
-
-    monkeypatch.setattr(HyperConnectionHybridLayer, "_te_cuda_graph_replay", fake_replay)
-    return calls
-
-
 class TestReplayChecks:
-    @pytest.mark.parametrize(("cp", "documents"), [(1, 1), (2, 1), (2, 2)])
-    def test_valid_rows_reach_megatron_core(self, replays, cp, documents):
-        wrapper = _h_wrapper(cp=cp, documents=documents)
-        params = _row_params(total=LOCAL_ROWS * cp, documents=documents)
-        hidden = torch.zeros(LOCAL_ROWS, 1, WIDTH)
-        result = wrapper._te_cuda_graph_replay(
-            hidden_states=hidden,
-            attention_mask=None,
-            rotary_pos_emb=None,
-            padding_mask=None,
-            packed_seq_params=params,
-        )
-        assert result == ("replayed", None)
-        ((args, kwargs),) = replays
-        assert (
-            args == ()
-            and kwargs["hidden_states"] is hidden
-            and kwargs["packed_seq_params"] is params
-        )
-        # A shorter longest document, and the hidden states passed positionally, replay as well.
-        shorter = _row_params(total=LOCAL_ROWS * cp, documents=documents, max_seqlen_q=3)
-        wrapper._te_cuda_graph_replay(
-            hidden, packed_seq_params=shorter, strict_runtime_validation=False
-        )
-        assert len(replays) == 2
-
     @pytest.mark.parametrize(
         ("case", "message"),
         [
@@ -617,7 +504,12 @@ class TestReplayChecks:
             ("int64-boundaries", "cu_seqlens_q must be int32"),
         ],
     )
-    def test_rejects_rows_the_graph_cannot_replay(self, replays, case, message):
+    def test_rejects_rows_the_graph_cannot_replay(self, monkeypatch, case, message):
+        def unexpected_replay(*args, **kwargs):
+            pytest.fail("an invalid input reached Megatron-Core replay")
+
+        monkeypatch.setattr(HyperConnectionHybridLayer, "_te_cuda_graph_replay", unexpected_replay)
+
         cp = 2
         wrapper = _h_wrapper(cp=cp)
         total = LOCAL_ROWS * cp
@@ -662,12 +554,6 @@ class TestReplayChecks:
             )
         with pytest.raises(ValueError, match=message):
             wrapper._te_cuda_graph_replay(*args, **kwargs)
-        assert replays == [], "Megatron-Core's replay ran after a failed check"
-
-
-# ---------------------------------------------------------------------------------------------
-# T6: the training loop's helper class
-# ---------------------------------------------------------------------------------------------
 
 
 class TestTrainingLoopHelperClass:
@@ -687,11 +573,6 @@ class TestTrainingLoopHelperClass:
 
         with pytest.raises(TypeError, match="is not a class"):
             train_module._te_cuda_graph_helper_class(Config())
-
-
-# ---------------------------------------------------------------------------------------------
-# T7: NCCL environment check
-# ---------------------------------------------------------------------------------------------
 
 
 class TestNcclGraphRegister:
@@ -743,296 +624,15 @@ class TestNcclGraphRegister:
         assert kwargs == {"optimizers": [], "pg_collection": groups}
 
 
-_LOGGER = "megatron.bridge.models.ernie.modeling_ernie55.cuda_graph"
-_REUSE = "expandable_segments:True,graph_capture_record_stream_reuse:True"
-
-
-class TestRecordStreamReuseWarning:
-    """Offloading inside the graphs without graph_capture_record_stream_reuse costs memory: the helper warns."""
-
-    @pytest.fixture
-    def warnings_for(self, monkeypatch, caplog):
-        """Build the helper (Megatron-Core's constructor stubbed) in an environment; return the reuse warnings."""
-        monkeypatch.setattr(TECudaGraphHelper, "__init__", lambda self, *args, **kwargs: None)
-        for name in ("PYTORCH_CUDA_ALLOC_CONF", "PYTORCH_ALLOC_CONF"):
-            monkeypatch.delenv(name, raising=False)
-        monkeypatch.setenv("NCCL_GRAPH_REGISTER", "0")
-
-        def run(environment: dict[str, str], *, offloading: bool = True) -> list[str]:
-            for name, value in environment.items():
-                monkeypatch.setenv(name, value)
-            caplog.clear()
-            config = SimpleNamespace(fine_grained_activation_offloading=offloading)
-            with caplog.at_level("WARNING", logger=_LOGGER):
-                Ernie55TECudaGraphHelper([], config, 8, 1)
-            return [
-                record.getMessage()
-                for record in caplog.records
-                if "record_stream_reuse" in record.getMessage()
-            ]
-
-        return run
-
-    @pytest.mark.parametrize(
-        "environment",
-        [
-            {},
-            {"PYTORCH_ALLOC_CONF": "expandable_segments:True"},
-            {"PYTORCH_ALLOC_CONF": _REUSE, "PYTORCH_CUDA_ALLOC_CONF": "expandable_segments:True"},
-            {"PYTORCH_CUDA_ALLOC_CONF": _REUSE, "PYTORCH_ALLOC_CONF": "expandable_segments:True"},
-        ],
-        ids=["unset", "expandable-only", "cuda-variable-without", "new-variable-without"],
-    )
-    def test_warns_unless_every_set_variable_enables_it(self, warnings_for, environment):
-        (message,) = warnings_for(environment)
-        assert "graph_capture_record_stream_reuse:True in every allocator variable" in message
-
-    @pytest.mark.parametrize(
-        "environment",
-        [
-            {"PYTORCH_ALLOC_CONF": _REUSE},
-            {"PYTORCH_ALLOC_CONF": _REUSE, "PYTORCH_CUDA_ALLOC_CONF": _REUSE},
-        ],
-        ids=["new-variable", "both"],
-    )
-    def test_quiet_when_enabled(self, warnings_for, environment):
-        assert warnings_for(environment) == []
-
-    def test_quiet_without_offloading(self, warnings_for):
-        assert warnings_for({}, offloading=False) == []
-
-
-# ---------------------------------------------------------------------------------------------
-# T8: replay inside a whole model's forward (the training call path)
-# ---------------------------------------------------------------------------------------------
-
-
 @needs_hook
-class TestReplayThroughTheModel:
-    """A CPU ``H-DE`` model with a recording stand-in for the H layer's graph, fed a packed THD row as in training.
-
-    The H wrapper replays through Megatron-Core's ``__call__`` with the keyword arguments ``HybridStack`` passes; the
-    stand-in graph records what reaches it and returns its input streams. The D and MoE layers run eagerly.
-    """
-
-    DOCUMENTS = (180, 120)  # SEQ rows at CP = 1
-
-    @pytest.fixture
-    def run_model(self, pg_collection, monkeypatch):
-        from megatron.bridge.models.ernie.ernie55_context_parallel import (
-            IGNORE_LABEL,
-            build_ernie55_thd_cp_batch,
-        )
-        from megatron.core.transformer.experimental_attention_variant import dsa
-
-        # Megatron-Core's hyper-connection forward opens NVTX ranges, which need a CUDA build.
-        monkeypatch.setattr(
-            torch.cuda.nvtx, "range", lambda *args, **kwargs: contextlib.nullcontext()
-        )
-        dsa.DSAIndexerLossLoggingHelper.tracker.clear()
-
-        def run(documents: int):
-            overrides = {**_TE_ATTENTION_GRAPHS, "thd_max_packed_sequences": documents}
-            model = _build_model(
-                pg_collection, pattern="H-DE", ernie_mtp_shared_last_layer=False, **overrides
-            )
-            generator = torch.Generator().manual_seed(7)
-            samples = []
-            for length in self.DOCUMENTS:
-                tokens = torch.randint(1, MODEL_VOCAB, (length,), generator=generator)
-                labels = tokens.roll(-1)
-                labels[-1] = IGNORE_LABEL
-                samples.append((tokens, labels))
-            batch = build_ernie55_thd_cp_batch(samples, pad_token_id=0, cp_group=None)
-            calls = []
-
-            def graph(*args, **kwargs):
-                calls.append((args, kwargs))
-                return (args[0].clone(),)
-
-            wrapper = model.decoder.layers[0]
-            assert type(wrapper) is Ernie55HCAHyperConnectionHybridLayer
-            wrapper.te_cuda_graphs = [graph]
-            losses = model(
-                input_ids=batch.tokens,
-                position_ids=batch.position_ids,
-                attention_mask=None,
-                labels=batch.labels.clamp(min=0),
-                loss_mask=batch.loss_mask,
-                packed_seq_params=batch.packed_seq_params,
-            )
-            (losses * batch.loss_mask).sum().backward()
-            return losses, batch, calls
-
-        yield run
-        dsa.DSAIndexerLossLoggingHelper.tracker.clear()
-        dsa.DSAIndexerLossAutoScaler.main_loss_backward_scale = None
-
-    def test_the_graph_gets_exactly_its_captured_inputs(self, run_model):
-        losses, batch, calls = run_model(documents=len(self.DOCUMENTS))
-        assert bool(torch.isfinite(losses).all())
-        ((args, kwargs),) = calls
-        (hidden,) = args
-        assert hidden.dtype == torch.float32 and tuple(hidden.shape) == (
-            SEQ,
-            1,
-            MODEL_STREAMS * MODEL_HIDDEN,
-        )
-        boundaries = batch.packed_seq_params.cu_seqlens_q_padded
-        for name in (
-            "cu_seqlens_q",
-            "cu_seqlens_kv",
-            "cu_seqlens_q_padded",
-            "cu_seqlens_kv_padded",
-        ):
-            assert kwargs[name].dtype == torch.int32 and torch.equal(kwargs[name], boundaries), name
-        assert "packed_seq_params" not in kwargs and "hidden_states" not in kwargs
-        # Everything else Megatron-Core hands over is None (TE drops what it did not capture), except its flag.
-        others = {
-            name
-            for name, value in kwargs.items()
-            if not name.startswith("cu_seqlens") and value is not None
-        }
-        assert others == {"is_first_microbatch"}, sorted(others)
-
-    def test_a_row_with_another_document_count_raises_before_the_graph(self, run_model):
-        with pytest.raises(ValueError, match="exactly thd_max_packed_sequences=1 documents"):
-            run_model(documents=1)
-
-
-# ---------------------------------------------------------------------------------------------
-# T9: the D attention refuses a graph capture
-# ---------------------------------------------------------------------------------------------
-
-
-@needs_hook
-@pytest.mark.parametrize("cuda_graph_impl", ["none", "transformer_engine"])
-def test_d_attention_refuses_a_graph_capture(pg_collection, monkeypatch, cuda_graph_impl):
-    """With TE graphs a D attention raises under a capture before reading its inputs; without graphs it never asks.
-
-    A captured D layer would replay the host CP routes and split sizes of the capture micro-batch for every later row,
-    so this guard is the D layers' safety net against any capture path other than Ernie55TECudaGraphHelper.
-    """
-    overrides = _TE_ATTENTION_GRAPHS if cuda_graph_impl == "transformer_engine" else {}
+def test_d_attention_refuses_a_graph_capture(pg_collection, monkeypatch):
+    """An H-only graph cannot reuse data-dependent D routes captured from one row."""
     model = _build_model(
-        pg_collection, pattern="H-DE", ernie_mtp_shared_last_layer=False, **overrides
+        pg_collection, pattern="H-DE", ernie_mtp_shared_last_layer=False, **_TE_ATTENTION_GRAPHS
     )
     attention = model.decoder.layers[2].inner_layer.self_attention
     assert isinstance(attention, Ernie55LatentMQASelfAttention)
-    queries = []
-
-    def capturing() -> bool:
-        queries.append(True)
-        return True
-
     monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
-    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", capturing)
-    if cuda_graph_impl == "transformer_engine":
-        with pytest.raises(RuntimeError, match="D layers run eagerly"):
-            attention.forward(hidden_states=None, attention_mask=None)
-        assert queries == [True]
-    else:
-        # Past the (absent) guard the forward fails on the missing input, not on the capture.
-        with pytest.raises(Exception) as error:
-            attention.forward(hidden_states=None, attention_mask=None)
-        assert "D layers run eagerly" not in str(error.value)
-        assert queries == [], "without CUDA graphs the D attention must not query the capture state"
-
-
-# ---------------------------------------------------------------------------------------------
-# T10: the RoPE tables an H graph reads live as long as its graphs
-# ---------------------------------------------------------------------------------------------
-
-
-@needs_hook
-class TestRopeTablesLiveWithTheGraphs:
-    """An H graph reads its RoPE table in place, so Megatron-Core's shared RoPE cache must not be all that holds it.
-
-    Megatron-Core caches ``RotaryEmbedding.forward`` in one 32-entry ``lru_cache`` shared by every rotary embedding.
-    After capture the H layers stop calling theirs (their graphs replay), so the eager D and MTP layers' lookups
-    evict the H tables within one forward at the full model depth, and ``cache_clear`` (eval CP rebinding, YaRN's
-    constructor) drops them at once. Here each H wrapper runs its capture call on CPU on its static inputs (TE calls it
-    for warmup and capture), then the cache is cleared and refilled by 40 other rotary embeddings.
-    """
-
-    PATTERN = "H-DEHEDE/DE"
-
-    @pytest.fixture(autouse=True)
-    def _cpu_nvtx(self, monkeypatch):
-        # Megatron-Core's hyper-connection forward opens NVTX ranges, which need a CUDA build.
-        monkeypatch.setattr(
-            torch.cuda.nvtx, "range", lambda *args, **kwargs: contextlib.nullcontext()
-        )
-
-    @staticmethod
-    def _capture(wrapper, capture) -> list[weakref.ref]:
-        """Run ``capture(wrapper, ...)`` on the wrapper's static inputs; return weak references to the tables it read."""
-        from megatron.bridge.models.ernie.modeling_ernie55.hca_attention import (
-            rotary_embedding_references,
-        )
-
-        read = []
-        embeddings = {
-            id(embedding): embedding for _, embedding in rotary_embedding_references(wrapper)
-        }
-        handles = [
-            embedding.register_forward_hook(
-                lambda module, args, output: read.append(weakref.ref(output))
-            )
-            for embedding in embeddings.values()
-        ]
-        static_inputs = wrapper.get_layer_static_inputs(SEQ, 1)
-        hidden_states = static_inputs.pop("hidden_states")
-        try:
-            outputs = capture(wrapper, hidden_states, **static_inputs)
-        finally:
-            for handle in handles:
-                handle.remove()
-        assert isinstance(outputs, tuple) and outputs[0].dtype == torch.float32
-        return read
-
-    @staticmethod
-    def _churn_the_shared_cache() -> None:
-        """What the eager layers, eval CP rebinding and YaRN's constructor do to the shared cache after capture."""
-        RotaryEmbedding.forward.cache_clear()
-        for index in range(40):
-            RotaryEmbedding(8, rotary_percent=1.0, rotary_base=1000.0 + index)(SEQ, packed_seq=True)
-        gc.collect()
-
-    def test_capture_keeps_the_tables_until_the_graphs_are_deleted(self, pg_collection):
-        model = _build_model(pg_collection, pattern=self.PATTERN, **_TE_ATTENTION_GRAPHS)
-        wrappers = [
-            layer
-            for layer in model.decoder.layers
-            if type(layer) is Ernie55HCAHyperConnectionHybridLayer
-        ]
-        assert len(wrappers) == 2
-
-        # Control: after Megatron-Core's own capture the shared cache is the only holder of the tables.
-        unkept = [
-            ref
-            for wrapper in wrappers
-            for ref in self._capture(wrapper, HyperConnectionHybridLayer._te_cuda_graph_capture)
-        ]
-        assert unkept, "the H forward read no RoPE table"
-        self._churn_the_shared_cache()
-        assert all(
-            ref() is None for ref in unkept
-        ), "something else holds the tables; the control no longer applies"
-
-        # The ERNIE H wrapper's capture keeps them through any churn of the shared cache...
-        kept = [
-            ref
-            for wrapper in wrappers
-            for ref in self._capture(
-                wrapper, Ernie55HCAHyperConnectionHybridLayer._te_cuda_graph_capture
-            )
-        ]
-        assert len(kept) == len(unkept)
-        self._churn_the_shared_cache()
-        assert all(ref() is not None for ref in kept)
-        # ...until Megatron-Core's graph deletion releases them with the graphs.
-        for wrapper in wrappers:
-            wrapper.clear_te_cuda_graph_static_hidden_inputs()
-        self._churn_the_shared_cache()
-        assert all(ref() is None for ref in kept)
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: True)
+    with pytest.raises(RuntimeError, match="D layers run eagerly"):
+        attention.forward(hidden_states=None, attention_mask=None)

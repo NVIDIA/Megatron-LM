@@ -50,6 +50,7 @@ from __future__ import annotations
 import math
 from collections.abc import Sequence
 from dataclasses import dataclass
+from functools import partial
 
 import torch
 from torch import Tensor
@@ -62,7 +63,8 @@ from megatron.bridge.models.ernie.modeling_ernie55.ops import record_pack_bounda
 from megatron.core.packed_seq_params import PackedSeqParams
 from megatron.core.transformer.experimental_attention_variant import dsa_layout
 from megatron.core.utils import get_pg_rank, get_pg_size
-from megatron.training.losses import validate_local_loss
+from megatron.training.config import RerunStateMachineConfig
+from megatron.training.losses import _checked_loss
 
 __all__ = [
     "IGNORE_LABEL",
@@ -114,13 +116,32 @@ def ernie55_per_row_lm_loss(
         check_for_nan_in_loss: Run the rerun state machine's NaN/Inf check on the local loss.
         check_for_spiky_loss: Run the rerun state machine's spiky-loss check on the local
             loss.
-
         spiky_loss_factor: Threshold multiplier for the spiky-loss check.
 
     Returns:
         ``(loss, num_tokens, {"lm loss": reporting})``: the scalar fp32 loss, an int ``1`` and
         the two-element fp32 reporting tensor.
     """
+    return _checked_loss(
+        loss_mask,
+        output_tensor,
+        loss_func=partial(_per_row_lm_loss, cp_group=cp_group),
+        checks=RerunStateMachineConfig(
+            check_for_nan_in_loss=check_for_nan_in_loss,
+            check_for_spiky_loss=check_for_spiky_loss,
+            spiky_loss_factor=spiky_loss_factor,
+        ),
+    )
+
+
+def _per_row_lm_loss(
+    loss_mask: Tensor,
+    output_tensor: Tensor,
+    *,
+    cp_group: torch.distributed.ProcessGroup | None,
+    model=None,
+) -> tuple[Tensor, Tensor, dict[str, Tensor]]:
+    """Normalize over the CP group before the native loss checks inspect this rank's loss."""
     mask = loss_mask.float()
     if mask.ndim == 1:
         mask = mask.unsqueeze(0)
@@ -139,12 +160,6 @@ def ernie55_per_row_lm_loss(
         torch.distributed.all_reduce(row_tokens, group=cp_group)
     row_tokens = row_tokens.clamp(min=1.0)
     loss = loss_sum * (cp_size / row_tokens)
-    validate_local_loss(
-        loss,
-        check_for_nan_in_loss=check_for_nan_in_loss,
-        check_for_spiky_loss=check_for_spiky_loss,
-        spiky_loss_factor=spiky_loss_factor,
-    )
     num_tokens = torch.ones((), dtype=torch.int, device=loss.device)
     reporting = torch.stack([loss_sum.detach() / row_tokens, loss.new_tensor(1.0 / cp_size)])
     return loss, num_tokens, {"lm loss": reporting}

@@ -27,7 +27,9 @@ DeepEP), and torch ops with a non-deterministic accumulation (``scatter_add_``,
 
 from __future__ import annotations
 
+import json
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Tuple
 
 # PR label that lets a kernel change merge without touching its determinism test
@@ -100,6 +102,22 @@ class KernelEntry:
     # Set (with a reason) only when a bit-exact test is impossible in CI, e.g. the kernel
     # needs hardware or a dependency the CI container lacks. Visible coverage debt.
     exempt_reason: str = ""
+
+
+def _bridge_kernels() -> Tuple[KernelEntry, ...]:
+    """Read Bridge's own registry without importing torch in the CI lint job."""
+    registry = Path(__file__).resolve().parents[2] / "bridge" / "determinism" / "kernels.json"
+    entries = json.loads(registry.read_text(encoding="utf-8"))
+    return tuple(
+        KernelEntry(
+            name=entry["name"],
+            sources=tuple(entry["sources"]),
+            tests=tuple(entry["tests"]),
+            kind=entry["kind"],
+            notes=entry["notes"],
+        )
+        for entry in entries
+    )
 
 
 # Test-file prefixes used below.
@@ -1560,71 +1578,7 @@ KERNELS: Tuple[KernelEntry, ...] = (
         "compared bitwise with the eager composition; the full eager-parity grid lives in "
         "tests/unit_tests/fusions/test_fused_attention_output_gate.py.",
     ),
-    # ---------------------------------------------------------------- ERNIE 5.5 (megatron.bridge)
-    KernelEntry(
-        name="ernie55_indexer_key_gradient",
-        sources=("megatron/bridge/models/ernie/modeling_ernie55/context_parallel.py",),
-        tests=("tests/unit_tests/bridge/ernie/test_ernie55_cp_gather_gpu.py",),
-        kind="triton",
-        notes="Exact row permutation for contiguous BF16 indexer gradients and double backward.",
-    ),
-    KernelEntry(
-        name="ernie55_moe_training",
-        sources=(
-            "megatron/bridge/models/ernie/modeling_ernie55/fused_situ_prob.py",
-            "megatron/bridge/models/ernie/modeling_ernie55/router_bias_counts.py",
-            "megatron/bridge/models/ernie/modeling_ernie55/muon.py",
-            "megatron/bridge/models/ernie/modeling_ernie55/expert_load.py",
-        ),
-        tests=(K + "test_ernie55_moe_kernels.py",),
-        kind="triton",
-        notes="SiTU gate probabilities, logical-owner counts and batched Muon updates.",
-    ),
-    KernelEntry(
-        name="ernie55_attention_training",
-        sources=(
-            "megatron/bridge/models/ernie/modeling_ernie55/fused_mhc.py",
-            "megatron/bridge/models/ernie/modeling_ernie55/ops.py",
-            "megatron/bridge/models/ernie/modeling_ernie55/chunked_multimax_kernels.py",
-            "megatron/bridge/models/ernie/modeling_ernie55/chunked_multimax_cuda.cu",
-            "megatron/bridge/models/ernie/modeling_ernie55/cuda_head.py",
-            "megatron/bridge/models/ernie/modeling_ernie55/chunked_head.py",
-            "megatron/bridge/models/ernie/modeling_ernie55/strict_mtp_head.py",
-        ),
-        tests=(K + "test_ernie55_attention_kernels.py",),
-        kind="triton",
-        notes="Hyper-connections, VHA, chunked multimax logits and strict MTP head gradients.",
-    ),
-    KernelEntry(
-        name="ernie55_fused_ops",
-        sources=("megatron/bridge/models/ernie/modeling_ernie55/fused_ops.py",),
-        tests=(K + "test_ernie55_kernels.py",),
-        kind="triton",
-        notes="The ERNIE 5.5 reference implementation's SiTU-GLU, multimax head and THD-CP local RoPE "
-        "kernels. SiTU-GLU and RoPE are elementwise in forward and backward; the multimax backward "
-        "writes one partial sum per block for the range and scale gradients, which the host sums in "
-        "a fixed order. test_ernie55_kernels.py replays every forward and input gradient.",
-    ),
-    KernelEntry(
-        name="ernie55_fused_dispatch",
-        sources=("megatron/bridge/models/ernie/modeling_ernie55/fused_dispatch.py",),
-        tests=(K + "test_ernie55_kernels.py",),
-        kind="dispatch",
-        notes="With ernie_fused_ops, routes Megatron Core's situ_glu (MLP, grouped experts, shared "
-        "expert) and cp_utils.apply_thd_cp_local_rope_unfused, and the ERNIE multimax head, to the "
-        "kernels in fused_ops.py for CUDA tensors in the layouts they take; everything else keeps "
-        "the eager path. The kernels' replays are in test_ernie55_kernels.py.",
-    ),
-    KernelEntry(
-        name="ernie55_router_scale",
-        sources=("megatron/bridge/models/ernie/modeling_ernie55/moe.py",),
-        tests=(K + "test_ernie55_kernels.py", K + "test_ernie55_moe_kernels.py"),
-        kind="torch-op",
-        notes="ernie55_topk_routing reads the learned per-expert scale as rho[top_indices], so its "
-        "backward is an accumulating index_put_ over every token that picked an expert. "
-        "test_ernie55_kernels.py replays the routing with each expert picked by hundreds of tokens "
-        "and non-uniform upstream gradients, and compares the scale gradient bitwise.",
-    ),
+    *_bridge_kernels(),
 )
 
 

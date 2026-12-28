@@ -1665,44 +1665,6 @@ class TestImportChecks:
         assert rounded > 0
 
 
-# ---------------------------------------------------------------------------------------------
-# FP8 block-scaled checkpoints (the released ERNIE-5.5-Flash-Base)
-# ---------------------------------------------------------------------------------------------
-
-
-def _blocks(shape: tuple[int, int], block: tuple[int, int]):
-    """Every (row slice, column slice, block index) of a matrix in ``block``-sized (edge: partial) blocks."""
-    for i, r0 in enumerate(range(0, shape[0], block[0])):
-        for j, c0 in enumerate(range(0, shape[1], block[1])):
-            yield slice(r0, r0 + block[0]), slice(c0, c0 + block[1]), (i, j)
-
-
-def _quantize_fp8(weight: torch.Tensor, block: tuple[int, int], *, ue8m0: bool = True):
-    """Block-quantize ``weight`` to E4M3 the way the released checkpoint is stored (power-of-two scales)."""
-    w = weight.double()
-    limit = torch.finfo(torch.float8_e4m3fn).max
-    grid = (-(-w.shape[0] // block[0]), -(-w.shape[1] // block[1]))
-    scale = torch.empty(grid, dtype=torch.float32)
-    quantized = torch.empty(w.shape, dtype=torch.float8_e4m3fn)
-    for rows, cols, index in _blocks(tuple(w.shape), block):
-        amax = w[rows, cols].abs().max().clamp(min=1e-30) / limit
-        value = torch.exp2(torch.ceil(torch.log2(amax))) if ue8m0 else amax
-        scale[index] = value.float()
-        scaled = (w[rows, cols] / scale[index].double()).clamp(-limit, limit)
-        quantized[rows, cols] = scaled.to(torch.float8_e4m3fn)
-    return quantized, scale
-
-
-def _dequantize_reference(
-    quantized: torch.Tensor, scale: torch.Tensor, block: tuple[int, int], dtype
-) -> torch.Tensor:
-    """The definition, one block at a time: ``weight[block] * scale_inv[block index]``."""
-    out = torch.empty(quantized.shape, dtype=torch.float32)
-    for rows, cols, index in _blocks(tuple(quantized.shape), block):
-        out[rows, cols] = quantized[rows, cols].float() * scale[index]
-    return out.to(dtype)
-
-
 class TestFP8Checkpoint:
     @pytest.mark.parametrize(
         ("shape", "block"),
@@ -1715,30 +1677,30 @@ class TestFP8Checkpoint:
     )
     @pytest.mark.parametrize("ue8m0", [True, False])
     def test_dequant_matches_the_blockwise_definition(self, shape, block, ue8m0):
-        weight = (
-            torch.randn(
-                shape, generator=torch.Generator().manual_seed(sum(shape)), dtype=torch.float64
-            )
-            * 3
-        )
-        quantized, scale = _quantize_fp8(weight, block, ue8m0=ue8m0)
-        expected = _dequantize_reference(quantized, scale, block, torch.bfloat16)
-        actual = dequantize_ernie55_fp8(quantized, scale, name="w", block=block)
-        assert actual.dtype == torch.bfloat16 and torch.equal(actual, expected)
-        # Power-of-two scales make the bf16 result exact (E4M3 has 4 significant bits).
+        # Input codes and scales are independent. A direct coordinate lookup handles
+        # rectangular blocks and the partial last row and column without a test quantizer.
+        gen = torch.Generator().manual_seed(sum(shape))
+        quantized = (torch.randn(shape, generator=gen) * 32).to(torch.float8_e4m3fn)
+        grid = tuple(-(-n // size) for n, size in zip(shape, block, strict=True))
+        scale = torch.rand(grid, generator=gen) + 0.25
         if ue8m0:
-            assert torch.equal(
-                actual.float(), _dequantize_reference(quantized, scale, block, torch.float32)
-            )
-        # The scale is applied per block: perturb one scale and only its block moves.
-        bumped = scale.clone()
-        bumped[-1, -1] *= 2
-        moved = dequantize_ernie55_fp8(quantized, bumped, name="w", block=block) != actual
-        rows, cols = (shape[0] - 1) // block[0] * block[0], (shape[1] - 1) // block[1] * block[1]
-        assert not moved[:rows].any() and not moved[:, :cols].any()
+            scale = torch.exp2(torch.randint(-6, 5, grid, generator=gen).float())
+        rows = torch.arange(shape[0]) // block[0]
+        cols = torch.arange(shape[1]) // block[1]
+        expected = quantized.float() * scale[rows[:, None], cols]
+        actual = dequantize_ernie55_fp8(quantized, scale, name="w", block=block)
+        assert actual.dtype == torch.bfloat16 and torch.equal(actual, expected.bfloat16())
+        if ue8m0:
+            assert torch.equal(actual.float(), expected)
+
+        scale[-1, -1] *= 2
+        changed = dequantize_ernie55_fp8(quantized, scale, name="w", block=block)
+        last = (rows[:, None] == rows[-1]) & (cols == cols[-1])
+        assert torch.equal(changed, torch.where(last, 2 * actual, actual))
 
     def test_dequant_rejects_mismatched_scales_and_dtypes(self):
-        quantized, scale = _quantize_fp8(torch.randn(300, 200, dtype=torch.float64), (128, 128))
+        quantized = torch.zeros(300, 200, dtype=torch.float8_e4m3fn)
+        scale = torch.ones(3, 2)
         with pytest.raises(
             ValueError,
             match=r"is \(3, 2\), but a 300 x 200 weight in 128 x 64 blocks needs \(3, 4\)",

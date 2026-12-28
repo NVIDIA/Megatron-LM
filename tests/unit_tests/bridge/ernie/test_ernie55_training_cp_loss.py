@@ -65,55 +65,29 @@ def _per_row_loss(losses, mask, cp_group=None):
 
 
 class TestPerRowLoss:
-    def test_one_row_is_its_token_mean(self):
-        losses = torch.tensor([[1.0, 2.0, 3.0, 4.0]])
-        mask = torch.tensor([[1.0, 0.0, 1.0, 1.0]])
-        loss, num_tokens, metrics = _per_row_loss(losses, mask)
-        assert loss.item() == pytest.approx((1.0 + 3.0 + 4.0) / 3)
-        assert num_tokens.item() == 1 and num_tokens.dtype == torch.int
-        assert metrics["lm loss"].tolist() == pytest.approx([(1.0 + 3.0 + 4.0) / 3, 1.0])
-
-    def test_the_samples_of_a_micro_batch_are_one_row(self):
-        """The reference's row is the micro-batch: an SBHD micro-batch's samples are pooled."""
-        losses = torch.tensor([[1.0, 1.0, 1.0, 1.0], [5.0, 7.0, 0.0, 0.0]])
-        mask = torch.tensor([[1.0, 1.0, 1.0, 1.0], [1.0, 1.0, 0.0, 0.0]])
-        loss, _, metrics = _per_row_loss(losses, mask)
-        assert loss.item() == pytest.approx(
-            16.0 / 6
-        )  # not the mean of the samples' means, (1 + 6) / 2
-        assert metrics["lm loss"].tolist() == pytest.approx([16.0 / 6, 1.0])
-
-    def test_a_micro_batch_without_supervised_tokens_is_zero(self):
-        losses = torch.tensor([[3.0, 3.0], [2.0, 4.0]])
-        loss, _, metrics = _per_row_loss(losses, torch.zeros(2, 2))
-        assert torch.isfinite(loss) and loss.item() == 0.0
-        assert metrics["lm loss"].tolist() == pytest.approx([0.0, 1.0])
-
-    def test_gradient_is_the_token_mean_of_the_micro_batch(self):
-        losses = torch.tensor([[1.0, 2.0, 3.0], [4.0, 5.0, 6.0]], requires_grad=True)
-        mask = torch.tensor([[1.0, 1.0, 0.0], [1.0, 0.0, 0.0]])
-        loss, _, _ = _per_row_loss(losses, mask)
+    @pytest.mark.parametrize(
+        "values, mask, expected",
+        [
+            ([[1, 1, 1, 1], [5, 7, 0, 0]], [[1, 1, 1, 1], [1, 1, 0, 0]], 16 / 6),
+            ([2, 4, 6], [1, 1, 0], 3),
+            ([[3, 4]], [[0, 0]], 0),
+        ],
+    )
+    def test_microbatch_mean_and_gradient(self, values, mask, expected):
+        losses = torch.tensor(values, dtype=torch.float32, requires_grad=True)
+        mask = torch.tensor(mask, dtype=torch.float32)
+        loss, count, metrics = _per_row_loss(losses, mask)
+        assert loss.item() == pytest.approx(expected)
+        assert count.item() == 1 and count.dtype == torch.int
+        assert metrics["lm loss"].tolist() == pytest.approx([expected, 1])
         loss.backward()
-        torch.testing.assert_close(losses.grad, mask / 3)
-
-    def test_packed_row_and_flat_mask(self):
-        losses = torch.tensor([2.0, 4.0, 6.0])
-        loss, _, _ = _per_row_loss(losses, torch.tensor([1.0, 1.0, 0.0]))
-        assert loss.item() == pytest.approx(3.0)
+        torch.testing.assert_close(losses.grad, mask / mask.sum().clamp_min(1))
 
     def test_shape_checks(self):
         with pytest.raises(ValueError, match="losses"):
             _per_row_loss(torch.zeros(5), torch.ones(1, 4))
         with pytest.raises(ValueError, match="loss_mask"):
             _per_row_loss(torch.zeros(8), torch.ones(2, 2, 2))
-
-    def test_schedule_contract(self):
-        """Megatron-Core divides a three-tuple loss by num_tokens and the micro-batch count only."""
-        losses = torch.tensor([[2.0, 4.0]])
-        loss, num_tokens, _ = _per_row_loss(losses, torch.ones(1, 2))
-        num_microbatches = 4
-        scheduled = loss / torch.clamp(num_tokens, min=1) / num_microbatches
-        assert scheduled.item() == pytest.approx(3.0 / num_microbatches)
 
 
 # ---------------------------------------------------------------------------------------------

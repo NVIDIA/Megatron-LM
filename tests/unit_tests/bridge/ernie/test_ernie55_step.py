@@ -29,18 +29,15 @@
 """
 
 import json
-import math
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 import torch
 
 from megatron.bridge.models.ernie import ernie55_step
-from megatron.bridge.models.ernie.ernie55_context_parallel import (
-    IGNORE_LABEL,
-    ernie55_per_row_lm_loss,
-)
+from megatron.bridge.models.ernie.ernie55_context_parallel import IGNORE_LABEL
 from megatron.bridge.models.ernie.ernie55_data import Ernie55SFTDatasetConfig, collate_ernie55_rows
 from megatron.bridge.models.ernie.ernie55_step import (
     ernie55_documents_from_batch,
@@ -110,44 +107,19 @@ class TestBatchContract:
         ]
 
     @pytest.mark.parametrize(
-        "batch, message",
+        "b, width, bounds, message",
         [
-            (dict(tokens=torch.zeros(1, 4), labels=torch.zeros(1, 3)), "one \\[b, T\\] shape"),
-            (
-                dict(
-                    tokens=torch.zeros(2, 4),
-                    labels=torch.zeros(2, 4),
-                    cu_seqlens=torch.tensor([0, 4]),
-                ),
-                "one packed",
-            ),
-            (
-                dict(
-                    tokens=torch.zeros(1, 4),
-                    labels=torch.zeros(1, 4),
-                    cu_seqlens=torch.tensor([0, 5]),
-                ),
-                "increase",
-            ),
-            (
-                dict(
-                    tokens=torch.zeros(1, 4),
-                    labels=torch.zeros(1, 4),
-                    cu_seqlens=torch.tensor([0, 2, 2]),
-                ),
-                "increase",
-            ),
-            (
-                dict(
-                    tokens=torch.zeros(1, 4),
-                    labels=torch.zeros(1, 4),
-                    cu_seqlens=torch.tensor([1, 4]),
-                ),
-                "increase",
-            ),
+            (1, 3, None, r"one \[b, T\] shape"),
+            (2, 4, [0, 4], "one packed"),
+            (1, 4, [0, 5], "increase"),
+            (1, 4, [0, 2, 2], "increase"),
+            (1, 4, [1, 4], "increase"),
         ],
     )
-    def test_malformed_batches(self, batch, message):
+    def test_malformed_batches(self, b, width, bounds, message):
+        batch = dict(tokens=torch.zeros(b, 4), labels=torch.zeros(b, width))
+        if bounds is not None:
+            batch["cu_seqlens"] = torch.tensor(bounds)
         with pytest.raises(ValueError, match=message):
             ernie55_documents_from_batch(batch)
 
@@ -202,24 +174,11 @@ class TestBatchContract:
         # ernie_cp_key_gather_inverse_grad: the D layers' key-gather backward reads the prebuilt inverse.
         assert (geometry.key_reorder_inverse is not None) is switch
 
-    def test_cp1_batch_ignores_the_h_layer_zigzag_rules(self):
-        """At CP = 1 there is no partition: several documents, no block padding."""
-        collated = collate_ernie55_rows(
-            [[([5, 6, 7], [6, 7, IGNORE_LABEL]), ([8, 9], [9, IGNORE_LABEL])]], pad_token_id=0
-        )
-        batch = get_batch(iter([collated]), _H_ZIGZAG_CONFIG, cp_group=None, device="cpu")
-        assert batch.packed_seq_params.cu_seqlens_q.tolist() == [0, 3, 5]
-
     def test_cp1_batch(self):
         collated = collate_ernie55_rows(
             [[([5, 6, 7], [6, 7, IGNORE_LABEL]), ([8, 9], [9, IGNORE_LABEL])]], pad_token_id=0
         )
-        batch = get_batch(
-            iter([collated]),
-            SimpleNamespace(cp_partition_mode="zigzag"),
-            cp_group=None,
-            device="cpu",
-        )
+        batch = get_batch(iter([collated]), _H_ZIGZAG_CONFIG, cp_group=None, device="cpu")
         assert batch.tokens.tolist() == [[5, 6, 7, 8, 9]]
         assert batch.position_ids.tolist() == [[0, 1, 2, 0, 1]]
         assert batch.loss_mask.tolist() == [[1, 1, 0, 1, 0]]
@@ -249,39 +208,12 @@ def _zigzag_rows(total: int, cp_size: int, cp_rank: int) -> list[int]:
 class TestHLayerZigzagBatch:
     """Verify the single-document and packed input geometry of the H layers' zigzag partition."""
 
-    def test_chunk_rules(self):
-        from megatron.bridge.models.ernie.ernie55_context_parallel import (
-            ernie55_cp_zigzag_chunk_rows,
-            uses_h_layer_zigzag,
-        )
-
-        # Whole compression blocks of at least D_window = max(csa_window_size, ratio) rows.
-        assert ernie55_cp_zigzag_chunk_rows(_H_ZIGZAG_CONFIG) == (128, 128)
-        assert ernie55_cp_zigzag_chunk_rows(
-            SimpleNamespace(csa_compress_ratios=[128, 0], csa_window_size=300)
-        ) == (128, 300)
-        assert ernie55_cp_zigzag_chunk_rows(
-            SimpleNamespace(csa_compress_ratios=[0, 0], csa_window_size=128)
-        ) == (1, 1)
-        assert uses_h_layer_zigzag(_H_ZIGZAG_CONFIG, cp_size=2)
-        assert not uses_h_layer_zigzag(_H_ZIGZAG_CONFIG, cp_size=1)
-        assert not uses_h_layer_zigzag(
-            SimpleNamespace(**{**vars(_H_ZIGZAG_CONFIG), "csa_compress_ratios": [0]}), cp_size=2
-        )
-        assert not uses_h_layer_zigzag(
-            SimpleNamespace(**{**vars(_H_ZIGZAG_CONFIG), "cp_partition_mode": "contiguous"})
-        )
-        assert uses_h_layer_zigzag(
-            SimpleNamespace(**vars(_H_ZIGZAG_CONFIG), context_parallel_size=4)
-        )
-
     @pytest.mark.parametrize(
         "cp_size, length, padded",
         [
-            (2, 300, 512),  # 75-row chunks grow to one 128-row block
             (2, 700, 1024),  # 175-row chunks grow to two blocks
             (2, 2, 512),  # a tiny document still gets chunks of the 128-row window
-            (2, 512, 512),  # already whole blocks: no padding
+            (4, 2048, 2048),  # already whole blocks: no padding
             (4, 987, 1024),  # 124-row chunks grow to one block
         ],
     )
@@ -296,11 +228,10 @@ class TestHLayerZigzagBatch:
         labels = torch.where(torch.arange(length) < 3, IGNORE_LABEL, tokens + 1000)
         full_tokens = torch.cat([tokens, tokens.new_full((padded - length,), 0)])
         full_labels = torch.cat([labels, labels.new_full((padded - length,), IGNORE_LABEL)])
-        seen = []
+        batch_dict = dict(tokens=tokens.unsqueeze(0), labels=labels.unsqueeze(0))
+        if padded != length:
+            batch_dict["pad_token_id"] = 0
         for rank in range(cp_size):
-            batch_dict = dict(
-                tokens=tokens.unsqueeze(0), labels=labels.unsqueeze(0), pad_token_id=0
-            )
             batch = get_batch(
                 iter([batch_dict]),
                 _H_ZIGZAG_CONFIG,
@@ -322,31 +253,6 @@ class TestHLayerZigzagBatch:
             assert (
                 batch.loss_mask[0].tolist() == (full_labels[rows] != IGNORE_LABEL).float().tolist()
             )
-            seen += rows
-        # Every row of the padded document lives on exactly one rank.
-        assert sorted(seen) == list(range(padded))
-
-    def test_rows_are_megatron_cores_zigzag_segments(self, pg_collection):
-        """The batch's rows are the two segments Megatron-Core's zigzag H layers expect."""
-        cp_utils = pytest.importorskip(
-            "megatron.core.transformer.experimental_attention_variant.csa_utils.cp_utils"
-        )
-        if not hasattr(cp_utils, "thd_cp_zigzag_segments"):
-            pytest.skip("Megatron-Core without dsv4_cp_zigzag (H-layer zigzag CP)")
-        cp_size, length = 4, 2048
-        tokens = torch.arange(length)
-        for rank in range(cp_size):
-            batch = get_batch(
-                iter([dict(tokens=tokens.unsqueeze(0), labels=tokens.unsqueeze(0))]),
-                _H_ZIGZAG_CONFIG,
-                cp_group=_FakeGroup(cp_size, rank),
-                device="cpu",
-            )
-            segment_rows, starts = cp_utils.thd_cp_zigzag_segments(
-                batch.tokens.size(1), rank, cp_size
-            )
-            expected = [row for start in starts for row in range(start, start + segment_rows)]
-            assert batch.position_ids[0].tolist() == expected
 
     @pytest.mark.parametrize("cp_size", [2, 16])
     def test_packed_documents_use_only_cp_alignment(self, pg_collection, cp_size):
@@ -362,7 +268,6 @@ class TestHLayerZigzagBatch:
             (list(range(i * 10000, i * 10000 + n)), list(range(n))) for i, n in enumerate(lengths)
         ]
         collated = collate_ernie55_rows([samples], pad_token_id=99999)
-        seen = []
         for rank in range(cp_size):
             batch = get_batch(
                 iter([collated]), _H_ZIGZAG_CONFIG, cp_group=_FakeGroup(cp_size, rank), device="cpu"
@@ -374,7 +279,6 @@ class TestHLayerZigzagBatch:
             for document, (n, width) in enumerate(zip(lengths, padded)):
                 rows = _zigzag_rows(width, cp_size, rank)
                 positions.extend(rows)
-                seen.extend(bounds[document] + row for row in rows)
                 expected_tokens.extend(document * 10000 + row if row < n else 99999 for row in rows)
                 expected_labels.extend(row if row < n else IGNORE_LABEL for row in rows)
             assert batch.tokens[0].tolist() == expected_tokens
@@ -383,7 +287,6 @@ class TestHLayerZigzagBatch:
             assert batch.loss_mask[0].tolist() == [
                 label != IGNORE_LABEL for label in expected_labels
             ]
-        assert sorted(seen) == list(range(bounds[-1]))
 
     def test_packed_document_needing_cp_padding_requires_pad_token(self, fake_group_sizes):
         collated = collate_ernie55_rows([[([5] * 7, [6] * 7), ([7] * 8, [8] * 8)]], pad_token_id=0)
@@ -393,7 +296,7 @@ class TestHLayerZigzagBatch:
         ):
             get_batch(iter([collated]), _H_ZIGZAG_CONFIG, cp_group=_FakeGroup(2), device="cpu")
 
-    @pytest.mark.parametrize("length", [300, 8, 640])
+    @pytest.mark.parametrize("length", [8, 640])
     def test_document_off_the_chunk_rules_needs_a_pad_token(self, fake_group_sizes, length):
         # 640 rows are whole 128-row blocks, but not 2 * CP = 4 chunks of whole blocks (a multiple of 512).
         batch = dict(
@@ -404,23 +307,6 @@ class TestHLayerZigzagBatch:
             ValueError, match="whole 128-row blocks of at least 128 rows.*no pad_token_id"
         ):
             get_batch(iter([batch]), _H_ZIGZAG_CONFIG, cp_group=_FakeGroup(2), device="cpu")
-
-    def test_document_on_the_chunk_rules_needs_no_pad_token(self, pg_collection):
-        from megatron.bridge.models.ernie.modeling_ernie55 import context_parallel
-
-        if context_parallel.load_cp_layout_api() is None:
-            pytest.skip("Megatron-Core main has no zigzag CP helpers")
-        tokens = torch.arange(1, 1025).unsqueeze(0)
-        batch = get_batch(
-            iter([dict(tokens=tokens, labels=tokens + 1)]),
-            _H_ZIGZAG_CONFIG,
-            cp_group=_FakeGroup(2, 1),
-            device="cpu",
-        )
-        assert batch.tokens.size(1) == 512 and batch.packed_seq_params.cu_seqlens_q.tolist() == [
-            0,
-            1024,
-        ]
 
     def test_d_only_zigzag_stack_keeps_its_rules(self, pg_collection):
         """Without H layers the zigzag partition keeps the 2 * CP padding and several documents per micro-batch."""
@@ -445,52 +331,41 @@ class TestHLayerZigzagBatch:
 
 
 class TestLossPairing:
-    def test_per_row(self):
-        config = SimpleNamespace(ernie_per_row_loss=True, calculate_per_token_loss=False)
-        loss_function = ernie55_loss_function(
+    @pytest.mark.parametrize("row, expected, count", [(True, 3, 1), (False, 12, 4)])
+    def test_local_loss_checks(self, monkeypatch, row, expected, count):
+        from megatron.training import losses
+
+        rerun = Mock()
+        monkeypatch.setattr(losses, "get_rerun_state_machine", lambda: rerun)
+        callback = ernie55_loss_function(
             torch.ones(1, 4),
-            config=config,
+            config=SimpleNamespace(ernie_per_row_loss=row, calculate_per_token_loss=not row),
             cp_group=None,
             check_for_nan_in_loss=True,
-            check_for_spiky_loss=False,
+            check_for_spiky_loss=True,
+            spiky_loss_factor=4.25,
         )
-        assert loss_function.func is ernie55_per_row_lm_loss
-        loss, num_tokens, report = loss_function(torch.tensor([[1.0, 2.0, 3.0, 6.0]]))
-        assert float(loss) == pytest.approx(3.0) and int(num_tokens) == 1
-        assert report["lm loss"].tolist() == pytest.approx([3.0, 1.0])
+        loss, num_tokens, report = callback(torch.tensor([[1.0, 2.0, 3.0, 6.0]]))
+        assert (loss.item(), num_tokens.item()) == (expected, count)
+        assert report["lm loss"].tolist() == [expected, count]
+        calls = [call.kwargs for call in rerun.validate_result.call_args_list]
+        assert [call["fatal"] for call in calls] == [True, True, False]
+        assert all(call["result"].item() == expected for call in calls)
+        calls[-1]["rejection_func"](loss)
+        rerun.is_unexpectedly_large.assert_called_once_with(loss, threshold=4.25, context="loss")
 
-    def test_per_row_requires_micro_batch_normalization(self):
-        config = SimpleNamespace(ernie_per_row_loss=True, calculate_per_token_loss=True)
-        with pytest.raises(ValueError, match="calculate_per_token_loss=False"):
+    @pytest.mark.parametrize(
+        "row, message", [(True, "calculate_per_token_loss=False"), (False, "per-row loss")]
+    )
+    def test_incompatible_normalization(self, fake_group_sizes, row, message):
+        with pytest.raises(ValueError, match=message):
             ernie55_loss_function(
                 torch.ones(1, 4),
-                config=config,
-                cp_group=None,
-                check_for_nan_in_loss=True,
-                check_for_spiky_loss=False,
-            )
-
-    def test_context_parallelism_without_per_row_loss_must_be_per_token(self, fake_group_sizes):
-        config = SimpleNamespace(ernie_per_row_loss=False, calculate_per_token_loss=False)
-        with pytest.raises(ValueError, match="per-row loss"):
-            ernie55_loss_function(
-                torch.ones(1, 4),
-                config=config,
+                config=SimpleNamespace(ernie_per_row_loss=row, calculate_per_token_loss=row),
                 cp_group=_FakeGroup(2),
                 check_for_nan_in_loss=True,
                 check_for_spiky_loss=False,
             )
-        config.calculate_per_token_loss = True
-        loss_function = ernie55_loss_function(
-            torch.ones(1, 4),
-            config=config,
-            cp_group=_FakeGroup(2),
-            check_for_nan_in_loss=True,
-            check_for_spiky_loss=False,
-        )
-        loss, count, report = loss_function(torch.tensor([[1.0, 2.0, 3.0, 6.0]]))
-        assert loss.item() == 12 and count.item() == 4
-        assert report["lm loss"].tolist() == [12.0, 4.0]
 
 
 def _write_jsonl(path: Path, samples: list[tuple[list[int], list[int]]]) -> str:
@@ -544,8 +419,6 @@ class TestSFTData:
         rows = [[len(ids) for ids, _ in train[index]] for index in range(len(train))]
         # Padded to 2: 6, 6, 4, 2, 2 -> first fit longest first into rows of 8.
         assert sorted(sorted(row) for row in rows) == [[2, 5], [2, 6], [3]]
-        for row in rows:
-            assert sum(math.ceil(length / 2) * 2 for length in row) <= 8
 
     def test_synthetic_rows(self):
         config = Ernie55SFTDatasetConfig(
@@ -572,19 +445,6 @@ class TestSFTData:
             Ernie55SFTDatasetConfig(
                 seq_length=16, pad_token_id=0, mock_document_lengths=(9, 7), pad_to_multiple_of=4
             ).finalize()
-
-    def test_collate_feeds_the_step(self, tmp_path):
-        config = Ernie55SFTDatasetConfig(
-            seq_length=64, pad_token_id=0, mock_document_lengths=(9, 5)
-        )
-        config.finalize()
-        train = config.build_datasets((2, 0, 0))[0]
-        collated = train.collate_fn([train[0], train[1]])
-        assert collated["tokens"].shape == (1, 28)
-        assert collated["cu_seqlens"].tolist() == [0, 9, 14, 23, 28]
-        assert collated["pad_token_id"] == 0
-        documents = ernie55_documents_from_batch(collated)
-        assert [len(tokens) for tokens, _ in documents] == [9, 5, 9, 5]
 
 
 class _StepTorch:

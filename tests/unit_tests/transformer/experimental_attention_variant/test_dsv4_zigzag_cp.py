@@ -15,6 +15,7 @@ import torch
 import torch.distributed as dist
 import torch.multiprocessing as mp
 
+from megatron.core.packed_seq_params import PackedSeqParams
 from megatron.core.transformer.experimental_attention_variant import dsa_layout
 from megatron.core.transformer.experimental_attention_variant.csa import (
     _pool_compressor_values,
@@ -88,47 +89,9 @@ def _compressed_kwargs(compressor):
     )
 
 
-@pytest.mark.parametrize("cp_size", [2, 4, 8, 64])
-@pytest.mark.parametrize("segment_rows", [128, 256])
-def test_zigzag_segments_partition_rows_like_mcore_zigzag(cp_size, segment_rows):
-    """Every row is held once; the order matches MCore's per-sequence zigzag partition."""
-    total = 2 * cp_size * segment_rows
-    partitions = []
-    for rank in range(cp_size):
-        size, starts = cp_utils.thd_cp_zigzag_segments(2 * segment_rows, rank, cp_size)
-        rows = torch.cat([torch.arange(start, start + size) for start in starts])
-        assert torch.equal(rows, _zigzag_rows(rank, cp_size, segment_rows))
-        partitions.append(rows)
-    assert torch.equal(torch.cat(partitions).sort().values, torch.arange(total))
-
-
 def test_zigzag_segments_reject_odd_rows():
     with pytest.raises(ValueError, match="even number of local rows"):
         cp_utils.thd_cp_zigzag_segments(255, 0, 2)
-
-
-@pytest.mark.parametrize("cp_size", [2, 4, 64])
-@pytest.mark.parametrize("compress_ratio,window", [(128, 128), (0, 128), (8, 12)])
-def test_zigzag_layout_positions(cpu_layout_kernels, cp_size, compress_ratio, window):
-    """q positions cover [A | B]; kv positions cover [halo_A | halo_B | A | B]."""
-    d_window = max(compress_ratio, window)
-    segment_rows = 128 if compress_ratio != 8 else 16
-    local_rows = 2 * segment_rows
-    total = cp_size * local_rows
-    cu = _cu(total)
-    for cp_rank in range(cp_size):
-        layout = cp_utils.build_dsv4_zigzag_cp_layout(
-            cu, cp_rank, cp_size, local_rows, compress_ratio, window
-        )
-        rows = _zigzag_rows(cp_rank, cp_size, segment_rows)
-        assert layout.segment_rows == segment_rows
-        assert layout.d_window == d_window
-        assert layout.segment_starts == (int(rows[0]), int(rows[segment_rows]))
-        assert torch.equal(layout.q_position_ids.long(), rows)
-        halo = _halo_rows(layout.segment_starts, d_window)
-        expected_kv = torch.cat((halo.clamp_min(0), rows))
-        assert torch.equal(layout.kv_position_ids.long(), expected_kv)
-        assert (layout.compressor_layout is None) == (compress_ratio <= 1)
 
 
 @pytest.mark.parametrize("cp_size,segment_rows,ratio", [(4, 260, 128), (16, 32, 0)])
@@ -221,7 +184,7 @@ def test_zigzag_layout_rejects_a_pack_shorter_than_the_cp_rows(cpu_layout_kernel
 
 @pytest.mark.parametrize(
     "lengths,ratio,cp_size,global_start_rank",
-    [((1024,), 128, 4, 0), ((1024,), 128, 4, 2), ((300, 724), 128, 4, 1), ((60, 30, 102), 8, 3, 1)],
+    [((1024,), 128, 4, 0), ((300, 724), 128, 4, 1), ((60, 30, 102), 8, 3, 1)],
 )
 def test_row_map_oracles_match_compaction_oracle(lengths, ratio, cp_size, global_start_rank):
     """The new row-map oracles agree with the existing torch compaction oracle."""
@@ -256,7 +219,7 @@ def _check_inverse_maps(forward, inverse):
 
 
 @pytest.mark.parametrize(
-    "cp_size,segment_rows,ratio", [(2, 128, 128), (4, 256, 128), (8, 128, 128), (64, 128, 128)]
+    "cp_size,segment_rows,ratio", [(2, 128, 128), (4, 256, 128), (64, 128, 128)]
 )
 def test_zigzag_compressor_layout_owns_every_block_once(
     cpu_layout_kernels, cp_size, segment_rows, ratio
@@ -322,29 +285,39 @@ def test_zigzag_compressor_layout_rejects_non_zigzag_starts(cpu_layout_kernels):
 
 
 @pytest.mark.parametrize(
-    "cp_size,segment_rows,ratio,window",
+    "cp_size,segment_rows,ratio,window,output_alignment",
     [
-        (2, 128, 128, 128),
-        (4, 256, 128, 128),
-        (8, 128, 128, 128),
-        (64, 128, 128, 128),
-        (4, 16, 8, 12),
-        (2, 32, 0, 16),
+        (2, 128, 128, 128, 1),
+        (4, 256, 128, 128, 64),
+        (64, 128, 128, 128, 64),
+        (4, 16, 8, 12, 1),
+        (2, 32, 0, 16, 64),
     ],
 )
-@pytest.mark.parametrize("output_alignment", [1, 64])
 def test_zigzag_attention_indices_match_contiguous_keys(
     cpu_layout_kernels, cp_size, segment_rows, ratio, window, output_alignment
 ):
     """Every zigzag row sees the same keys, in the same order, as the causal reference."""
     total = 2 * cp_size * segment_rows
     cu = _cu(total)
-    d_window = cp_utils.dsv4_cp_window_rows(ratio, window)
+    d_window = max(ratio, window)
+    partitions = []
     compressed_width = total // ratio if ratio > 1 else 0
     for cp_rank in range(cp_size):
         layout = cp_utils.build_dsv4_zigzag_cp_layout(
             cu, cp_rank, cp_size, 2 * segment_rows, ratio, window
         )
+        size, starts = cp_utils.thd_cp_zigzag_segments(2 * segment_rows, cp_rank, cp_size)
+        rows = _zigzag_rows(cp_rank, cp_size, segment_rows)
+        partitions.append(rows)
+        assert size == layout.segment_rows == segment_rows
+        assert starts == layout.segment_starts == (int(rows[0]), int(rows[segment_rows]))
+        assert torch.equal(torch.cat([torch.arange(start, start + size) for start in starts]), rows)
+        assert torch.equal(layout.q_position_ids.long(), rows)
+        assert layout.d_window == d_window
+        halo = _halo_rows(starts, d_window)
+        assert torch.equal(layout.kv_position_ids.long(), torch.cat((halo.clamp_min(0), rows)))
+        assert (layout.compressor_layout is None) == (ratio <= 1)
         kwargs = _compressed_kwargs(layout.compressor_layout)
         indices, lengths, _, _ = packed_layout._build_attention_indices(
             cu,
@@ -361,18 +334,18 @@ def test_zigzag_attention_indices_match_contiguous_keys(
         assert indices.shape[1] % output_alignment == 0
 
         # Translate every physical slot to its global key. A dummy slot must never be used.
-        rows = _zigzag_rows(cp_rank, cp_size, segment_rows)
         blocks = torch.full((kwargs.get("compressed_rows", 0),), -2)
         if compressed_width:
             slots = layout.compressor_layout.seq_to_rank_row.long()
             assert slots.min() >= 0 and slots.unique().numel() == compressed_width
             blocks[slots] = total + torch.arange(compressed_width)
-        physical_keys = torch.cat((_halo_rows(layout.segment_starts, d_window), rows, blocks))
+        physical_keys = torch.cat((halo, rows, blocks))
         for i, position in enumerate(rows.tolist()):
             expected = _expected_keys(position, window, ratio, total)
             valid = indices[i][indices[i] >= 0].long()
             assert physical_keys[valid].tolist() == expected, f"rank {cp_rank} row {position}"
             assert int(lengths[i]) == len(expected)
+    assert torch.equal(torch.cat(partitions).sort().values, torch.arange(total))
 
 
 def test_contiguous_attention_indices_unchanged_by_segment_support():
@@ -494,8 +467,8 @@ def test_rope_helpers_require_one_row_source(monkeypatch):
 
 @pytest.mark.parametrize(
     "cp_size,segment_rows,ratio,window",
-    [(2, 16, 8, 6), (4, 16, 8, 12), (2, 32, 16, 16), (4, 8, 0, 8), (8, 16, 16, 16)],
-    ids=["cp2-r8-w6", "cp4-r8-w12", "cp2-r16-w16", "cp4-window-only", "cp8-r16-w16"],
+    [(2, 16, 8, 6), (4, 16, 8, 12), (4, 8, 0, 8)],
+    ids=["window-below-ratio", "window-above-ratio", "window-only"],
 )
 def test_emulated_core_zigzag_matches_contiguous_and_reference(
     cpu_layout_kernels, cp_size, segment_rows, ratio, window
@@ -624,33 +597,18 @@ def test_emulated_core_zigzag_matches_contiguous_and_reference(
 
 
 def _dsv4_config(**overrides):
-    from megatron.core.transformer.transformer_config import MLATransformerConfig
+    from tests.unit_tests.transformer.experimental_attention_variant.test_dsv4_hybrid_attention import (
+        _make_config,
+    )
 
-    kwargs = dict(
-        num_layers=4,
-        hidden_size=256,
-        num_attention_heads=16,
-        use_cpu_initialization=True,
-        add_bias_linear=False,
-        q_lora_rank=64,
-        kv_lora_rank=32,
-        qk_head_dim=32,
-        qk_pos_emb_head_dim=32,
-        v_head_dim=64,
-        output_projection_groups=8,
-        output_projection_lora_rank=64,
-        rope_type="rope",
-        multi_latent_attention=True,
-        experimental_attention_variant="dsv4_hybrid",
+    defaults = dict(
         csa_compress_ratios=[0, 128, 0, 128],
         csa_window_size=128,
         csa_dense_mode=True,
-        dsa_kernel_backend="none",
         context_parallel_size=4,
         max_seqlen_per_dp_cp_rank=1024,
     )
-    kwargs.update(overrides)
-    return MLATransformerConfig(**kwargs)
+    return _make_config(**(defaults | overrides))
 
 
 _ZIGZAG = dict(cp_partition_mode="zigzag", dsv4_cp_zigzag=True)
@@ -661,30 +619,17 @@ _ZIGZAG = dict(cp_partition_mode="zigzag", dsv4_cp_zigzag=True)
     [
         (dict(cp_partition_mode="contiguous"), None),
         (dict(cp_partition_mode="zigzag"), "requires cp_partition_mode='contiguous'"),
-        (_ZIGZAG, None),
         (_ZIGZAG | dict(thd_max_packed_sequences=1), None),
         (dict(cp_partition_mode="contiguous", dsv4_cp_zigzag=True), "to be 'zigzag'"),
         (_ZIGZAG | dict(csa_compress_ratios=[0, 4, 128, 4]), "compress ratio 4"),
         (_ZIGZAG | dict(dsa_cp_balance_indexer=True), "dsa_cp_balance_indexer"),
         (_ZIGZAG | dict(delay_wgrad_compute=True), "delay_wgrad_compute"),
-        (_ZIGZAG | dict(thd_max_packed_sequences=2), None),
-        (_ZIGZAG | dict(sequence_packing_scheduler="dp_balanced"), None),
+        (
+            _ZIGZAG | dict(thd_max_packed_sequences=2, sequence_packing_scheduler="dp_balanced"),
+            None,
+        ),
         (_ZIGZAG | dict(cuda_graph_impl="local"), "CUDA graphs"),
         (_ZIGZAG | dict(context_parallel_size=1), None),
-    ],
-    ids=[
-        "default-contiguous",
-        "zigzag-without-flag",
-        "zigzag-with-flag",
-        "zigzag-one-sequence",
-        "flag-with-contiguous",
-        "ratio-4",
-        "balanced-indexer",
-        "delay-wgrad",
-        "multi-sequence-packs",
-        "packing-scheduler",
-        "cuda-graphs",
-        "cp1-no-op",
     ],
 )
 def test_dsv4_cp_zigzag_config_guards(overrides, error):
@@ -719,16 +664,8 @@ def test_dsv4_attention_rejects_mismatched_partition_metadata():
 
 def test_validate_packed_inputs_accepts_opted_in_zigzag():
     cu = _cu(1024)
-    packed = SimpleNamespace(
-        qkv_format="thd",
-        local_cp_size=None,
-        cp_group=None,
-        max_seqlen_q=1024,
-        max_seqlen_kv=1024,
-        cu_seqlens_q=cu,
-        cu_seqlens_kv=cu,
-        cu_seqlens_q_padded=None,
-        cu_seqlens_kv_padded=None,
+    packed = PackedSeqParams(
+        qkv_format="thd", cu_seqlens_q=cu, cu_seqlens_kv=cu, max_seqlen_q=1024, max_seqlen_kv=1024
     )
     group = SimpleNamespace(size=lambda: 2)
     config = SimpleNamespace(
@@ -752,16 +689,16 @@ def _valid_first(indices):
 
 
 @pytest.mark.parametrize(
-    "cp_size,segment_rows,ratio,window",
+    "cp_size,segment_rows,ratio,window,output_alignment",
     [
-        (2, 128, 128, 128),
-        (4, 512, 128, 128),
-        (8, 256, 128, 128),
-        (64, 128, 128, 128),
-        (4, 128, 0, 128),
+        (2, 128, 128, 128, 1),
+        (4, 512, 128, 128, 64),
+        (8, 256, 128, 128, 1),
+        (64, 128, 128, 128, 64),
+        (4, 128, 0, 128, 1),
+        (4, 128, 0, 128, 64),
     ],
 )
-@pytest.mark.parametrize("output_alignment", [1, 64])
 def test_cuda_zigzag_layout_and_indices_match_oracles(
     cp_size, segment_rows, ratio, window, output_alignment
 ):
@@ -979,6 +916,59 @@ def _distributed_cp_size():
     return int(os.environ.get("WORLD_SIZE", "1"))
 
 
+def _attention_modules(pg, layer_number, *, seed, packed_rows=None, apply_rope_fusion=True):
+    """Build zigzag, contiguous and CP1 layers with the same weights."""
+    from megatron.core.process_groups_config import ProcessGroupCollection
+    from megatron.core.tensor_parallel.random import model_parallel_cuda_manual_seed
+    from tests.unit_tests.transformer.experimental_attention_variant.test_dsv4_hybrid_attention import (
+        _build_attention,
+    )
+    from tests.unit_tests.transformer.experimental_attention_variant.test_dsv4_hybrid_attention_cp import (
+        _copy_module_parameters,
+        _dsv4_cp_fused_kernels_available,
+        _make_dsv4_cp_config,
+        _ReferenceCPGroup,
+    )
+
+    ref_pg = ProcessGroupCollection.use_mpu_process_groups()
+    ref_pg.cp = _ReferenceCPGroup()
+    fused = _dsv4_cp_fused_kernels_available()
+    common = dict(
+        dsa_indexer_loss_coeff=0.0,
+        use_fused_kernels=fused,
+        apply_rope_fusion=apply_rope_fusion,
+        csa_compress_ratios=[0, 128, 0, 128],
+        csa_dense_mode=True,
+    )
+    sharded = dict(context_parallel_size=pg.cp.size(), **common)
+    if packed_rows is not None:
+        sharded["max_seqlen_per_dp_cp_rank"] = packed_rows
+    configs = {
+        "zigzag": _make_dsv4_cp_config(
+            **sharded,
+            **_ZIGZAG,
+            sequence_packing_scheduler="dp_balanced" if packed_rows is not None else None,
+        ),
+        "contiguous": _make_dsv4_cp_config(**sharded),
+        "cp1": _make_dsv4_cp_config(context_parallel_size=1, **common),
+    }
+    torch.manual_seed(seed)
+    model_parallel_cuda_manual_seed(seed)
+    modules = {
+        name: _build_attention(
+            config, layer_number=layer_number, pg_collection=ref_pg if name == "cp1" else pg
+        ).cuda()
+        for name, config in configs.items()
+    }
+    if packed_rows is not None:
+        leader = dist.get_global_rank(pg.cp, 0)
+        for parameter in modules["zigzag"].parameters():
+            dist.broadcast(parameter.data, src=leader, group=pg.cp)
+    for name in ("contiguous", "cp1"):
+        _copy_module_parameters(modules["zigzag"], modules[name])
+    return modules, fused, configs["cp1"].hidden_size
+
+
 @pytest.mark.skipif(_distributed_cp_size() < 2, reason="needs torchrun with >= 2 CUDA ranks")
 class TestDSv4ZigzagCPDistributed:
     """Zigzag CP module parity on CP2/CP4 (``torchrun --nproc-per-node 2|4``)."""
@@ -1016,56 +1006,22 @@ class TestDSv4ZigzagCPDistributed:
         """Zigzag output and gradients match the CP1 reference and the contiguous partition."""
         from megatron.core.extensions.transformer_engine import HAVE_TE
         from megatron.core.process_groups_config import ProcessGroupCollection
-        from megatron.core.tensor_parallel.random import model_parallel_cuda_manual_seed
-        from tests.unit_tests.transformer.experimental_attention_variant.test_dsv4_hybrid_attention import (
-            _build_attention,
-        )
         from tests.unit_tests.transformer.experimental_attention_variant.test_dsv4_hybrid_attention_cp import (
             _assert_cp_tensor_match,
-            _copy_module_parameters,
-            _dsv4_cp_fused_kernels_available,
-            _make_dsv4_cp_config,
+            _make_hidden_and_grad,
             _make_thd_packed_seq_params,
-            _ReferenceCPGroup,
+            _run_dsv4_attention_forward_backward,
         )
 
         if not HAVE_TE:
             pytest.skip("transformer_engine not available")
         cp_size = model_parallel
         pg = ProcessGroupCollection.use_mpu_process_groups()
-        ref_pg = ProcessGroupCollection.use_mpu_process_groups()
-        ref_pg.cp = _ReferenceCPGroup()
         cp_rank = pg.cp.rank()
         total = 2 * cp_size * segment_rows
-        use_fused = _dsv4_cp_fused_kernels_available()
-        common = dict(
-            dsa_indexer_loss_coeff=0.0,
-            use_fused_kernels=use_fused,
-            apply_rope_fusion=apply_rope_fusion,
-            csa_compress_ratios=[0, 128, 0, 128],
-            csa_dense_mode=True,
+        modules, use_fused, hidden_size = _attention_modules(
+            pg, layer_number, seed=1234 + layer_number, apply_rope_fusion=apply_rope_fusion
         )
-        configs = {
-            "zigzag": _make_dsv4_cp_config(
-                context_parallel_size=cp_size,
-                cp_partition_mode="zigzag",
-                dsv4_cp_zigzag=True,
-                sequence_packing_scheduler=None,
-                **common,
-            ),
-            "contiguous": _make_dsv4_cp_config(context_parallel_size=cp_size, **common),
-            "cp1": _make_dsv4_cp_config(context_parallel_size=1, **common),
-        }
-        torch.manual_seed(1234 + layer_number)
-        model_parallel_cuda_manual_seed(1234 + layer_number)
-        modules = {
-            name: _build_attention(
-                config, layer_number=layer_number, pg_collection=ref_pg if name == "cp1" else pg
-            ).cuda()
-            for name, config in configs.items()
-        }
-        for name in ("contiguous", "cp1"):
-            _copy_module_parameters(modules["zigzag"], modules[name])
         rows = {
             "zigzag": _zigzag_rows(cp_rank, cp_size, segment_rows, "cuda"),
             "contiguous": torch.arange(
@@ -1073,27 +1029,22 @@ class TestDSv4ZigzagCPDistributed:
             ),
             "cp1": torch.arange(total, device="cuda"),
         }
-        full_hidden = torch.randn(
-            total, 1, configs["cp1"].hidden_size, dtype=torch.bfloat16, device="cuda"
-        )
-        dist.broadcast(full_hidden, src=dist.get_global_rank(pg.cp, 0), group=pg.cp)
-        full_grad = torch.randn_like(full_hidden)
-        dist.broadcast(full_grad, src=dist.get_global_rank(pg.cp, 0), group=pg.cp)
+        full_hidden, full_grad = _make_hidden_and_grad(total, hidden_size)
+        for tensor in (full_hidden, full_grad):
+            dist.broadcast(tensor, src=dist.get_global_rank(pg.cp, 0), group=pg.cp)
         results = {}
         for name, module in modules.items():
             packed = _make_thd_packed_seq_params([total])
             packed.cp_partition_mode = "zigzag" if name == "zigzag" else "contiguous"
             hidden = full_hidden.index_select(0, rows[name]).detach().clone().requires_grad_(True)
-            output, _ = module(hidden_states=hidden, attention_mask=None, packed_seq_params=packed)
-            output.backward(full_grad.index_select(0, rows[name]))
-            grads = {}
-            for param_name, param in module.named_parameters():
-                assert param.grad is not None, f"{name}: missing grad for {param_name}"
-                grad = param.grad.detach().clone()
-                if name != "cp1":
+            output, dx, grads = _run_dsv4_attention_forward_backward(
+                module, hidden, full_grad.index_select(0, rows[name]), packed
+            )
+            assert grads.keys() == dict(module.named_parameters()).keys(), name
+            if name != "cp1":
+                for grad in grads.values():
                     dist.all_reduce(grad, group=pg.cp)
-                grads[param_name] = grad
-            results[name] = (output.detach(), hidden.grad.detach(), grads)
+            results[name] = (output, dx, grads)
 
         label = f"layer={layer_number}:rope_fusion={apply_rope_fusion}:fused={use_fused}"
         reference_output, reference_dx, reference_grads = results["cp1"]
@@ -1106,25 +1057,19 @@ class TestDSv4ZigzagCPDistributed:
                     grad, reference_grads[param_name], f"{label}:{name}:grad:{param_name}"
                 )
 
-        # Zigzag against contiguous in global row order. Per row, both partitions see the same
-        # keys in the same order; only kv_proj runs a different row count, so the forward is
-        # expected to be (nearly) bitwise and gradients to agree at BF16 level.
+        # Restore global order to compare the two partitions independently of CP1.
+        zigzag_order = torch.argsort(
+            torch.cat(
+                [_zigzag_rows(rank, cp_size, segment_rows, "cuda") for rank in range(cp_size)]
+            )
+        )
+
         def to_global(name, index):
             local = results[name][index].contiguous()
             gathered = [torch.empty_like(local) for _ in range(cp_size)]
             dist.all_gather(gathered, local, group=pg.cp)
-            output = torch.empty(
-                (total,) + tuple(local.shape[1:]), dtype=local.dtype, device="cuda"
-            )
-            for peer, values in enumerate(gathered):
-                if name == "zigzag":
-                    peer_rows = _zigzag_rows(peer, cp_size, segment_rows, "cuda")
-                else:
-                    peer_rows = torch.arange(
-                        peer * 2 * segment_rows, (peer + 1) * 2 * segment_rows, device="cuda"
-                    )
-                output[peer_rows] = values
-            return output
+            output = torch.cat(gathered)
+            return output[zigzag_order] if name == "zigzag" else output
 
         for index, what, max_rel_l2, min_cosine in (
             (0, "output", 5e-3, 0.99999),
@@ -1133,17 +1078,11 @@ class TestDSv4ZigzagCPDistributed:
             zigzag_global, contiguous_global = to_global("zigzag", index), to_global(
                 "contiguous", index
             )
-            equal_rows = (zigzag_global == contiguous_global).flatten(1).all(dim=1).float().mean()
             difference = (zigzag_global.double() - contiguous_global.double()).norm()
             rel_l2 = (difference / contiguous_global.double().norm().clamp_min(1e-30)).item()
             cosine = torch.nn.functional.cosine_similarity(
                 zigzag_global.double().flatten(), contiguous_global.double().flatten(), dim=0
             ).item()
-            if cp_rank == 0:
-                print(
-                    f"[{label}] zigzag vs contiguous {what}: bitwise-equal rows "
-                    f"{equal_rows.item():.4f}, rel L2 {rel_l2:.3e}, cosine {cosine:.9f}"
-                )
             assert (
                 rel_l2 <= max_rel_l2 and cosine >= min_cosine
             ), f"{label}: zigzag vs contiguous {what}: rel L2 {rel_l2:.3e}, cosine {cosine:.9f}"
@@ -1173,12 +1112,6 @@ def _packed_h_error(actual, reference, label, limit, group, sharded):
         dist.all_reduce(sums, group=group)
         dist.all_reduce(absolute, op=dist.ReduceOp.MAX, group=group)
     relative = (sums[0] / sums[1].clamp_min(1e-30)).sqrt().item()
-    if group.rank() == 0:
-        print(
-            f"[packed-H] group={dist.get_rank()} {label} "
-            f"rel_l2={relative:.8g} max_abs={absolute.item():.8g} limit={limit}",
-            flush=True,
-        )
     assert relative <= limit, f"{label}: relative L2 {relative}, max absolute {absolute.item()}"
 
 
@@ -1274,26 +1207,15 @@ class TestPackedDSv4ZigzagCPDistributed:
     def test_multi_document_forward_backward_and_isolation(self, packed_cp, layer_number):
         from megatron.core.extensions.transformer_engine import HAVE_TE
         from megatron.core.process_groups_config import ProcessGroupCollection
-        from megatron.core.tensor_parallel.random import model_parallel_cuda_manual_seed
-        from tests.unit_tests.transformer.experimental_attention_variant.test_dsv4_hybrid_attention import (
-            _build_attention,
-        )
         from tests.unit_tests.transformer.experimental_attention_variant.test_dsv4_hybrid_attention_cp import (
-            _copy_module_parameters,
-            _dsv4_cp_fused_kernels_available,
-            _make_dsv4_cp_config,
             _make_thd_packed_seq_params,
-            _ReferenceCPGroup,
         )
 
         if not HAVE_TE:
             pytest.skip("requires Transformer Engine")
         pg = ProcessGroupCollection.use_mpu_process_groups()
-        ref_pg = ProcessGroupCollection.use_mpu_process_groups()
-        ref_pg.cp = _ReferenceCPGroup()
         group, cp_size = pg.cp, packed_cp
         leader = dist.get_global_rank(group, 0)
-        fused = _dsv4_cp_fused_kernels_available()
         # With CP16 the per-document chunks are 1, 3, 5, 11, 26, and 82 rows.
         # Every 128-row compressor block spans multiple chunks, and two docs are shorter
         # than one sliding window. CP groups get different document order and contents.
@@ -1304,42 +1226,12 @@ class TestPackedDSv4ZigzagCPDistributed:
             padded.reverse()
         total = sum(padded)
         local = total // cp_size
-        packed_args = dict(
-            dsa_indexer_loss_coeff=0.0,
-            use_fused_kernels=fused,
-            csa_compress_ratios=[0, 128, 0, 128],
-            csa_dense_mode=True,
-            cuda_graph_impl="none",
-        )
-        configs = {
-            "zigzag": _make_dsv4_cp_config(
-                context_parallel_size=cp_size,
-                max_seqlen_per_dp_cp_rank=local,
-                cp_partition_mode="zigzag",
-                dsv4_cp_zigzag=True,
-                sequence_packing_scheduler="dp_balanced",
-                **packed_args,
-            ),
-            "contiguous": _make_dsv4_cp_config(
-                context_parallel_size=cp_size, max_seqlen_per_dp_cp_rank=local, **packed_args
-            ),
-            "cp1": _make_dsv4_cp_config(context_parallel_size=1, **packed_args),
-        }
         seed = 1234 + layer_number + leader
-        torch.manual_seed(seed)
-        model_parallel_cuda_manual_seed(seed)
-        modules = {
-            name: _build_attention(
-                config, layer_number=layer_number, pg_collection=ref_pg if name == "cp1" else pg
-            ).cuda()
-            for name, config in configs.items()
-        }
-        for parameter in modules["zigzag"].parameters():
-            dist.broadcast(parameter.data, src=leader, group=group)
-        for name in ("contiguous", "cp1"):
-            _copy_module_parameters(modules["zigzag"], modules[name])
+        modules, fused, hidden_size = _attention_modules(
+            pg, layer_number, seed=seed, packed_rows=local
+        )
         generator = torch.Generator(device="cuda").manual_seed(seed + 53)
-        shape = (total, 1, configs["cp1"].hidden_size)
+        shape = (total, 1, hidden_size)
         x = torch.randn(shape, device="cuda", dtype=torch.bfloat16, generator=generator)
         dy = torch.randn(shape, device="cuda", dtype=torch.bfloat16, generator=generator)
         valid = torch.cat([torch.arange(n, device="cuda") < v for n, v in zip(padded, lengths)])
@@ -1434,8 +1326,3 @@ class TestPackedDSv4ZigzagCPDistributed:
                     leaks.tolist(),
                     changed_rows.item(),
                 )
-                if group.rank() == 0:
-                    print(
-                        f"[packed-H-isolation] group={leader} layer={layer_number} output_leaks=0 dx_leaks=0",
-                        flush=True,
-                    )

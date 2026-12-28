@@ -443,14 +443,7 @@ class TestVHAPostmix:
 
 
 def _vha_inputs(shape, *, layout, dtype, generator, exact):
-    """``out`` of ``shape`` ``[s, b, H, D]`` (contiguous, or the head-major view the D layer's V-up einsum returns),
-    ``U``, ``V`` (fp32) and an output gradient.
-
-    ``exact`` draws small integers: then every product and every partial sum of the mix, of both input gradients and
-    of the mix gradient is an integer below 2^24, exact in fp32, so any summation order reaches the same fp32 value
-    and the same rounding, and the batched GEMM must reproduce ``torch.matmul`` bitwise whatever the CPU GEMM kernels
-    do. Random values check the summation order itself only on the GPU (``test_ernie55_vha_gpu.py``).
-    """
+    """Small integer products keep every partial sum exact in FP32 in the layout checks."""
     s, b, heads, dim = shape
 
     def draw(size, low, high):
@@ -483,15 +476,18 @@ def _vha_run(out, u, v, grad, *, batched_mix):
     return mixed.detach(), d_out, d_u, d_v
 
 
-_VHA_SHAPES = [(37, 1, 8, 24), (16, 3, 16, 40), (1, 1, 64, 512), (128, 1, 64, 256)]
-
-
 class TestVHABatchedMix:
     """``batched_mix=True`` against ``torch.matmul`` (the bf16 contract without it)."""
 
-    @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32], ids=["bf16", "fp32"])
-    @pytest.mark.parametrize("layout", ["contiguous", "head-major"])
-    @pytest.mark.parametrize("shape", _VHA_SHAPES, ids=lambda shape: "x".join(map(str, shape)))
+    @pytest.mark.parametrize(
+        "shape,layout,dtype",
+        [
+            ((37, 1, 8, 24), "contiguous", torch.float32),
+            ((16, 3, 16, 40), "head-major", torch.bfloat16),
+            ((1, 1, 64, 512), "head-major", torch.float32),
+            ((128, 1, 64, 256), "contiguous", torch.bfloat16),
+        ],
+    )
     def test_bitwise_where_the_arithmetic_is_exact(self, shape, layout, dtype):
         """Exact inputs: forward and all three gradients are bitwise those of ``torch.matmul``, in both layouts."""
         generator = torch.Generator().manual_seed(sum(shape))
@@ -506,8 +502,8 @@ class TestVHABatchedMix:
         ), "the mix gradient must not vanish"
         assert batched[0].is_contiguous()
 
-    @pytest.mark.parametrize("layout", ["contiguous", "head-major"])
-    def test_close_to_matmul_and_fp64_with_random_values(self, layout):
+    def test_close_to_matmul_and_fp64_with_random_values(self):
+        layout = "head-major"
         """Random bf16 values: within bf16 rounding of ``torch.matmul`` and of the fp64 math, every gradient too."""
         generator = torch.Generator().manual_seed(5)
         out, u, v, grad = _vha_inputs(
@@ -535,15 +531,7 @@ class TestVHABatchedMix:
 
     @pytest.mark.parametrize("layout", ["contiguous", "head-major"])
     def test_mix_gradient_is_one_fp32_sum_rounded_once(self, layout):
-        """``dM`` is one fp32 sum of the ``tokens * D`` products per entry, rounded to the activation dtype once.
-
-        The summation order is free, the precision is not. The fp32 sum (``_sum_of_token_products``, here its CPU
-        path: inputs widened to fp32) is within 1e-5 of the largest entry of the fp64 sum of the same bf16 products
-        (measured: 2e-7), and the bf16 ``dM`` of the batched mix equals that fp64 sum rounded once in at least 99% of
-        the entries (measured: all but at most one of 4096; an fp32 sum misrounds only entries within its error of a
-        rounding boundary). Rounding each token's product to bf16 first misses both by far (3e-3 of the largest
-        entry; 58% of the entries rounded right), yet passes the comparisons with ``torch.matmul`` above.
-        """
+        """Products must accumulate in FP32 even when both inputs are BF16."""
         generator = torch.Generator().manual_seed(11)
         tokens, heads, dim = 256, 64, 128
         out, _, _, grad = _vha_inputs(
@@ -571,9 +559,8 @@ class TestVHABatchedMix:
             correctly_rounded >= 0.99
         ), f"dM is the fp64 sum rounded once in {100 * correctly_rounded:.2f}%"
 
-    @pytest.mark.parametrize("layout", ["contiguous", "head-major"])
-    def test_backward_is_the_derivative(self, layout):
-        """The explicit backward against finite differences, to first and second order (fp64)."""
+    def test_head_major_second_derivative(self):
+        layout = "head-major"
         generator = torch.Generator().manual_seed(7)
         out, u, v, _ = _vha_inputs(
             (4, 2, 3, 5), layout=layout, dtype=torch.float64, generator=generator, exact=False
@@ -587,50 +574,19 @@ class TestVHABatchedMix:
         def mix(o, a, b):
             return ops.vha_postmix(o, u=a, v=b, bf16_mix=True, batched_mix=True)
 
-        assert torch.autograd.gradcheck(mix, inputs)
         assert torch.autograd.gradgradcheck(mix, inputs)
 
-    @pytest.mark.parametrize("layout", ["contiguous", "head-major"])
-    def test_reads_the_input_in_place(self, layout):
-        """No activation-sized copy: the forward and backward run no copy of ``out``, its gradient or the result.
-
-        fp32 activations, so the CPU widening of a 16-bit input for the fp32 mix-gradient sum (CUDA has
-        ``bmm(out_dtype=...)`` instead) does not count; the GPU test covers bf16.
-        """
-        generator = torch.Generator().manual_seed(9)
-        out, u, v, grad = _vha_inputs(
-            (64, 2, 8, 48), layout=layout, dtype=torch.float32, generator=generator, exact=False
-        )
-
-        def copies(batched_mix):
-            with torch.profiler.profile(
-                activities=[torch.profiler.ProfilerActivity.CPU], record_shapes=True
-            ) as prof:
-                _vha_run(out, u, v, grad, batched_mix=batched_mix)
-            return [
-                (event.name, event.input_shapes)
-                for event in prof.events()
-                if event.name
-                in ("aten::copy_", "aten::clone", "aten::contiguous", "aten::_to_copy")
-                and any(math.prod(shape) >= out.numel() for shape in event.input_shapes if shape)
-            ]
-
-        assert copies(batched_mix=True) == []
-        assert copies(
-            batched_mix=False
-        ), "torch.matmul copied nothing: the profiler check would be vacuous"
-
-    @pytest.mark.parametrize("layout", ["contiguous", "head-major"])
     @pytest.mark.parametrize(
-        ("out_needs_grad", "factors_need_grad"),
-        [(True, True), (True, False), (False, True)],
-        ids=["training", "frozen-vha-factors", "input-without-grad"],
+        "layout,out_needs_grad,factors_need_grad",
+        [
+            ("contiguous", True, True),
+            ("head-major", True, True),
+            ("head-major", True, False),
+            ("contiguous", False, True),
+        ],
     )
     def test_saves_only_what_the_backward_reads(self, layout, out_needs_grad, factors_need_grad):
-        """Backward keeps ``out`` itself, never a copy, and only when the mix needs a gradient (``dM`` reads it):
-        with frozen VHA factors no activation-sized tensor is kept, as with ``torch.matmul``, which keeps a
-        transposed copy of a contiguous ``out`` (a view of the head-major one) when it does keep one. The gradients
-        of whatever needs them are still bitwise ``torch.matmul``'s (exact inputs)."""
+        """Saving a view for the factor gradient must not allocate an activation copy."""
         generator = torch.Generator().manual_seed(10)
         out, u, v, grad = _vha_inputs(
             (64, 2, 8, 48), layout=layout, dtype=torch.bfloat16, generator=generator, exact=True

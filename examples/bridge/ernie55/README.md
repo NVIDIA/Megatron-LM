@@ -22,6 +22,18 @@ python -c 'import megatron.bridge, megatron.core; print(megatron.bridge.__file__
 Both paths should point to this checkout. The [256K guide](README-256k.md) covers
 the optional standalone MoK package, cuTeMoK and the architecture-specific CUDA head.
 
+The standard SFT recipes use grouped GEMMs. The optimized 256K MoK recipe
+also needs routed-only SiTU, split expert weights and a bounded workspace.
+The ARM64 dev image builds [MoK b436379](https://github.com/QiZhangNV/mixture-of-kittens/pull/11).
+Check both the owner-only and replicated paths in a fresh four-GPU process
+on GB200 or GB300. The test compares outputs, input gradients, gate gradients
+and the FP32 gradients on the logical owners through checkpoint replay.
+
+```bash
+torchrun --standalone --nproc-per-node=4 -m pytest -q \
+  tests/unit_tests/bridge/ernie/test_ernie55_mok_virtual_experts.py
+```
+
 ## Select a recipe
 
 | Recipe | GPUs | Row length | CP | EP | PP |

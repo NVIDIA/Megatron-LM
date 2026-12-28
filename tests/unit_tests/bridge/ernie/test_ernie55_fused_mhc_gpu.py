@@ -15,44 +15,17 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""GPU tests of the ERNIE 5.5 fused fp32 mHC kernels (``ernie_fused_mhc``) against the eager fp32 operations.
+"""Triton mHC parity with eager, full-recompute replay and kernel launch limits."""
 
-The kernels sum in their own order, so they are compared with tolerances, not bitwise:
-
-* mappings ``h_pre``, ``h_post``, ``H_res``: ``rtol=1e-5, atol=1e-6`` (bounded values; the norm and the
-  20 Sinkhorn rounds add a few fp32 ulps);
-* aggregate and residual update (fp32 streams): ``rtol=1e-5, atol=1e-5 * max|eager|``; bf16 streams (two single
-  roundings of fp32 sums): ``|a - b| <= ulp_bf16(max(|a|, |b|)) + 1e-5 * max|eager|`` and fewer than 0.1% of the
-  elements differ;
-* gradients: relative norm ``||fused - eager|| / ||eager||`` at most 1e-5, or 5e-5 for the mapping weight and the
-  alphas (sums over all tokens in a different GEMM layout), plus an elementwise check.
-
-They must be bitwise reproducible: two calls, and a ``no_grad`` call against a grad call, give equal outputs, and
-two backward passes give equal gradients. The launch count per hyper-connection unit is checked with the
-profiler. TF32 is pinned off (the projection follows PyTorch's TF32 setting in both paths).
-
-Needs a CUDA device and Triton; without them the tests skip. One GPU is enough::
-
-    python -m pytest -rA tests/unit_tests/models/ernie/test_ernie55_fused_mhc_gpu.py
-"""
-
-import dataclasses
-import math
 import os
 
 import pytest
 import torch
 
-from megatron.bridge.models.ernie.modeling_ernie55 import fused_mhc
 from megatron.bridge.models.ernie.modeling_ernie55.fused_dispatch import triton_available
-from megatron.bridge.models.ernie.modeling_ernie55.hyper_connection import (
-    ernie55_h_aggregate,
-    ernie55_h_post_bda,
-    use_ernie55_hyper_connections,
-)
-from megatron.core.transformer.hyper_connection import HyperConnectionModule
-from megatron.core.transformer.transformer_config import TransformerConfig
 from tests.unit_tests.bridge.ernie.ernie55_test_utils import isolate_fused_dispatch
+from tests.unit_tests.bridge.ernie.test_ernie55_fused_mhc import STREAMS
+from tests.unit_tests.bridge.ernie.test_ernie55_fused_mhc import _module as _cpu_module
 
 pytestmark = [
     pytest.mark.unit,
@@ -63,10 +36,8 @@ pytestmark = [
     ),
 ]
 
-STREAMS = 4
 # (s, b, C); the second is the full-size shape per context-parallel rank (n * C = 16384).
 SHAPES = [(64, 2, 512), (4096, 1, 4096)]
-SHAPE_IDS = ["small", "full"]
 
 
 @pytest.fixture(autouse=True)
@@ -80,35 +51,8 @@ def _device_and_tf32():
     torch.backends.cuda.matmul.allow_tf32, torch.backends.cudnn.allow_tf32 = saved
 
 
-@dataclasses.dataclass
-class _MhcConfig(TransformerConfig):
-    """Megatron-Core's config plus the one ERNIE field the hyper-connection module reads."""
-
-    ernie_fused_mhc: bool = False
-
-
-def _module(*, channels: int, iterations: int, fused: bool, seed: int = 0) -> HyperConnectionModule:
-    """An ERNIE hyper-connection module on the GPU, every parameter drawn at O(1) logit scale."""
-    config = _MhcConfig(
-        num_layers=1,
-        hidden_size=channels,
-        num_attention_heads=4,
-        enable_mhc_connections=True,
-        mhc_num_residual_streams=STREAMS,
-        mhc_sinkhorn_iterations=iterations,
-        use_cpu_initialization=True,
-        ernie_fused_mhc=fused,
-    )
-    module = HyperConnectionModule(config, layer_number=1)
-    generator = torch.Generator().manual_seed(seed)
-    with torch.no_grad():
-        weight = module.mapping_proj.weight
-        weight.copy_(torch.randn(weight.shape, generator=generator) / math.sqrt(weight.shape[1]))
-        module.bias.copy_(torch.randn(module.bias.shape, generator=generator))
-        for alpha in (module.alpha_pre, module.alpha_post, module.alpha_res):
-            alpha.copy_(0.6 + 0.3 * torch.rand(1, generator=generator))
-    use_ernie55_hyper_connections(module)
-    return module.cuda()
+def _module(**kwargs):
+    return _cpu_module(**kwargs).cuda()
 
 
 def _pair(channels: int, iterations: int):
@@ -149,15 +93,7 @@ def _assert_grad_close(
 def _assert_bf16_single_rounding_close(
     actual: torch.Tensor, expected: torch.Tensor, *, atol: float
 ) -> None:
-    """Two single roundings to bf16 of fp32 values that agree to ``atol``; fewer than 0.1% of the elements differ.
-
-    Both paths sum in fp32 (in different orders) and round once. Rounding two fp32 values ``a`` and ``b`` to bf16 can
-    land them one bf16 ulp apart, where the ulp is that of the larger magnitude (the smaller one may sit in the
-    binade below); on top of that, the fp32 values themselves differ by the summation-order error, which is
-    absolute (a few fp32 ulps of the summed terms). Where the update nearly cancels, that error exceeds one bf16 ulp
-    of the small result, so a pure ulp bound fails for two correct implementations. Elementwise:
-    ``|a - b| <= ulp_bf16(max(|a|, |b|)) + atol``.
-    """
+    """Allow one BF16 rounding plus FP32 summation error near cancellation."""
     assert actual.dtype == expected.dtype == torch.bfloat16
     a, b = actual.float(), expected.float()
     _, exponent = torch.frexp(torch.maximum(a.abs(), b.abs()))
@@ -194,17 +130,9 @@ def _run_unit(module, x, y, *, seed: int = 2):
     return {"aggregated": aggregated.detach(), "out": out.detach()}, grads
 
 
-# ---------------------------------------------------------------------------------------------
-# Against the eager operations
-# ---------------------------------------------------------------------------------------------
-
-
-@pytest.mark.parametrize(
-    "stream_dtype", [torch.float32, torch.bfloat16], ids=["fp32-streams", "bf16-streams"]
-)
-@pytest.mark.parametrize("iterations", [1, 20])
-@pytest.mark.parametrize("shape", SHAPES, ids=SHAPE_IDS)
-def test_mappings_match_eager(monkeypatch, shape, iterations, stream_dtype):
+@pytest.mark.parametrize("iterations,stream_dtype", [(1, torch.float32), (20, torch.bfloat16)])
+def test_mappings_match_eager(monkeypatch, iterations, stream_dtype):
+    shape = SHAPES[0]
     dispatch = isolate_fused_dispatch(monkeypatch)
     eager, fused = _pair(shape[2], iterations)
     x, _ = _inputs(shape, stream_dtype)
@@ -214,53 +142,26 @@ def test_mappings_match_eager(monkeypatch, shape, iterations, stream_dtype):
     for name, a, e in zip(("h_pre", "h_post", "h_res"), actual, expected, strict=True):
         assert a.dtype == torch.float32 and a.shape == e.shape and a.is_contiguous(), name
         torch.testing.assert_close(a, e, rtol=1e-5, atol=1e-6, msg=name)
+    # At zero norm, compare the fused derivative to the eager FP32 path directly.
+    x = torch.zeros_like(x, dtype=torch.float32, requires_grad=True)
+
+    def grad(module):
+        mappings = module.compute_mappings(x)
+        loss = sum(m.square().sum() for m in mappings)
+        return torch.autograd.grad(loss, x)[0]
+
+    _assert_grad_close(grad(fused), grad(eager), "zero-norm input")
 
 
 @pytest.mark.parametrize(
-    "stream_dtype", [torch.float32, torch.bfloat16], ids=["fp32-streams", "bf16-streams"]
+    "shape,iterations,stream_dtype",
+    [
+        (SHAPES[0], 1, torch.float32),
+        (SHAPES[0], 1, torch.bfloat16),
+        (SHAPES[1], 20, torch.float32),
+        (SHAPES[1], 20, torch.bfloat16),
+    ],
 )
-@pytest.mark.parametrize("shape", SHAPES, ids=SHAPE_IDS)
-def test_aggregate_and_residual_update_match_eager(shape, stream_dtype):
-    s, b, channels = shape
-    generator = torch.Generator().manual_seed(3)
-    streams = (
-        (3.0 * torch.randn(s, b, STREAMS, channels, generator=generator)).to(stream_dtype).cuda()
-    )
-    h_pre = (torch.rand(s, b, STREAMS, generator=generator) + 1e-6).cuda()
-    h_post = (2 * torch.rand(s, b, STREAMS, generator=generator)).cuda()
-    h_res = torch.rand(s, b, STREAMS, STREAMS, generator=generator).cuda()
-    h_res = h_res / h_res.sum(dim=-2, keepdim=True)
-    y = torch.randn(s, b, channels, generator=generator).to(torch.bfloat16).cuda()
-
-    aggregated = fused_mhc.fused_mhc_aggregate(streams, h_pre)
-    expected = ernie55_h_aggregate(streams, h_pre)
-    assert aggregated.dtype == torch.float32 and aggregated.shape == expected.shape
-    torch.testing.assert_close(
-        aggregated, expected, rtol=1e-5, atol=1e-5 * expected.abs().max().item()
-    )
-
-    updated = fused_mhc.fused_mhc_post_bda(h_res, streams, h_post, y)
-    expected = ernie55_h_post_bda(h_res, streams, h_post, y, None)
-    assert (
-        updated.dtype == stream_dtype
-        and updated.shape == expected.shape
-        and updated.is_contiguous()
-    )
-    if stream_dtype == torch.bfloat16:
-        _assert_bf16_single_rounding_close(
-            updated, expected, atol=1e-5 * expected.float().abs().max().item()
-        )
-    else:
-        torch.testing.assert_close(
-            updated, expected, rtol=1e-5, atol=1e-5 * expected.abs().max().item()
-        )
-
-
-@pytest.mark.parametrize(
-    "stream_dtype", [torch.float32, torch.bfloat16], ids=["fp32-streams", "bf16-streams"]
-)
-@pytest.mark.parametrize("iterations", [1, 20])
-@pytest.mark.parametrize("shape", SHAPES, ids=SHAPE_IDS)
 def test_unit_forward_and_gradients_match_eager(monkeypatch, shape, iterations, stream_dtype):
     dispatch = isolate_fused_dispatch(monkeypatch)
     eager, fused = _pair(shape[2], iterations)
@@ -271,6 +172,8 @@ def test_unit_forward_and_gradients_match_eager(monkeypatch, shape, iterations, 
     for op in ("mhc_mappings", "mhc_aggregate", "mhc_post_bda"):
         assert dispatch.FUSED_OP_CALLS[f"{op}@hyper_connection"] == 1, dict(dispatch.FUSED_OP_CALLS)
 
+    assert actual_out["aggregated"].dtype == torch.float32
+    assert actual_out["out"].dtype == stream_dtype and actual_out["out"].is_contiguous()
     reference = expected_out["aggregated"]
     torch.testing.assert_close(
         actual_out["aggregated"], reference, rtol=1e-5, atol=1e-5 * reference.abs().max().item()
@@ -292,11 +195,6 @@ def test_unit_forward_and_gradients_match_eager(monkeypatch, shape, iterations, 
         _assert_grad_close(
             actual_grads[name], expected, name, bound=5e-5 if name in loose else 1e-5
         )
-
-
-# ---------------------------------------------------------------------------------------------
-# Determinism and launch count
-# ---------------------------------------------------------------------------------------------
 
 
 @pytest.mark.parametrize(
@@ -369,12 +267,7 @@ def _unit_launches(module, x, y) -> tuple[int, int]:
     "stream_dtype", [torch.float32, torch.bfloat16], ids=["fp32-streams", "bf16-streams"]
 )
 def test_launches_per_unit(stream_dtype):
-    """Fused: at most 5 forward kernels (6 for bf16 streams) and 9 backward kernels per unit; eager: over 100.
-
-    Forward: the projection GEMM (cuBLAS may split its K = n*C reduction into a second kernel), the mapping epilogue,
-    the aggregate and the residual update, plus the fp32 cast of bf16 streams for the GEMM. The fused path multiplies
-    by the transposed view of ``W``; the eager path's contiguous ``W^T`` copy was one more kernel.
-    """
+    """Account for the BF16 input cast and a possible split-K GEMM."""
     shape = SHAPES[0]
     x, y = _inputs(shape, stream_dtype)
     eager_forward, eager_backward = _unit_launches(

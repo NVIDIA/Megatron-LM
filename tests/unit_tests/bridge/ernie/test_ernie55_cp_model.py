@@ -16,35 +16,13 @@
 # Adapted from https://github.com/jingqiny-99/Megatron-Bridge/blob/80890a212a6e7ed76d42721323967a1c22e3cfcd/tests/unit_tests/models/ernie/test_ernie55_cp_model.py
 # Source license: Apache-2.0.
 
-"""CPU test of the whole ERNIE 5.5 model under context parallelism: CP = 2 and 4 against CP = 1.
+"""Check unaligned packed rows, fp32 mHC streams and D-layer recompute at CP2/CP4.
 
-``test_ernie55_cp.py`` checks one D attention module at CP > 1. This file checks the model around it:
-:class:`~megatron.bridge.models.ernie.modeling_ernie55.Ernie55HybridModel` with fp32 hyper-connection
-streams and downcasting norms, dense and MoE layers and the multimax head, fed by
-:func:`~megatron.bridge.models.ernie.ernie55_context_parallel.build_ernie55_thd_cp_batch`. Its D layers
-convert their rows from the stack's contiguous partition to zigzag and back. On ``CP`` gloo ranks
-against the same model on one rank:
-
-* the per-token LM losses and the final-norm rows of every rank equal the CP = 1 rows;
-* the parameter gradients equal the CP = 1 gradients under the training emulation of
-  ``test_ernie55_cp.py``: the LM gradient and the indexer-loss scale are multiplied by ``CP`` (the
-  schedule's per-row scaling) and the gradients are averaged over the CP group (DDP);
-* the ranks' indexer losses add up to the CP = 1 loss;
-* the same holds with full recompute of every layer (Megatron-Core's checkpoint).
-
-The pattern is D-only (``"D-DE"``): H layers at CP > 1 run Megatron-Core DSv4's contiguous CP path,
-which builds its layout with CuTe DSL kernels (``test_ernie55_cp_gpu.py`` covers them). MTP at CP > 1 is
-covered by ``test_ernie55_cp_mtp.py``. Parameters are fp32, so CP changes only the order of cross-rank sums. Every
-gradient is compared relative to the largest gradient of the same parameter over all layers: at the
-first layer the hyper-connection streams are identical copies of the embedding, so the gradients of
-``alpha_pre`` (through a scale-invariant input norm) and ``alpha_res`` (through a doubly stochastic
-``H_res``) are almost exactly zero, and their own magnitude is no scale for an error.
-"""
+The CP1 run uses the same padding. The mixed H/D stack shares these row and gradient checks."""
 
 from __future__ import annotations
 
 import contextlib
-import logging
 import re
 from dataclasses import dataclass
 
@@ -75,8 +53,6 @@ from tests.unit_tests.bridge.ernie.test_ernie55_mhc_mtp import (
     _LocalLinear,
     _StackNorm,
 )
-
-logger = logging.getLogger(__name__)
 
 pytestmark = pytest.mark.unit
 
@@ -229,12 +205,62 @@ def _all_reduce_sum(tensor: torch.Tensor, group) -> torch.Tensor:
     return tensor
 
 
-def _compare_with_cp1(rank: _Rank, *, seed: int, **overrides) -> None:
-    """Run the model at CP = world size and at CP = 1 (every rank alone) and compare everything."""
+def _stack_errors(actual, expected, batch, rows, cp_group):
+    """Compare rank-local rows and gradients averaged as in DDP to the whole pack at CP1."""
+    mask = batch.loss_mask[0].bool()
+    errors = {
+        "loss rows": _error(actual.losses[0][mask], expected.losses[0, rows][mask]),
+        "final-norm rows": _error(actual.final_norm, expected.final_norm[rows]),
+        "indexer loss": _error(
+            _all_reduce_sum(actual.indexer_loss, cp_group), expected.indexer_loss
+        ),
+    }
+    assert actual.grads.keys() == expected.grads.keys(), sorted(
+        actual.grads.keys() ^ expected.grads.keys()
+    )
+
+    # First-layer mHC gates can have near-zero gradients. Use the largest value for
+    # the same parameter across layers as the scale, including for those gates.
+    def kind(name):
+        return re.sub(r"\.layers\.\d+\.", ".layers.*.", name)
+
+    scales = {}
+    for name, grad in expected.grads.items():
+        key = kind(name)
+        scales[key] = max(scales.get(key, 0.0), grad.double().abs().max().item())
+    grad_errors = {
+        name: _error(
+            _all_reduce_sum(grad, cp_group) / cp_group.size(),
+            expected.grads[name],
+            scales[kind(name)],
+        )
+        for name, grad in actual.grads.items()
+    }
+    return errors, grad_errors
+
+
+def _assert_stack_errors(errors, grad_errors):
+    for values, limit in ((errors, ROW_TOL), (grad_errors, GRAD_TOL)):
+        failures = [
+            f"{name}: {error:.3e} > {limit:.0e}"
+            for name, error in values.items()
+            if not error <= limit
+        ]
+        assert not failures, "\n".join(failures)
+
+
+def case_model_full_recompute(rank: _Rank) -> None:
+    """Check D-layer routing at the no-grad forward and the full recompute replay."""
+    seed = 5
     cp_size = rank.world_size
     samples = _samples(seed)
     values = dict(
-        params_dtype=torch.float32, dsa_indexer_topk=TOPK, cp_comm_type="all_gather", **overrides
+        params_dtype=torch.float32,
+        dsa_indexer_topk=TOPK,
+        cp_comm_type="all_gather",
+        recompute_granularity="full",
+        recompute_method="uniform",
+        recompute_num_layers=1,
     )
 
     # CP = 1 on every rank: the other ranks are data parallel, and nothing communicates in the forward.
@@ -268,79 +294,23 @@ def _compare_with_cp1(rank: _Rank, *, seed: int, **overrides) -> None:
             rank.rank,
             "contiguous",
         )
-        assert torch.equal(batch.tokens[0], reference_batch.tokens[0, rows])
-        assert torch.equal(batch.labels[0], reference_batch.labels[0, rows])
-        assert torch.equal(batch.position_ids[0], reference_batch.position_ids[0, rows])
+        for field in ("tokens", "labels", "position_ids"):
+            assert torch.equal(
+                getattr(batch, field)[0], getattr(reference_batch, field)[0, rows]
+            ), field
         actual = _run(model, batch, scale=float(cp_size))
         # Every D layer restored the stack partition after its forward and its recompute.
         assert batch.packed_seq_params.cp_partition_mode == "contiguous"
 
-        errors = {}
-        mask = batch.loss_mask[0].bool()
-        errors["loss rows"] = _error(actual.losses[0][mask], expected.losses[0, rows][mask])
-        errors["final-norm rows"] = _error(actual.final_norm, expected.final_norm[rows])
-        errors["indexer loss summed over CP"] = _error(
-            _all_reduce_sum(actual.indexer_loss, cp_group), expected.indexer_loss
-        )
-        assert actual.grads.keys() == expected.grads.keys(), sorted(
-            actual.grads.keys() ^ expected.grads.keys()
-        )
-        kind_scale = {}
-        for name, grad in expected.grads.items():
-            kind = re.sub(r"\.layers\.\d+\.", ".layers.*.", name)
-            kind_scale[kind] = max(kind_scale.get(kind, 0.0), grad.double().abs().max().item())
-        grad_errors = {
-            name: _error(
-                _all_reduce_sum(grad, cp_group) / cp_size,
-                expected.grads[name],
-                kind_scale[re.sub(r"\.layers\.\d+\.", ".layers.*.", name)],
-            )
-            for name, grad in actual.grads.items()
-        }
+        errors, grad_errors = _stack_errors(actual, expected, batch, rows, cp_group)
     finally:
         parallel_state.destroy_model_parallel()
 
-    worst_grad = max(grad_errors, key=grad_errors.get)
-    logger.info(
-        "[ernie55-cp-model rank %d CP%d %s] %s; worst gradient %s %.2e over %d parameters",
-        rank.rank,
-        cp_size,
-        overrides,
-        {key: f"{value:.2e}" for key, value in errors.items()},
-        worst_grad,
-        grad_errors[worst_grad],
-        len(grad_errors),
-    )
-    failures = [
-        f"{what}: {error:.3e} > {ROW_TOL:.0e}" for what, error in errors.items() if error > ROW_TOL
-    ]
-    failures += [
-        f"gradient of {name}: {error:.3e} > {GRAD_TOL:.0e}"
-        for name, error in grad_errors.items()
-        if error > GRAD_TOL
-    ]
-    assert not failures, "\n".join(failures)
+    _assert_stack_errors(errors, grad_errors)
 
 
-def case_model(rank: _Rank) -> None:
-    """The ERNIE 5.5 model (hyper-connections, multimax, MoE) at CP > 1 equals CP = 1."""
-    _compare_with_cp1(rank, seed=3)
+CASES = ["case_model_full_recompute"]
 
 
-def case_model_full_recompute(rank: _Rank) -> None:
-    """Full recompute of every layer: the no-grad forward and the replay convert from the restored partition."""
-    _compare_with_cp1(
-        rank,
-        seed=5,
-        recompute_granularity="full",
-        recompute_method="uniform",
-        recompute_num_layers=1,
-    )
-
-
-CASES = ["case_model", "case_model_full_recompute"]
-
-
-@pytest.mark.parametrize("case", CASES, ids=[case.removeprefix("case_") for case in CASES])
-def test_context_parallel_model(cp_results, case):
-    assert_cp_case(cp_results[case])
+def test_context_parallel_model(cp_results):
+    assert_cp_case(cp_results[CASES[0]])

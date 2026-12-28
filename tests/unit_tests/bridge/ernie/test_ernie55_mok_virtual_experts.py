@@ -1,5 +1,5 @@
 # Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
-"""Compare physical expert replication against an owner-only BF16 MoK backward."""
+"""Compare the ERNIE 5.5 SiTU recipe with owner-only BF16 execution on Blackwell."""
 
 import os
 
@@ -106,7 +106,10 @@ def test_mok_replicas_reduce_bf16_gradients_on_their_logical_owners(monkeypatch,
     from megatron.core.transformer.moe.mok_virtual_experts import MoKVirtualExperts
 
     if backend == "mok":
-        pytest.importorskip("mok.functional")
+        # The ARM64 dev image must provide the descriptor API for this recipe.
+        from mok.functional import make_split_routed_weight, split_grouped_routed_weight
+
+        assert callable(make_split_routed_weight) and callable(split_grouped_routed_weight)
         # Use the same implementation on both sides even when cuDNN is installed.
         monkeypatch.setattr(package, "cutemok_available", lambda: False)
     else:

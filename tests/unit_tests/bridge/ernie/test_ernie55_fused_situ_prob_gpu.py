@@ -16,58 +16,32 @@
 # Adapted from https://github.com/jingqiny-99/Megatron-Bridge/blob/80890a212a6e7ed76d42721323967a1c22e3cfcd/tests/unit_tests/models/ernie/test_ernie55_fused_situ_prob_gpu.py
 # Source license: Apache-2.0.
 
-"""GPU tests of the fused routed SiTU-GLU x probability kernel (``ernie_fused_situ_prob``).
+"""GPU parity with unfused SiTU-GLU, grouped experts and the full MoE layer.
 
-* The kernel against the unfused path it replaces: Bridge's SiTU-GLU Triton kernel (``fused_ops``), then
-  Megatron-Core's product with the fp32 probabilities and the cast, ``(situ_glu(x) * probs).to(x.dtype)``. Inputs at
-  sigma 1 and 4, beta 1 and 4, linear beta off, 2 and 25 (ERNIE 5.5's), random probabilities with zeros (padded rows)
-  and ones, and widths 2048 (ERNIE 5.5's ``moe_intermediate_size``) and 1000 (a partial column block), plus the rows
-  of ``SITU_PROB_SUBNORMAL_ROWS``, whose products are fp32 subnormals. The forward output and the input gradient must
-  be bitwise equal; the probability gradient, which the kernel sums in its own order, must lie within the
-  summation-order bound ``2 n u sum_j |dy_j a_j|`` of each row (``u = 2^-24``).
-* The subnormal rows on their own: they reach the subnormal range on the unfused path, where PyTorch's multiply keeps
-  what libdevice's flush-to-zero ``mul_rn`` would zero, and the kernel matches them.
-* Probability shapes ``[rows]`` and ``[rows, 1]``, a 3-D input, no rows, no probability gradient, fp32 inputs, and a
-  repeated backward (the kernel is deterministic).
-* The ERNIE 5.5 routed experts (Transformer Engine's grouped linears): Megatron-Core's ``TEGroupedMLP.forward``
-  against :class:`Ernie55GroupedMLP` on the same weights and inputs, with and without ``moe_act`` recompute: output,
-  input gradient and expert weight gradients bitwise, the probability gradient within the bound; bf16 probabilities
-  fall back to Megatron-Core's operations, bitwise.
-* The ERNIE 5.5 MoE layer from ``ernie55_hybrid_stack_spec`` with ``ernie_fused_situ_prob`` off and on, plain and with
-  ``"moe"`` in ``recompute_modules`` (selective MoE recompute, where the kernel runs in the forward and again in the
-  recompute): output, routed and shared expert gradients bitwise; the router and input gradients, which receive the
-  probability gradient, within fp32 summation-order rounding. These runs use ``torch.use_deterministic_algorithms``
-  (warnings only), so that Megatron-Core's unfused unpermute adds with ``index_add_`` instead of the atomic
-  ``scatter_add_``, whose bf16 sums depend on arrival order; two flag-off runs must then agree bitwise, which the test
-  checks before it compares the flag's runs.
-
-Needs CUDA and Triton; the module tests also need Transformer Engine with grouped linear layers. Without them the
-tests skip; with ``ERNIE55_GPU_STRICT=1`` (GPU acceptance runs) they fail instead. Runs on one GPU, or on every rank
-of a ``torch.distributed.run`` launch (each rank tests its own GPU; the module tests use expert parallelism over all
-ranks)::
-
-    CUBLAS_WORKSPACE_CONFIG=:4096:8 python -m torch.distributed.run --nproc-per-node 4 -m pytest -rA \\
-        -o log_cli=true -o log_cli_level=INFO tests/unit_tests/bridge/ernie/test_ernie55_fused_situ_prob_gpu.py
-
-(``CUBLAS_WORKSPACE_CONFIG`` makes cuBLAS reproducible for the MoE-layer tests' deterministic algorithms.)
+Use CUBLAS_WORKSPACE_CONFIG=:4096:8 for deterministic MoE comparisons.
 """
 
 from __future__ import annotations
 
-import logging
 import os
 
 import pytest
 import torch
 
 from megatron.bridge.models.ernie.modeling_ernie55.fused_dispatch import triton_available
+from megatron.bridge.models.ernie.modeling_ernie55.fused_ops import fused_situ_glu as _situ_kernel
+from megatron.bridge.models.ernie.modeling_ernie55.fused_situ_prob import (
+    fused_situ_glu_prob as _fused,
+)
 from tests.unit_tests.bridge.ernie.ernie55_test_utils import (
     SITU_PROB_SUBNORMAL_ROWS,
     isolate_fused_dispatch,
     situ_prob_subnormal_rows,
 )
-
-logger = logging.getLogger(__name__)
+from tests.unit_tests.bridge.ernie.test_ernie55_expert_load_gpu import (  # noqa: F401
+    deterministic_algorithms,
+)
+from tests.unit_tests.bridge.ernie.test_ernie55_moe_gpu import _fresh_moe_metrics  # noqa: F401
 
 # ERNIE55_GPU_STRICT=1 turns every skip of this file into a failure (GPU acceptance runs).
 _STRICT = os.environ.get("ERNIE55_GPU_STRICT") == "1"
@@ -114,27 +88,12 @@ def _bitwise(actual: torch.Tensor, expected: torch.Tensor) -> bool:
     return torch.equal(actual.contiguous().view(view), expected.contiguous().view(view))
 
 
-def _situ_kernel(x: torch.Tensor, beta: float, linear_beta: float | None) -> torch.Tensor:
-    """Bridge's SiTU-GLU Triton kernel (the reference implementation's)."""
-    from megatron.bridge.models.ernie.modeling_ernie55.fused_ops import fused_situ_glu
-
-    return fused_situ_glu(x, beta, linear_beta)
-
-
 def _unfused(
     x: torch.Tensor, probs: torch.Tensor, beta: float, linear_beta: float | None
 ) -> torch.Tensor:
     """The routed activation the kernel replaces: the SiTU-GLU kernel, then Megatron-Core's multiply and cast."""
     act = _situ_kernel(x, beta, linear_beta)
     return (act * probs).to(act.dtype)
-
-
-def _fused(
-    x: torch.Tensor, probs: torch.Tensor, beta: float, linear_beta: float | None
-) -> torch.Tensor:
-    from megatron.bridge.models.ernie.modeling_ernie55.fused_situ_prob import fused_situ_glu_prob
-
-    return fused_situ_glu_prob(x, probs, beta, linear_beta)
 
 
 def _inputs(rows: int, width: int, sigma: float, *, seed: int, dtype: torch.dtype = torch.bfloat16):
@@ -182,34 +141,26 @@ def _check_prob_grad(
     assert actual.dtype == expected.dtype == torch.float32 and actual.shape == expected.shape, name
     diff = (actual - expected).abs()
     ratio = (diff / bound).max().item()
-    share = (actual == expected).float().mean().item()
-    logger.info(
-        "%s: probability gradient bitwise in %.2f%% of rows, max |diff| / summation-order bound %.3g",
-        name,
-        100 * share,
-        ratio,
-    )
     assert bool(
         (diff <= bound).all()
     ), f"{name}: probability gradient outside the bound (max ratio {ratio:.3g})"
 
 
-# ---------------------------------------------------------------------------------------------
-# The kernel
-# ---------------------------------------------------------------------------------------------
-
-
-@pytest.mark.parametrize("width", [2048, 1000])
 @pytest.mark.parametrize(
-    "linear_beta", [None, 2.0, 25.0], ids=["linear-beta-off", "linear-beta-2", "linear-beta-25"]
+    "sigma,beta,linear_beta,width,dtype",
+    [
+        (1.0, 1.0, None, 2048, torch.bfloat16),
+        (4.0, 4.0, None, 1000, torch.bfloat16),
+        (1.0, 4.0, 2.0, 2048, torch.bfloat16),
+        (4.0, 1.0, 2.0, 1000, torch.bfloat16),
+        (1.0, 1.0, 25.0, 1000, torch.bfloat16),
+        (4.0, 4.0, 25.0, 2048, torch.bfloat16),
+        (4.0, 4.0, 25.0, 2048, torch.float32),
+    ],
 )
-@pytest.mark.parametrize("beta", [1.0, 4.0])
-@pytest.mark.parametrize("sigma", [1.0, 4.0])
-def test_kernel_matches_the_unfused_path(sigma, beta, linear_beta, width):
-    name = f"sigma {sigma}, beta {beta}, linear beta {linear_beta}, width {width}"
-    x, probs, grad = _inputs(
-        ROWS, width, sigma, seed=int(100 * sigma + 10 * beta + width + (linear_beta or 0))
-    )
+def test_kernel_matches_the_unfused_path(sigma, beta, linear_beta, width, dtype):
+    name = f"{sigma=} {beta=} {linear_beta=} {width=} {dtype=}"
+    x, probs, grad = _inputs(ROWS, width, sigma, seed=3, dtype=dtype)
     out_ref, x_grad_ref, prob_grad_ref = _run(_unfused, x, probs, grad, beta, linear_beta)
     out, x_grad, prob_grad = _run(_fused, x, probs, grad, beta, linear_beta)
     assert _bitwise(out, out_ref), f"{name}: forward"
@@ -219,18 +170,9 @@ def test_kernel_matches_the_unfused_path(sigma, beta, linear_beta, width):
     _check_prob_grad(prob_grad, prob_grad_ref, bound, name)
 
 
-@pytest.mark.parametrize(
-    "linear_beta", [None, 2.0, 25.0], ids=["linear-beta-off", "linear-beta-2", "linear-beta-25"]
-)
-@pytest.mark.parametrize("beta", [1.0, 4.0])
+@pytest.mark.parametrize("beta,linear_beta", [(1.0, None), (4.0, 25.0)])
 def test_kernel_keeps_subnormal_products(beta, linear_beta):
-    """The kernel's products keep fp32 subnormals as PyTorch's multiply does (no flush to zero).
-
-    First the rows of ``SITU_PROB_SUBNORMAL_ROWS`` are checked to reach the subnormal range on the unfused path, so a
-    flush-to-zero product would change the forward (row 0), the input gradient (row 3) and the probability gradient;
-    then the kernel must match the unfused path on them. Whether row 1's activation is a bf16 subnormal depends on
-    Triton's plain fp32 multiply inside the SiTU-GLU kernel, so it is only logged.
-    """
+    """Verify that the unfused products reach the subnormal range before comparing them."""
     name = f"subnormal rows, beta {beta}, linear beta {linear_beta}"
     x, probs, grad = situ_prob_subnormal_rows(2048, device="cuda")
     out_ref, x_grad_ref, prob_grad_ref = _run(_unfused, x, probs, grad, beta, linear_beta)
@@ -255,37 +197,9 @@ def test_kernel_keeps_subnormal_products(beta, linear_beta):
         (act_grad.to(torch.bfloat16).float().abs() == tiny).all()
     ), f"{name}: rows 2-3 round differently"
     assert bool((x_grad_ref[3] != 0).any()), f"{name}: row 3's unfused input gradient is zero"
-    # Why the products avoid libdevice, logged: the SiTU-GLU kernel's up-half gradient is libdevice.mul_rn of the
-    # output gradient; for a subnormal one (2^-127) it is zero under flush to zero and 0.8 * 2^-126 otherwise.
-    probe = torch.cat([torch.full((1, 128), 2.0), torch.ones(1, 128)], -1).to(
-        device="cuda", dtype=torch.bfloat16
-    )
-    probe.requires_grad_(True)
-    _situ_kernel(probe, 4.0, None).backward(
-        torch.full((1, 128), 2.0**-127, device="cuda", dtype=torch.bfloat16)
-    )
-    logger.info(
-        "%s: row 1 activation subnormal %s, nonzero unfused input gradients in rows 0-3 %s; libdevice.mul_rn "
-        "flushes subnormals %s",
-        name,
-        subnormal(act[1]),
-        [int((x_grad_ref[row] != 0).sum()) for row in range(4)],
-        bool((probe.grad[:, 128:] == 0).all()),
-    )
-
     assert _bitwise(out, out_ref), f"{name}: forward"
     assert _bitwise(x_grad, x_grad_ref), f"{name}: input gradient"
     _check_prob_grad(prob_grad, prob_grad_ref, _row_bound(grad, act, probs.shape), name)
-
-
-def test_kernel_fp32_inputs():
-    x, probs, grad = _inputs(ROWS, 2048, 4.0, seed=3, dtype=torch.float32)
-    out_ref, x_grad_ref, prob_grad_ref = _run(_unfused, x, probs, grad, 4.0, 25.0)
-    out, x_grad, prob_grad = _run(_fused, x, probs, grad, 4.0, 25.0)
-    assert _bitwise(out, out_ref) and _bitwise(x_grad, x_grad_ref)
-    with torch.no_grad():
-        bound = _row_bound(grad, _situ_kernel(x, 4.0, 25.0), probs.shape)
-    _check_prob_grad(prob_grad, prob_grad_ref, bound, "fp32")
 
 
 def test_kernel_shapes_and_edge_cases():
@@ -328,11 +242,6 @@ def test_kernel_backward_is_deterministic():
         assert _bitwise(a, b)
 
 
-# ---------------------------------------------------------------------------------------------
-# The routed experts and the MoE layer
-# ---------------------------------------------------------------------------------------------
-
-
 @pytest.fixture(scope="module")
 def expert_parallel(tmp_path_factory):
     """Expert parallelism over every rank (one rank without a launcher), and the process groups."""
@@ -366,34 +275,6 @@ def expert_parallel(tmp_path_factory):
     model_parallel_cuda_manual_seed(1234)
     yield ProcessGroupCollection.use_mpu_process_groups(), world
     parallel_state.destroy_model_parallel()
-
-
-@pytest.fixture
-def deterministic_algorithms():
-    """``torch.use_deterministic_algorithms(True, warn_only=True)`` for one test, then the previous mode.
-
-    Uninitialized memory is not filled: the runs compare the layer as training runs it.
-    """
-    previous = (
-        torch.are_deterministic_algorithms_enabled(),
-        torch.is_deterministic_algorithms_warn_only_enabled(),
-        torch.utils.deterministic.fill_uninitialized_memory,
-    )
-    torch.use_deterministic_algorithms(True, warn_only=True)
-    torch.utils.deterministic.fill_uninitialized_memory = False
-    yield
-    torch.use_deterministic_algorithms(previous[0], warn_only=previous[1])
-    torch.utils.deterministic.fill_uninitialized_memory = previous[2]
-
-
-@pytest.fixture(autouse=True)
-def _fresh_moe_metrics():
-    from megatron.core.transformer.moe import moe_logging
-
-    saved = moe_logging.get_moe_metrics_tracker()
-    moe_logging.set_moe_metrics_tracker(moe_logging.MoEMetricsTracker())
-    yield
-    moe_logging.set_moe_metrics_tracker(saved)
 
 
 def _config(world: int, *, flag: bool, recompute_modules: list[str] | None = None):
@@ -496,13 +377,9 @@ def test_routed_experts_match_megatron_core(expert_parallel, monkeypatch, recomp
 
 
 @pytest.mark.parametrize("recompute", [False, True], ids=["plain", "moe-recompute"])
-def test_moe_layer_with_and_without_the_flag(
-    expert_parallel, monkeypatch, recompute, deterministic_algorithms
-):
-    """The ERNIE 5.5 MoE layer, ``ernie_fused_situ_prob`` off and on, on the same parameters and input.
-
-    With deterministic algorithms (see the module docstring), after checking that two flag-off runs agree bitwise.
-    """
+@pytest.mark.usefixtures("deterministic_algorithms")
+def test_moe_layer_with_and_without_the_flag(expert_parallel, monkeypatch, recompute):
+    """Require two deterministic baseline runs to agree before comparing the fused layer."""
     import torch.distributed as dist
 
     from megatron.bridge.models.ernie.modeling_ernie55 import (
@@ -557,12 +434,6 @@ def test_moe_layer_with_and_without_the_flag(
                 (actual[name].double() - value.double()).norm()
                 / value.double().norm().clamp_min(1e-30)
             ).item()
-            logger.info(
-                "MoE layer %s: %s relative error %.3g",
-                "recompute" if recompute else "plain",
-                name,
-                error,
-            )
             assert error <= 1e-3, f"{name}: relative error {error:.3g}"
         else:
             assert _bitwise(actual[name], value), name

@@ -49,7 +49,6 @@ from tests.unit_tests.bridge.ernie.test_ernie55_moe import (  # noqa: F401 - pyt
     _fresh_moe_metrics,
     _moe,
     _oracle_scores,
-    _planted_near_tie_scores,
     _router,
     _router_tensors,
     pg_collection,
@@ -71,9 +70,6 @@ _FULL_RECOMPUTE = dict(
 
 
 def _get_cpu_rng_state(device="cuda", clone: bool = False, graph_safe: bool = False):
-    """``_get_cuda_rng_state`` on the CPU generator: its state tensor, or with ``graph_safe`` the generator itself (the
-    live handle ``graphsafe_get_state`` returns) or, with ``clone``, a copy of it (``clone_state``).
-    """
     if not graph_safe:
         return torch.get_rng_state()
     return torch.default_generator.clone_state() if clone else torch.default_generator
@@ -101,12 +97,7 @@ def _install_cpu_rng_tracker(monkeypatch, tracker, states: dict) -> None:
 
 @pytest.fixture
 def cpu_rng_tracker(monkeypatch):
-    """Megatron-Core's ``CudaRNGStatesTracker`` on the CPU generator, installed as the process tracker.
-
-    ``fork`` sets the generator to a tracked state and stores the advanced state back; the checkpoint's
-    ``_get_all_rng_states``/``_set_all_rng_states`` snapshot and restore the tracker (its ``"live"`` snapshot of the
-    state tensors): all Megatron-Core code. Only the two accessors of the CUDA generator are pointed at the CPU one.
-    """
+    """Let Core run its native checkpoint path against the CPU generator."""
     tracker = tp_random.CudaRNGStatesTracker()
     states = {
         name: torch.Generator().manual_seed(seed).get_state()
@@ -117,14 +108,7 @@ def cpu_rng_tracker(monkeypatch):
 
 
 class _GraphSafeCpuRNGStatesTracker(tp_random.CudaRNGStatesTracker):
-    """A graph-safe RNG tracker on the CPU generator, with the semantics of Transformer Engine's.
-
-    Its states are ``torch.Generator`` objects, and ``get_states`` returns these live objects. ``fork`` draws from the
-    named generator and leaves it advanced in place, as Transformer Engine's ``fork`` does by handing the generator to
-    ``graphsafe_set_state`` (which CPU generators lack, so the state is copied in and back). ``use_cudagraphable_rng``
-    is what ``is_graph_safe_cuda_rng_tracker`` checks, so the checkpoint snapshots the contents of the generators
-    (``"cloned"``) and writes them back into these objects.
-    """
+    """Model TE's live generator handles by copying CPU states into and out of each fork."""
 
     def __init__(self) -> None:
         super().__init__()  # use_cudagraphable_rng=True here would assert that torch has CUDA graphs
@@ -143,12 +127,6 @@ class _GraphSafeCpuRNGStatesTracker(tp_random.CudaRNGStatesTracker):
 
 @pytest.fixture
 def graph_safe_cpu_rng_tracker(monkeypatch):
-    """:class:`_GraphSafeCpuRNGStatesTracker` on the CPU generator, installed as the process tracker.
-
-    The benchmark's case (Transformer Engine's tracker): the checkpoint's ``_get_all_rng_states`` takes the
-    ``"cloned"`` snapshot and ``_set_all_rng_states`` writes it back into the live generators in place, Megatron-Core's
-    code since dev 2f2f8ebae (#5841). The same seeds as :func:`cpu_rng_tracker`.
-    """
     tracker = _GraphSafeCpuRNGStatesTracker()
     _install_cpu_rng_tracker(
         monkeypatch,
@@ -163,7 +141,6 @@ def graph_safe_cpu_rng_tracker(monkeypatch):
 
 # The recompute tests run with each tracker; Megatron-Core's checkpoint takes this kind of snapshot of it.
 _RNG_TRACKERS = {"megatron": "cpu_rng_tracker", "graph_safe": "graph_safe_cpu_rng_tracker"}
-_SNAPSHOT_KINDS = {"megatron": "live", "graph_safe": "cloned"}
 
 
 def _copy_states(states: dict) -> dict:
@@ -175,52 +152,10 @@ def _copy_states(states: dict) -> dict:
     }
 
 
-def _record_snapshot_kinds(monkeypatch) -> list[str]:
-    """Record the kind (``"live"`` or ``"cloned"``, the last item of ``_get_all_rng_states``) of every RNG snapshot
-    that Megatron-Core's checkpoint takes."""
-    kinds = []
-    snapshot = tp_random._get_all_rng_states
-
-    def recorded():
-        states = snapshot()
-        kinds.append(states[-1])
-        return states
-
-    monkeypatch.setattr(tp_random, "_get_all_rng_states", recorded)
-    return kinds
-
-
-def _record_routing(router) -> list[tuple[bool, torch.Tensor]]:
-    """Record ``(grad enabled, routing map)`` of every ``routing`` call of ``router`` (forward and replay)."""
-    calls = []
-    routing = router.routing
-
-    def recorded(logits, padding_mask=None, **kwargs):
-        probs, routing_map = routing(logits, padding_mask=padding_mask, **kwargs)
-        calls.append((torch.is_grad_enabled(), routing_map.detach().clone()))
-        return probs, routing_map
-
-    router.routing = recorded
-    return calls
-
-
 def _hidden(seed: int) -> torch.Tensor:
     return torch.randn(
         SEQ, BATCH, HIDDEN, generator=torch.Generator().manual_seed(seed)
     ).requires_grad_(True)
-
-
-def _base_routing(router, logits: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-    """The routing without the forced-balance switch, statement for statement, without the z-loss and counting."""
-    scores = logits.reshape(-1, router.config.num_moe_experts).float()
-    top_indices = torch.topk(scores + router.expert_bias, k=router.topk, dim=-1).indices
-    probs = scores.gather(-1, top_indices)
-    if router.config.ernie_norm_topk_prob and router.topk > 1:
-        probs = probs / (probs.sum(dim=-1, keepdim=True) + 1e-20)
-    probs = probs * router.routed_scaling_factor_param[top_indices]
-    routing_probs = torch.zeros_like(scores).scatter(-1, top_indices, probs)
-    routing_map = torch.zeros_like(scores, dtype=torch.bool).scatter(-1, top_indices, True)
-    return routing_probs, routing_map
 
 
 def _oracle_gates(
@@ -234,43 +169,6 @@ def _oracle_gates(
     return gates * scale * selected
 
 
-# ---------------------------------------------------------------------------------------------
-# Off: the base routing, no draw
-# ---------------------------------------------------------------------------------------------
-
-
-@pytest.mark.parametrize("topk", [1, 4])
-@pytest.mark.parametrize("normalize", [True, False])
-def test_off_is_bitwise_the_base_routing_and_draws_nothing(
-    pg_collection, cpu_rng_tracker, topk, normalize
-):
-    experts = 16
-    config = _config(num_moe_experts=experts, moe_router_topk=topk, ernie_norm_topk_prob=normalize)
-    assert config.ernie_router_force_balance is False
-    router = _router(config, pg_collection, seed=3)
-    assert router.force_balance is False
-    with torch.no_grad():
-        router.expert_bias.copy_(torch.linspace(-0.08, 0.08, experts))
-    near_ties = _planted_near_tie_scores(
-        router.expert_bias, rows=64, topk=topk, margin=1e-6, seed=topk
-    )
-    random_scores = 2 * torch.rand(256, experts, generator=torch.Generator().manual_seed(5))
-    before = cpu_rng_tracker.get_states()
-    for scores in (near_ties, random_scores):
-        probs, routing_map = router.routing(scores)
-        expected_probs, expected_map = _base_routing(router, scores)
-        assert torch.equal(probs, expected_probs) and torch.equal(routing_map, expected_map)
-    after = cpu_rng_tracker.get_states()
-    assert all(
-        after[name] is before[name] for name in before
-    ), "the off path forked the RNG tracker"
-
-
-# ---------------------------------------------------------------------------------------------
-# On: selection, load, gates, gradients, bias
-# ---------------------------------------------------------------------------------------------
-
-
 def test_selection_is_uniform_and_ignores_the_scores_and_the_bias(pg_collection, cpu_rng_tracker):
     """Scores and bias that send every token to experts 0..k-1; forced, every expert gets N k / E within 5 sigma."""
     experts, topk, tokens = 64, 8, 65536
@@ -282,8 +180,14 @@ def test_selection_is_uniform_and_ignores_the_scores_and_the_bias(pg_collection,
     natural = _router(_config(num_moe_experts=experts, moe_router_topk=topk), pg_collection)
     with torch.no_grad():
         natural.expert_bias.copy_(bias)
+    assert not natural.force_balance
+    before = cpu_rng_tracker.get_states()
     _, natural_map = natural.routing(scores)
     assert natural_map[:, :topk].all() and not natural_map[:, topk:].any()
+    after = cpu_rng_tracker.get_states()
+    assert all(
+        after[name] is before[name] for name in before
+    ), "the off path forked the RNG tracker"
 
     forced = _router(
         _config(num_moe_experts=experts, moe_router_topk=topk, ernie_router_force_balance=True),
@@ -308,6 +212,16 @@ def test_selection_is_uniform_and_ignores_the_scores_and_the_bias(pg_collection,
     assert deviation <= 5 * math.sqrt(variance), f"max |count - {mean}| = {deviation} > 5 sigma"
     statistic = (experts - 1) / experts * ((counts - mean) ** 2).sum().item() / variance
     assert statistic <= 140, f"chi-square statistic {statistic:.1f} (63 degrees of freedom) > 140"
+
+    # Bias updates use the forced counts, but the changed bias cannot influence the selection.
+    _update_router_expert_bias([forced], forced.config, tp_dp_cp_group=pg_collection.tp_dp_cp)
+    direction = torch.sign(counts.mean() - counts)
+    torch.testing.assert_close(
+        forced.expert_bias.double(), bias.double() + RATE * direction, rtol=0, atol=2**-24
+    )
+    cpu_rng_tracker.set_states(_copy_states(start))
+    _, replay = forced.routing(scores)
+    assert torch.equal(replay, routing_map)
 
     # The draw alone selects: other scores and another bias from the same RNG state select the same experts.
     cpu_rng_tracker.set_states(_copy_states(start))
@@ -382,37 +296,6 @@ def test_saturated_scores_keep_the_gates_and_gradients_finite(pg_collection, cpu
     assert torch.isfinite(router.routed_scaling_factor_param.grad).all()
 
 
-def test_bias_update_is_the_sign_rule_on_the_forced_counts_and_never_selects(
-    pg_collection, cpu_rng_tracker
-):
-    config = _config(ernie_router_force_balance=True)
-    router = _router(config, pg_collection, seed=17)
-    initial_bias = torch.linspace(-0.5, 0.5, EXPERTS)
-    with torch.no_grad():
-        router.expert_bias.copy_(initial_bias)
-    scores = torch.rand(4096, EXPERTS, generator=torch.Generator().manual_seed(8))
-    start = _copy_states(cpu_rng_tracker.get_states())
-    _, routing_map = router.routing(scores)
-    counts = router.local_tokens_per_expert.clone()
-    assert torch.equal(counts, routing_map.sum(dim=0)) and int(counts.sum()) == 4096 * TOPK
-
-    _update_router_expert_bias([router], config, tp_dp_cp_group=pg_collection.tp_dp_cp)
-    direction = torch.sign(counts.double().mean() - counts.double())
-    assert torch.isfinite(router.expert_bias).all()
-    torch.testing.assert_close(
-        router.expert_bias.double(), initial_bias.double() + RATE * direction, rtol=0, atol=2**-24
-    )
-
-    cpu_rng_tracker.set_states(_copy_states(start))
-    _, same_map = router.routing(scores)
-    assert torch.equal(same_map, routing_map), "the updated bias changed the forced selection"
-
-
-# ---------------------------------------------------------------------------------------------
-# Recompute: the replay selects the forward's experts
-# ---------------------------------------------------------------------------------------------
-
-
 def _forward_backward(moe, hidden: torch.Tensor, *, full_recompute: bool) -> torch.Tensor:
     if full_recompute:
         # What megatron.core.recompute.checkpointed_forward does around the layers (BF16: tensor_parallel.checkpoint).
@@ -422,46 +305,6 @@ def _forward_backward(moe, hidden: torch.Tensor, *, full_recompute: bool) -> tor
     cotangent = torch.randn(output.shape, generator=torch.Generator().manual_seed(99))
     output.backward(cotangent)
     return output.detach()
-
-
-@pytest.mark.parametrize("rng_tracker", sorted(_RNG_TRACKERS))
-@pytest.mark.parametrize("recompute", ["moe", "full"])
-def test_recompute_replays_the_same_experts(
-    pg_collection, request, monkeypatch, recompute, rng_tracker
-):
-    """Forward without grad, replay with grad: same experts, several micro-batches in a row, each with a new draw.
-
-    With the graph-safe tracker this is the benchmark's path: the checkpoint's ``"cloned"`` snapshot, written back
-    into the live generators before the replay.
-    """
-    request.getfixturevalue(_RNG_TRACKERS[rng_tracker])
-    kinds = _record_snapshot_kinds(monkeypatch)
-    config = _config(
-        ernie_router_force_balance=True,
-        **(_MOE_RECOMPUTE if recompute == "moe" else _FULL_RECOMPUTE),
-    )
-    moe = _moe(config, pg_collection, seed=31)
-    assert moe.moe_layer_recompute is (recompute == "moe")
-    calls = _record_routing(moe.router)
-    for microbatch in range(3):
-        _forward_backward(moe, _hidden(40 + microbatch), full_recompute=recompute == "full")
-    assert set(kinds) == {
-        _SNAPSHOT_KINDS[rng_tracker]
-    }, f"the checkpoint took {kinds} RNG snapshots"
-    assert [grad for grad, _ in calls] == [
-        False,
-        True,
-    ] * 3, "a no-grad forward and a grad replay per micro-batch"
-    maps = [routing_map for _, routing_map in calls]
-    for microbatch in range(3):
-        forward, replay = maps[2 * microbatch], maps[2 * microbatch + 1]
-        assert torch.equal(
-            forward, replay
-        ), f"micro-batch {microbatch}: the replay selected other experts"
-        assert torch.equal(forward.sum(dim=-1), torch.full((SEQ * BATCH,), TOPK))
-    assert not torch.equal(maps[0], maps[2]) and not torch.equal(
-        maps[2], maps[4]
-    ), "every micro-batch draws anew"
 
 
 @pytest.mark.parametrize("rng_tracker", sorted(_RNG_TRACKERS))
@@ -477,32 +320,29 @@ def test_recompute_is_bitwise_the_run_without_it(pg_collection, request, recompu
             {} if not replayed else (_MOE_RECOMPUTE if recompute == "moe" else _FULL_RECOMPUTE)
         )
         moe = _moe(_config(ernie_router_force_balance=True, **overrides), pg_collection, seed=33)
+        calls = []
+
+        def observe(module, args, output):
+            calls.append((torch.is_grad_enabled(), output[1].detach().clone()))
+
+        moe.router.register_forward_hook(observe)
         hidden = _hidden(50)
         output = _forward_backward(moe, hidden, full_recompute=replayed and recompute == "full")
-        grads = {name: param.grad.clone() for name, param in moe.named_parameters()}
+        assert [grad for grad, _ in calls] == ([False, True] if replayed else [True])
+        if replayed:
+            assert torch.equal(calls[0][1], calls[1][1])
         results[replayed] = (
             output,
-            hidden.grad.clone(),
-            grads,
-            moe.router.local_tokens_per_expert.clone(),
+            hidden.grad,
+            {name: param.grad.clone() for name, param in moe.named_parameters()},
+            moe.router.local_tokens_per_expert,
+            calls[0][1],
         )
-    (out_a, dx_a, grads_a, counts_a), (out_b, dx_b, grads_b, counts_b) = (
-        results[False],
-        results[True],
-    )
-    assert torch.equal(out_a, out_b) and torch.equal(dx_a, dx_b) and torch.equal(counts_a, counts_b)
-    assert grads_a.keys() == grads_b.keys()
-    for name in grads_a:
-        assert torch.equal(grads_a[name], grads_b[name]), name
+    torch.testing.assert_close(results[False], results[True], rtol=0, atol=0)
 
 
-# ---------------------------------------------------------------------------------------------
-# Configuration and warning
-# ---------------------------------------------------------------------------------------------
-
-
-@pytest.mark.parametrize("value", ["true", 1, None])
-def test_flag_must_be_a_bool(value):
+def test_flag_must_be_a_bool():
+    value = 1
     with pytest.raises(ValueError, match="ernie_router_force_balance must be a bool"):
         _config(ernie_router_force_balance=value)
     # The router's own check, for configs that never ran Ernie55TransformerConfig.finalize.
@@ -528,26 +368,23 @@ def _with_fields(**fields):
     return config
 
 
-_GRAPH_SAFE = {
-    "use_te_rng_tracker": dict(use_te_rng_tracker=True),
-    "cuda_graphs": dict(cuda_graph_impl="local"),
-}
-
-
-@pytest.mark.parametrize("recompute", [_MOE_RECOMPUTE, _FULL_RECOMPUTE], ids=["moe", "full"])
-@pytest.mark.parametrize("tracker", sorted(_GRAPH_SAFE))
-@pytest.mark.parametrize("precision", [dict(fp8="hybrid"), dict(fp4="nvfp4")], ids=["fp8", "fp4"])
+@pytest.mark.parametrize(
+    "recompute,tracker,precision",
+    [
+        (_MOE_RECOMPUTE, dict(use_te_rng_tracker=True), dict(fp8="hybrid")),
+        (_FULL_RECOMPUTE, dict(cuda_graph_impl="local"), dict(fp4="nvfp4")),
+    ],
+)
 def test_replay_through_transformer_engines_checkpoint_is_rejected(recompute, tracker, precision):
-    config = _with_fields(
-        ernie_router_force_balance=True, **recompute, **_GRAPH_SAFE[tracker], **precision
-    )
+    config = _with_fields(ernie_router_force_balance=True, **recompute, **tracker, **precision)
     with pytest.raises(ValueError, match=r"^ERNIE 5\.5 MoE: .*needs BF16"):
         validate_ernie55_moe_config(config)
 
 
-@pytest.mark.parametrize("tracker", sorted(_GRAPH_SAFE))
-def test_replay_needs_a_megatron_core_that_rewinds_graph_safe_states(monkeypatch, tracker):
-    config = _with_fields(ernie_router_force_balance=True, **_MOE_RECOMPUTE, **_GRAPH_SAFE[tracker])
+def test_replay_needs_a_megatron_core_that_rewinds_graph_safe_states(monkeypatch):
+    config = _with_fields(
+        ernie_router_force_balance=True, **_MOE_RECOMPUTE, use_te_rng_tracker=True
+    )
     assert (
         ernie_moe._checkpoint_rewinds_graph_safe_rng()
     ), "this Megatron-Core (dev 2f2f8ebae or later) rewinds"
@@ -567,9 +404,6 @@ def test_replay_needs_a_megatron_core_that_rewinds_graph_safe_states(monkeypatch
         pytest.param(dict(fp8="hybrid", use_te_rng_tracker=True), id="fp8-without-recompute"),
         pytest.param(dict(fp8="hybrid", **_MOE_RECOMPUTE), id="fp8-recompute-plain-tracker"),
         pytest.param(
-            dict(use_te_rng_tracker=True, **_FULL_RECOMPUTE), id="bf16-full-recompute-te-tracker"
-        ),
-        pytest.param(
             dict(
                 recompute_granularity="selective",
                 recompute_modules=["moe_act"],
@@ -588,11 +422,9 @@ def test_every_rank_warns_once(pg_collection, monkeypatch, caplog):
     monkeypatch.setattr(fused_dispatch, "_STATE", fused_dispatch._DispatchState())
     with caplog.at_level(logging.WARNING, logger=fused_dispatch.__name__):
         _router(_config(), pg_collection)
-        assert not [
-            record
-            for record in caplog.records
-            if "ernie_router_force_balance" in record.getMessage()
-        ]
+        assert not any(
+            "ernie_router_force_balance" in record.getMessage() for record in caplog.records
+        )
         for _ in range(2):
             _router(_config(ernie_router_force_balance=True), pg_collection)
     warnings = [

@@ -148,12 +148,6 @@ def test_repository_gb200_mapping_respects_recipe_and_marker_filtering(monkeypat
         "tests/unit_tests/distributed/mfsdp_v2/test_quantized_dbuffer.py",
     ]
 
-    # The MoK replica test uses CUDA symmetric memory and cannot share HybridEP's NCCL process.
-    replica = "tests/unit_tests/transformer/moe/test_mok_virtual_experts.py"
-    moe = "tests/unit_tests/transformer/moe/**/*.py"
-    assert mandatory.mandatory_files([replica], moe, ignored_files(moe)) == []
-    assert mandatory.mandatory_files([replica], replica, ignored_files(replica)) == [replica]
-
 
 @pytest.mark.parametrize(
     "document",
