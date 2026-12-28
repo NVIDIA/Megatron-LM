@@ -105,7 +105,7 @@ checkpoint engine and other models remain independent.
 | DSA replay | The cuDNN indexer computes selected scores and sparse-loss gradients. | [Checkpoint replay](../../../megatron/bridge/models/ernie/modeling_ernie55/checkpoint_topk.py) stores loss-order slots per layer and forward, sorts attention IDs and recomputes the loss on replay. |
 | Expert placement | [MoK](../../../megatron/core/transformer/moe/megakernel/mok/virtual_layout.py) maps logical experts to physical slots and returns replica gradients to the owners before DDP. | Select the backend and tie decoder and MTP weights. |
 | Router bias | The default router uses integer counts. | [The ERNIE finalizer](../../../megatron/bridge/models/ernie/modeling_ernie55/router_bias_counts.py) optionally restores contiguous CP ownership, then reduces BF16 counts and preserves rounded ties. |
-| Training | The native loop validates loss, accounts for heterogeneous attention dimensions and resolves a graph helper. DDP can reduce dense gradients to their optimizer owners. | Configure layer geometry, graphs, loss conventions, Muon grouping and recipes. |
+| Training | The native loop validates loss, accepts model-defined layer costs and resolves graph helpers through the allowlist. DDP can reduce dense gradients to their optimizer owners. | Count D-layer work with the model's own projection widths, average indexer loss across logical layers and MTP depths, and choose graph, optimizer and loss settings. |
 
 [Bridge regression tests](../../../tests/unit_tests/bridge/ernie/) include CPU,
 distributed and CUDA checks. The [zigzag tests](../../../tests/unit_tests/transformer/experimental_attention_variant/test_dsv4_zigzag_cp.py)

@@ -768,9 +768,47 @@ class Ernie55ModelConfig(BridgeHybridModelConfig):
             raise ValueError("ERNIE 5.5 needs hybrid_layer_pattern (e.g. 'H-DEHEDE/DE').")
         return parse_ernie55_hybrid_pattern(self.hybrid_layer_pattern)
 
-    def dsa_flops_config(self) -> TransformerConfig:
-        """Use the D layer's actual projection dimensions when estimating hybrid training FLOPs."""
-        return ernie55_d_layer_config(self.transformer)
+    def hybrid_layer_flops(
+        self, *, total_real_tokens_in_batch: float, seqlen_squared_sum_in_batch: float
+    ) -> dict[str, float]:
+        """Count one D layer at its own widths. Each D has an independent indexer."""
+        from megatron.training.logging.dsa_flops import dsa_indexer_flops, dsa_layer_flops
+
+        if (
+            self.transformer.experimental_attention_variant != "dsv4_hybrid"
+            or Symbols.DS_ATTENTION not in self.hybrid_layer_pattern
+        ):
+            return {}
+        d = ernie55_d_layer_config(self.transformer)
+        common = dict(
+            total_tokens=total_real_tokens_in_batch,
+            seqlen_squared_sum=seqlen_squared_sum_in_batch,
+            hidden_size=d.hidden_size,
+            q_lora_rank=d.q_lora_rank,
+            dsa_indexer_topk=d.dsa_indexer_topk,
+        )
+        attention = dsa_layer_flops(
+            **common,
+            num_attention_heads=d.num_attention_heads,
+            kv_lora_rank=d.kv_lora_rank,
+            qk_head_dim=d.qk_head_dim,
+            qk_pos_emb_head_dim=d.qk_pos_emb_head_dim,
+            v_head_dim=d.v_head_dim,
+        )
+        indexer = dsa_indexer_flops(
+            **common,
+            dsa_indexer_n_heads=d.dsa_indexer_n_heads,
+            dsa_indexer_head_dim=d.dsa_indexer_head_dim,
+            num_dsa_layers=1,
+            dsa_indexer_loss_coeff=d.dsa_indexer_loss_coeff,
+            dsa_indexer_use_sparse_loss=d.dsa_indexer_use_sparse_loss,
+        )
+        # Indexer FLOPs already include the loss-dependent backward pass.
+        return {Symbols.DS_ATTENTION: 3 * attention + indexer}
+
+    def metric_layer_count(self, name: str, default: int | None) -> int | None:
+        """Use the reference denominator for the logged indexer loss and its raw value."""
+        return self.dsa_indexer_metric_num_layers() if name == "indexer loss" else default
 
     def dsa_indexer_metric_num_layers(self) -> int:
         """Divisor of the logged indexer loss: ERNIE layers plus MTP depths (the reference convention).

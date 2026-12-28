@@ -184,6 +184,12 @@ def test_gradient_callback_preserves_existing_finalizer(cp, enabled):
     assert config.finalize_model_grads_func(context.model, 17) == 17
 
 
+def test_indexer_metric_uses_logical_layers_and_mtp(recipe):
+    """The 43-layer model and one shared MTP depth contribute to the reference average."""
+    assert recipe.model.metric_layer_count("indexer loss", 0) == 44
+    assert recipe.model.metric_layer_count("other", 7) == 7
+
+
 @pytest.mark.parametrize("packed", [False, True])
 def test_mixed_attention_flops_include_decoder_and_mtp_d_layers(recipe, packed):
     """Changing D's value width affects its V up-projection and output GEMMs only."""

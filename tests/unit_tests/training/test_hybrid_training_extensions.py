@@ -1,8 +1,6 @@
 # Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 
-"""Model-defined attention geometry and CUDA graph helpers in native training."""
-
-from copy import copy
+"""Model-defined hybrid layer costs and CUDA graph helpers in native training."""
 
 import pytest
 
@@ -13,39 +11,37 @@ from megatron.training.models import HybridModelConfig
 from megatron.training.training import _te_cuda_graph_helper_class, num_floating_point_operations
 
 
-def test_mixed_hybrid_flops_use_distinct_dsa_geometry():
-    """D layers in both the decoder and MTP use their own value width, independently of H."""
+def test_custom_hybrid_layer_cost_counts_decoder_and_mtp():
+    """A layer override replaces only that symbol, once per execution, using real packed stats."""
+
+    class MixedStack(HybridModelConfig):
+        def hybrid_layer_flops(self, *, total_real_tokens_in_batch, seqlen_squared_sum_in_batch):
+            return {"D": 2 * total_real_tokens_in_batch + seqlen_squared_sum_in_batch}
+
     stack = MLATransformerConfig(
         num_layers=2,
         hidden_size=16,
         num_attention_heads=2,
+        ffn_hidden_size=64,
         output_projection_groups=2,
         output_projection_lora_rank=4,
         csa_window_size=4,
-        dsa_indexer_n_heads=2,
-        dsa_indexer_head_dim=4,
-        dsa_indexer_topk=2,
     )
-    dsa = copy(stack)
-    dsa.num_attention_heads = 4
-    dsa.kv_lora_rank = 8
-    dsa.v_head_dim = 8
-
-    class MixedStack(HybridModelConfig):
-        def dsa_flops_config(self):
-            return dsa
-
     kwargs = dict(transformer=stack, hybrid_layer_pattern="HD/D", vocab_size=32)
+    stats = dict(
+        sequence_length=128,
+        total_real_tokens_in_batch=96,
+        seqlen_squared_sum_in_batch=32**2 + 64**2,
+    )
     with pytest.raises(AssertionError, match="Window/CSA/HCA"):
-        num_floating_point_operations(HybridModelConfig(**kwargs), 1, sequence_length=128)
+        num_floating_point_operations(HybridModelConfig(**kwargs), 1, **stats)
 
-    model = MixedStack(**kwargs)
-    before = num_floating_point_operations(model, 1, sequence_length=128)
-    dsa.v_head_dim += 4
-    after = num_floating_point_operations(model, 1, sequence_length=128)
-    # Two D layers, 128 tokens, four heads and four extra columns in V and output.
-    # Each weight costs two FLOPs per token in forward and each of two backward GEMMs.
-    assert after - before == 2 * 128 * 4 * 4 * (8 + 16) * 6
+    actual = num_floating_point_operations(MixedStack(**kwargs), 1, **stats)
+    # Replace both custom layers by ordinary MLPs. The H layer, MTP and logits are unchanged.
+    reference = HybridModelConfig(transformer=stack, hybrid_layer_pattern="H-/-", vocab_size=32)
+    standard = num_floating_point_operations(reference, 1, **stats)
+    mlp = 3 * 4 * 96 * 16 * 64
+    assert actual - standard == 2 * (2 * 96 + 32**2 + 64**2 - mlp)
 
 
 class _GraphHelper(TECudaGraphHelper):
