@@ -3,6 +3,7 @@
 import asyncio
 import copy
 import logging
+import math
 import multiprocessing as mp
 import socket
 from concurrent.futures import ThreadPoolExecutor
@@ -20,6 +21,7 @@ except ImportError as e:
     HAS_BACKEND = False
 
 import megatron.core.inference.text_generation_server.dynamic_text_gen_server.endpoints as endpoints
+from megatron.core.inference.bind_address import advertised_host, resolve_bind_host
 from megatron.core.inference.config import MultimodalPromptConfig, PrefixCachingCoordinatorPolicy
 from megatron.core.inference.inference_client import InferenceClient
 from megatron.core.utils import trace_async_exceptions
@@ -27,6 +29,19 @@ from megatron.core.utils import trace_async_exceptions
 from .endpoints.common import apply_optional_sampling_default
 
 logger = logging.getLogger(__name__)
+
+# Per-request payload limit, enforced by Quart.
+_MAX_REQUEST_CONTENT_SIZE = 2**30
+# Hypercorn settings.
+_KEEP_ALIVE_TIMEOUT_SECONDS = 30.0  # Keep connections alive between long-running requests.
+_LISTEN_BACKLOG = 2**14  # Expect high load; ensure we do not drop connections.
+_H2_MAX_CONCURRENT_STREAMS = 2**14  # Streams one HTTP/2 connection may open.
+# Defaults for the in-flight limits. They are far above any realistic load (RL runs scale to tens
+# of thousands of requests across a few replicas), so they never throttle normal use but still
+# keep the server from holding unbounded request state. The byte default is per rank and must stay
+# at least num_replicas * _MAX_REQUEST_CONTENT_SIZE.
+_DEFAULT_MAX_INFLIGHT_REQUESTS = 2**20  # Per replica.
+_DEFAULT_MAX_INFLIGHT_BYTES = 2**50  # Per rank (1 PiB).
 
 # Global reference to manage the background server processes
 _SERVER_PROCESSES: List[mp.Process] = []
@@ -49,6 +64,106 @@ def temp_log_level(level, logger=None):
         logger.setLevel(old_level)
 
 
+class _InflightHTTPLimit:
+    """ASGI middleware that caps how much request state one server replica can hold.
+
+    It limits two totals across all of the replica's in-flight HTTP requests, each
+    optional (``None`` leaves that total unlimited):
+
+    - ``max_inflight_requests``: the number of requests being handled at once.
+    - ``max_inflight_bytes``: the payload bytes (prompt JSON, base64 media) those
+      requests have received so far, counted as they arrive. These are raw
+      bytes; actual memory is a multiple of them (buffered body, parsed JSON,
+      decoded media, tokenized prompt), so size the budget with that in mind.
+
+    A request arriving while either total is at its limit gets 503. A request is
+    aborted mid-upload with 413 once its individual payload exceeds
+    ``max_request_content_size``, or with 503 once it pushes the byte total over
+    its limit.
+    """
+
+    def __init__(
+        self,
+        app,
+        max_inflight_requests: Optional[int],
+        max_inflight_bytes: Optional[int],
+        max_request_content_size: int,
+    ) -> None:
+        self.app = app
+        self.max_request_content_size = max_request_content_size
+        self.max_inflight_requests = (
+            math.inf if max_inflight_requests is None else max_inflight_requests
+        )
+        self.max_inflight_bytes = math.inf if max_inflight_bytes is None else max_inflight_bytes
+        self.inflight = 0
+        self.inflight_bytes = 0
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] != "http":
+            # Limiter is only supported for HTTP.
+            return await self.app(scope, receive, send)
+
+        if (
+            self.inflight >= self.max_inflight_requests
+            or self.inflight_bytes >= self.max_inflight_bytes
+        ):
+            # Server is already saturated with requests. Reject.
+            return await self._reject(send, 503)
+
+        # Request-level parameters for limiting.
+        received = 0
+        reject_status = None
+        response_started = False
+
+        async def limited_receive():
+            nonlocal received, reject_status
+            if reject_status is not None:
+                # Already rejected.
+                return {"type": "http.disconnect"}
+            message = await receive()
+            if message["type"] == "http.request":
+                # Measure the message size for server limits.
+                size = len(message.get("body", b""))
+                received += size
+                self.inflight_bytes += size
+                if received > self.max_request_content_size:
+                    # Request messages have exceeded max request size.
+                    reject_status = 413
+                elif self.inflight_bytes > self.max_inflight_bytes:
+                    # Server is saturated.
+                    reject_status = 503
+                if reject_status is not None:
+                    # Quart ASGI disconnect message.
+                    return {"type": "http.disconnect"}
+            return message
+
+        async def tracked_send(message):
+            nonlocal response_started
+            if message["type"] == "http.response.start":
+                response_started = True
+            await send(message)
+
+        # Execute the server application.
+        self.inflight += 1
+        try:
+            await self.app(scope, limited_receive, tracked_send)
+        finally:
+            # Once the request is done, restore the quota.
+            self.inflight -= 1
+            self.inflight_bytes -= received
+        if reject_status is not None and not response_started:
+            # Reject with the rejection status and an empty body.
+            await self._reject(send, reject_status)
+
+    @staticmethod
+    async def _reject(send, status: int):
+        headers = [(b"content-length", b"0")]
+        if status == 503:
+            headers.append((b"retry-after", b"1"))
+        await send({"type": "http.response.start", "status": status, "headers": headers})
+        await send({"type": "http.response.body", "body": b""})
+
+
 @trace_async_exceptions
 async def _run_text_gen_server(
     coordinator_addr: str,
@@ -66,6 +181,8 @@ async def _run_text_gen_server(
     eval_mode: bool = False,
     block_size_tokens: Optional[int] = None,
     prefix_caching_coordinator_policy: Optional[PrefixCachingCoordinatorPolicy] = None,
+    max_inflight_requests: Optional[int] = None,
+    max_inflight_bytes: Optional[int] = None,
     ready_conn: Optional[mp_connection.Connection] = None,
 ):
     """
@@ -90,21 +207,15 @@ async def _run_text_gen_server(
     logger.info(f"Rank {rank}: InferenceClient connected.")
 
     try:
-        # Bind what the caller asked for -- None means every interface, which is
-        # not the single address gethostname() resolves to. The resolved name is
-        # for the log line only.
-        bind_host = hostname
-        if hostname is None:
-            try:
-                hostname = socket.gethostname()
-            except Exception as e:
-                logger.warning(f"Could not get hostname: {e}")
-                hostname = "0.0.0.0"
+        # Bind what the caller asked for (loopback by default). The name peers
+        # connect to is for the log line only.
+        bind_host = resolve_bind_host(hostname)
+        hostname = advertised_host(bind_host)
 
         app = Quart(__name__)
 
         # Quart native way to handle max body size (1 GB; needed for large prompts)
-        app.config['MAX_CONTENT_LENGTH'] = 2**30
+        app.config['MAX_CONTENT_LENGTH'] = _MAX_REQUEST_CONTENT_SIZE
 
         # Store client and tokenizer in app config for Blueprints to use
         app.config['client'] = inference_client
@@ -136,12 +247,21 @@ async def _run_text_gen_server(
         for endpoint in endpoints.__all__:
             app.register_blueprint(endpoint)
 
+        if max_inflight_requests is not None or max_inflight_bytes is not None:
+            # Wrap the app with an in-flight limiter if request or memory limits are specified.
+            app.asgi_app = _InflightHTTPLimit(
+                app.asgi_app, max_inflight_requests, max_inflight_bytes, _MAX_REQUEST_CONTENT_SIZE
+            )
+
         config = Config()
-        config.keep_alive_timeout = 30.0  # Keep connection alive between long-running requests.
-        config.backlog = 2**14  # Expect high load; ensure we do not drop connections.
+        config.keep_alive_timeout = _KEEP_ALIVE_TIMEOUT_SECONDS
+        config.backlog = _LISTEN_BACKLOG
+        # One HTTP/2 connection can open as many streams as the replica will handle, up to the cap.
         config.h2_max_concurrent_streams = (
-            2**14
-        )  # Allow many concurrent streams for HTTP/2 clients.
+            _H2_MAX_CONCURRENT_STREAMS
+            if max_inflight_requests is None
+            else min(max_inflight_requests, _H2_MAX_CONCURRENT_STREAMS)
+        )
 
         own_socket = _bind_reuseport_socket(server_port, bind_host)
         # Listen now so connections queue in the kernel from this point on;
@@ -189,6 +309,8 @@ def _server_process_worker(
     eval_mode: bool = False,
     block_size_tokens: Optional[int] = None,
     prefix_caching_coordinator_policy: Optional[PrefixCachingCoordinatorPolicy] = None,
+    max_inflight_requests: Optional[int] = None,
+    max_inflight_bytes: Optional[int] = None,
     ready_conn: Optional[mp_connection.Connection] = None,
 ):
     """Synchronous worker function that sets up a new event loop for the separate process."""
@@ -212,6 +334,8 @@ def _server_process_worker(
                 eval_mode,
                 block_size_tokens,
                 prefix_caching_coordinator_policy,
+                max_inflight_requests,
+                max_inflight_bytes,
                 ready_conn,
             )
         )
@@ -239,7 +363,7 @@ def _bind_reuseport_socket(server_port: int, hostname: Optional[str]) -> socket.
     sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
     # Required on every socket sharing the port; without it the second bind fails.
     sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEPORT, 1)
-    sock.bind((hostname if hostname is not None else "0.0.0.0", server_port))
+    sock.bind((resolve_bind_host(hostname), server_port))
     sock.setblocking(False)
     return sock
 
@@ -254,7 +378,7 @@ def _reserve_port(hostname: Optional[str]) -> int:
     """
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
         probe.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        probe.bind((hostname if hostname is not None else "0.0.0.0", 0))
+        probe.bind((resolve_bind_host(hostname), 0))
         return probe.getsockname()[1]
 
 
@@ -276,6 +400,8 @@ def start_text_gen_server(
     eval_mode: bool = False,
     block_size_tokens: Optional[int] = None,
     prefix_caching_coordinator_policy: Optional[PrefixCachingCoordinatorPolicy] = None,
+    max_inflight_requests: Optional[int] = _DEFAULT_MAX_INFLIGHT_REQUESTS,
+    max_inflight_bytes: Optional[int] = _DEFAULT_MAX_INFLIGHT_BYTES,
 ) -> Optional[str]:
     """Start the text generation server and wait until every replica is listening.
 
@@ -294,11 +420,25 @@ def start_text_gen_server(
     Args:
         server_port: Port to listen on. Overridden by ``sock`` when given; 0
             asks the OS to choose a free one.
+        hostname: Address to bind to. None (default) is loopback, so only this
+            machine can connect; pass ``0.0.0.0`` to accept connections from other
+            machines. Only do this on an isolated or secure network: the server has no
+            authentication. The returned URL names this machine when a wildcard is bound.
         sock: A socket the caller already bound, used only to fix the port.
             Replicas bind that port themselves, so it is closed here rather than
             shared with them.
         chat_template: Chat template to apply, as a file path or an inline
             template string. None falls back to the tokenizer's own template.
+        max_inflight_requests: Per replica, the most HTTP requests handled at
+            once. Requests beyond it get 503. The default (2**20) is far above any
+            realistic load and only bounds the worst case. None leaves it unlimited.
+        max_inflight_bytes: Per rank, the most request payload bytes held at once,
+            split evenly across replicas. Each share must be at least 1 GiB (the
+            per-request limit), otherwise ``ValueError``. The default (2**50) is far
+            above any realistic load and only bounds the worst case. None leaves it
+            unlimited. Counts raw bytes, so actual memory use is a few times higher.
+
+            Passing None for both turns the in-flight limiter off entirely.
 
     Returns:
         The base URL this rank serves on, or None if the server was already
@@ -313,6 +453,21 @@ def start_text_gen_server(
     if _SERVER_PROCESSES:
         logger.warning("Text gen server processes are already running.")
         return None
+
+    if max_inflight_requests is not None and max_inflight_requests < 1:
+        raise ValueError(f"max_inflight_requests must be >= 1, got {max_inflight_requests}")
+    if num_replicas < 1:
+        raise ValueError(f"num_replicas must be >= 1, got {num_replicas}")
+    replica_inflight_bytes = None
+    if max_inflight_bytes is not None:
+        # The budget is per rank; each replica enforces an equal share of it.
+        replica_inflight_bytes = max_inflight_bytes // num_replicas
+        if replica_inflight_bytes < _MAX_REQUEST_CONTENT_SIZE:
+            raise ValueError(
+                f"max_inflight_bytes is split across {num_replicas} replicas and each share "
+                f"must be >= {_MAX_REQUEST_CONTENT_SIZE} (the per-request limit), so it must "
+                f"be >= {num_replicas * _MAX_REQUEST_CONTENT_SIZE}; got {max_inflight_bytes}"
+            )
 
     if sock is not None:
         # Take the port and release the socket: replicas each bind their own with
@@ -347,6 +502,8 @@ def start_text_gen_server(
                 eval_mode,
                 block_size_tokens,
                 prefix_caching_coordinator_policy,
+                max_inflight_requests,
+                replica_inflight_bytes,
                 ready_writer,
             ),
             daemon=True,
@@ -363,7 +520,7 @@ def start_text_gen_server(
 
     _wait_until_listening(replicas)
 
-    return f"http://{hostname or socket.gethostname()}:{server_port}"
+    return f"http://{advertised_host(hostname)}:{server_port}"
 
 
 def _wait_until_listening(replicas: List[Tuple[mp.Process, mp_connection.Connection]]) -> None:

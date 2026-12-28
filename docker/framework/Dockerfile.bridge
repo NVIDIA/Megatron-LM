@@ -1,0 +1,52 @@
+# syntax=docker/dockerfile:1
+# Copyright (c) 2026, NVIDIA CORPORATION. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+ARG BASE_IMAGE
+FROM ${BASE_IMAGE} AS megatron_bridge
+USER root
+SHELL ["/bin/bash", "-euo", "pipefail", "-c"]
+ARG MCORE_SHA
+ARG MCORE_REF
+ARG MBRIDGE_SHA
+ENV MCORE_SHA=${MCORE_SHA} \
+    MCORE_REF=${MCORE_REF} \
+    MBRIDGE_SHA=${MBRIDGE_SHA} \
+    UV_PROJECT_ENVIRONMENT=/opt/venv \
+    PATH=/opt/venv/bin:${PATH}
+
+# The root build context must be a clean checkout including its .git directory.
+# Do not substitute a Bridge submodule or a sparse source export here.
+COPY . /opt/Megatron-LM/
+COPY docker/framework/common/bridge_source.py /opt/NeMo-FW/bridge_source.py
+COPY docker/framework/common/preserve_base_runtime.py /opt/preserve_base_runtime.py
+RUN python /opt/preserve_base_runtime.py record /opt/base-runtime-packages.json && \
+    python -c 'import sys; sys.path.insert(0, "/opt/NeMo-FW"); from pathlib import Path; from bridge_source import checked_revision, reject_standalone; import os; reject_standalone(); checked_revision(Path("/opt/Megatron-LM"), os.environ["MCORE_SHA"], bridge=True)'
+
+# Keep the independent scripts checkout, without its recursively pinned MCore or
+# its installable standalone project entering the environment.
+RUN test ! -e /opt/Megatron-Bridge && \
+    [[ "${MBRIDGE_SHA}" =~ ^[0-9a-f]{40}$ ]] && \
+    git init /opt/Megatron-Bridge && \
+    git -C /opt/Megatron-Bridge remote add origin https://github.com/NVIDIA-NeMo/Megatron-Bridge.git && \
+    git -C /opt/Megatron-Bridge fetch --depth 1 origin "${MBRIDGE_SHA}" && \
+    git -C /opt/Megatron-Bridge checkout --detach FETCH_HEAD && \
+    test "$(git -C /opt/Megatron-Bridge rev-parse HEAD)" = "${MBRIDGE_SHA}"
+
+WORKDIR /opt/Megatron-LM
+# The selected root lock owns conversion dependencies. Its test group supplies
+# nemo-run and torchx for the independent conversion launcher. Do not install
+# default build groups or unrelated training extras, or prune the base runtime.
+RUN uv sync --locked --no-default-groups --extra bridge --group test --inexact && \
+    python -c 'import nemo_run; from torchx.specs.api import AppState' && \
+    python /opt/preserve_base_runtime.py check /opt/base-runtime-packages.json
+WORKDIR /workspace
+RUN python /opt/NeMo-FW/bridge_source.py --output /opt/NeMo-FW/bridge_source.json && \
+    cd /opt/Megatron-Bridge && python /opt/NeMo-FW/bridge_source.py
+LABEL com.nvidia.mcore.revision="${MCORE_SHA}" \
+      com.nvidia.mcore.requested-ref="${MCORE_REF}" \
+      com.nvidia.bridge.source="NVIDIA/Megatron-LM" \
+      com.nvidia.bridge.scripts-revision="${MBRIDGE_SHA}"
+RUN chown -R 1000:1000 /opt/Megatron-LM /opt/Megatron-Bridge /opt/NeMo-FW /opt/venv
+USER 1000
+WORKDIR /workspace

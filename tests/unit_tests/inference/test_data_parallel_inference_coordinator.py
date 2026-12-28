@@ -408,6 +408,7 @@ class DummyController:
 
     def __init__(self):
         self.tokenizer = DummyTokenizer()
+        self.inference_wrapped_model = None
 
     def dummy_forward(self):
         pass
@@ -775,6 +776,33 @@ class TestCoordinator:
             await asyncio.wait_for(test_case_communicator.all_reduce_max(1), timeout=30.0)
         finally:
             await cleanup_engine(engine, client)
+
+    @pytest.mark.internal
+    @pytest.mark.skipif(not HAVE_ZMQ, reason="pyzmq is required for this test")
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "hostname, expect_warning", [(None, False), ("127.0.0.1", False), ("0.0.0.0", True)]
+    )
+    async def test_engine_warns_when_bound_beyond_loopback(
+        self, initialize_model_parallel, coordinator, caplog, hostname, expect_warning
+    ):
+        """Binding beyond loopback logs, once on rank 0, that Megatron Inference is not secure."""
+        port = int(coordinator.rsplit(":", 1)[-1])
+        engine = DummyEngine()
+        with caplog.at_level(
+            logging.WARNING, logger="megatron.core.inference.engines.dynamic.coordinator"
+        ):
+            await engine.start_listening_to_data_parallel_coordinator(
+                inference_coordinator_port=port,
+                launch_inference_coordinator=False,
+                hostname=hostname,
+            )
+        try:
+            warned = any("is not secure" in record.getMessage() for record in caplog.records)
+            assert warned == (expect_warning and torch.distributed.get_rank() == 0)
+        finally:
+            # No client is connected, so the engine loop never stops on its own.
+            await cleanup_engine(engine, None, timeout=0.5)
 
     @pytest.mark.internal
     @pytest.mark.skipif(not HAVE_ZMQ, reason="pyzmq is required for this test")

@@ -638,7 +638,7 @@ def test_kda_recurrence_with_fused_gated_output_norm_replays():
 
 def test_mok_route_adapter_replays():
     """Replay the fixed-width route gather and its probability-gradient scatter."""
-    from megatron.core.transformer.moe.megakernel.mok.route_adapter import routing_map_to_mok_inputs
+    from megatron.core.ops.moe.route_adapter import routing_map_to_indices
 
     seeded()
     probs = torch.rand(1025, 16, device="cuda", requires_grad=True)
@@ -646,7 +646,7 @@ def test_mok_route_adapter_replays():
     routing[:, 0] = True
     routing[1::2, 7] = True
     assert_replays_bit_exact(
-        lambda p: routing_map_to_mok_inputs(p, routing, topk=2),
+        lambda p: routing_map_to_indices(p, routing, topk=2),
         (probs,),
         contention=True,
         what="MOK route adapter",
