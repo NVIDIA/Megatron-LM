@@ -11,7 +11,6 @@ import torch
 import torch.nn.functional as F
 
 from megatron.bridge.models.ernie.modeling_ernie55.chunked_head import chunked_training_loss
-from megatron.bridge.models.ernie.modeling_ernie55.strict_mtp_head import _corrected_logits_gradient
 from megatron.core.ops.loss.cross_entropy import VocabParallelCrossEntropy
 
 

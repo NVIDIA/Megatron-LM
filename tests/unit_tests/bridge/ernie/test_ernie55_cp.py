@@ -62,7 +62,6 @@ import functools
 import inspect
 import math
 import types
-import warnings
 import zlib
 from dataclasses import dataclass
 
