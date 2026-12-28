@@ -21,6 +21,7 @@ from __future__ import annotations
 import contextlib
 from typing import Any, Callable, Dict, Optional, Tuple
 
+import pytest
 import torch
 
 from tests.unit_tests.determinism.utils import (
@@ -262,6 +263,19 @@ def seeded(seed: int = 1234) -> None:
     """Seed every RNG the kernels may consume so input construction is repeatable."""
     torch.manual_seed(seed)
     torch.cuda.manual_seed_all(seed)
+
+
+def skip_unless_deterministic_te_gdn() -> None:
+    """Skip when deterministic mode would reject the TE GDN backend (old nvidia-cudnn-frontend)."""
+    from types import SimpleNamespace
+
+    from megatron.core.ssm.gdn_kernel_backend import check_deterministic_gdn_backend
+
+    config = SimpleNamespace(deterministic_mode=True, gdn_kernel_backend="transformer_engine")
+    try:
+        check_deterministic_gdn_backend(config, check_installed=True)
+    except ValueError as exc:
+        pytest.skip(str(exc))
 
 
 @contextlib.contextmanager

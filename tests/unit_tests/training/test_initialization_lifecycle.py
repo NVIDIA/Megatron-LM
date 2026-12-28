@@ -144,10 +144,19 @@ def test_tp_user_buffer_overrides_reach_model_config(adapter, overrides):
 
 
 @pytest.mark.parametrize("te_version", ["1.8.0", "1.9.0", "2.7.0"])
-@pytest.mark.parametrize("fp8,bf16_layers", [(None, 0), ("hybrid", 0), ("hybrid", 1)])
+@pytest.mark.parametrize(
+    "fp8,bf16_layers,bf16_mtp",
+    [
+        (None, 0, False),
+        ("hybrid", 0, False),
+        ("hybrid", 1, False),
+        ("hybrid", 0, True),
+        (None, 0, True),
+    ],
+)
 @pytest.mark.parametrize("override_source", ["none", "dict", "file"])
 def test_tp_user_buffers_use_config_and_explicit_batch_shape(
-    monkeypatch, tmp_path, te_version, fp8, bf16_layers, override_source
+    monkeypatch, tmp_path, te_version, fp8, bf16_layers, bf16_mtp, override_source
 ):
     from transformer_engine.pytorch import module as te_module
 
@@ -161,6 +170,8 @@ def test_tp_user_buffers_use_config_and_explicit_batch_shape(
         fp8_recipe="tensorwise",
         first_last_layers_bf16=bool(bf16_layers),
         num_layers_at_start_in_bf16=bf16_layers,
+        mtp_num_layers=1 if bf16_mtp else None,
+        keep_mtp_in_bf16=bf16_mtp,
         tp_comm_bootstrap_backend="gloo",
     )
     overrides = {"qkv_fprop": {"method": "ring_exchange"}}
@@ -196,7 +207,7 @@ def test_tp_user_buffers_use_config_and_explicit_batch_shape(
     expected = dict(shape=[144, 128], tp_size=2, ub_cfgs={} if source is None else overrides)
     if te_version == "2.7.0":
         expected["quantization_modes"] = [modes.FP8 if fp8 else modes.NONE]
-        if bf16_layers:
+        if fp8 and (bf16_layers or bf16_mtp):
             expected["quantization_modes"].append(modes.NONE)
     else:
         expected["use_fp8"] = fp8 is not None
@@ -206,6 +217,52 @@ def test_tp_user_buffers_use_config_and_explicit_batch_shape(
         expected["bootstrap_backend"] = "gloo"
         create_group.assert_not_called()
     initialize_ub.assert_called_once_with(**expected)
+
+
+@pytest.mark.parametrize("bf16_layers,bf16_mtp", [(1, False), (0, True)])
+def test_bf16_tp_user_buffers_drop_atomic_gemm(monkeypatch, bf16_layers, bf16_mtp):
+    """Atomic GEMM is FP8 only: the BF16 buffers of an FP8 model register first, without it."""
+    from transformer_engine.pytorch import module as te_module
+
+    config = TransformerConfig(
+        num_layers=4,
+        hidden_size=128,
+        num_attention_heads=8,
+        tensor_model_parallel_size=2,
+        fp8="hybrid",
+        fp8_recipe="tensorwise",
+        first_last_layers_bf16=bool(bf16_layers),
+        num_layers_at_start_in_bf16=bf16_layers,
+        mtp_num_layers=1 if bf16_mtp else None,
+        keep_mtp_in_bf16=bf16_mtp,
+    )
+    overrides = {
+        "qkv_fprop": {"method": "ring_exchange", "atomic_gemm": 1},
+        "proj_fprop": {"method": "ring_exchange", "atomic_gemm": 1},
+        "fc1_fprop": {"method": "ring_exchange", "aggregate": 0},
+    }
+    initialize_ub = Mock()
+    modes = SimpleNamespace(NONE="none", FP8="fp8")
+    monkeypatch.setattr(te_module.base, "initialize_ub", initialize_ub)
+    monkeypatch.setattr(te_module.base, "UserBufferQuantizationMode", modes, raising=False)
+    monkeypatch.setattr(initialize, "is_te_min_version", lambda minimum: True)
+
+    initialize._initialize_tp_communicators(
+        config, sequence_length=96, micro_batch_size=3, tp_comm_overlap_cfg=overrides
+    )
+
+    bf16_overrides = {
+        "qkv_fprop": {"method": "ring_exchange"},
+        "proj_fprop": {"method": "ring_exchange"},
+        "fc1_fprop": {"method": "ring_exchange", "aggregate": 0},
+    }
+    initialize_ub.assert_called_once_with(
+        shape=[288, 128],
+        tp_size=2,
+        quantization_modes=[modes.NONE, modes.FP8],
+        ub_cfgs=[bf16_overrides, overrides],
+        bootstrap_backend=config.tp_comm_bootstrap_backend,
+    )
 
 
 @pytest.mark.parametrize("dist_ag", [False, True])
@@ -236,6 +293,7 @@ def test_distributed_initialization_prefers_config_to_args(
     original_args = vars(args).copy()
     # Keep the legacy defaults different so an accidental args read is detected.
     monkeypatch.setenv("WORLD_SIZE", "4")
+    monkeypatch.setenv("RANK", "0")
     run_config.dist = DistributedInitConfig(
         distributed_backend="gloo",
         distributed_timeout_minutes=37,
@@ -707,6 +765,7 @@ def test_runtime_service_order_and_microbatch_inputs(
 ):
     args = _runtime_args()
     cfg = run_config
+    monkeypatch.setattr(global_vars, "safe_get_rank", lambda: 0)
     monkeypatch.setattr("megatron.training.config.container.safe_get_world_size", lambda: 2)
     cfg.train.global_batch_size = 8
     cfg.train.micro_batch_size = 2
@@ -1185,11 +1244,12 @@ def test_callback_upcycling_uses_temporary_dense_config(monkeypatch, run_config)
             num_attention_heads=4,
             ffn_hidden_size=64,
             num_moe_experts=2,
+            moe_token_dispatcher_type="alltoall",
         ),
         seq_length=16,
         vocab_size=128,
     )
-    monkeypatch.setattr(training, "get_args", lambda: args)
+    monkeypatch.setattr(global_vars, "_GLOBAL_ARGS", args)
     monkeypatch.setattr(training, "get_timers", Mock())
     monkeypatch.setattr(training, "get_one_logger", lambda: None)
     monkeypatch.setattr(training, "has_nvidia_modelopt", False)
@@ -1221,6 +1281,27 @@ def test_callback_upcycling_uses_temporary_dense_config(monkeypatch, run_config)
     assert built_configs[1].ffn_hidden_size == 128
     assert run_config.model.transformer.num_moe_experts == 2
     assert run_config.model.transformer.ffn_hidden_size == 64
+
+
+def test_sample_generator_provider_forwards_get_model_inputs(monkeypatch, run_config):
+    from examples.academic_paper_scripts.detxoify_lm import generate_samples_gpt as provider
+
+    args = Mock(transformer_impl="local")
+    args.spec = None
+    monkeypatch.setattr(provider, "get_args", lambda: args)
+    monkeypatch.setattr(provider, "get_gpt_layer_local_spec", Mock())
+    build = Mock()
+    monkeypatch.setattr(provider, "GPTModel", build)
+
+    config = run_config.model.transformer
+    groups = Mock()
+    provider.model_provider(
+        pre_process=False, post_process=True, config=config, pg_collection=groups, vp_stage=1
+    )
+
+    assert build.call_args.kwargs["config"] is config
+    assert build.call_args.kwargs["pg_collection"] is groups
+    assert build.call_args.kwargs["vp_stage"] == 1
 
 
 @pytest.mark.parametrize("family", ["bert", "t5"])
@@ -1256,14 +1337,11 @@ def test_callbacks_construct_from_registered_model_config(
     monkeypatch.setattr(provider, "get_args", lambda: args)
     build = Mock()
     monkeypatch.setattr(provider, "BertModel" if family == "bert" else "T5Model", build)
-    if family == "t5":
-        # The T5 callback resolves the global process groups itself and passes them on.
-        global_groups = Mock()
-        monkeypatch.setattr(
-            provider.ProcessGroupCollection,
-            "use_mpu_process_groups",
-            Mock(return_value=global_groups),
-        )
+    # Both callbacks resolve the global process groups themselves and pass them on.
+    global_groups = Mock()
+    monkeypatch.setattr(
+        provider.ProcessGroupCollection, "use_mpu_process_groups", Mock(return_value=global_groups)
+    )
     for name in (
         "hidden_size",
         "num_layers",
@@ -1286,6 +1364,7 @@ def test_callbacks_construct_from_registered_model_config(
     assert build.call_args.kwargs["vocab_size"] == 128
     assert build.call_args.kwargs["max_sequence_length"] == 64
     assert build.call_args.kwargs["share_embeddings_and_output_weights"] is True
+    assert build.call_args.kwargs["pg_collection"] is global_groups
     if family == "bert":
         assert build.call_args.kwargs["add_binary_head"] is binary_head
         assert build.call_args.kwargs["num_tokentypes"] == (2 if binary_head else 0)
@@ -1326,6 +1405,7 @@ def test_model_precision_is_derived_centrally(monkeypatch, run_config, fp8_recip
             num_attention_heads=4,
             bf16=True,
             params_dtype=torch.bfloat16,
+            fp8="hybrid",
             fp8_recipe=fp8_recipe,
         ),
         seq_length=64,
@@ -2225,6 +2305,8 @@ def test_rl_entrypoint_leaves_runtime_setup_to_pretrain(
         batch_invariant_mode=False,
         perform_rl_step=True,
         no_load_optim=False,
+        # A YAML run: the entrypoint leaves the transformer config to gpt_config_from_args.
+        yaml_cfg="rl.yaml",
     )
     model = Mock()
     # The real RL callback derives its rollout interval from these batch values.
@@ -2262,7 +2344,7 @@ def test_rl_entrypoint_leaves_runtime_setup_to_pretrain(
         RLCheckpointCallback,
     ]
     assert kwargs["run_train_loop_without_updates"] is rollout_only
-    assert kwargs["suppress_microbatch_rampup_handling"] is False
+    assert kwargs["suppress_microbatch_rampup_handling"] is True
     assert callable(kwargs["next_train_iterator"]) and callable(kwargs["run_eval"])
     assert global_vars.get_run_config() is cfg
     assert global_vars._GLOBAL_TOKENIZER is None

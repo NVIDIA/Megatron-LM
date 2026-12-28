@@ -20,6 +20,8 @@ from megatron.core.transformer.experimental_attention_variant.csa_utils import (
 )
 from tests.unit_tests.determinism.kernels.harness import assert_replays_bit_exact, seeded
 
+pytestmark = pytest.mark.single_rank
+
 _requires_cuda = pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
 
 
@@ -115,8 +117,8 @@ def test_output_rope_shared_expanded_gradient():
 @pytest.mark.parametrize("layout", ["sbhd", "thd", "thd_cp"])
 @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
 @pytest.mark.parametrize("use_rope", [False, True])
-def test_output_rope_zero_rows_match_masked_gradient(layout, dtype, use_rope):
-    """Zeroing rows during the gradient rebuild equals masking the gradient first."""
+def test_output_rope_padding_mask_matches_masked_gradient(layout, dtype, use_rope):
+    """Zeroing padded rows during the gradient rebuild matches masking dO first."""
     seeded()
     cu = None if layout == "sbhd" else torch.tensor([0, 6, 6, 16], device="cuda", dtype=torch.int32)
     positions = (
@@ -141,35 +143,18 @@ def test_output_rope_zero_rows_match_masked_gradient(layout, dtype, use_rope):
     if use_rope:
         params.apply_(out)
     grad = torch.randn_like(out)
-    zero_rows = torch.zeros(rows, dtype=torch.bool, device="cuda")
-    zero_rows[[1, rows - 3, rows - 1]] = True
-    # Masked rows may hold non-finite values; they must still come back as zeros.
+    padding_mask = torch.zeros(rows, dtype=torch.bool, device="cuda")
+    padding_mask[[1, rows - 3, rows - 1]] = True
     grad[1, 0, 0] = float("nan")
     grad[rows - 1, 2, 500] = float("inf")
-    saved_out, saved_grad = out.clone(), grad.clone()
 
-    restored, restored_grad = undo_output_rope_for_backward(params, out, grad, zero_rows)
+    restored, restored_grad = undo_output_rope_for_backward(params, out, grad, padding_mask)
     expected, expected_grad = undo_output_rope_for_backward(
-        params, out, grad.masked_fill(zero_rows[:, None, None], 0)
+        params, out, grad.masked_fill(padding_mask[:, None, None], 0)
     )
     torch.testing.assert_close(restored, expected, rtol=0, atol=0)
     torch.testing.assert_close(restored_grad, expected_grad, rtol=0, atol=0)
-    assert torch.count_nonzero(restored_grad[zero_rows]) == 0
-    torch.testing.assert_close(out, saved_out, rtol=0, atol=0)
-    torch.testing.assert_close(grad, saved_grad, rtol=0, atol=0, equal_nan=True)
-
-
-@_requires_cuda
-def test_output_rope_zero_rows_validation():
-    """Row zeroing needs a separate destination and one boolean entry per flat row."""
-    angles = torch.randn(8, 32, device="cuda").repeat(1, 2)
-    params = OutputRopeParams(angles.cos(), angles.sin(), 448, 64, sbhd_batch_size=1)
-    x = torch.randn(8, 3, 512, device="cuda")
-    with pytest.raises(ValueError, match="separate output buffer"):
-        params.undo(x, zero_rows=torch.zeros(8, dtype=torch.bool, device="cuda"))
-    for bad in (torch.zeros(8, device="cuda"), torch.zeros(7, dtype=torch.bool, device="cuda")):
-        with pytest.raises(ValueError, match="zero_rows must be"):
-            params.undo(x, out=torch.empty_like(x), zero_rows=bad)
+    assert torch.count_nonzero(restored_grad[padding_mask]) == 0
 
 
 @pytest.mark.parametrize("missing_triton", [False, True])

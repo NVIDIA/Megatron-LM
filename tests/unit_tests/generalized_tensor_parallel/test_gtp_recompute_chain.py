@@ -28,7 +28,7 @@ if not HAVE_GTP:
     pytest.skip("GTP requires TransformerEngine >= 2.19", allow_module_level=True)
 
 import megatron.core.tensor_parallel.generalized_tensor_parallelism as gtp_module
-from megatron.core.tensor_parallel.random import CheckpointWithoutOutput
+from megatron.core.tensor_parallel.random import CheckpointWithoutOutput, checkpoint
 from tests.unit_tests.generalized_tensor_parallel.gtp_test_utils import (
     _make_gtp_linear,
     _make_gtp_remat_grouped_linear,
@@ -93,7 +93,7 @@ def _zero_grads(layers):
         layer.weight.main_grad.zero_()
 
 
-def _forward_backward(layers, x, recompute):
+def _forward_backward(layers, x, recompute, checkpoint_kind="cwo"):
     """Run the stack, optionally checkpointing every layer so it is recomputed in backward.
 
     Mirrors the production pattern: checkpoint the GTP GEMM, let a downstream op consume (and
@@ -104,12 +104,14 @@ def _forward_backward(layers, x, recompute):
     h = x
     for layer, (spacer_down, spacer_up) in zip(recomputed, spacers):
         # te.Linear returns a bare tensor (bias=False), not Megatron's (out, bias) tuple.
-        if recompute:
-            checkpoint = CheckpointWithoutOutput()
-            y = checkpoint.checkpoint(lambda inp, l=layer: l(inp), h)
+        if recompute and checkpoint_kind == "native":
+            h = torch.nn.functional.gelu(checkpoint(layer, False, h))
+        elif recompute:
+            ckpt = CheckpointWithoutOutput(fp8=None if checkpoint_kind == "cwo_no_te" else False)
+            y = ckpt.checkpoint(lambda inp, l=layer: l(inp), h)
             # gelu saves y for backward, so discarding y is what makes the recompute necessary.
             h = torch.nn.functional.gelu(y)
-            checkpoint.discard_output_and_register_recompute(h)
+            ckpt.discard_output_and_register_recompute(h)
         else:
             h = torch.nn.functional.gelu(layer(h))
         # Not checkpointed: keeps the fwd chain heterogeneous around each recomputed weight.
@@ -122,7 +124,7 @@ def _forward_backward(layers, x, recompute):
     return x.grad.detach().clone()
 
 
-def _worker_adjacent_nodes_use_distinct_buffers(rank, world_size, port):
+def _worker_adjacent_nodes_use_distinct_buffers(rank, world_size, port, checkpoint_kind):
     """Every adjacent pair of recompute-chain nodes must gather into different buffers."""
     torch.manual_seed(0)
     gtp_module.reset_gtp_state()
@@ -134,7 +136,7 @@ def _worker_adjacent_nodes_use_distinct_buffers(rank, world_size, port):
 
     # First pass builds the chain (all gathers on demand); the second uses it.
     for _ in range(2):
-        _forward_backward(layers, x, recompute=True)
+        _forward_backward(layers, x, recompute=True, checkpoint_kind=checkpoint_kind)
 
     chain = []
     node = recomputed[-1].weight
@@ -158,10 +160,12 @@ def _worker_adjacent_nodes_use_distinct_buffers(rank, world_size, port):
     assert len(set(addrs)) == 2, f"want 2 alternating buffers, got {len(set(addrs))}: {addrs}"
 
 
-def _worker_recompute_matches_no_recompute(rank, world_size, port, registered=False):
+def _worker_recompute_matches_no_recompute(
+    rank, world_size, port, registered=False, checkpoint_kind="cwo"
+):
     """Recompute is pure rematerialization: same input grad and same weight grads.
 
-    End-to-end sanity check over the real CheckpointWithoutOutput path. It does not reliably
+    End-to-end sanity check over the real checkpoint paths. It does not reliably
     catch the buffer-sharing bug on its own (see the module docstring); the buffer invariant is
     what guards that.
     """
@@ -180,7 +184,7 @@ def _worker_recompute_matches_no_recompute(rank, world_size, port, registered=Fa
 
     # Warm up so the chains exist, then measure a steady-state step of each variant.
     _forward_backward(layers, x, recompute=False)
-    _forward_backward(layers, x, recompute=True)
+    _forward_backward(layers, x, recompute=True, checkpoint_kind=checkpoint_kind)
 
     _zero_grads(layers)
     x.grad = None
@@ -189,7 +193,7 @@ def _worker_recompute_matches_no_recompute(rank, world_size, port, registered=Fa
 
     _zero_grads(layers)
     x.grad = None
-    dgrad_rc = _forward_backward(layers, x, recompute=True)
+    dgrad_rc = _forward_backward(layers, x, recompute=True, checkpoint_kind=checkpoint_kind)
     grads_rc = [l.weight.main_grad.clone() for l in recomputed]
 
     # Both dgrad and wgrad flow through the recomputed weights, so both witness a clobber.
@@ -203,16 +207,20 @@ def _worker_recompute_matches_no_recompute(rank, world_size, port, registered=Fa
 
 
 class TestGTPRecomputeChainBuffers:
-    def test_adjacent_nodes_use_distinct_buffers(self):
+    @pytest.mark.parametrize("checkpoint_kind", ["native", "cwo", "cwo_no_te"])
+    def test_adjacent_nodes_use_distinct_buffers(self, checkpoint_kind):
         _requires_multi_gpu(4)
-        _run_distributed(_worker_adjacent_nodes_use_distinct_buffers, 4)
+        _run_distributed(_worker_adjacent_nodes_use_distinct_buffers, 4, checkpoint_kind)
 
 
 class TestGTPRecomputeCorrectness:
-    @pytest.mark.parametrize("registered", [False, True])
-    def test_recompute_matches_no_recompute(self, registered):
+    @pytest.mark.parametrize(
+        "registered,checkpoint_kind",
+        [(False, "native"), (False, "cwo"), (False, "cwo_no_te"), (True, "cwo")],
+    )
+    def test_recompute_matches_no_recompute(self, registered, checkpoint_kind):
         _requires_multi_gpu(4)
-        _run_distributed(_worker_recompute_matches_no_recompute, 4, registered)
+        _run_distributed(_worker_recompute_matches_no_recompute, 4, registered, checkpoint_kind)
 
 
 # ---------------------------------------------------------------------------

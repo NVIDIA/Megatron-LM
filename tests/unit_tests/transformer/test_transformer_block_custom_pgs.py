@@ -715,6 +715,7 @@ class TestTransformerBlockWithProcessGroups:
 
         torch.testing.assert_close(output_default, output_custom, rtol=1e-8, atol=0)
 
+    @pytest.mark.single_rank
     def test_deterministic_output_from_single_block(self):
         """
         Test that a single transformer block produces identical outputs

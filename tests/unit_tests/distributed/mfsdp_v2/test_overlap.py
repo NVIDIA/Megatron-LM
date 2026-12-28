@@ -106,8 +106,8 @@ def test_overlaps_communication_and_compute(
     # launch-bound: the host issues kernels with gaps (amplified by CI's
     # `coverage run` wrapper), so with short GEMMs a collective can land in a
     # gap between GEMMs instead of running alongside one, making the count jitter
-    # run to run. At dim=16384 the GEMMs dominate that launch jitter and the
-    # overlap becomes deterministic. (dim=8192 was flaky under coverage.)
+    # run to run. Use dim=16384 to reduce that launch jitter; dim=8192 was
+    # flaky under coverage. Rank startup skew is handled separately below.
     dim = 16384
     num_children = 4
     dtype = torch.bfloat16
@@ -165,7 +165,7 @@ def test_overlaps_communication_and_compute(
                 mode=(
                     GradientFinalizationMode.REDUCE_OUTER_AND_WAIT
                     if microbatch_index == 1
-                    else GradientFinalizationMode.SKIP_OUTER
+                    else GradientFinalizationMode.REDUCE_INNER_ONLY
                 )
             ):
                 model(x).sum().backward()
@@ -175,6 +175,11 @@ def test_overlaps_communication_and_compute(
     torch.cuda.synchronize(device)
 
     with torch.profiler.profile() as prof:
+        # Profiler startup can take different amounts of time on each rank.
+        # Align after startup so a late rank cannot delay collectives until
+        # the other ranks have already finished their independent GEMMs.
+        dist.barrier(group=dp_group, device_ids=[device.index])
+        torch.cuda.synchronize(device)
         train_one_step()
         # Synchronize inside the profiler context so in-flight device kernels
         # complete and get recorded before the profiler stops on __exit__.
@@ -251,6 +256,22 @@ def test_overlaps_communication_and_compute(
         any(event_groups_overlap(group, gemm_group) for gemm_group in gemm_groups)
         for group in reduce_scatter_groups
     )
+
+    # Assert on the rank with the most reduce-scatter overlap. This only matters for
+    # ZeRO-1, whose reduce_outer_gradients reduce-scatters are not rate-limited:
+    # compute never waits for them. ZeRO-2/3 reduce-scatters are rate-limited
+    # because compute waits on the reduction stream before packing the next
+    # gradients. When one rank lags, e.g., on a thermally throttled GPU, every other
+    # rank's first reduce-scatter waits for it while their remaining GEMMs finish,
+    # so their later reduce-scatters overlap nothing. The lagging rank never waits
+    # for a peer, so its count reflects the schedule MFSDP issued. Reduce before the
+    # timing-dependent overlap assertions so a failing rank cannot leave its peers
+    # waiting here.
+    # https://github.com/NVIDIA/Megatron-LM/issues/10801
+    reduce_scatter_overlap_count_tensor = torch.tensor(reduce_scatter_overlap_count, device=device)
+    dist.all_reduce(reduce_scatter_overlap_count_tensor, op=dist.ReduceOp.MAX, group=dp_group)
+    reduce_scatter_overlap_count = int(reduce_scatter_overlap_count_tensor.item())
+
     if not use_symmetric_memory:
         assert allgather_overlap_count == expected_allgather_overlap_count, (
             f"Expected exactly {expected_allgather_overlap_count} all-gathers to "
@@ -301,7 +322,7 @@ def test_prefetch_size_zero_disables_allgather_overlap(distributed_setup):
                 mode=(
                     GradientFinalizationMode.REDUCE_OUTER_AND_WAIT
                     if microbatch_index == 1
-                    else GradientFinalizationMode.SKIP_OUTER
+                    else GradientFinalizationMode.REDUCE_INNER_ONLY
                 )
             ):
                 model(x).sum().backward()

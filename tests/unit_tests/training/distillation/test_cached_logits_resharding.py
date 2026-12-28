@@ -9,7 +9,7 @@ from types import SimpleNamespace
 import pytest
 import torch
 
-from megatron.training.config import TrainingConfig
+from megatron.training.config import DataConfig, TrainingConfig
 from megatron.training.distillation import cached_logits_loss
 from megatron.training.distillation import utils as distillation_utils
 from megatron.training.distillation.cached_logits_loss import (
@@ -114,7 +114,9 @@ def _assert_dataset_indices(
     expected_iterations: int,
 ) -> None:
     args = SimpleNamespace(micro_batch_size=mbs_load, global_batch_size=gbs_load)
-    monkeypatch.setattr(cached_logits_loss, "get_run_config", lambda: SimpleNamespace(train=args))
+    cfg = SimpleNamespace(train=args, data=DataConfig())
+    monkeypatch.setattr(cached_logits_loss, "get_run_config", lambda: cfg)
+    monkeypatch.setattr(distillation_utils, "get_run_config", lambda: cfg)
 
     num_mb_load = gbs_load // (mbs_load * dp_load)
     for dp_rank in range(dp_load):
@@ -291,6 +293,7 @@ def _bare_kd_loss(dataloader_items):
     loss.tp_size = 1
     loss.tp_group = None
     loss._is_packed = False
+    loss._logical_idm_cache = False
     loss._dataloader_iter = iter(dataloader_items)
     loss._current_sample_start = None
     loss._loaded_sample_start = None
@@ -379,7 +382,9 @@ def test_dataset_yields_global_start_sample_when_resuming(tmp_path, monkeypatch,
     else:
         _write_v2_cache(tmp_path, mbs=1, dp=2, gbs=gbs, iterations=3)
     args = SimpleNamespace(micro_batch_size=1, global_batch_size=gbs)
-    monkeypatch.setattr(cached_logits_loss, "get_run_config", lambda: SimpleNamespace(train=args))
+    cfg = SimpleNamespace(train=args, data=DataConfig())
+    monkeypatch.setattr(cached_logits_loss, "get_run_config", lambda: cfg)
+    monkeypatch.setattr(distillation_utils, "get_run_config", lambda: cfg)
 
     dataset = make_teacher_tar_dataset(
         str(tmp_path),
@@ -403,11 +408,11 @@ def test_advance_iteration_raises_stopiteration_on_exhaustion():
 
 def test_lossfunccallable_wraps_stopiteration_as_runtimeerror(monkeypatch):
     callable_ = LossFuncCallable(logprobs_dir="unused")
-    callable_.kd_func = lambda logits: (_ for _ in ()).throw(StopIteration("boom"))
+    callable_.kd_func = lambda logits, **kwargs: (_ for _ in ()).throw(StopIteration("boom"))
     monkeypatch.setattr(
         cached_logits_loss,
         "get_student_logits_capture",
-        lambda: SimpleNamespace(pop=lambda: torch.randn(2, 1, 4)),
+        lambda: SimpleNamespace(pop=lambda: torch.randn(2, 1, 4), pop_packed_layout=lambda: None),
     )
 
     model = SimpleNamespace(training=True)

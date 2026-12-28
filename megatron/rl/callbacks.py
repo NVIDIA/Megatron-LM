@@ -2,6 +2,8 @@
 
 from typing import Any, Optional
 
+import torch
+
 from megatron.rl import rl_utils
 from megatron.rl.rl_profiling import (
     RL_LOGGABLE_TIMER_NAMES,
@@ -112,6 +114,9 @@ class RLLoggingCallback(Callback):
 
 
 class RLCheckpointCallback(Callback):
+
+    def on_train_step_end(self, context: CallbackContext) -> None:
+        torch.cuda.empty_cache()
 
     def on_checkpoint_saved(self, context: CallbackContext) -> None:
         rl_utils.maybe_compact_rollout_bank(context.durable_iteration)

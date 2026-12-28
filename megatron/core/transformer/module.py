@@ -2,6 +2,8 @@
 
 """Megatron Module."""
 
+import inspect
+from functools import lru_cache
 from typing import Any, Optional, Tuple
 
 import torch
@@ -10,6 +12,13 @@ from torch.nn.parameter import Parameter
 
 from megatron.core import parallel_state
 from megatron.core.dist_checkpointing.mapping import ShardedStateDict
+from megatron.core.transformer.identity_op import IdentityOp
+from megatron.core.transformer.layer_interface import (
+    AuxInputs,
+    LayerAuxOutputs,
+    LayerInterface,
+    LayerOutput,
+)
 from megatron.core.transformer.transformer_config import TransformerConfig
 from megatron.core.transformer.utils import (
     ensure_metadata_has_dp_cp_group,
@@ -22,22 +31,82 @@ _HALF_TYPES = (torch.HalfTensor, torch.cuda.HalfTensor)
 _BF16_TYPES = (torch.BFloat16Tensor, torch.cuda.BFloat16Tensor)
 
 
-class TwoStageAttentionLayer:
-    """Interface for attention-like modules that expose core and post-core stages."""
+# Cache signatures of unbound Python methods without retaining their module instances.
+_cached_signature = lru_cache(maxsize=128)(inspect.signature)
+
+
+def _accepts_forward_grad_enabled(estimate) -> bool:
+    method = getattr(estimate, "__func__", None)
+    try:
+        signature = _cached_signature(method) if method is not None else inspect.signature(estimate)
+    except (TypeError, ValueError):
+        return False
+    param = signature.parameters.get("forward_grad_enabled")
+    return param is not None and param.kind in (param.KEYWORD_ONLY, param.POSITIONAL_OR_KEYWORD)
+
+
+def estimate_layer_flops(
+    layer, *, include_backward=False, forward_grad_enabled=None, **batch_stats
+) -> float:
+    """Pass the modeled grad mode only to hooks that explicitly declare it."""
+    estimate = layer.estimate_flops
+    if isinstance(getattr(estimate, "__self__", None), type):
+        if include_backward:
+            raise NotImplementedError(
+                f"{type(layer).__name__} must implement estimate_flops as an instance method "
+                "with include_backward to estimate backward FLOPs."
+            )
+        return estimate(layer.config, **batch_stats)
+    if forward_grad_enabled is not None and _accepts_forward_grad_enabled(estimate):
+        batch_stats["forward_grad_enabled"] = forward_grad_enabled
+    return estimate(include_backward=include_backward, **batch_stats)
+
+
+def call_layer_for_bda(layer: LayerInterface, hidden_states: torch.Tensor, aux_inputs: AuxInputs):
+    """Keep identity and partial graph outputs unwrapped when adapting results for BDA."""
+    # Transitional glue until HybridStack calls layer cores directly. TransformerLayer and
+    # MambaLayer expect (output, bias) for BDA, a bare tensor for identity branches,
+    # and a flat list of intermediates for partial MoE graph capture.
+    output, aux_outputs = layer.forward_interface(hidden_states, aux_inputs)
+    if isinstance(layer, IdentityOp) or isinstance(output, list):
+        return output
+    return output, aux_outputs.bias
+
+
+class TwoStageAttentionLayer(LayerInterface):
+    """Allow attention or a mixer to pause before its output projection.
+
+    Use ``forward_interface`` for a complete call. During training, ShortcutMoEBlock
+    calls ``core_interface``, runs the routed experts, then resumes the paired layer
+    with ``forward_post_core_attn``.
+    """
 
     def supports_two_stage_attention(self) -> bool:
         """Return whether this module instance supports two-stage execution."""
         return True
 
-    def forward_pre_attn_and_core_attn(
-        self, *args: Any, packed_sequence_cp_metadata: Any = None, **kwargs: Any
-    ) -> Any:
-        """Run the pre-attention and core-attention stage."""
+    def forward_pre_attn_and_core_attn(self, *args: Any, **kwargs: Any) -> Any:
+        """Run attention or the mixer up to the output projection."""
         raise NotImplementedError
 
     def forward_post_core_attn(self, *args: Any, **kwargs: Any) -> Any:
         """Run the post-core-attention stage."""
         raise NotImplementedError
+
+    def _call_with_aux_inputs(self, forward, hidden_states: torch.Tensor, aux_inputs: AuxInputs):
+        """Use the same input mapping for the full call and the first stage."""
+        raise NotImplementedError
+
+    def forward_interface(self, hidden_states: torch.Tensor, aux_inputs: AuxInputs) -> LayerOutput:
+        """Run through the output projection and return any deferred bias."""
+        output, bias = self._call_with_aux_inputs(self, hidden_states, aux_inputs)
+        return output, LayerAuxOutputs(bias=bias)
+
+    def core_interface(self, hidden_states: torch.Tensor, aux_inputs: AuxInputs) -> Any:
+        """Return the intermediate state needed by ``forward_post_core_attn``."""
+        return self._call_with_aux_inputs(
+            self.forward_pre_attn_and_core_attn, hidden_states, aux_inputs
+        )
 
 
 def param_is_not_shared(param):  # pylint: disable=missing-function-docstring
@@ -77,25 +146,25 @@ class MegatronModule(torch.nn.Module):
         super().__init__()
         self.config = config
 
-    @classmethod
     def estimate_flops(
-        cls,
-        config: TransformerConfig,
+        self,
         *,
         total_real_tokens_in_batch: float,
         seqlen_squared_sum_in_batch: float,
+        include_backward: bool = False,
     ) -> float:
-        """Estimate this module's forward FLOPs for one global batch from its config.
+        """Estimate this module's work for one global batch.
 
-        Built-in and custom layers share this optional hook. It must be pure:
-        do not mutate the config, construct modules, or run collectives.
-        Return a finite nonnegative real number. Training accounts for repeated
-        layer executions and applies the forward/backward multiplier separately.
+        Return forward FLOPs by default, or forward plus backward when requested.
+        Each concrete layer implements its own estimate; composites sum their children.
+        Custom layers may declare the optional keyword forward_grad_enabled if their forward
+        work depends on grad mode. Composites pass it to children via estimate_layer_flops.
 
-        Include multiply/add operations, but exclude model-level work such as logits.
+        Estimates must be pure, finite, nonnegative real numbers. Do not construct
+        modules, mutate state, or run collectives. Count each child execution once.
         """
         raise NotImplementedError(
-            f"{cls.__name__} must implement estimate_flops for layer FLOP accounting."
+            f"{type(self).__name__} must implement estimate_flops for layer FLOP accounting."
         )
 
     def refresh_cache(self) -> None:

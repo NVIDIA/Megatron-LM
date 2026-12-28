@@ -6,6 +6,7 @@ This is the local-CUDA-graph counterpart of ``test_gtp_loss_correctness.py``. It
 execution with attention-only local CUDA graphs under the same GTP2 x DP2 topology, with and
 without cross-graph RS overlap. It verifies the complete loss trajectory and global gradient norm,
 including repeated replays of one backward.
+Validation between optimizer steps also checks separate forward-only graphs and resumed training.
 """
 
 import copy
@@ -105,6 +106,7 @@ def _worker_gtp_partial_cg_correctness(rank, world_size, port, partial_cg_module
             cuda_graph_impl="local" if partial_cg else "none",
             cuda_graph_modules=partial_cg_modules if partial_cg else [],
             cuda_graph_warmup_steps=2,
+            cuda_graph_capture_eval=partial_cg,
             **moe_options,
         )
 
@@ -191,6 +193,14 @@ def _worker_gtp_partial_cg_correctness(rank, world_size, port, partial_cg_module
         torch.manual_seed(seed + replica_rank)
         return torch.randn(sequence_length, batch_size, hidden, dtype=dtype, device="cuda")
 
+    def evaluate(layers, step, replica_rank):
+        layers.eval()
+        try:
+            with torch.no_grad():
+                return run_step(layers, make_replica_input(12000 + step, replica_rank)).item()
+        finally:
+            layers.train()
+
     def global_grad_norm(layers, grad_stats_group):
         """Mirror Megatron's GTP duplicate filtering and global L2-norm reduction."""
         grads = []
@@ -241,6 +251,7 @@ def _worker_gtp_partial_cg_correctness(rank, world_size, port, partial_cg_module
 
     eager_losses = []
     eager_grad_norms = []
+    eager_eval_losses = []
     for step in range(steps):
         reset_grad_state(eager)
         x = make_replica_input(step * world_size, eager_dp_rank)
@@ -251,6 +262,8 @@ def _worker_gtp_partial_cg_correctness(rank, world_size, port, partial_cg_module
         wait_for_gtp_grad_reduction_on_current_stream()
         eager_grad_norms.append(global_grad_norm(eager, eager_gtp_group))
         apply_sgd_step(eager)
+        if step in (0, steps // 2, steps - 1):
+            eager_eval_losses.append(evaluate(eager, step, eager_dp_rank))
 
     del eager, loss, x
     torch.cuda.synchronize()
@@ -295,6 +308,7 @@ def _worker_gtp_partial_cg_correctness(rank, world_size, port, partial_cg_module
 
     partial_cg_losses = []
     partial_cg_grad_norms = []
+    partial_cg_eval_losses = []
     try:
         # Record one eager backward, then replay the same input and weights. This isolates the
         # graph execution path: model state, GTP topology, and reduction order are unchanged.
@@ -312,7 +326,10 @@ def _worker_gtp_partial_cg_correctness(rank, world_size, port, partial_cg_module
         create_cudagraphs()
         assert _CudagraphGlobalRecord.cudagraph_created
         managers = get_cudagraph_managers(partial_cg)
-        assert all(len(manager.cudagraph_runners) == 1 for manager in managers)
+        # Each manager has one training runner, followed by its forward-only validation runner.
+        assert all(
+            [r.training for r in manager.cudagraph_runners] == [True, False] for manager in managers
+        )
         runners = [manager.cudagraph_runners[0] for manager in managers]
         assert any(runner.gtp_remat for runner in runners)
 
@@ -360,6 +377,8 @@ def _worker_gtp_partial_cg_correctness(rank, world_size, port, partial_cg_module
             wait_for_gtp_grad_reduction_on_current_stream()
             partial_cg_grad_norms.append(global_grad_norm(partial_cg, gtp_group))
             apply_sgd_step(partial_cg)
+            if step in (0, steps // 2, steps - 1):
+                partial_cg_eval_losses.append(evaluate(partial_cg, step, dp_rank))
         del loss, x
     finally:
         torch.cuda.synchronize()
@@ -390,6 +409,9 @@ def _worker_gtp_partial_cg_correctness(rank, world_size, port, partial_cg_module
     )
     torch.testing.assert_close(
         torch.tensor(partial_cg_grad_norms), torch.tensor(eager_grad_norms), atol=1e-6, rtol=5e-3
+    )
+    torch.testing.assert_close(
+        torch.tensor(partial_cg_eval_losses), torch.tensor(eager_eval_losses), atol=1e-6, rtol=5e-3
     )
 
 

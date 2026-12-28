@@ -79,11 +79,7 @@ def _headers(observer, request_id):
 async def _shutdown(engine, client, address, comm, context, rank):
     await cleanup_engine(engine, client, timeout=30)
     if rank == 0:
-        shutdown_client = InferenceClient(address)
-        shutdown_client.start(connect_timeout_seconds=10)
-        shutdown_client.shutdown_coordinator()
-        engine.inference_coordinator_process.join(timeout=10)
-        shutdown_client.stop()
+        # STOP alone must have reaped the coordinator the engine spawned.
         assert not engine.inference_coordinator_process.is_alive()
     comm.close()
     context.term()
@@ -104,6 +100,7 @@ async def test_live_coordinator_batch_invariance_and_output_contracts():
         moe_router_topk=2,
         moe_grouped_gemm=True,
         moe_router_dtype="fp32",
+        moe_token_dispatcher_type="alltoall",
         transformer_impl="inference_optimized",
         inference_grouped_gemm_backend="vllm",
         inference_moe_token_dispatcher_type="nvls",

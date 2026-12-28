@@ -67,6 +67,7 @@ class TestOrderedReduceKernels:
         return get_tensor_model_parallel_group_if_none(tp_group=None)
 
     @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
+    @pytest.mark.single_rank
     def test_ordered_fold_replays(self, dtype):
         seeded()
         parts = _mixed_magnitudes((8, TOKENS, HIDDEN), 0).to(dtype)
@@ -207,6 +208,7 @@ class TestOrderedReduceKernels:
             gtp._GTP_PARAMS.clear()
 
     @pytest.mark.parametrize("num_shards", [2, 4])
+    @pytest.mark.single_rank
     def test_local_shard_partials_and_fold_replay(self, num_shards):
         seeded()
         x = _mixed_magnitudes((TOKENS, K), 1)

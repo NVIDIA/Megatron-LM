@@ -343,10 +343,10 @@ def _mm_mxfp8_torch(x_mxfp8: MXFP8Tensor, weight: MXFP8Tensor, out=None):
     return result
 
 
-def mm_mxfp8(x: torch.Tensor, weight: MXFP8Tensor, out: torch.Tensor = None):
+def mm_mxfp8(x: torch.Tensor | MXFP8Tensor, weight: MXFP8Tensor, out: torch.Tensor = None):
     """Compute a matmul in MXFP8.
 
-    Quantizes the bf16 input activation tensor on the fly. Weight must be
+    Reuses rowwise MXFP8 activations and quantizes BF16 inputs on the fly. Weight must be
     pre-quantized. Dispatches to FlashInfer or torch based on weight.backend.
     """
     backend = weight.backend
@@ -354,8 +354,28 @@ def mm_mxfp8(x: torch.Tensor, weight: MXFP8Tensor, out: torch.Tensor = None):
         backend is not None
     ), "weight.backend is None — was the weight created via MXFP8Tensor.from_bf16?"
 
-    x_squeezed = x.squeeze(1)
-    x_mxfp8 = MXFP8Tensor.from_bf16(x_squeezed, backend=backend)
+    if isinstance(x, MXFP8Tensor):
+        if x.backend != backend or x.scale.ndim != 1:
+            raise ValueError(
+                "MXFP8 activation must have GEMM-swizzled scales for the weight backend"
+            )
+        x_mxfp8 = x
+    elif HAVE_TE and isinstance(x, TEMXFP8Tensor):
+        import transformer_engine_torch as tex
+
+        # The seam emits TE storage. A local GEMM already has swizzled scales.
+        if x._rowwise_data is None or x._fp8_dtype != tex.DType.kFloat8E4M3:
+            raise ValueError("MXFP8 matmul requires rowwise E4M3 data")
+        if not x._with_gemm_swizzled_scales:
+            x = x.detach()
+            tex.swizzle_scales_for_gemm_(x)
+        x_mxfp8 = MXFP8Tensor(
+            x._rowwise_data.squeeze(1).view(torch.float8_e4m3fn),
+            x._rowwise_scale_inv.view(-1).view(weight.scale.dtype),
+            backend=backend,
+        )
+    else:
+        x_mxfp8 = MXFP8Tensor.from_bf16(x.squeeze(1), backend=backend)
 
     if backend == "flashinfer":
         assert HAVE_FLASHINFER, "FlashInfer not available for MXFP8 matmul"
