@@ -99,10 +99,14 @@ class FsdpUnitCollector:
         """
         return unit in self._partially_recomputed_units
 
-    def owns_only_1d_parameters(self, unit: nn.Module) -> bool:
-        """Return whether this unit owns at least one parameter and all of them are <= 1D."""
+    def is_small_1d_unit(self, unit: nn.Module, *, max_bytes: int = 1 << 20) -> bool:
+        """Return whether this unit owns only <= 1D parameters totaling at most ``max_bytes``."""
         owned = self._collect_owned_parameters(unit)
-        return bool(owned) and all(parameter.ndim <= 1 for parameter in owned)
+        return (
+            bool(owned)
+            and all(p.ndim <= 1 for p in owned)
+            and sum(p.numel() * p.element_size() for p in owned) <= max_bytes
+        )
 
     def _collect_owned_parameters(self, unit: nn.Module) -> set[nn.Parameter]:
         """Collect this unit's parameters, excluding nested FSDP units."""

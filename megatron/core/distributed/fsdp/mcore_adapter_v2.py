@@ -256,11 +256,9 @@ class FullyShardedDataParallelV2(_BaseDataParallel):
                 gradient=[axis.gradient],
                 optimizer=[axis.optimizer],
             )
-        # 1D-only dense units (e.g. a standalone norm unit split out for mHC replay or a root
-        # final_layernorm) keep replicated compute weights and accumulate their gradients locally
-        # until the step's last microbatch: an all-gather or reduce-scatter of a few KiB still
-        # synchronizes the whole data-parallel group, and on the reduction stream it holds back
-        # the large reductions queued behind it.
+        # Small 1D-only dense units (<= 1 MiB, e.g. standalone norms or root final_layernorm)
+        # keep replicated compute weights and accumulate gradients locally until the step's last
+        # microbatch so tiny collectives do not stall larger reductions on the reduction stream.
         replicated_dense_placements = replace(
             dense_placements,
             parameter=[Replicate()] * len(dense_placements.parameter),
@@ -331,7 +329,7 @@ class FullyShardedDataParallelV2(_BaseDataParallel):
                 if config.init_model_with_meta_device:
                     _materialize_owned_meta_modules(submodule, device)
                 placements = expert_placements if is_expert else dense_placements
-                if not is_expert and collector.owns_only_1d_parameters(submodule):
+                if not is_expert and collector.is_small_1d_unit(submodule):
                     placements = replicated_dense_placements
                 fully_shard(
                     submodule,
