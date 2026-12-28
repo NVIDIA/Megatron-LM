@@ -1484,6 +1484,12 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
                 if isinstance(self.optimizer, HybridDeviceOptimizer):
                     if k == "param":
                         k = "master_param"
+                        # For an offloaded quantized param, the optimizer param is the FP32
+                        # main param on the GPU, and the model param is quantized from it.
+                        # The checkpoint does not restore it through the model weights, so
+                        # restore it from the saved main param.
+                        if self._is_offloaded_quantized_param(model_param, self.config):
+                            sharded_model_param.data.copy_(v)
                     self.optimizer.state[sharded_model_param][k] = v
                     continue
 
