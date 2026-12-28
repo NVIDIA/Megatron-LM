@@ -49,7 +49,10 @@ from ..dist_checkpointing.mapping import (
     ShardedTensorFactory,
     get_checkpoint_parameter_id,
 )
-from ..dist_checkpointing.utils import extract_sharded_tensors_and_factories
+from ..dist_checkpointing.utils import (
+    extract_sharded_tensors_and_factories,
+    is_delayed_scaling_fp8tensor,
+)
 from ..distributed.param_and_grad_buffer import (
     _ParamAndGradBuffer,
     group_params_for_buffers,
@@ -3059,6 +3062,25 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
 
         return fp8_params, shard_fp32_from_fp8, shard_offsets_in_fp8
 
+    def _update_delayed_scaling_fp8_scale_inv(self):
+        """Set scale_inv = 1 / scale on every delayed-scaling FP8 param of this optimizer.
+
+        With the precision-aware optimizer (and with optimizer CPU offload), the optimizer casts
+        its own shard of each FP8 param with the param's current scale and refreshes that param's
+        scale_inv. A param with no shard on this rank keeps its old scale_inv, but the param
+        all-gather fills it with data that the owning ranks cast with the current scale, so the
+        param would be dequantized with the wrong scale. The scale is the same on all ranks, so
+        update scale_inv for all params here, as quantize_param_shard does on the other path.
+        """
+        scales, scale_invs = [], []
+        for buffer in self.buffers:
+            for param in buffer.params:
+                if is_delayed_scaling_fp8tensor(param):
+                    scales.append(param._get_quantizer().scale.view(1))
+                    scale_invs.append(param._scale_inv.view(1))
+        if scale_invs:
+            torch._foreach_copy_(scale_invs, torch._foreach_reciprocal(scales))
+
     def _get_nvfp4_params_and_shard_fp32_from_nvfp4(self):
         """
         Get lists of NVFP4 model params, corresponding shard main params, and the starting index of
@@ -3291,6 +3313,8 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
         # When using precision-aware optimizer, main params are held by self.optimizer. It will also
         # do the work of copying data from main params to model params.
         if self.config.use_precision_aware_optimizer_no_fp8_or_ds_fp8:
+            if self.ddp_config.fp8_param_gather:
+                self._update_delayed_scaling_fp8_scale_inv()
             return
 
         if self.ddp_config.fp8_param_gather:
