@@ -526,6 +526,7 @@ def _assert_same_mxfp8(actual, expected_buffers, like):
         assert torch.equal(got, want)
 
 
+@pytest.mark.launch_on_gb200
 @pytest.mark.skipif(not mxfp8_available, reason=reason_for_no_mxfp8)
 @pytest.mark.parametrize("capacity_bytes", [0, 2**20])
 @pytest.mark.parametrize("use_cpu_pool", [False, True])
@@ -551,6 +552,7 @@ def test_chunk_offload_handler_round_trips_te_quantized_tensor(
     assert handler.cpu_tensor_pool.get_pool_status()["global_stats"]["current_in_use"] == 0
 
 
+@pytest.mark.launch_on_gb200
 @pytest.mark.skipif(not mxfp8_available, reason=reason_for_no_mxfp8)
 def test_chunk_offload_handler_offloads_te_quantized_tensor_under_cuda_graph_capture():
     """Offload and reload of a TE quantized tensor are legal inside a CUDA graph capture."""
@@ -569,6 +571,7 @@ def test_chunk_offload_handler_offloads_te_quantized_tensor_under_cuda_graph_cap
     _assert_same_mxfp8(reloaded, expected, like=tensor)
 
 
+@pytest.mark.launch_on_gb200
 @pytest.mark.skipif(not mxfp8_available, reason=reason_for_no_mxfp8)
 def test_bulk_offload_group_offloads_te_quantized_tensor_buffers():
     """Warmup counts a quantized tensor's real buffer bytes, and the group reloads it intact."""
