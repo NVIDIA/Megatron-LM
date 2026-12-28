@@ -14,9 +14,11 @@ from __future__ import annotations
 
 import collections
 import contextlib
+import ctypes
 import dataclasses
 import logging
 import math
+import weakref
 from typing import Callable, Dict, Iterable, List, Mapping, Sequence
 
 import torch
@@ -26,8 +28,78 @@ from megatron.core.utils import log_single_rank
 _MASTER_PARAM_KEY = "master_param"
 _NON_OFFLOADABLE_STATE_KEYS = frozenset({"step", "found_inf"})
 _SCALED_STATE_DTYPES = frozenset({torch.float16})
+# PyTorch's CachingHostAllocator rounds pinned allocations up to the next power of two, which
+# inflates non-power-of-two tensors (e.g. hidden_size=6144 -> 48 MiB rounded to 64 MiB, +33%).
+# Bypass it with exact page-granularity cudaHostAlloc for large non-power-of-two buffers while
+# keeping sub-page pooling for small tensors (such as 4-byte FP16 moment scales).
+_EXACT_PINNED_MIN_BYTES = 1 << 20
 
 logger = logging.getLogger(__name__)
+
+
+def _is_power_of_two(n: int) -> bool:
+    return n > 0 and (n & (n - 1)) == 0
+
+
+def _cuda_runtime():
+    """Return the cuda-python runtime bindings, or None if unavailable."""
+    try:
+        import cuda.bindings.runtime as cuda_runtime  # type: ignore[import-untyped]
+    except ImportError:
+        return None
+    return cuda_runtime
+
+
+def _free_host(address: int, device: int) -> None:
+    """Free a cudaHostAlloc allocation with the allocating device current.
+
+    Garbage collection may run this on any thread; selecting the device keeps the
+    runtime from creating a context on another GPU.
+    """
+    cuda_runtime = _cuda_runtime()
+    if cuda_runtime is None:
+        return
+    with torch.cuda.device(device):
+        (error,) = cuda_runtime.cudaFreeHost(address)
+    if error != cuda_runtime.cudaError_t.cudaSuccess:
+        logger.warning("cudaFreeHost of pinned optimizer offload buffer failed: %s", error)
+
+
+def _try_alloc_exact_pinned_cpu_buffer(
+    shape: torch.Size, dtype: torch.dtype, nbytes: int
+) -> torch.Tensor | None:
+    """Pin exactly ``nbytes`` (rounded up to whole pages) with cudaHostAlloc.
+
+    Mirrors ``PinnedActivationBuffer._allocate_storage``: avoids PyTorch's
+    ``CachingHostAllocator`` power-of-two rounding while keeping a standalone
+    storage (``untyped_storage().size() == nbytes``) so distributed checkpoint
+    writers do not treat the buffer as a storage view. ``torch.frombuffer`` keeps
+    ``memory`` alive while any view exists, so the finalizer frees the pages only
+    after the last view is gone. The finalizer does not run at interpreter exit:
+    ``cudaFreeHost`` synchronizes the device, and process exit releases the pages
+    anyway.
+    """
+    cuda_runtime = _cuda_runtime()
+    if cuda_runtime is None:
+        return None
+    error, address = cuda_runtime.cudaHostAlloc(nbytes, cuda_runtime.cudaHostAllocDefault)
+    if error != cuda_runtime.cudaError_t.cudaSuccess or not address:
+        # Clear any thread-local CUDA runtime error so fallback does not poison later launches.
+        cuda_runtime.cudaGetLastError()
+        return None
+    device = torch.cuda.current_device()
+    free: weakref.finalize | None = None
+    try:
+        memory = (ctypes.c_uint8 * nbytes).from_address(address)
+        free = weakref.finalize(memory, _free_host, address, device)
+        free.atexit = False
+        return torch.frombuffer(memory, dtype=dtype).view(shape)
+    except Exception:
+        if free is not None:
+            free()
+        else:
+            _free_host(address, device)
+        return None
 
 
 @dataclasses.dataclass(frozen=True)
@@ -394,6 +466,18 @@ class ChunkedOptimizerStateOffloader:
 
     @staticmethod
     def _new_cpu_buffer(tensor: torch.Tensor) -> torch.Tensor:
+        nbytes = tensor.numel() * tensor.element_size()
+        if (
+            tensor.layout == torch.strided
+            and nbytes >= _EXACT_PINNED_MIN_BYTES
+            and not _is_power_of_two(nbytes)
+            and torch.cuda.is_available()
+            and torch.cuda.is_initialized()
+            and torch.version.hip is None
+        ):
+            exact = _try_alloc_exact_pinned_cpu_buffer(tensor.size(), tensor.dtype, nbytes)
+            if exact is not None:
+                return exact
         return torch.empty(
             tensor.size(), dtype=tensor.dtype, layout=tensor.layout, device="cpu", pin_memory=True
         )
