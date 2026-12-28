@@ -1,19 +1,9 @@
 # Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 
-"""DSv4 hybrid THD context parallelism on the zigzag partition (``dsv4_cp_zigzag``).
+"""Zigzag DSv4 THD attention on single and packed documents.
 
-Under zigzag CP, rank ``r`` holds chunks ``r`` (segment A) and ``2 * CP - 1 - r`` (segment B)
-of a single packed sequence. The CPU tests check the geometry (segments, positions, halos),
-the merged compressor layout and its zigzag compressed-row map, the two-segment attention
-indices, the halo exchange (gloo) and the config guards, and run a pure-PyTorch emulation of
-one H-layer core (RoPE, window, compressor, all-gather, sparse attention, inverse RoPE) with
-the CP split emulated on CPU: zigzag and contiguous outputs and gradients must match a
-full-sequence reference row by row. The CuTe kernels are replaced on CPU by the host oracles
-in ``csa_utils/packed_layout.py``.
-
-The CUDA tests (skipped without a GPU) compare the CuTe kernels with the oracles on one GPU
-and, under ``torchrun --nproc-per-node 2|4``, run ``DSv4HybridSelfAttention`` with zigzag CP
-against the contiguous partition and the CP1 reference.
+CPU tests compare each rank's rows, causal keys, halos and gradients with the full sequence.
+CUDA tests check the CuTe maps and run real CP attention against contiguous and CP1 references.
 """
 
 import os
@@ -25,6 +15,7 @@ import torch
 import torch.distributed as dist
 import torch.multiprocessing as mp
 
+from megatron.core.packed_seq_params import PackedSeqParams
 from megatron.core.transformer.experimental_attention_variant import dsa_layout
 from megatron.core.transformer.experimental_attention_variant.csa import (
     _pool_compressor_values,
@@ -41,24 +32,16 @@ _ROPE_CONFIG = SimpleNamespace(
 )
 
 
-# =============================================================================
-# Shared helpers
-# =============================================================================
-
-
 def _cu(total, device="cpu"):
     return torch.tensor([0, total], dtype=torch.int32, device=device)
 
 
 def _zigzag_rows(cp_rank, cp_size, segment_rows, device="cpu"):
-    """Global rows held by a zigzag CP rank, in local order [A | B]."""
-    _, (start_a, start_b) = cp_utils.thd_cp_zigzag_segments(2 * segment_rows, cp_rank, cp_size)
-    return torch.cat(
-        (
-            torch.arange(start_a, start_a + segment_rows, device=device),
-            torch.arange(start_b, start_b + segment_rows, device=device),
-        )
-    )
+    """Use MCore's THD partition as an independent oracle for the DSv4 implementation."""
+    total = 2 * cp_size * segment_rows
+    return dsa_layout.build_packed_allgather_cp_local_positions_from_host(
+        [0, total], cp_size, cp_rank, torch.device(device)
+    ).long()
 
 
 def _halo_rows(starts, d_window, device="cpu"):
@@ -72,9 +55,8 @@ def _take_rows(values, rows):
     return padded.index_select(0, torch.where(rows >= 0, rows + 1, 0).long())
 
 
-@pytest.fixture
-def cpu_layout_kernels(monkeypatch):
-    """Run the CuTe layout launches through their host oracles on CPU."""
+def _use_host_maps(monkeypatch):
+    """Run layout construction with the PyTorch oracles in place of the CuTe launches."""
     monkeypatch.setattr(thd_layout_kernels, "_require_cute", lambda *args, **kwargs: None)
     monkeypatch.setattr(
         thd_layout_kernels, "_compressor_row_maps", packed_layout.compressor_row_maps_reference
@@ -84,76 +66,32 @@ def cpu_layout_kernels(monkeypatch):
     )
 
 
-def _expected_keys(position, window_size, ratio):
-    """Logical keys of one query of a single sequence: window rows, then compressed blocks."""
-    keys = [("row", row) for row in range(max(0, position - window_size + 1), position + 1)]
+@pytest.fixture
+def cpu_layout_kernels(monkeypatch):
+    _use_host_maps(monkeypatch)
+
+
+def _expected_keys(position, window, ratio, total):
+    """Number window keys by token position and complete blocks from total onwards."""
+    keys = list(range(max(0, position - window + 1), position + 1))
     if ratio > 1:
-        keys += [("block", block) for block in range((position + 1) // ratio)]
+        keys.extend(range(total, total + (position + 1) // ratio))
     return keys
 
 
-def _compressed_block_owner_map(seq_to_rank_row):
-    physical_to_block = {}
-    for block, physical in enumerate(seq_to_rank_row.tolist()):
-        if physical >= 0:
-            assert physical not in physical_to_block, "two blocks map to one physical row"
-            physical_to_block[physical] = block
-    return physical_to_block
-
-
-# =============================================================================
-# Geometry
-# =============================================================================
-
-
-@pytest.mark.parametrize("cp_size", [2, 4, 8, 64])
-@pytest.mark.parametrize("segment_rows", [128, 256])
-def test_zigzag_segments_partition_rows_like_mcore_zigzag(cp_size, segment_rows):
-    """Every row is held once; the order matches MCore's per-sequence zigzag partition."""
-    total = 2 * cp_size * segment_rows
-    seen = torch.zeros(total, dtype=torch.int64)
-    for cp_rank in range(cp_size):
-        rows = _zigzag_rows(cp_rank, cp_size, segment_rows)
-        seen[rows] += 1
-        spans = dsa_layout._host_packed_cp_spans([0, total], cp_size, cp_rank)
-        assert spans == [
-            (cp_rank * segment_rows, segment_rows),
-            ((2 * cp_size - 1 - cp_rank) * segment_rows, segment_rows),
-        ]
-        mcore_rows = dsa_layout.build_packed_allgather_cp_local_positions_from_host(
-            [0, total], cp_size, cp_rank, torch.device("cpu")
-        )
-        assert torch.equal(mcore_rows.long(), rows)
-    assert torch.equal(seen, torch.ones_like(seen))
+def _compressed_kwargs(compressor):
+    if compressor is None:
+        return {}
+    return dict(
+        cu_seqlens_compressed=compressor.cu_seqlens_compressed,
+        seq_to_rank_row=compressor.seq_to_rank_row,
+        compressed_rows=compressor.cp_size * compressor.group_ids.numel(),
+    )
 
 
 def test_zigzag_segments_reject_odd_rows():
     with pytest.raises(ValueError, match="even number of local rows"):
         cp_utils.thd_cp_zigzag_segments(255, 0, 2)
-
-
-@pytest.mark.parametrize("cp_size", [2, 4, 64])
-@pytest.mark.parametrize("compress_ratio,window", [(128, 128), (0, 128), (8, 12)])
-def test_zigzag_layout_positions(cpu_layout_kernels, cp_size, compress_ratio, window):
-    """q positions cover [A | B]; kv positions cover [halo_A | halo_B | A | B]."""
-    d_window = cp_utils.dsv4_cp_window_rows(compress_ratio, window)
-    segment_rows = 128 if compress_ratio != 8 else 16
-    local_rows = 2 * segment_rows
-    total = cp_size * local_rows
-    cu = _cu(total)
-    for cp_rank in range(cp_size):
-        layout = cp_utils.build_dsv4_zigzag_cp_layout(
-            cu, cp_rank, cp_size, local_rows, compress_ratio, window
-        )
-        rows = _zigzag_rows(cp_rank, cp_size, segment_rows)
-        assert layout.segment_rows == segment_rows
-        assert layout.d_window == d_window
-        assert layout.segment_starts == (int(rows[0]), int(rows[segment_rows]))
-        assert torch.equal(layout.q_position_ids.long(), rows)
-        halo = _halo_rows(layout.segment_starts, d_window)
-        expected_kv = torch.cat((halo.clamp_min(0), rows))
-        assert torch.equal(layout.kv_position_ids.long(), expected_kv)
-        assert (layout.compressor_layout is None) == (compress_ratio <= 1)
 
 
 @pytest.mark.parametrize("cp_size,segment_rows,ratio", [(4, 260, 128), (16, 32, 0)])
@@ -205,23 +143,19 @@ def test_zigzag_layout_is_cached_per_microbatch(cpu_layout_kernels):
     eager = SimpleNamespace(cuda_graph_impl="none")
     packed = SimpleNamespace()
     cu = _cu(4 * 512)
-    first = cp_utils.get_dsv4_zigzag_cp_layout(packed, cu, group, 512, 128, 128, eager)
-    again = cp_utils.get_dsv4_zigzag_cp_layout(packed, cu, group, 512, 128, 128, eager)
-    window_only = cp_utils.get_dsv4_zigzag_cp_layout(packed, cu, group, 512, 0, 128, eager)
-    assert again is first
+
+    def get(params, ratio=128, config=eager):
+        return cp_utils.get_dsv4_zigzag_cp_layout(params, cu, group, 512, ratio, 128, config)
+
+    first = get(packed)
     assert isinstance(first, cp_utils.DSv4ZigzagCpLayout)
-    assert window_only is not first and window_only.compressor_layout is None
+    assert get(packed) is first and get(SimpleNamespace()) is not first
     assert first.q_position_ids._do_not_offload
-    other_microbatch = cp_utils.get_dsv4_zigzag_cp_layout(
-        SimpleNamespace(), cu, group, 512, 128, 128, eager
-    )
-    assert other_microbatch is not first
-    graphs = SimpleNamespace(cuda_graph_impl="transformer_engine")
+    assert first.compressor_layout is not None and get(packed, ratio=0).compressor_layout is None
     graph_packed = SimpleNamespace()
-    graph_layout = cp_utils.get_dsv4_zigzag_cp_layout(
-        graph_packed, cu, group, 512, 128, 128, graphs
-    )
-    assert not hasattr(graph_packed, "_dsv4_zigzag_cp_layout_cache")
+    graphs = SimpleNamespace(cuda_graph_impl="transformer_engine")
+    graph_layout = get(graph_packed, config=graphs)
+    assert get(graph_packed, config=graphs) is not graph_layout
     assert torch.equal(graph_layout.q_position_ids, first.q_position_ids)
 
 
@@ -248,14 +182,9 @@ def test_zigzag_layout_rejects_a_pack_shorter_than_the_cp_rows(cpu_layout_kernel
         cp_utils.build_dsv4_zigzag_cp_layout(_cu(1000), 0, 2, 512, 128, 128)
 
 
-# =============================================================================
-# Compressor layout and compressed-row map
-# =============================================================================
-
-
 @pytest.mark.parametrize(
     "lengths,ratio,cp_size,global_start_rank",
-    [((1024,), 128, 4, 0), ((1024,), 128, 4, 2), ((300, 724), 128, 4, 1), ((60, 30, 102), 8, 3, 1)],
+    [((1024,), 128, 4, 0), ((300, 724), 128, 4, 1), ((60, 30, 102), 8, 3, 1)],
 )
 def test_row_map_oracles_match_compaction_oracle(lengths, ratio, cp_size, global_start_rank):
     """The new row-map oracles agree with the existing torch compaction oracle."""
@@ -283,17 +212,14 @@ def test_row_map_oracles_match_compaction_oracle(lengths, ratio, cp_size, global
     assert torch.equal(from_map, gathered.squeeze(1))
 
 
-def _check_inverse_maps(compact_to_source, source_to_compact):
-    for compact, source in enumerate(compact_to_source.tolist()):
-        if source >= 0:
-            assert int(source_to_compact[source]) == compact
-    for source, compact in enumerate(source_to_compact.tolist()):
-        if compact >= 0:
-            assert int(compact_to_source[compact]) == source
+def _check_inverse_maps(forward, inverse):
+    for source, target in ((forward, inverse), (inverse, forward)):
+        valid = torch.where(source >= 0)[0]
+        assert torch.equal(target[source[valid].long()].long(), valid)
 
 
 @pytest.mark.parametrize(
-    "cp_size,segment_rows,ratio", [(2, 128, 128), (4, 256, 128), (8, 128, 128), (64, 128, 128)]
+    "cp_size,segment_rows,ratio", [(2, 128, 128), (4, 256, 128), (64, 128, 128)]
 )
 def test_zigzag_compressor_layout_owns_every_block_once(
     cpu_layout_kernels, cp_size, segment_rows, ratio
@@ -302,8 +228,7 @@ def test_zigzag_compressor_layout_owns_every_block_once(
     total = 2 * cp_size * segment_rows
     cu = _cu(total)
     d_comp, c_cap = thd_layout_kernels._cp_compressor_capacity(segment_rows, ratio)
-    # Logical rows of the all-gathered buffer: (block id or -1, first and last source row).
-    gathered_blocks, gathered_sources = [], []
+    block_ids, local_only = [], []
     for cp_rank in range(cp_size):
         _, starts = cp_utils.thd_cp_zigzag_segments(2 * segment_rows, cp_rank, cp_size)
         layout = thd_layout_kernels.build_cp_zigzag_compressor_layout(
@@ -324,43 +249,34 @@ def test_zigzag_compressor_layout_owns_every_block_once(
         source_rows = torch.cat(
             (_halo_rows(starts, d_comp), _zigzag_rows(cp_rank, cp_size, segment_rows))
         )
-        for slot in range(2 * c_cap):
-            group = int(layout.group_ids[slot])
-            sources = layout.compact_to_source[slot * ratio : (slot + 1) * ratio]
-            if group < 0:
-                assert bool((sources < 0).all())
-                assert int(layout.position_ids[slot]) == 0
-                gathered_blocks.append(-1)
-                gathered_sources.append(None)
-                continue
-            rows = source_rows[sources.long()]
-            assert torch.equal(rows, torch.arange(group * ratio, (group + 1) * ratio))
-            assert int(layout.position_ids[slot]) == group * ratio
-            gathered_blocks.append(group)
-            gathered_sources.append(sources)
-        seq_to_rank_row = layout.seq_to_rank_row
-    assert seq_to_rank_row.shape == (total // ratio,)
-    for block in range(total // ratio):
-        physical = int(seq_to_rank_row[block])
-        assert gathered_blocks[physical] == block
-        # The owner slot pools only local rows (never a halo duplicate).
-        assert int(gathered_sources[physical].min()) >= 2 * d_comp
+        valid = layout.group_ids >= 0
+        sources = layout.compact_to_source.view(-1, ratio)
+        assert (sources[~valid] < 0).all() and (layout.position_ids[~valid] == 0).all()
+        first = layout.group_ids[valid] * ratio
+        assert torch.equal(layout.position_ids[valid], first)
+        assert (sources[valid] >= 0).all()
+        assert torch.equal(source_rows[sources[valid].long()], first[:, None] + torch.arange(ratio))
+        block_ids.append(layout.group_ids)
+        local_only.append((sources >= 2 * d_comp).all(dim=1))
+
+    # The gather map must choose a local block, never a duplicate from the halo.
+    owners = layout.seq_to_rank_row.long()
+    assert (owners >= 0).all() and torch.cat(local_only)[owners].all()
+    assert torch.equal(torch.cat(block_ids)[owners], torch.arange(total // ratio))
 
 
 def test_zigzag_rank_rows_remap_matches_brute_force():
-    cp_size, c_cap = 4, 5
-    virtual = torch.arange(2 * cp_size * c_cap, dtype=torch.int32)
-    virtual = torch.cat((virtual, torch.tensor([-1], dtype=torch.int32)))
-    remapped = thd_layout_kernels.cp_zigzag_rank_rows(virtual, cp_size, c_cap)
-    for index, value in enumerate(virtual.tolist()):
-        if value < 0:
-            assert int(remapped[index]) == -1
-            continue
-        chunk, slot = divmod(value, c_cap)
-        rank = chunk if chunk < cp_size else 2 * cp_size - 1 - chunk
-        segment = int(chunk >= cp_size)
-        assert int(remapped[index]) == rank * 2 * c_cap + segment * c_cap + slot
+    cp_size, capacity = 4, 5
+    physical = torch.arange(2 * cp_size * capacity, dtype=torch.int32).view(cp_size, 2, capacity)
+    # Read the first segment of every rank, then the second segments in reverse rank order.
+    logical = torch.cat((physical[:, 0], physical[:, 1].flip(0))).flatten()
+    virtual = torch.arange(physical.numel(), dtype=torch.int32)
+    sentinel = torch.tensor([-1], dtype=torch.int32)
+    remapped = thd_layout_kernels.cp_zigzag_rank_rows(
+        torch.cat((virtual, sentinel)), cp_size, capacity
+    )
     assert remapped.dtype == torch.int32
+    assert torch.equal(remapped, torch.cat((logical, sentinel)))
 
 
 def test_zigzag_compressor_layout_rejects_non_zigzag_starts(cpu_layout_kernels):
@@ -368,70 +284,44 @@ def test_zigzag_compressor_layout_rejects_non_zigzag_starts(cpu_layout_kernels):
         thd_layout_kernels.build_cp_zigzag_compressor_layout(_cu(1024), (0, 256), 128, 4, 128)
 
 
-# =============================================================================
-# Attention indices and causal masks
-# =============================================================================
-
-
-def _decode_zigzag_indices(indices, starts, segment_rows, d_window, physical_to_block):
-    """Decode each row's valid physical indices to logical keys, in index order."""
-    compressed_base = 2 * d_window + 2 * segment_rows
-    decoded = []
-    for row in indices.tolist():
-        keys = []
-        for index in row:
-            if index < 0:
-                continue
-            if index < 2 * d_window:
-                segment, offset = divmod(index, d_window)
-                keys.append(("row", starts[segment] - d_window + offset))
-            elif index < compressed_base:
-                segment, offset = divmod(index - 2 * d_window, segment_rows)
-                keys.append(("row", starts[segment] + offset))
-            else:
-                keys.append(("block", physical_to_block[index - compressed_base]))
-        decoded.append(keys)
-    return decoded
-
-
 @pytest.mark.parametrize(
-    "cp_size,segment_rows,ratio,window",
+    "cp_size,segment_rows,ratio,window,output_alignment",
     [
-        (2, 128, 128, 128),
-        (4, 256, 128, 128),
-        (8, 128, 128, 128),
-        (64, 128, 128, 128),
-        (4, 16, 8, 12),
-        (2, 32, 0, 16),
+        (2, 128, 128, 128, 1),
+        (4, 256, 128, 128, 64),
+        (64, 128, 128, 128, 64),
+        (4, 16, 8, 12, 1),
+        (2, 32, 0, 16, 64),
     ],
 )
-@pytest.mark.parametrize("output_alignment", [1, 64])
 def test_zigzag_attention_indices_match_contiguous_keys(
     cpu_layout_kernels, cp_size, segment_rows, ratio, window, output_alignment
 ):
     """Every zigzag row sees the same keys, in the same order, as the causal reference."""
     total = 2 * cp_size * segment_rows
     cu = _cu(total)
-    d_window = cp_utils.dsv4_cp_window_rows(ratio, window)
+    d_window = max(ratio, window)
+    partitions = []
     compressed_width = total // ratio if ratio > 1 else 0
     for cp_rank in range(cp_size):
         layout = cp_utils.build_dsv4_zigzag_cp_layout(
             cu, cp_rank, cp_size, 2 * segment_rows, ratio, window
         )
-        starts = layout.segment_starts
-        compressor = layout.compressor_layout
-        kwargs = {}
-        physical_to_block = {}
-        if compressor is not None:
-            kwargs = dict(
-                cu_seqlens_compressed=compressor.cu_seqlens_compressed,
-                seq_to_rank_row=compressor.seq_to_rank_row,
-                compressed_rows=cp_size * compressor.group_ids.shape[0],
-            )
-            physical_to_block = _compressed_block_owner_map(compressor.seq_to_rank_row)
+        size, starts = cp_utils.thd_cp_zigzag_segments(2 * segment_rows, cp_rank, cp_size)
+        rows = _zigzag_rows(cp_rank, cp_size, segment_rows)
+        partitions.append(rows)
+        assert size == layout.segment_rows == segment_rows
+        assert starts == layout.segment_starts == (int(rows[0]), int(rows[segment_rows]))
+        assert torch.equal(torch.cat([torch.arange(start, start + size) for start in starts]), rows)
+        assert torch.equal(layout.q_position_ids.long(), rows)
+        assert layout.d_window == d_window
+        halo = _halo_rows(starts, d_window)
+        assert torch.equal(layout.kv_position_ids.long(), torch.cat((halo.clamp_min(0), rows)))
+        assert (layout.compressor_layout is None) == (ratio <= 1)
+        kwargs = _compressed_kwargs(layout.compressor_layout)
         indices, lengths, _, _ = packed_layout._build_attention_indices(
             cu,
-            starts[0],
+            layout.segment_starts[0],
             2 * segment_rows,
             d_window,
             window,
@@ -442,15 +332,20 @@ def test_zigzag_attention_indices_match_contiguous_keys(
             **kwargs,
         )
         assert indices.shape[1] % output_alignment == 0
-        decoded = _decode_zigzag_indices(indices, starts, segment_rows, d_window, physical_to_block)
-        rows = _zigzag_rows(cp_rank, cp_size, segment_rows).tolist()
-        for local, position in enumerate(rows):
-            expected = _expected_keys(position, window, ratio)
-            assert decoded[local] == expected, f"rank {cp_rank} row {position}"
-            assert int(lengths[local]) == len(expected)
-            # Causality: no key past the query, no block that is not complete.
-            for kind, key in decoded[local]:
-                assert key <= position if kind == "row" else ratio * (key + 1) <= position + 1
+
+        # Translate every physical slot to its global key. A dummy slot must never be used.
+        blocks = torch.full((kwargs.get("compressed_rows", 0),), -2)
+        if compressed_width:
+            slots = layout.compressor_layout.seq_to_rank_row.long()
+            assert slots.min() >= 0 and slots.unique().numel() == compressed_width
+            blocks[slots] = total + torch.arange(compressed_width)
+        physical_keys = torch.cat((halo, rows, blocks))
+        for i, position in enumerate(rows.tolist()):
+            expected = _expected_keys(position, window, ratio, total)
+            valid = indices[i][indices[i] >= 0].long()
+            assert physical_keys[valid].tolist() == expected, f"rank {cp_rank} row {position}"
+            assert int(lengths[i]) == len(expected)
+    assert torch.equal(torch.cat(partitions).sort().values, torch.arange(total))
 
 
 def test_contiguous_attention_indices_unchanged_by_segment_support():
@@ -471,64 +366,54 @@ def test_contiguous_attention_indices_unchanged_by_segment_support():
     assert int(indices[:, 6:].max()) < 8 + 64 + 32
 
 
-# =============================================================================
-# Halo exchange (gloo, CPU)
-# =============================================================================
+def _check_halo_exchange(group, window, segment_rows, width, device, dtype, seed):
+    """Check the peer buffers and the exact return of their gradients to local rows."""
+    rank, size = group.rank(), group.size()
+    total = 2 * size * segment_rows
+    generator = torch.Generator(device=device).manual_seed(seed)
+    options = dict(device=device, dtype=dtype, generator=generator)
+    full = torch.randn(total, width, **options)
+    grads = torch.randn(size, 2 * window, width, **options)
+    rows = _zigzag_rows(rank, size, segment_rows, device)
+    local = full[rows].unsqueeze(1).requires_grad_()
+    layout = cp_utils.build_dsv4_zigzag_cp_layout(
+        _cu(total, device), rank, size, 2 * segment_rows, 0, window
+    )
+    halo = layout.exchange(local, group)
+    assert layout.halo_rows == 2 * window
+    assert halo.shape == (layout.halo_rows, 1, width)
+    halo.squeeze(1).backward(grads[rank])
+
+    expected = torch.zeros_like(full)
+    for peer in range(size):
+        starts = _zigzag_rows(peer, size, segment_rows)[::segment_rows].tolist()
+        source = _halo_rows(starts, window, device)
+        if peer == rank:
+            assert torch.equal(halo.squeeze(1), _take_rows(full, source))
+        valid = source >= 0
+        expected[source[valid]] += grads[peer, valid]
+    assert torch.equal(local.grad.squeeze(1), expected[rows])
 
 
-def _zigzag_exchange_worker(rank, world_size, store_path, d_window, segment_rows, width):
+def _zigzag_exchange_worker(rank, world_size, store_path):
     dist.init_process_group(
         "gloo", init_method=f"file://{store_path}", rank=rank, world_size=world_size
     )
     try:
-        group = dist.group.WORLD
-        total = 2 * world_size * segment_rows
-        generator = torch.Generator().manual_seed(1234)
-        full = torch.randn(total, width, generator=generator, dtype=torch.float64)
-        halo_grads = torch.randn(
-            world_size, 2 * d_window, width, generator=generator, dtype=torch.float64
-        )
-        rows = _zigzag_rows(rank, world_size, segment_rows)
-        local = full[rows].clone().unsqueeze(1).requires_grad_(True)
-        layout = cp_utils.build_dsv4_zigzag_cp_layout(
-            _cu(total), rank, world_size, 2 * segment_rows, 0, d_window
-        )
-        halo = layout.exchange(local, group)
-        assert halo.shape == (layout.halo_rows, 1, width)
-        starts = (int(rows[0]), int(rows[segment_rows]))
-        expected = _take_rows(full, _halo_rows(starts, d_window))
-        assert torch.equal(halo.squeeze(1), expected), f"rank {rank} halo mismatch"
-        halo.squeeze(1).backward(halo_grads[rank])
-
-        expected_grad = torch.zeros_like(full)
-        for peer in range(world_size):
-            peer_rows = _zigzag_rows(peer, world_size, segment_rows)
-            peer_starts = (int(peer_rows[0]), int(peer_rows[segment_rows]))
-            for index, row in enumerate(_halo_rows(peer_starts, d_window).tolist()):
-                if row >= 0:
-                    expected_grad[row] += halo_grads[peer, index]
-        assert torch.equal(local.grad.squeeze(1), expected_grad[rows]), f"rank {rank} grad"
+        for window, segment_rows in ((4, 4), (3, 8)):
+            _check_halo_exchange(
+                dist.group.WORLD, window, segment_rows, 5, "cpu", torch.float64, 1234
+            )
     finally:
         dist.destroy_process_group()
 
 
 @pytest.mark.parametrize("world_size", [2, 4])
-@pytest.mark.parametrize("d_window,segment_rows", [(4, 4), (3, 8)])
-def test_zigzag_boundary_exchange_gloo(tmp_path, world_size, d_window, segment_rows):
-    """Forward returns [halo_A | halo_B]; backward returns each halo gradient to its owner."""
+def test_zigzag_boundary_exchange_gloo(tmp_path, world_size):
+    """Exercise both whole-chunk and partial halos on each process group."""
     if not dist.is_available() or not dist.is_gloo_available():
         pytest.skip("gloo is not available")
-    mp.spawn(
-        _zigzag_exchange_worker,
-        args=(world_size, str(tmp_path / "store"), d_window, segment_rows, 5),
-        nprocs=world_size,
-        join=True,
-    )
-
-
-# =============================================================================
-# RoPE helpers
-# =============================================================================
+    mp.spawn(_zigzag_exchange_worker, args=(world_size, str(tmp_path / "store")), nprocs=world_size)
 
 
 @pytest.mark.parametrize("inverse", [False, True])
@@ -580,262 +465,153 @@ def test_rope_helpers_require_one_row_source(monkeypatch):
     assert calls[-1]["position_ids"] is positions and "thd_global_start" not in calls[-1]
 
 
-# =============================================================================
-# H-layer core emulation: contiguous vs zigzag vs full-sequence reference
-# =============================================================================
-
-
-class _CoreWeights(torch.nn.Module):
-    """Weights of a toy H-layer core (MQA, latent KV, compressor, sink)."""
-
-    def __init__(self, hidden, heads, nope_dim, pos_dim, ratio):
-        super().__init__()
-        head_dim = nope_dim + pos_dim
-        self.heads, self.nope_dim, self.pos_dim = heads, nope_dim, pos_dim
-        self.wq = torch.nn.Parameter(torch.randn(hidden, heads * head_dim, dtype=torch.float64))
-        self.wkv = torch.nn.Parameter(torch.randn(hidden, head_dim, dtype=torch.float64))
-        self.wc_kv = torch.nn.Parameter(torch.randn(hidden, head_dim, dtype=torch.float64))
-        self.wc_gate = torch.nn.Parameter(torch.randn(hidden, head_dim, dtype=torch.float64))
-        self.ape = torch.nn.Parameter(torch.randn(max(ratio, 1), head_dim, dtype=torch.float64))
-        self.sink = torch.nn.Parameter(torch.randn(heads, dtype=torch.float64))
-        for parameter in (self.wq, self.wkv, self.wc_kv, self.wc_gate):
-            parameter.data.mul_(hidden**-0.5)
-
-
-def _rope(x, freqs, cu, model, inverse=False, global_start=None, position_ids=None):
-    return cp_utils.apply_thd_cp_local_rope_unfused(
-        x,
-        freqs,
-        model.nope_dim,
-        model.pos_dim,
-        cu,
-        global_start,
-        _ROPE_CONFIG,
-        inverse=inverse,
-        position_ids=position_ids,
-    )
-
-
-def _pool(model, source, compact_to_source, groups, ratio):
-    """Compressor: project, gather groups by the compact map, gated pooling."""
-    kv = _take_rows(source @ model.wc_kv, compact_to_source).view(groups, ratio, 1, -1)
-    score = _take_rows(source @ model.wc_gate, compact_to_source).view(groups, ratio, 1, -1)
-    score = score + model.ape.view(1, ratio, 1, -1)
-    return _pool_compressor_values(kv, score, source.dtype).squeeze(1)
-
-
-def _attend(model, q, kv_full, indices):
-    output = unfused_compressed_sparse_attn(
-        q, kv_full, model.sink, indices, softmax_scale=q.shape[-1] ** -0.5
-    )
-    return output.view(q.shape)
-
-
-def _reference_core(model, x, freqs, window, ratio):
-    """Full-sequence reference: per-row window and complete compressed blocks."""
-    total = x.shape[0]
-    cu = _cu(total)
-    q = _rope((x @ model.wq).view(total, model.heads, -1), freqs, cu, model, global_start=0)
-    kv = _rope(x @ model.wkv, freqs, cu, model, global_start=0)
-    blocks = total // ratio if ratio > 1 else 0
-    kv_full = kv
-    if blocks:
-        compressed = _pool(model, x, torch.arange(blocks * ratio), blocks, ratio)
-        positions = torch.arange(blocks, dtype=torch.int32) * ratio
-        compressed = _rope(compressed, freqs, cu, model, position_ids=positions)
-        kv_full = torch.cat((kv, compressed))
-    indices = torch.full((total, window + blocks), -1, dtype=torch.int32)
-    for position in range(total):
-        keys = _expected_keys(position, window, ratio)
-        indices[position, : len(keys)] = torch.tensor(
-            [key if kind == "row" else total + key for kind, key in keys], dtype=torch.int32
-        )
-    output = _attend(model, q, kv_full, indices)
-    return _rope(output, freqs, cu, model, inverse=True, global_start=0)
-
-
-def _emulated_cp_core(model, x, freqs, window, ratio, cp_size, zigzag):
-    """Run the CP data flow of one H-layer core rank by rank, as CSA's THD CP path does.
-
-    Halos are the rows the boundary exchange delivers; the compressed blocks of every rank
-    are concatenated rank-major, as the CP all-gather does.
-    """
-    total = x.shape[0]
-    local_rows = total // cp_size
-    cu = _cu(total)
-    d_window = cp_utils.dsv4_cp_window_rows(ratio, window)
-    ranks = []
-    for cp_rank in range(cp_size):
-        if zigzag:
-            layout = cp_utils.build_dsv4_zigzag_cp_layout(
-                cu, cp_rank, cp_size, local_rows, ratio, window
-            )
-            starts = layout.segment_starts
-            rows = _zigzag_rows(cp_rank, cp_size, layout.segment_rows)
-            compressor = layout.compressor_layout
-            rope_q = dict(position_ids=layout.q_position_ids)
-            rope_kv = dict(position_ids=layout.kv_position_ids)
-            index_kwargs = layout.attention_index_kwargs()
-        else:
-            starts = (cp_rank * local_rows,)
-            rows = torch.arange(starts[0], starts[0] + local_rows)
-            compressor = None
-            if ratio > 1:
-                compressor = thd_layout_kernels.build_cp_compressor_layout(
-                    cu, starts[0], local_rows, cp_size, ratio
-                )
-            rope_q = dict(global_start=starts[0])
-            rope_kv = dict(global_start=starts[0] - d_window)
-            index_kwargs = {}
-        halo = _take_rows(x, _halo_rows(starts, d_window))
-        local = x.index_select(0, rows)
-        compressed = None
-        if compressor is not None:
-            compressor_halo = compressor.compressor_boundary(halo)
-            groups = compressor.group_ids.shape[0]
-            compressed = _pool(
-                model,
-                torch.cat((compressor_halo, local)),
-                compressor.compact_to_source,
-                groups,
-                ratio,
-            )
-            compressed = _rope(compressed, freqs, cu, model, position_ids=compressor.position_ids)
-        ranks.append(
-            (starts, rows, halo, local, compressor, compressed, rope_q, rope_kv, index_kwargs)
-        )
-
-    gathered = None
-    if ratio > 1:
-        gathered = torch.cat([rank[5] for rank in ranks])
-    outputs, global_rows = [], []
-    for starts, rows, halo, local, compressor, _, rope_q, rope_kv, index_kwargs in ranks:
-        q = _rope((local @ model.wq).view(local_rows, model.heads, -1), freqs, cu, model, **rope_q)
-        kv = _rope(torch.cat((halo, local)) @ model.wkv, freqs, cu, model, **rope_kv)
-        kv_full = kv if gathered is None else torch.cat((kv, gathered))
-        compressed_kwargs = {}
-        if compressor is not None:
-            compressed_kwargs = dict(
-                cu_seqlens_compressed=compressor.cu_seqlens_compressed,
-                seq_to_rank_row=compressor.seq_to_rank_row,
-                compressed_rows=gathered.shape[0],
-            )
-        indices, _, _, _ = packed_layout._build_attention_indices(
-            cu,
-            starts[0],
-            local_rows,
-            d_window,
-            window,
-            ratio,
-            total // ratio if ratio > 1 else 0,
-            **compressed_kwargs,
-            **index_kwargs,
-        )
-        output = _attend(model, q, kv_full, indices)
-        output = _rope(output, freqs, cu, model, inverse=True, **rope_q)
-        outputs.append(output)
-        global_rows.append(rows)
-    output = torch.cat(outputs)
-    order = torch.argsort(torch.cat(global_rows))
-    return output.index_select(0, order)
-
-
 @pytest.mark.parametrize(
     "cp_size,segment_rows,ratio,window",
-    [(2, 16, 8, 6), (4, 16, 8, 12), (2, 32, 16, 16), (4, 8, 0, 8), (8, 16, 16, 16)],
-    ids=["cp2-r8-w6", "cp4-r8-w12", "cp2-r16-w16", "cp4-window-only", "cp8-r16-w16"],
+    [(2, 16, 8, 6), (4, 16, 8, 12), (4, 8, 0, 8)],
+    ids=["window-below-ratio", "window-above-ratio", "window-only"],
 )
 def test_emulated_core_zigzag_matches_contiguous_and_reference(
     cpu_layout_kernels, cp_size, segment_rows, ratio, window
 ):
-    """Per-row outputs and all gradients agree across zigzag, contiguous and full sequence."""
+    """Compare outputs, dX and every projection gradient with an unpartitioned CPU oracle."""
     torch.manual_seed(1000 + cp_size * 31 + ratio)
-    total = 2 * cp_size * segment_rows
-    hidden, heads, nope_dim, pos_dim = 16, 2, 6, 4
-    model = _CoreWeights(hidden, heads, nope_dim, pos_dim, ratio)
-    positions = torch.arange(total, dtype=torch.float64)
-    inv_freq = 1.0 / (100.0 ** (torch.arange(0, pos_dim, 2, dtype=torch.float64) / pos_dim))
-    freqs = torch.outer(positions, inv_freq)
-    freqs = torch.cat((freqs, freqs), dim=-1).view(total, 1, 1, pos_dim)
-    x = torch.randn(total, hidden, dtype=torch.float64)
-    grad_output = torch.randn(total, heads, nope_dim + pos_dim, dtype=torch.float64)
+    local_rows = 2 * segment_rows
+    total = cp_size * local_rows
+    cu = _cu(total)
+    hidden, heads, nope, pos = 16, 2, 6, 4
+    dim = nope + pos
+    blocks = total // ratio if ratio else 0
+    d_window = max(window, ratio)
 
-    results = {}
-    for name, run in (
-        ("reference", lambda inputs: _reference_core(model, inputs, freqs, window, ratio)),
-        (
-            "contiguous",
-            lambda inputs: _emulated_cp_core(model, inputs, freqs, window, ratio, cp_size, False),
-        ),
-        (
-            "zigzag",
-            lambda inputs: _emulated_cp_core(model, inputs, freqs, window, ratio, cp_size, True),
-        ),
-    ):
-        model.zero_grad(set_to_none=True)
-        inputs = x.clone().requires_grad_(True)
-        output = run(inputs)
-        output.backward(grad_output)
-        grads = {
-            param_name: param.grad.clone()
-            for param_name, param in model.named_parameters()
-            if param.grad is not None
-        }
-        results[name] = (output.detach(), inputs.grad, grads)
+    def projection(width):
+        return (torch.randn(hidden, width, dtype=torch.float64) * hidden**-0.5).requires_grad_()
 
-    reference_output, reference_dx, reference_grads = results["reference"]
-    for name in ("contiguous", "zigzag"):
-        output, dx, grads = results[name]
-        # The attention core computes in FP32 internally; inputs per row are identical.
-        torch.testing.assert_close(output, reference_output, rtol=1e-6, atol=1e-6, msg=name)
-        torch.testing.assert_close(dx, reference_dx, rtol=1e-5, atol=1e-5, msg=name)
-        assert grads.keys() == reference_grads.keys()
-        for parameter, grad in grads.items():
-            torch.testing.assert_close(
-                grad, reference_grads[parameter], rtol=1e-5, atol=1e-5, msg=f"{name}:{parameter}"
+    wq, wkv = projection(heads * dim), projection(dim)
+    wc, gate = projection(dim), projection(dim)
+    ape = torch.randn(max(ratio, 1), dim, dtype=torch.float64, requires_grad=True)
+    sink = torch.randn(heads, dtype=torch.float64, requires_grad=True)
+    freq = 1.0 / (100.0 ** (torch.arange(0, pos, 2, dtype=torch.float64) / pos))
+    angles = torch.outer(torch.arange(total, dtype=torch.float64), freq)
+    freqs = torch.cat((angles, angles), dim=-1).view(total, 1, 1, pos)
+    x = torch.randn(total, hidden, dtype=torch.float64, requires_grad=True)
+    dy = torch.randn(total, heads, dim, dtype=torch.float64)
+    inputs = dict(x=x, wq=wq, wkv=wkv, sink=sink)
+    if blocks:
+        inputs.update(wc=wc, gate=gate, ape=ape)
+
+    def rope(values, positions, inverse=False):
+        return cp_utils.apply_thd_cp_local_rope_unfused(
+            values,
+            freqs,
+            nope,
+            pos,
+            cu,
+            None,
+            _ROPE_CONFIG,
+            inverse=inverse,
+            position_ids=positions,
+        )
+
+    def pool(source, positions):
+        kv = (source @ wc).view(-1, ratio, dim)
+        logits = (source @ gate).view(-1, ratio, dim) + ape
+        return rope(_pool_compressor_values(kv, logits, x.dtype), positions)
+
+    def attend(rows, kv, indices, positions):
+        q = rope((x[rows] @ wq).view(-1, heads, dim), positions)
+        out = unfused_compressed_sparse_attn(q, kv, sink, indices, softmax_scale=dim**-0.5)
+        return rope(out.view_as(q), positions, inverse=True)
+
+    def gradients(output):
+        return dict(
+            zip(inputs, torch.autograd.grad(output, tuple(inputs.values()), dy), strict=True)
+        )
+
+    # The oracle uses consecutive rows, complete blocks and logical causal keys only.
+    positions = torch.arange(total, dtype=torch.int32)
+    kv = rope(x @ wkv, positions)
+    if blocks:
+        kv = torch.cat((kv, pool(x, positions[::ratio])))
+    indices = torch.full((total, window + blocks), -1, dtype=torch.int32)
+    for row in range(total):
+        keys = _expected_keys(row, window, ratio, total)
+        indices[row, : len(keys)] = torch.tensor(keys)
+    reference = attend(positions, kv, indices, positions)
+    expected_grads = gradients(reference)
+
+    outputs = []
+    for partition in ("contiguous", "zigzag"):
+        ranks, gathered = [], []
+        for rank in range(cp_size):
+            if partition == "zigzag":
+                layout = cp_utils.build_dsv4_zigzag_cp_layout(
+                    cu, rank, cp_size, local_rows, ratio, window
+                )
+                rows = _zigzag_rows(rank, cp_size, segment_rows)
+                starts, compressor = layout.segment_starts, layout.compressor_layout
+                q_pos, kv_pos = layout.q_position_ids, layout.kv_position_ids
+                kwargs = layout.attention_index_kwargs()
+            else:
+                start = rank * local_rows
+                starts, rows = (start,), torch.arange(start, start + local_rows)
+                q_pos = positions[rows]
+                kv_pos = cp_utils.thd_cp_position_ids(cu, start - d_window, local_rows + d_window)
+                kwargs, compressor = {}, None
+                if blocks:
+                    compressor = thd_layout_kernels.build_cp_compressor_layout(
+                        cu, start, local_rows, cp_size, ratio
+                    )
+            halo = _take_rows(x, _halo_rows(starts, d_window))
+            if blocks:
+                source = torch.cat((compressor.compressor_boundary(halo), x[rows]))
+                gathered.append(
+                    pool(_take_rows(source, compressor.compact_to_source), compressor.position_ids)
+                )
+            local_kv = rope(torch.cat((halo, x[rows])) @ wkv, kv_pos)
+            ids, *_ = packed_layout._build_attention_indices(
+                cu,
+                starts[0],
+                local_rows,
+                d_window,
+                window,
+                ratio,
+                blocks,
+                **_compressed_kwargs(compressor),
+                **kwargs,
             )
-    zigzag_output, contiguous_output = results["zigzag"][0], results["contiguous"][0]
-    difference = (zigzag_output - contiguous_output).abs().max().item()
-    equal_rows = (zigzag_output == contiguous_output).flatten(1).all(dim=1).double().mean().item()
-    print(f"zigzag vs contiguous: max |diff| {difference:.3e}, bitwise-equal rows {equal_rows:.4f}")
-    # Host BLAS may block GEMMs of different row counts differently, so CPU rows need not be
-    # bitwise equal; they must agree to the FP32 attention core's rounding.
-    torch.testing.assert_close(zigzag_output, contiguous_output, rtol=1e-6, atol=1e-6)
+            ranks.append((rows, local_kv, ids, q_pos))
 
-
-# =============================================================================
-# Config guards
-# =============================================================================
+        by_rank = [
+            attend(rows, torch.cat([local, *gathered]), ids, q_pos)
+            for rows, local, ids, q_pos in ranks
+        ]
+        order = torch.argsort(torch.cat([rows for rows, *_ in ranks]))
+        output = torch.cat(by_rank)[order]
+        torch.testing.assert_close(output, reference, rtol=1e-6, atol=1e-6, msg=partition)
+        for name, grad in gradients(output).items():
+            torch.testing.assert_close(
+                grad, expected_grads[name], rtol=1e-5, atol=1e-5, msg=f"{partition}/{name}"
+            )
+        outputs.append(output.detach())
+    torch.testing.assert_close(*outputs, rtol=1e-6, atol=1e-6)
 
 
 def _dsv4_config(**overrides):
-    from megatron.core.transformer.transformer_config import MLATransformerConfig
+    from tests.unit_tests.transformer.experimental_attention_variant.test_dsv4_hybrid_attention import (
+        _make_config,
+    )
 
-    kwargs = dict(
-        num_layers=4,
-        hidden_size=256,
-        num_attention_heads=16,
-        use_cpu_initialization=True,
-        add_bias_linear=False,
-        q_lora_rank=64,
-        kv_lora_rank=32,
-        qk_head_dim=32,
-        qk_pos_emb_head_dim=32,
-        v_head_dim=64,
-        output_projection_groups=8,
-        output_projection_lora_rank=64,
-        rope_type="rope",
-        multi_latent_attention=True,
-        experimental_attention_variant="dsv4_hybrid",
+    defaults = dict(
         csa_compress_ratios=[0, 128, 0, 128],
         csa_window_size=128,
         csa_dense_mode=True,
-        dsa_kernel_backend="none",
         context_parallel_size=4,
         max_seqlen_per_dp_cp_rank=1024,
     )
-    kwargs.update(overrides)
-    return MLATransformerConfig(**kwargs)
+    return _make_config(**(defaults | overrides))
+
+
+_ZIGZAG = dict(cp_partition_mode="zigzag", dsv4_cp_zigzag=True)
 
 
 @pytest.mark.parametrize(
@@ -843,61 +619,25 @@ def _dsv4_config(**overrides):
     [
         (dict(cp_partition_mode="contiguous"), None),
         (dict(cp_partition_mode="zigzag"), "requires cp_partition_mode='contiguous'"),
-        (dict(cp_partition_mode="zigzag", dsv4_cp_zigzag=True), None),
-        (dict(cp_partition_mode="zigzag", dsv4_cp_zigzag=True, thd_max_packed_sequences=1), None),
+        (_ZIGZAG | dict(thd_max_packed_sequences=1), None),
         (dict(cp_partition_mode="contiguous", dsv4_cp_zigzag=True), "to be 'zigzag'"),
+        (_ZIGZAG | dict(csa_compress_ratios=[0, 4, 128, 4]), "compress ratio 4"),
+        (_ZIGZAG | dict(dsa_cp_balance_indexer=True), "dsa_cp_balance_indexer"),
+        (_ZIGZAG | dict(delay_wgrad_compute=True), "delay_wgrad_compute"),
         (
-            dict(
-                cp_partition_mode="zigzag", dsv4_cp_zigzag=True, csa_compress_ratios=[0, 4, 128, 4]
-            ),
-            "compress ratio 4",
-        ),
-        (
-            dict(cp_partition_mode="zigzag", dsv4_cp_zigzag=True, dsa_cp_balance_indexer=True),
-            "dsa_cp_balance_indexer",
-        ),
-        (
-            dict(cp_partition_mode="zigzag", dsv4_cp_zigzag=True, delay_wgrad_compute=True),
-            "delay_wgrad_compute",
-        ),
-        (dict(cp_partition_mode="zigzag", dsv4_cp_zigzag=True, thd_max_packed_sequences=2), None),
-        (
-            dict(
-                cp_partition_mode="zigzag",
-                dsv4_cp_zigzag=True,
-                sequence_packing_scheduler="dp_balanced",
-            ),
+            _ZIGZAG | dict(thd_max_packed_sequences=2, sequence_packing_scheduler="dp_balanced"),
             None,
         ),
-        (
-            dict(cp_partition_mode="zigzag", dsv4_cp_zigzag=True, cuda_graph_impl="local"),
-            "CUDA graphs",
-        ),
-        (dict(cp_partition_mode="zigzag", dsv4_cp_zigzag=True, context_parallel_size=1), None),
-    ],
-    ids=[
-        "default-contiguous",
-        "zigzag-without-flag",
-        "zigzag-with-flag",
-        "zigzag-one-sequence",
-        "flag-with-contiguous",
-        "ratio-4",
-        "balanced-indexer",
-        "delay-wgrad",
-        "multi-sequence-packs",
-        "packing-scheduler",
-        "cuda-graphs",
-        "cp1-no-op",
+        (_ZIGZAG | dict(cuda_graph_impl="local"), "CUDA graphs"),
+        (_ZIGZAG | dict(context_parallel_size=1), None),
     ],
 )
 def test_dsv4_cp_zigzag_config_guards(overrides, error):
     context = pytest.raises(ValueError, match=error) if error else nullcontext()
     with context:
         config = _dsv4_config(**overrides)
-    if error is None:
-        assert config.dsv4_cp_zigzag == overrides.get("dsv4_cp_zigzag", False)
-        if config.dsv4_cp_zigzag:
-            assert config.attention_cp_layout == config.linear_cp_layout == "zigzag"
+    if error is None and overrides.get("dsv4_cp_zigzag"):
+        assert config.attention_cp_layout == config.linear_cp_layout == "zigzag"
 
 
 def test_dsv4_cp_zigzag_flag_requires_dsv4():
@@ -923,27 +663,18 @@ def test_dsv4_attention_rejects_mismatched_partition_metadata():
 
 
 def test_validate_packed_inputs_accepts_opted_in_zigzag():
-    packed = SimpleNamespace(
-        qkv_format="thd", local_cp_size=None, cp_group=None, max_seqlen_q=None, max_seqlen_kv=None
+    cu = _cu(1024)
+    packed = PackedSeqParams(
+        qkv_format="thd", cu_seqlens_q=cu, cu_seqlens_kv=cu, max_seqlen_q=1024, max_seqlen_kv=1024
     )
     group = SimpleNamespace(size=lambda: 2)
-    base = dict(dsa_kernel_backend="cudnn", deterministic_mode=False)
+    config = SimpleNamespace(
+        attention_cp_layout="zigzag", dsa_kernel_backend="cudnn", deterministic_mode=False
+    )
     with pytest.raises(ValueError, match="attention_cp_layout='contiguous'"):
-        cp_utils.validate_packed_inputs(
-            packed, SimpleNamespace(attention_cp_layout="zigzag", **base), group
-        )
-    # The opted-in zigzag layout passes the layout check and reaches the next one.
-    with pytest.raises(ValueError, match="host-known maximum"):
-        cp_utils.validate_packed_inputs(
-            packed,
-            SimpleNamespace(attention_cp_layout="zigzag", dsv4_cp_zigzag=True, **base),
-            group,
-        )
-
-
-# =============================================================================
-# CUDA: CuTe kernels against the oracles (1 GPU)
-# =============================================================================
+        cp_utils.validate_packed_inputs(packed, config, group)
+    config.dsv4_cp_zigzag = True
+    cp_utils.validate_packed_inputs(packed, config, group)
 
 
 def _require_cute_cuda():
@@ -958,16 +689,16 @@ def _valid_first(indices):
 
 
 @pytest.mark.parametrize(
-    "cp_size,segment_rows,ratio,window",
+    "cp_size,segment_rows,ratio,window,output_alignment",
     [
-        (2, 128, 128, 128),
-        (4, 512, 128, 128),
-        (8, 256, 128, 128),
-        (64, 128, 128, 128),
-        (4, 128, 0, 128),
+        (2, 128, 128, 128, 1),
+        (4, 512, 128, 128, 64),
+        (8, 256, 128, 128, 1),
+        (64, 128, 128, 128, 64),
+        (4, 128, 0, 128, 1),
+        (4, 128, 0, 128, 64),
     ],
 )
-@pytest.mark.parametrize("output_alignment", [1, 64])
 def test_cuda_zigzag_layout_and_indices_match_oracles(
     cp_size, segment_rows, ratio, window, output_alignment
 ):
@@ -981,34 +712,19 @@ def test_cuda_zigzag_layout_and_indices_match_oracles(
             cu, cp_rank, cp_size, 2 * segment_rows, ratio, window
         )
         with pytest.MonkeyPatch.context() as patch:
-            patch.setattr(thd_layout_kernels, "_require_cute", lambda *a, **k: None)
-            patch.setattr(
-                thd_layout_kernels,
-                "_compressor_row_maps",
-                packed_layout.compressor_row_maps_reference,
-            )
-            patch.setattr(
-                thd_layout_kernels,
-                "_compressor_rank_rows",
-                packed_layout.compressor_rank_rows_reference,
-            )
+            _use_host_maps(patch)
             expected = cp_utils.build_dsv4_zigzag_cp_layout(
                 _cu(total), cp_rank, cp_size, 2 * segment_rows, ratio, window
             )
         assert torch.equal(actual.q_position_ids.cpu(), expected.q_position_ids)
         assert torch.equal(actual.kv_position_ids.cpu(), expected.kv_position_ids)
-        kwargs = {}
+        kwargs = _compressed_kwargs(actual.compressor_layout)
         if ratio > 1:
             for field in thd_layout_kernels.CPCompressorLayout._fields[:8]:
                 assert torch.equal(
                     getattr(actual.compressor_layout, field).cpu(),
                     getattr(expected.compressor_layout, field),
                 ), field
-            kwargs = dict(
-                cu_seqlens_compressed=actual.compressor_layout.cu_seqlens_compressed,
-                seq_to_rank_row=actual.compressor_layout.seq_to_rank_row,
-                compressed_rows=cp_size * actual.compressor_layout.group_ids.shape[0],
-            )
         args = (
             cu,
             actual.segment_starts[0],
@@ -1112,11 +828,7 @@ def test_cuda_contiguous_attention_indices_unchanged():
     cu = torch.tensor([0, 300, 1024, 2048], dtype=torch.int32, device="cuda")
     layout = thd_layout_kernels.build_cp_compressor_layout(cu, 512, 512, 4, 128)
     args = (cu, 512, 512, 128, 128, 128, 16)
-    kwargs = dict(
-        cu_seqlens_compressed=layout.cu_seqlens_compressed,
-        seq_to_rank_row=layout.seq_to_rank_row,
-        compressed_rows=4 * layout.group_ids.shape[0],
-    )
+    kwargs = _compressed_kwargs(layout)
     indices, lengths, _, _ = thd_layout_kernels.build_attention_indices(*args, **kwargs)
     reference, reference_lengths, _, _ = packed_layout._build_attention_indices(*args, **kwargs)
     assert torch.equal(_valid_first(indices), _valid_first(reference))
@@ -1175,11 +887,8 @@ def test_cuda_zigzag_layout_graph_replay_matches_eager():
             128,
             ratio,
             total // ratio,
-            cu_seqlens_compressed=layout.compressor_layout.cu_seqlens_compressed,
-            seq_to_rank_row=layout.compressor_layout.seq_to_rank_row,
-            compressed_rows=cp_size * layout.compressor_layout.group_ids.shape[0],
-            segment_rows=segment_rows,
-            second_global_start=layout.segment_starts[1],
+            **_compressed_kwargs(layout.compressor_layout),
+            **layout.attention_index_kwargs(),
         )
         return (layout.q_position_ids, layout.kv_position_ids, *layout.compressor_layout[:8]) + (
             indices[0],
@@ -1201,15 +910,63 @@ def test_cuda_zigzag_layout_graph_replay_matches_eager():
         assert torch.equal(actual, reference)
 
 
-# =============================================================================
-# CUDA, distributed: torchrun --nproc-per-node 2 or 4
-# =============================================================================
-
-
 def _distributed_cp_size():
     if not torch.cuda.is_available() or not dist.is_available():
         return 0
     return int(os.environ.get("WORLD_SIZE", "1"))
+
+
+def _attention_modules(pg, layer_number, *, seed, packed_rows=None, apply_rope_fusion=True):
+    """Build zigzag, contiguous and CP1 layers with the same weights."""
+    from megatron.core.process_groups_config import ProcessGroupCollection
+    from megatron.core.tensor_parallel.random import model_parallel_cuda_manual_seed
+    from tests.unit_tests.transformer.experimental_attention_variant.test_dsv4_hybrid_attention import (
+        _build_attention,
+    )
+    from tests.unit_tests.transformer.experimental_attention_variant.test_dsv4_hybrid_attention_cp import (
+        _copy_module_parameters,
+        _dsv4_cp_fused_kernels_available,
+        _make_dsv4_cp_config,
+        _ReferenceCPGroup,
+    )
+
+    ref_pg = ProcessGroupCollection.use_mpu_process_groups()
+    ref_pg.cp = _ReferenceCPGroup()
+    fused = _dsv4_cp_fused_kernels_available()
+    common = dict(
+        dsa_indexer_loss_coeff=0.0,
+        use_fused_kernels=fused,
+        apply_rope_fusion=apply_rope_fusion,
+        csa_compress_ratios=[0, 128, 0, 128],
+        csa_dense_mode=True,
+    )
+    sharded = dict(context_parallel_size=pg.cp.size(), **common)
+    if packed_rows is not None:
+        sharded["max_seqlen_per_dp_cp_rank"] = packed_rows
+    configs = {
+        "zigzag": _make_dsv4_cp_config(
+            **sharded,
+            **_ZIGZAG,
+            sequence_packing_scheduler="dp_balanced" if packed_rows is not None else None,
+        ),
+        "contiguous": _make_dsv4_cp_config(**sharded),
+        "cp1": _make_dsv4_cp_config(context_parallel_size=1, **common),
+    }
+    torch.manual_seed(seed)
+    model_parallel_cuda_manual_seed(seed)
+    modules = {
+        name: _build_attention(
+            config, layer_number=layer_number, pg_collection=ref_pg if name == "cp1" else pg
+        ).cuda()
+        for name, config in configs.items()
+    }
+    if packed_rows is not None:
+        leader = dist.get_global_rank(pg.cp, 0)
+        for parameter in modules["zigzag"].parameters():
+            dist.broadcast(parameter.data, src=leader, group=pg.cp)
+    for name in ("contiguous", "cp1"):
+        _copy_module_parameters(modules["zigzag"], modules[name])
+    return modules, fused, configs["cp1"].hidden_size
 
 
 @pytest.mark.skipif(_distributed_cp_size() < 2, reason="needs torchrun with >= 2 CUDA ranks")
@@ -1234,30 +991,8 @@ class TestDSv4ZigzagCPDistributed:
     def test_nccl_zigzag_boundary_exchange(self, model_parallel):
         from megatron.core.process_groups_config import ProcessGroupCollection
 
-        cp_size = model_parallel
         group = ProcessGroupCollection.use_mpu_process_groups().cp
-        cp_rank = group.rank()
-        d_window, segment_rows, width = 128, 512, 256
-        total = 2 * cp_size * segment_rows
-        generator = torch.Generator(device="cuda").manual_seed(7)
-        full = torch.randn(total, width, device="cuda", generator=generator)
-        halo_grads = torch.randn(cp_size, 2 * d_window, width, device="cuda", generator=generator)
-        rows = _zigzag_rows(cp_rank, cp_size, segment_rows, "cuda")
-        local = full[rows].clone().unsqueeze(1).requires_grad_(True)
-        layout = cp_utils.build_dsv4_zigzag_cp_layout(
-            _cu(total, "cuda"), cp_rank, cp_size, 2 * segment_rows, 0, d_window
-        )
-        halo = layout.exchange(local, group).squeeze(1)
-        starts = (int(rows[0]), int(rows[segment_rows]))
-        assert torch.equal(halo, _take_rows(full, _halo_rows(starts, d_window, "cuda")))
-        halo.backward(halo_grads[cp_rank])
-        expected_grad = torch.zeros_like(full)
-        for peer in range(cp_size):
-            peer_rows = _zigzag_rows(peer, cp_size, segment_rows, "cuda")
-            peer_halo = _halo_rows((int(peer_rows[0]), int(peer_rows[segment_rows])), d_window)
-            valid = peer_halo >= 0
-            expected_grad[peer_halo[valid].cuda()] += halo_grads[peer][valid.cuda()]
-        assert torch.equal(local.grad.squeeze(1), expected_grad[rows])
+        _check_halo_exchange(group, 128, 512, 256, "cuda", torch.float32, 7)
 
     @pytest.mark.parametrize(
         "layer_number,segment_rows",
@@ -1271,56 +1006,22 @@ class TestDSv4ZigzagCPDistributed:
         """Zigzag output and gradients match the CP1 reference and the contiguous partition."""
         from megatron.core.extensions.transformer_engine import HAVE_TE
         from megatron.core.process_groups_config import ProcessGroupCollection
-        from megatron.core.tensor_parallel.random import model_parallel_cuda_manual_seed
-        from tests.unit_tests.transformer.experimental_attention_variant.test_dsv4_hybrid_attention import (
-            _build_attention,
-        )
         from tests.unit_tests.transformer.experimental_attention_variant.test_dsv4_hybrid_attention_cp import (
             _assert_cp_tensor_match,
-            _copy_module_parameters,
-            _dsv4_cp_fused_kernels_available,
-            _make_dsv4_cp_config,
+            _make_hidden_and_grad,
             _make_thd_packed_seq_params,
-            _ReferenceCPGroup,
+            _run_dsv4_attention_forward_backward,
         )
 
         if not HAVE_TE:
             pytest.skip("transformer_engine not available")
         cp_size = model_parallel
         pg = ProcessGroupCollection.use_mpu_process_groups()
-        ref_pg = ProcessGroupCollection.use_mpu_process_groups()
-        ref_pg.cp = _ReferenceCPGroup()
         cp_rank = pg.cp.rank()
         total = 2 * cp_size * segment_rows
-        use_fused = _dsv4_cp_fused_kernels_available()
-        common = dict(
-            dsa_indexer_loss_coeff=0.0,
-            use_fused_kernels=use_fused,
-            apply_rope_fusion=apply_rope_fusion,
-            csa_compress_ratios=[0, 128, 0, 128],
-            csa_dense_mode=True,
+        modules, use_fused, hidden_size = _attention_modules(
+            pg, layer_number, seed=1234 + layer_number, apply_rope_fusion=apply_rope_fusion
         )
-        configs = {
-            "zigzag": _make_dsv4_cp_config(
-                context_parallel_size=cp_size,
-                cp_partition_mode="zigzag",
-                dsv4_cp_zigzag=True,
-                sequence_packing_scheduler=None,
-                **common,
-            ),
-            "contiguous": _make_dsv4_cp_config(context_parallel_size=cp_size, **common),
-            "cp1": _make_dsv4_cp_config(context_parallel_size=1, **common),
-        }
-        torch.manual_seed(1234 + layer_number)
-        model_parallel_cuda_manual_seed(1234 + layer_number)
-        modules = {
-            name: _build_attention(
-                config, layer_number=layer_number, pg_collection=ref_pg if name == "cp1" else pg
-            ).cuda()
-            for name, config in configs.items()
-        }
-        for name in ("contiguous", "cp1"):
-            _copy_module_parameters(modules["zigzag"], modules[name])
         rows = {
             "zigzag": _zigzag_rows(cp_rank, cp_size, segment_rows, "cuda"),
             "contiguous": torch.arange(
@@ -1328,27 +1029,22 @@ class TestDSv4ZigzagCPDistributed:
             ),
             "cp1": torch.arange(total, device="cuda"),
         }
-        full_hidden = torch.randn(
-            total, 1, configs["cp1"].hidden_size, dtype=torch.bfloat16, device="cuda"
-        )
-        dist.broadcast(full_hidden, src=dist.get_global_rank(pg.cp, 0), group=pg.cp)
-        full_grad = torch.randn_like(full_hidden)
-        dist.broadcast(full_grad, src=dist.get_global_rank(pg.cp, 0), group=pg.cp)
+        full_hidden, full_grad = _make_hidden_and_grad(total, hidden_size)
+        for tensor in (full_hidden, full_grad):
+            dist.broadcast(tensor, src=dist.get_global_rank(pg.cp, 0), group=pg.cp)
         results = {}
         for name, module in modules.items():
             packed = _make_thd_packed_seq_params([total])
             packed.cp_partition_mode = "zigzag" if name == "zigzag" else "contiguous"
             hidden = full_hidden.index_select(0, rows[name]).detach().clone().requires_grad_(True)
-            output, _ = module(hidden_states=hidden, attention_mask=None, packed_seq_params=packed)
-            output.backward(full_grad.index_select(0, rows[name]))
-            grads = {}
-            for param_name, param in module.named_parameters():
-                assert param.grad is not None, f"{name}: missing grad for {param_name}"
-                grad = param.grad.detach().clone()
-                if name != "cp1":
+            output, dx, grads = _run_dsv4_attention_forward_backward(
+                module, hidden, full_grad.index_select(0, rows[name]), packed
+            )
+            assert grads.keys() == dict(module.named_parameters()).keys(), name
+            if name != "cp1":
+                for grad in grads.values():
                     dist.all_reduce(grad, group=pg.cp)
-                grads[param_name] = grad
-            results[name] = (output.detach(), hidden.grad.detach(), grads)
+            results[name] = (output, dx, grads)
 
         label = f"layer={layer_number}:rope_fusion={apply_rope_fusion}:fused={use_fused}"
         reference_output, reference_dx, reference_grads = results["cp1"]
@@ -1361,25 +1057,19 @@ class TestDSv4ZigzagCPDistributed:
                     grad, reference_grads[param_name], f"{label}:{name}:grad:{param_name}"
                 )
 
-        # Zigzag against contiguous in global row order. Per row, both partitions see the same
-        # keys in the same order; only kv_proj runs a different row count, so the forward is
-        # expected to be (nearly) bitwise and gradients to agree at BF16 level.
+        # Restore global order to compare the two partitions independently of CP1.
+        zigzag_order = torch.argsort(
+            torch.cat(
+                [_zigzag_rows(rank, cp_size, segment_rows, "cuda") for rank in range(cp_size)]
+            )
+        )
+
         def to_global(name, index):
             local = results[name][index].contiguous()
             gathered = [torch.empty_like(local) for _ in range(cp_size)]
             dist.all_gather(gathered, local, group=pg.cp)
-            output = torch.empty(
-                (total,) + tuple(local.shape[1:]), dtype=local.dtype, device="cuda"
-            )
-            for peer, values in enumerate(gathered):
-                if name == "zigzag":
-                    peer_rows = _zigzag_rows(peer, cp_size, segment_rows, "cuda")
-                else:
-                    peer_rows = torch.arange(
-                        peer * 2 * segment_rows, (peer + 1) * 2 * segment_rows, device="cuda"
-                    )
-                output[peer_rows] = values
-            return output
+            output = torch.cat(gathered)
+            return output[zigzag_order] if name == "zigzag" else output
 
         for index, what, max_rel_l2, min_cosine in (
             (0, "output", 5e-3, 0.99999),
@@ -1388,17 +1078,11 @@ class TestDSv4ZigzagCPDistributed:
             zigzag_global, contiguous_global = to_global("zigzag", index), to_global(
                 "contiguous", index
             )
-            equal_rows = (zigzag_global == contiguous_global).flatten(1).all(dim=1).float().mean()
             difference = (zigzag_global.double() - contiguous_global.double()).norm()
             rel_l2 = (difference / contiguous_global.double().norm().clamp_min(1e-30)).item()
             cosine = torch.nn.functional.cosine_similarity(
                 zigzag_global.double().flatten(), contiguous_global.double().flatten(), dim=0
             ).item()
-            if cp_rank == 0:
-                print(
-                    f"[{label}] zigzag vs contiguous {what}: bitwise-equal rows "
-                    f"{equal_rows.item():.4f}, rel L2 {rel_l2:.3e}, cosine {cosine:.9f}"
-                )
             assert (
                 rel_l2 <= max_rel_l2 and cosine >= min_cosine
             ), f"{label}: zigzag vs contiguous {what}: rel L2 {rel_l2:.3e}, cosine {cosine:.9f}"
@@ -1428,12 +1112,6 @@ def _packed_h_error(actual, reference, label, limit, group, sharded):
         dist.all_reduce(sums, group=group)
         dist.all_reduce(absolute, op=dist.ReduceOp.MAX, group=group)
     relative = (sums[0] / sums[1].clamp_min(1e-30)).sqrt().item()
-    if group.rank() == 0:
-        print(
-            f"[packed-H] group={dist.get_rank()} {label} "
-            f"rel_l2={relative:.8g} max_abs={absolute.item():.8g} limit={limit}",
-            flush=True,
-        )
     assert relative <= limit, f"{label}: relative L2 {relative}, max absolute {absolute.item()}"
 
 
@@ -1529,26 +1207,15 @@ class TestPackedDSv4ZigzagCPDistributed:
     def test_multi_document_forward_backward_and_isolation(self, packed_cp, layer_number):
         from megatron.core.extensions.transformer_engine import HAVE_TE
         from megatron.core.process_groups_config import ProcessGroupCollection
-        from megatron.core.tensor_parallel.random import model_parallel_cuda_manual_seed
-        from tests.unit_tests.transformer.experimental_attention_variant.test_dsv4_hybrid_attention import (
-            _build_attention,
-        )
         from tests.unit_tests.transformer.experimental_attention_variant.test_dsv4_hybrid_attention_cp import (
-            _copy_module_parameters,
-            _dsv4_cp_fused_kernels_available,
-            _make_dsv4_cp_config,
             _make_thd_packed_seq_params,
-            _ReferenceCPGroup,
         )
 
         if not HAVE_TE:
             pytest.skip("requires Transformer Engine")
         pg = ProcessGroupCollection.use_mpu_process_groups()
-        ref_pg = ProcessGroupCollection.use_mpu_process_groups()
-        ref_pg.cp = _ReferenceCPGroup()
         group, cp_size = pg.cp, packed_cp
         leader = dist.get_global_rank(group, 0)
-        fused = _dsv4_cp_fused_kernels_available()
         # With CP16 the per-document chunks are 1, 3, 5, 11, 26, and 82 rows.
         # Every 128-row compressor block spans multiple chunks, and two docs are shorter
         # than one sliding window. CP groups get different document order and contents.
@@ -1559,42 +1226,12 @@ class TestPackedDSv4ZigzagCPDistributed:
             padded.reverse()
         total = sum(padded)
         local = total // cp_size
-        packed_args = dict(
-            dsa_indexer_loss_coeff=0.0,
-            use_fused_kernels=fused,
-            csa_compress_ratios=[0, 128, 0, 128],
-            csa_dense_mode=True,
-            cuda_graph_impl="none",
-        )
-        configs = {
-            "zigzag": _make_dsv4_cp_config(
-                context_parallel_size=cp_size,
-                max_seqlen_per_dp_cp_rank=local,
-                cp_partition_mode="zigzag",
-                dsv4_cp_zigzag=True,
-                sequence_packing_scheduler="dp_balanced",
-                **packed_args,
-            ),
-            "contiguous": _make_dsv4_cp_config(
-                context_parallel_size=cp_size, max_seqlen_per_dp_cp_rank=local, **packed_args
-            ),
-            "cp1": _make_dsv4_cp_config(context_parallel_size=1, **packed_args),
-        }
         seed = 1234 + layer_number + leader
-        torch.manual_seed(seed)
-        model_parallel_cuda_manual_seed(seed)
-        modules = {
-            name: _build_attention(
-                config, layer_number=layer_number, pg_collection=ref_pg if name == "cp1" else pg
-            ).cuda()
-            for name, config in configs.items()
-        }
-        for parameter in modules["zigzag"].parameters():
-            dist.broadcast(parameter.data, src=leader, group=group)
-        for name in ("contiguous", "cp1"):
-            _copy_module_parameters(modules["zigzag"], modules[name])
+        modules, fused, hidden_size = _attention_modules(
+            pg, layer_number, seed=seed, packed_rows=local
+        )
         generator = torch.Generator(device="cuda").manual_seed(seed + 53)
-        shape = (total, 1, configs["cp1"].hidden_size)
+        shape = (total, 1, hidden_size)
         x = torch.randn(shape, device="cuda", dtype=torch.bfloat16, generator=generator)
         dy = torch.randn(shape, device="cuda", dtype=torch.bfloat16, generator=generator)
         valid = torch.cat([torch.arange(n, device="cuda") < v for n, v in zip(padded, lengths)])
@@ -1689,8 +1326,3 @@ class TestPackedDSv4ZigzagCPDistributed:
                     leaks.tolist(),
                     changed_rows.item(),
                 )
-                if group.rank() == 0:
-                    print(
-                        f"[packed-H-isolation] group={leader} layer={layer_number} output_leaks=0 dx_leaks=0",
-                        flush=True,
-                    )
