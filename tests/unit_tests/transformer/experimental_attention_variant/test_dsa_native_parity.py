@@ -209,6 +209,7 @@ class _SingleRankProcessGroups:
 
 
 class _PackedCpCudnnConfig:
+    dsa_indexer_topk_tie_break = None
     dsa_kernel_backend = "cudnn"
     attention_backend = AttnBackend.auto
     kv_lora_rank = 512
@@ -353,7 +354,7 @@ def test_cudnn_indexer_topk_varlen_uses_logical_query_positions(monkeypatch):
             return {"scores": scores}
 
         @staticmethod
-        def indexer_top_k_wrapper(scores_flat, seq_lens, top_k, next_n, return_val):
+        def indexer_top_k_wrapper(scores_flat, seq_lens, top_k, next_n, return_val, tie_break):
             scores = scores_flat.clone()
             key_ids = torch.arange(scores.size(1), device=scores.device).view(1, -1)
             scores.masked_fill_(key_ids >= seq_lens.view(-1, 1), float("-inf"))
@@ -379,10 +380,19 @@ def test_cudnn_indexer_topk_varlen_uses_logical_query_positions(monkeypatch):
     )
 
 
-def test_cudnn_indexer_topk_score_chunks_preserve_global_query_offsets(monkeypatch):
+@pytest.mark.parametrize("weights_dtype", [torch.bfloat16, torch.float32])
+@pytest.mark.parametrize("chunk_rows", [2, 4])
+def test_cudnn_indexer_topk_score_chunks_preserve_global_query_offsets(
+    monkeypatch, weights_dtype, chunk_rows
+):
+    weights = torch.full((1, 4, 1), 1.0 + 2**-10, dtype=weights_dtype)
+
     class FakeDSA:
         @staticmethod
         def indexer_forward_wrapper(q_bshd, k_bshd, w_bsh, ratio, sm_scale):
+            assert q_bshd.dtype == k_bshd.dtype == torch.bfloat16
+            assert w_bsh.dtype == weights_dtype
+            torch.testing.assert_close(w_bsh, weights[:, : w_bsh.size(1)], rtol=0, atol=0)
             b, sq, idx_nh, _ = q_bshd.shape
             sk = k_bshd.size(1)
             scores = torch.zeros((b, sq, sk), dtype=torch.float32)
@@ -397,7 +407,7 @@ def test_cudnn_indexer_topk_score_chunks_preserve_global_query_offsets(monkeypat
             return {"scores": scores * sm_scale}
 
         @staticmethod
-        def indexer_top_k_wrapper(scores_flat, seq_lens, top_k, next_n, return_val):
+        def indexer_top_k_wrapper(scores_flat, seq_lens, top_k, next_n, return_val, tie_break):
             scores = scores_flat.clone()
             key_ids = torch.arange(scores.size(1), device=scores.device).view(1, -1)
             scores.masked_fill_(key_ids >= seq_lens.view(-1, 1), float("-inf"))
@@ -409,57 +419,112 @@ def test_cudnn_indexer_topk_score_chunks_preserve_global_query_offsets(monkeypat
 
     monkeypatch.setattr(dsa_cudnn_kernels, "_ensure_dsa_namespace", lambda: None)
     monkeypatch.setattr(dsa_cudnn_kernels, "_cudnn_dsa", FakeDSA)
-    monkeypatch.setattr(dsa_cudnn_kernels, "_indexer_score_chunk_rows", lambda b, sq, sk: 2)
+    monkeypatch.setattr(
+        dsa_cudnn_kernels, "_indexer_score_chunk_rows", lambda b, sq, sk: chunk_rows
+    )
 
-    topk_indices, topk_length, _ = dsa_cudnn_kernels._indexer_topk_bshd(
-        torch.ones((1, 4, 1, 1)),
-        torch.arange(1, 5, dtype=torch.float32).view(1, 4, 1),
-        torch.ones((1, 4, 1)),
+    topk_indices, topk_length, topk_scores = dsa_cudnn_kernels._indexer_topk_bshd(
+        torch.ones((1, 4, 1, 1), dtype=torch.bfloat16),
+        torch.arange(1, 5, dtype=torch.bfloat16).view(1, 4, 1),
+        weights,
         topk=4,
         return_scores=False,
+        return_topk_scores=True,
     )
 
     torch.testing.assert_close(
-        topk_indices,
+        topk_indices.sort(dim=-1).values,
         torch.tensor(
             [[[0, -1, -1, -1], [0, 1, -1, -1], [0, 1, 2, -1], [0, 1, 2, 3]]], dtype=torch.int32
-        ),
+        )
+        .sort(dim=-1)
+        .values,
         rtol=0,
         atol=0,
     )
     torch.testing.assert_close(
         topk_length, torch.tensor([[1, 2, 3, 4]], dtype=torch.int32), rtol=0, atol=0
     )
+    expected_scores = (topk_indices.float() + 1) * weights.float()
+    expected_scores.masked_fill_(topk_indices < 0, torch.finfo(torch.float32).min)
+    torch.testing.assert_close(topk_scores, expected_scores, rtol=0, atol=0)
 
 
-def test_cudnn_indexer_topk_tie_break_prefers_lower_indices(monkeypatch):
+def _torch_topk_indices(scores, topk, tie_break):
+    if tie_break == 0:
+        return scores.topk(topk, dim=-1).indices
+    if tie_break == 2:
+        return (
+            scores.size(-1)
+            - 1
+            - scores.flip(-1).argsort(dim=-1, descending=True, stable=True)[..., :topk]
+        )
+    return scores.argsort(dim=-1, descending=True, stable=True)[..., :topk]
+
+
+@pytest.mark.parametrize("topk_tie_break", [None, 0, 1, 2])
+@pytest.mark.parametrize("chunked", [False, True])
+@pytest.mark.parametrize("real_topk", [False, True])
+@pytest.mark.parametrize("topk", [2, 8])
+def test_cudnn_indexer_topk_tie_break_preserves_device_policy(
+    monkeypatch, chunked, real_topk, topk, topk_tie_break
+):
+    if real_topk:
+        _skip_if_fused_dsa_unavailable(require_flash_mla=False)
+    device = "cuda" if real_topk else "cpu"
+    expected_policy = int(topk < 8 and not real_topk) if topk_tie_break is None else topk_tie_break
+
     class FakeDSA:
         @staticmethod
-        def indexer_forward_wrapper(q_bshd, k_bshd, w_bsh, ratio, sm_scale):
-            return {"scores": torch.zeros((1, 1, 4), dtype=torch.float32)}
-
-        @staticmethod
-        def indexer_top_k_wrapper(scores_flat, seq_lens, top_k, next_n, return_val):
+        def indexer_top_k_wrapper(scores_flat, seq_lens, top_k, next_n, return_val, tie_break):
+            assert tie_break == expected_policy
             assert return_val is False
-            values, indices = scores_flat.topk(top_k, dim=-1)
-            return {"indices": indices.to(torch.int32), "values": values if return_val else None}
+            torch.testing.assert_close(scores_flat, torch.zeros_like(scores_flat), rtol=0, atol=0)
+            indices = _torch_topk_indices(scores_flat, top_k, tie_break)
+            return {"indices": indices.to(torch.int32), "values": None}
 
-    monkeypatch.setattr(dsa_cudnn_kernels, "_ensure_dsa_namespace", lambda: None)
-    monkeypatch.setattr(dsa_cudnn_kernels, "_cudnn_dsa", FakeDSA)
+    if real_topk:
+        dsa_cudnn_kernels._ensure_dsa_namespace()
+        native_topk = dsa_cudnn_kernels._cudnn_dsa.indexer_top_k_wrapper
+
+        def checked_native_topk(*args, **kwargs):
+            assert kwargs["tie_break"] == expected_policy
+            return native_topk(*args, **kwargs)
+
+        monkeypatch.setattr(
+            dsa_cudnn_kernels._cudnn_dsa, "indexer_top_k_wrapper", checked_native_topk
+        )
+    else:
+        monkeypatch.setattr(dsa_cudnn_kernels, "_ensure_dsa_namespace", lambda: None)
+        monkeypatch.setattr(dsa_cudnn_kernels, "_cudnn_dsa", FakeDSA)
+    if chunked:
+        monkeypatch.setattr(dsa_cudnn_kernels, "_TOPK_WRAPPER_MAX_SCRATCH_BYTES", 32)
 
     topk_indices, topk_length, _ = dsa_cudnn_kernels._indexer_topk_bshd(
-        torch.zeros((1, 1, 1, 1)),
-        torch.zeros((1, 4, 1)),
-        torch.zeros((1, 1, 1)),
-        topk=2,
-        varlen_starts=torch.tensor([0], dtype=torch.int64),
-        varlen_ends=torch.tensor([4], dtype=torch.int64),
+        torch.zeros((1, 3, 1, 1), device=device),
+        torch.zeros((1, 8, 1), device=device),
+        torch.zeros((1, 3, 1), device=device),
+        topk=topk,
+        varlen_starts=torch.zeros(3, dtype=torch.int64, device=device),
+        varlen_ends=torch.full((3,), 8, dtype=torch.int64, device=device),
         return_scores=False,
         use_local_indexer_varlen=True,
+        topk_tie_break=topk_tie_break,
     )
 
-    torch.testing.assert_close(topk_indices, torch.tensor([[[0, 1]]], dtype=torch.int32))
-    torch.testing.assert_close(topk_length, torch.tensor([[2]], dtype=torch.int32))
+    if expected_policy:
+        start = 8 - topk if expected_policy == 2 else 0
+        torch.testing.assert_close(
+            topk_indices,
+            torch.arange(start, start + topk, dtype=torch.int32, device=device)
+            .view(1, 1, topk)
+            .expand(1, 3, -1),
+        )
+    assert ((topk_indices >= 0) & (topk_indices < 8)).all()
+    assert (topk_indices[..., 1:] > topk_indices[..., :-1]).all()
+    torch.testing.assert_close(
+        topk_length, torch.full((1, 3), topk, dtype=torch.int32, device=device)
+    )
 
 
 def test_cudnn_indexer_topk_repeated_varlen_ends_keep_distinct_query_rows(monkeypatch):
@@ -469,7 +534,7 @@ def test_cudnn_indexer_topk_repeated_varlen_ends_keep_distinct_query_rows(monkey
             raise AssertionError("repeated varlen ends must not scatter through one score row")
 
         @staticmethod
-        def indexer_top_k_wrapper(scores_flat, seq_lens, top_k, next_n, return_val):
+        def indexer_top_k_wrapper(scores_flat, seq_lens, top_k, next_n, return_val, tie_break):
             scores = scores_flat.clone()
             key_ids = torch.arange(scores.size(1), device=scores.device).view(1, -1)
             scores.masked_fill_(key_ids >= seq_lens.view(-1, 1), float("-inf"))
@@ -507,7 +572,7 @@ def test_cudnn_indexer_topk_nonlocal_varlen_ends_avoid_global_score_rows(monkeyp
             raise AssertionError("non-local varlen ends must not allocate global score rows")
 
         @staticmethod
-        def indexer_top_k_wrapper(scores_flat, seq_lens, top_k, next_n, return_val):
+        def indexer_top_k_wrapper(scores_flat, seq_lens, top_k, next_n, return_val, tie_break):
             scores = scores_flat.clone()
             key_ids = torch.arange(scores.size(1), device=scores.device).view(1, -1)
             scores.masked_fill_(key_ids >= seq_lens.view(-1, 1), float("-inf"))
@@ -543,7 +608,7 @@ def test_cudnn_indexer_topk_local_varlen_keeps_compact_query_rows(monkeypatch):
             raise AssertionError("local varlen must score with logical ends before masking")
 
         @staticmethod
-        def indexer_top_k_wrapper(scores_flat, seq_lens, top_k, next_n, return_val):
+        def indexer_top_k_wrapper(scores_flat, seq_lens, top_k, next_n, return_val, tie_break):
             scores = scores_flat.clone()
             key_ids = torch.arange(scores.size(1), device=scores.device).view(1, -1)
             scores.masked_fill_(key_ids >= seq_lens.view(-1, 1), float("-inf"))
@@ -575,8 +640,15 @@ def test_cudnn_indexer_topk_local_varlen_keeps_compact_query_rows(monkeypatch):
     )
 
 
-def test_cudnn_indexer_topk_multi_packed_cp_uses_segmented_thd(monkeypatch):
+@pytest.mark.parametrize("weights_dtype", [torch.bfloat16, torch.float32])
+@pytest.mark.parametrize("equal_scores", [False, True])
+@pytest.mark.parametrize("topk_tie_break", [None, 0, 1, 2])
+def test_cudnn_indexer_topk_multi_packed_cp_uses_segmented_thd(
+    monkeypatch, weights_dtype, equal_scores, topk_tie_break
+):
     seen = {}
+    head_weights = torch.full((1, 12, 1), 1.0 + 2**-10, dtype=weights_dtype)
+    expected_policy = 1 if topk_tie_break is None else topk_tie_break
 
     class FakeDSA:
         @staticmethod
@@ -592,7 +664,9 @@ def test_cudnn_indexer_topk_multi_packed_cp_uses_segmented_thd(monkeypatch):
             max_seqlen_k,
             **packed_kwargs,
         ):
-            del weights, ratio, sm_scale
+            assert q.dtype == k.dtype == torch.bfloat16
+            torch.testing.assert_close(weights, head_weights.view(12, 1), rtol=0, atol=0)
+            del ratio, sm_scale
             q_causal_offsets = packed_kwargs.pop("q_causal_offsets")
             assert not packed_kwargs
             seen["q_shape"] = q.shape
@@ -610,16 +684,20 @@ def test_cudnn_indexer_topk_multi_packed_cp_uses_segmented_thd(monkeypatch):
                 q_length = q_end - q_start
                 for row in range(q_length):
                     valid_k = k_length - q_length + row + 1
-                    scores[q_start + row, :valid_k] = torch.arange(valid_k, dtype=torch.float32)
+                    scores[q_start + row, :valid_k] = (
+                        0 if equal_scores else torch.arange(valid_k, dtype=torch.float32)
+                    )
             return {"scores": scores}
 
         @staticmethod
-        def indexer_top_k_wrapper(scores, seq_lens, top_k, next_n, return_val):
+        def indexer_top_k_wrapper(scores, seq_lens, top_k, next_n, return_val, tie_break):
             del next_n
+            assert tie_break == expected_policy
             masked_scores = scores.clone()
             key_ids = torch.arange(scores.size(1)).view(1, -1)
             masked_scores.masked_fill_(key_ids >= seq_lens.view(-1, 1), float("-inf"))
-            values, indices = masked_scores.topk(top_k, dim=-1)
+            indices = _torch_topk_indices(masked_scores, top_k, tie_break)
+            values = masked_scores.gather(-1, indices)
             return {"indices": indices.to(torch.int32), "values": values if return_val else None}
 
     monkeypatch.setattr(dsa_cudnn_kernels, "_ensure_dsa_namespace", lambda: None)
@@ -629,9 +707,9 @@ def test_cudnn_indexer_topk_multi_packed_cp_uses_segmented_thd(monkeypatch):
     starts = torch.tensor([0] * 4 + [8] * 8)
     ends = query_positions + 1
     topk_indices, topk_length, topk_scores = dsa_cudnn_kernels._indexer_topk_bshd(
-        torch.ones((1, 12, 1, 1)),
-        torch.ones((1, 24, 1)),
-        torch.ones((1, 12, 1)),
+        torch.ones((1, 12, 1, 1), dtype=torch.bfloat16),
+        torch.ones((1, 24, 1), dtype=torch.bfloat16),
+        head_weights,
         topk=3,
         varlen_starts=starts,
         varlen_ends=ends,
@@ -644,6 +722,7 @@ def test_cudnn_indexer_topk_multi_packed_cp_uses_segmented_thd(monkeypatch):
         packed_max_seqlen_k=16,
         packed_cp_size=2,
         local_packed_cp_rank=0,
+        topk_tie_break=topk_tie_break,
     )
 
     assert seen["q_shape"] == torch.Size([12, 1, 1])
@@ -658,11 +737,18 @@ def test_cudnn_indexer_topk_multi_packed_cp_uses_segmented_thd(monkeypatch):
     expected_indices = []
     expected_scores = []
     expected_lengths = []
-    for position, start in zip(query_positions.tolist(), starts.tolist()):
+    for row_idx, (position, start) in enumerate(zip(query_positions.tolist(), starts.tolist())):
         valid_count = position - start + 1
-        row = list(range(position, max(start - 1, position - 3), -1))
+        if equal_scores and expected_policy == 0:
+            row = topk_indices[0, row_idx, : min(valid_count, 3)].tolist()
+            assert len(set(row)) == len(row)
+            assert all(start <= value <= position for value in row)
+        elif equal_scores and expected_policy == 1:
+            row = list(range(start, min(position + 1, start + 3)))
+        else:
+            row = list(range(position, max(start - 1, position - 3), -1))
         expected_indices.append(row + [-1] * (3 - len(row)))
-        local_scores = [value - start for value in row]
+        local_scores = [0 if equal_scores else value - start for value in row]
         expected_scores.append(
             local_scores + [torch.finfo(torch.float32).min] * (3 - len(local_scores))
         )
@@ -677,7 +763,8 @@ def test_cudnn_indexer_topk_multi_packed_cp_uses_segmented_thd(monkeypatch):
     )
 
 
-def test_cudnn_indexer_topk_multi_packed_cp1_uses_direct_thd(monkeypatch):
+@pytest.mark.parametrize("topk_tie_break", [None, 0, 1, 2])
+def test_cudnn_indexer_topk_multi_packed_cp1_uses_direct_thd(monkeypatch, topk_tie_break):
     """CP1 multi-sequence packs use one THD call without splitting Q or duplicating K."""
     seen = {"calls": 0}
 
@@ -704,12 +791,14 @@ def test_cudnn_indexer_topk_multi_packed_cp1_uses_direct_thd(monkeypatch):
             return {"scores": scores}
 
         @staticmethod
-        def indexer_top_k_wrapper(scores, seq_lens, top_k, next_n, return_val):
+        def indexer_top_k_wrapper(scores, seq_lens, top_k, next_n, return_val, tie_break):
             del next_n
+            assert tie_break == (1 if topk_tie_break is None else topk_tie_break)
             masked_scores = scores.clone()
             key_ids = torch.arange(scores.size(1)).view(1, -1)
             masked_scores.masked_fill_(key_ids >= seq_lens.view(-1, 1), float("-inf"))
-            values, indices = masked_scores.topk(top_k, dim=-1)
+            indices = _torch_topk_indices(masked_scores, top_k, tie_break)
+            values = masked_scores.gather(-1, indices)
             return {"indices": indices.to(torch.int32), "values": values if return_val else None}
 
     monkeypatch.setattr(dsa_cudnn_kernels, "_ensure_dsa_namespace", lambda: None)
@@ -740,6 +829,7 @@ def test_cudnn_indexer_topk_multi_packed_cp1_uses_direct_thd(monkeypatch):
         packed_max_seqlen_k=5,
         packed_cp_size=1,
         local_packed_cp_rank=0,
+        topk_tie_break=topk_tie_break,
     )
 
     assert seen["calls"] == 1
@@ -1140,7 +1230,7 @@ def test_cudnn_indexer_topk_incompatible_packed_boundaries_fall_back(monkeypatch
             }
 
         @staticmethod
-        def indexer_top_k_wrapper(scores, seq_lens, top_k, next_n, return_val):
+        def indexer_top_k_wrapper(scores, seq_lens, top_k, next_n, return_val, tie_break):
             del next_n, return_val
             masked_scores = scores.clone()
             key_ids = torch.arange(scores.size(1)).view(1, -1)
@@ -1460,7 +1550,7 @@ def test_cudnn_split_topk_threads_multi_packed_cp_metadata(monkeypatch):
         softmax_scale=1.0,
         loss_coeff=0.001,
         pg_collection=SimpleNamespace(tp=None),
-        config=SimpleNamespace(kv_lora_rank=512),
+        config=SimpleNamespace(kv_lora_rank=512, dsa_indexer_topk_tie_break=None),
         use_local_indexer_varlen=True,
         packed_seq_params=packed_seq_params,
         cp_size=2,
@@ -1479,7 +1569,8 @@ def test_cudnn_split_topk_threads_multi_packed_cp_metadata(monkeypatch):
     assert loss_on[20:23] == (16, 16, 2)
 
 
-def test_cudnn_indexer_topk_single_packed_cp_uses_absolute_seq_lens(monkeypatch):
+@pytest.mark.parametrize("topk_tie_break", [None, 0, 1, 2])
+def test_cudnn_indexer_topk_single_packed_cp_uses_absolute_seq_lens(monkeypatch, topk_tie_break):
     seen = {"forward_shapes": [], "topk_seq_lens": []}
 
     class FakeDSA:
@@ -1493,12 +1584,14 @@ def test_cudnn_indexer_topk_single_packed_cp_uses_absolute_seq_lens(monkeypatch)
             }
 
         @staticmethod
-        def indexer_top_k_wrapper(scores_flat, seq_lens, top_k, next_n, return_val):
+        def indexer_top_k_wrapper(scores_flat, seq_lens, top_k, next_n, return_val, tie_break):
+            assert tie_break == (1 if topk_tie_break is None else topk_tie_break)
             seen["topk_seq_lens"].append(seq_lens.detach().clone())
             scores = scores_flat.clone()
             key_ids = torch.arange(scores.size(1), device=scores.device).view(1, -1)
             scores.masked_fill_(key_ids >= seq_lens.view(-1, 1), float("-inf"))
-            values, indices = scores.topk(top_k, dim=-1)
+            indices = _torch_topk_indices(scores, top_k, tie_break)
+            values = scores.gather(-1, indices)
             if return_val:
                 return {"indices": indices.to(torch.int32), "values": values}
             return {"indices": indices.to(torch.int32), "values": None}
@@ -1520,6 +1613,7 @@ def test_cudnn_indexer_topk_single_packed_cp_uses_absolute_seq_lens(monkeypatch)
         single_packed_thd_sequence=True,
         packed_cp_size=2,
         local_packed_cp_rank=1,
+        topk_tie_break=topk_tie_break,
     )
 
     assert seen["forward_shapes"] == [(2, 4), (2, 6)]
@@ -1549,7 +1643,7 @@ def test_cudnn_indexer_topk_single_packed_cp_prefix_crops_keys_per_chunk(monkeyp
             }
 
         @staticmethod
-        def indexer_top_k_wrapper(scores_flat, seq_lens, top_k, next_n, return_val):
+        def indexer_top_k_wrapper(scores_flat, seq_lens, top_k, next_n, return_val, tie_break):
             scores = scores_flat.clone()
             key_ids = torch.arange(scores.size(1), device=scores.device).view(1, -1)
             scores.masked_fill_(key_ids >= seq_lens.view(-1, 1), float("-inf"))
@@ -1643,7 +1737,7 @@ def test_cudnn_indexer_topk_indices_only_filters_masked_varlen_scores(monkeypatc
             return {"scores": scores}
 
         @staticmethod
-        def indexer_top_k_wrapper(scores_flat, seq_lens, top_k, next_n, return_val):
+        def indexer_top_k_wrapper(scores_flat, seq_lens, top_k, next_n, return_val, tie_break):
             assert return_val is False
             scores = scores_flat.clone()
             key_ids = torch.arange(scores.size(1), device=scores.device).view(1, -1)
@@ -1688,7 +1782,7 @@ def test_cudnn_indexer_topk_indices_only_compacts_invalid_prefix_entries(monkeyp
             return {"scores": scores}
 
         @staticmethod
-        def indexer_top_k_wrapper(scores_flat, seq_lens, top_k, next_n, return_val):
+        def indexer_top_k_wrapper(scores_flat, seq_lens, top_k, next_n, return_val, tie_break):
             assert return_val is False
             indices = torch.tensor([[4, 6, 3, 5]], dtype=torch.int32)
             return {"indices": indices.to(device=scores_flat.device)}
@@ -1722,7 +1816,7 @@ def test_cudnn_indexer_topk_can_return_topk_scores(monkeypatch):
             return {"scores": torch.tensor([[[0.5, float("-inf"), 2.0, 1.0]]], dtype=torch.float32)}
 
         @staticmethod
-        def indexer_top_k_wrapper(scores_flat, seq_lens, top_k, next_n, return_val):
+        def indexer_top_k_wrapper(scores_flat, seq_lens, top_k, next_n, return_val, tie_break):
             seen["return_val"] = return_val
             values, indices = scores_flat.topk(top_k, dim=-1)
             if return_val:
@@ -1761,40 +1855,63 @@ def test_cudnn_indexer_topk_can_return_topk_scores(monkeypatch):
     )
 
 
-def test_cudnn_indexer_topk_tie_break_does_not_bias_selected_scores(monkeypatch):
-    seen = {}
+@pytest.mark.parametrize(
+    "scores, expected_indices",
+    [([0.0, 0.0, 0.0, 0.0], [0, 1]), ([0.0, 3.0e-13, 1.0e-13, 0.0], [1, 2])],
+)
+@pytest.mark.parametrize("real_topk", [False, True])
+@pytest.mark.parametrize("topk_tie_break", [None, 0, 1, 2])
+def test_cudnn_indexer_topk_tie_break_does_not_bias_selected_scores(
+    monkeypatch, scores, expected_indices, real_topk, topk_tie_break
+):
+    if real_topk:
+        _skip_if_fused_dsa_unavailable(require_flash_mla=False)
+    device = "cuda" if real_topk else "cpu"
+    original_scores = torch.tensor(scores, dtype=torch.float32, device=device).view(1, 4)
+    expected_policy = int(not real_topk) if topk_tie_break is None else topk_tie_break
 
     class FakeDSA:
         @staticmethod
-        def indexer_forward_wrapper(q, k, w, ratio, sm_scale):
-            return {"scores": torch.zeros((1, 1, 4), dtype=torch.float32)}
-
-        @staticmethod
-        def indexer_top_k_wrapper(scores_flat, seq_lens, top_k, next_n, return_val):
-            seen["scores_flat"] = scores_flat.detach().clone()
+        def indexer_top_k_wrapper(scores_flat, seq_lens, top_k, next_n, return_val, tie_break):
+            assert tie_break == expected_policy
             assert return_val is True
-            values, indices = scores_flat.topk(top_k, dim=-1)
-            return {"indices": indices.to(torch.int32), "values": values if return_val else None}
+            torch.testing.assert_close(scores_flat, original_scores, rtol=0, atol=0)
+            indices = _torch_topk_indices(scores_flat, top_k, tie_break)
+            return {"indices": indices.to(torch.int32), "values": scores_flat.gather(-1, indices)}
 
-    monkeypatch.setattr(dsa_cudnn_kernels, "_ensure_dsa_namespace", lambda: None)
-    monkeypatch.setattr(dsa_cudnn_kernels, "_cudnn_dsa", FakeDSA)
+    if not real_topk:
+        monkeypatch.setattr(dsa_cudnn_kernels, "_ensure_dsa_namespace", lambda: None)
+        monkeypatch.setattr(dsa_cudnn_kernels, "_cudnn_dsa", FakeDSA)
 
     topk_indices, topk_length, topk_scores = dsa_cudnn_kernels._indexer_topk_bshd(
-        torch.zeros((1, 1, 1, 1)),
-        torch.zeros((1, 4, 1)),
-        torch.zeros((1, 1, 1)),
+        torch.ones((1, 1, 1, 1), device=device),
+        original_scores.view(1, 4, 1),
+        torch.ones((1, 1, 1), device=device),
         topk=2,
-        varlen_starts=torch.tensor([0], dtype=torch.int64),
-        varlen_ends=torch.tensor([4], dtype=torch.int64),
+        varlen_starts=torch.tensor([0], dtype=torch.int64, device=device),
+        varlen_ends=torch.tensor([4], dtype=torch.int64, device=device),
         return_scores=False,
         return_topk_scores=True,
         use_local_indexer_varlen=True,
+        topk_tie_break=topk_tie_break,
     )
 
-    assert seen["scores_flat"][0, 0] > seen["scores_flat"][0, 1]
-    torch.testing.assert_close(topk_indices, torch.tensor([[[0, 1]]], dtype=torch.int32))
-    torch.testing.assert_close(topk_length, torch.tensor([[2]], dtype=torch.int32))
-    torch.testing.assert_close(topk_scores, torch.zeros((1, 1, 2), dtype=torch.float32))
+    sorted_indices = topk_indices.sort(dim=-1).values
+    assert ((sorted_indices >= 0) & (sorted_indices < 4)).all()
+    assert (sorted_indices[..., 1:] > sorted_indices[..., :-1]).all()
+    if expected_policy or any(scores):
+        if not any(scores) and expected_policy == 2:
+            expected_indices = [2, 3]
+        torch.testing.assert_close(
+            sorted_indices, torch.tensor([[expected_indices]], dtype=torch.int32, device=device)
+        )
+    torch.testing.assert_close(topk_length, torch.tensor([[2]], dtype=torch.int32, device=device))
+    torch.testing.assert_close(
+        topk_scores,
+        original_scores.gather(-1, topk_indices.long().view(1, 2)).view(1, 1, 2),
+        rtol=0,
+        atol=0,
+    )
 
 
 def test_cudnn_indexer_topk_scores_reapply_varlen_bounds(monkeypatch):
@@ -1804,7 +1921,7 @@ def test_cudnn_indexer_topk_scores_reapply_varlen_bounds(monkeypatch):
             return {"scores": torch.zeros((1, 1, 8), dtype=torch.float32)}
 
         @staticmethod
-        def indexer_top_k_wrapper(scores_flat, seq_lens, top_k, next_n, return_val):
+        def indexer_top_k_wrapper(scores_flat, seq_lens, top_k, next_n, return_val, tie_break):
             assert return_val is True
             indices = torch.tensor([[5, 3, 4, 1]], dtype=torch.int32)
             return {
@@ -1849,7 +1966,8 @@ def test_cudnn_attention_topk_preparation_preserves_valid_prefix():
     torch.testing.assert_close(topk_length, torch.tensor([[3, 2]], dtype=torch.int32))
 
 
-def test_cudnn_split_topk_hook_uses_indexer_topk(monkeypatch):
+@pytest.mark.parametrize("topk_tie_break", [None, 0, 1, 2])
+def test_cudnn_split_topk_hook_uses_indexer_topk(monkeypatch, topk_tie_break):
     seen = {}
 
     def fake_indexer_topk(
@@ -1873,6 +1991,7 @@ def test_cudnn_split_topk_hook_uses_indexer_topk(monkeypatch):
         packed_max_seqlen_k=None,
         packed_cp_size=1,
         varlen_is_plain_causal=False,
+        topk_tie_break=None,
     ):
         seen["q_shape"] = q_bshd.shape
         seen["k_shape"] = k_bsd.shape
@@ -1889,6 +2008,7 @@ def test_cudnn_split_topk_hook_uses_indexer_topk(monkeypatch):
         seen["local_packed_cp_query_start"] = local_packed_cp_query_start
         seen["local_packed_cp_query_len"] = local_packed_cp_query_len
         seen["varlen_is_plain_causal"] = varlen_is_plain_causal
+        seen["topk_tie_break"] = topk_tie_break
         return (
             torch.tensor([[[1, 0, -1], [2, 1, 0]]], dtype=torch.int32),
             torch.tensor([[2, 3]], dtype=torch.int32),
@@ -1911,6 +2031,7 @@ def test_cudnn_split_topk_hook_uses_indexer_topk(monkeypatch):
         use_local_indexer_varlen=True,
         single_packed_thd_sequence=True,
         local_packed_cp_rank=7,
+        topk_tie_break=topk_tie_break,
     )
 
     torch.testing.assert_close(
@@ -1929,6 +2050,7 @@ def test_cudnn_split_topk_hook_uses_indexer_topk(monkeypatch):
     assert seen["use_local_indexer_varlen"] is True
     assert seen["single_packed_thd_sequence"] is True
     assert seen["local_packed_cp_rank"] == 7
+    assert seen["topk_tie_break"] == topk_tie_break
 
 
 @pytest.mark.parametrize("hook", ["split_topk", "split_topk_loss", "full_fusion"])
@@ -1995,13 +2117,26 @@ def test_cudnn_fused_hooks_reject_non_relu_scoring(hook):
             )
 
 
-@pytest.mark.parametrize("reuse_selection", [False, True], ids=["score", "replay"])
-def test_cudnn_split_topk_with_loss_returns_precomputed_indexer_grads(monkeypatch, reuse_selection):
-    """Score once and preserve loss-slot alignment, including when replaying saved scores."""
+@pytest.mark.parametrize("weights_dtype", [torch.bfloat16, torch.float32])
+@pytest.mark.parametrize(
+    ("tie_break", "expected_mode", "reuse_selection"),
+    [
+        (None, None, False),
+        ("none", 0, False),
+        ("small", 1, False),
+        ("large", 2, False),
+        ("small", 1, True),
+    ],
+)
+def test_cudnn_split_topk_with_loss_returns_precomputed_indexer_grads(
+    monkeypatch, weights_dtype, tie_break, expected_mode, reuse_selection
+):
+    """Honor the selected tie policy and reuse loss-ordered scores without a second scan."""
 
     class Config:
         kv_lora_rank = 512
         dsa_kernel_backend = "cudnn"
+        dsa_indexer_topk_tie_break = tie_break
 
     seen = {"scans": 0}
 
@@ -2026,8 +2161,11 @@ def test_cudnn_split_topk_with_loss_returns_precomputed_indexer_grads(monkeypatc
         packed_max_seqlen_k=None,
         packed_cp_size=1,
         varlen_is_plain_causal=False,
+        topk_tie_break=None,
     ):
         seen["scans"] += 1
+        assert w_bsh.dtype == weights_dtype
+        torch.testing.assert_close(w_bsh, weights.permute(1, 0, 2), rtol=0, atol=0)
         seen["return_scores"] = return_scores
         seen["return_topk_scores"] = return_topk_scores
         seen["varlen_starts"] = varlen_starts
@@ -2038,6 +2176,7 @@ def test_cudnn_split_topk_with_loss_returns_precomputed_indexer_grads(monkeypatc
         seen["local_packed_cp_query_start"] = local_packed_cp_query_start
         seen["local_packed_cp_query_len"] = local_packed_cp_query_len
         seen["varlen_is_plain_causal"] = varlen_is_plain_causal
+        seen["topk_tie_break"] = topk_tie_break
         return (
             torch.tensor([[[1, 0], [2, -1]]], dtype=torch.int32),
             torch.tensor([[2, 1]], dtype=torch.int32),
@@ -2051,13 +2190,18 @@ def test_cudnn_split_topk_with_loss_returns_precomputed_indexer_grads(monkeypatc
         return torch.zeros((2, 1, d_v), dtype=q.dtype), torch.zeros((2, 1), dtype=torch.float32)
 
     def fake_sparse_loss_and_grads(**kwargs):
+        assert kwargs["w_bsh"].dtype == weights_dtype
         seen["loss_topk"] = kwargs["topk_indices_cmp"].detach().clone()
         seen["loss_lengths"] = kwargs["topk_length_cmp"].detach().clone()
         seen["loss_scores"] = kwargs["indexer_score_payload"].detach().clone()
         seen["tp_group"] = kwargs["tp_group"]
         q_grad = torch.ones_like(kwargs["q_idx_bshd"]).permute(1, 0, 2, 3).contiguous()
         k_grad = torch.full_like(kwargs["k_idx_bsd"], 2.0).permute(1, 0, 2).contiguous()
-        w_grad = torch.full_like(kwargs["w_bsh"], 3.0).permute(1, 0, 2).contiguous()
+        w_grad = (
+            torch.full_like(kwargs["w_bsh"], 3.0, dtype=torch.bfloat16)
+            .permute(1, 0, 2)
+            .contiguous()
+        )
         return torch.tensor(4.0, dtype=torch.float32), q_grad, k_grad, w_grad
 
     monkeypatch.setattr(dsa_cudnn_kernels, "_ensure_dsa_namespace", lambda: None)
@@ -2069,7 +2213,7 @@ def test_cudnn_split_topk_with_loss_returns_precomputed_indexer_grads(monkeypatc
 
     q = torch.zeros((2, 1, 1, 1), dtype=torch.bfloat16, requires_grad=True)
     k = torch.zeros((3, 1, 1), dtype=torch.bfloat16, requires_grad=True)
-    weights = torch.zeros((2, 1, 1), dtype=torch.bfloat16, requires_grad=True)
+    weights = torch.full((2, 1, 1), 1.0 + 2**-10, dtype=weights_dtype, requires_grad=True)
 
     class FakeProcessGroupCollection:
         tp = object()
@@ -2121,6 +2265,7 @@ def test_cudnn_split_topk_with_loss_returns_precomputed_indexer_grads(monkeypatc
     assert seen["single_packed_thd_sequence"] is False
     assert seen["local_packed_cp_rank"] == 0
     assert seen["varlen_is_plain_causal"] is True
+    assert seen["topk_tie_break"] == expected_mode
     assert seen["tp_group"] is pg_collection.tp
     assert seen["d_v"] == Config.kv_lora_rank
     torch.testing.assert_close(
@@ -2136,11 +2281,33 @@ def test_cudnn_split_topk_with_loss_returns_precomputed_indexer_grads(monkeypatc
         seen["loss_scores"], torch.tensor([[[3.0, 1.0], [2.0, torch.finfo(torch.float32).min]]])
     )
 
-    indexer_loss.backward()
+    grad_loss = torch.tensor(1.0 + 2**-10, dtype=torch.float32)
+    expected_weights_grad = torch.full_like(weights, 3.0) * grad_loss
 
-    torch.testing.assert_close(q.grad, torch.ones_like(q))
-    torch.testing.assert_close(k.grad, torch.full_like(k, 2.0))
-    torch.testing.assert_close(weights.grad, torch.full_like(weights, 3.0))
+    indexer_loss.backward(grad_loss, retain_graph=True)
+
+    assert weights.grad.dtype == weights_dtype
+    torch.testing.assert_close(q.grad, torch.ones_like(q), rtol=0, atol=0)
+    torch.testing.assert_close(k.grad, torch.full_like(k, 2.0), rtol=0, atol=0)
+    torch.testing.assert_close(weights.grad, expected_weights_grad, rtol=0, atol=0)
+    if weights_dtype == torch.float32:
+        assert not torch.equal(weights.grad, torch.full_like(weights, 3.0))
+
+    # Re-running backward verifies saved BF16 grad_weights is not mutated in-place.
+    q.grad = k.grad = weights.grad = None
+    indexer_loss.backward(grad_loss)
+    assert weights.grad.dtype == weights_dtype
+    torch.testing.assert_close(weights.grad, expected_weights_grad, rtol=0, atol=0)
+
+    # Also verify the helper does not mutate an already-FP32 saved gradient tensor.
+    saved_fp32 = torch.full((2, 1, 1), 3.0, dtype=torch.float32)
+    scaled_fp32 = dsa_cudnn_kernels._scale_precomputed_grad_weights(
+        saved_fp32, grad_loss, torch.float32
+    )
+    torch.testing.assert_close(
+        saved_fp32, torch.full((2, 1, 1), 3.0, dtype=torch.float32), rtol=0, atol=0
+    )
+    torch.testing.assert_close(scaled_fp32, saved_fp32 * grad_loss, rtol=0, atol=0)
 
 
 @pytest.mark.parametrize("invalid", ["shape", "ids", "lengths", "scores", "device"])
@@ -2175,7 +2342,7 @@ def test_cudnn_split_topk_rejects_incompatible_selection(monkeypatch, invalid):
             softmax_scale=1.0,
             loss_coeff=0.01,
             pg_collection=SimpleNamespace(tp=None),
-            config=SimpleNamespace(kv_lora_rank=512),
+            config=SimpleNamespace(kv_lora_rank=512, dsa_indexer_topk_tie_break=None),
             cached_topk=(ids, lengths, scores),
         )
 
@@ -2276,7 +2443,7 @@ def test_cudnn_indexer_topk_scores_local_varlen_keeps_compact_query_rows(monkeyp
             raise AssertionError("local varlen must score with logical ends before masking")
 
         @staticmethod
-        def indexer_top_k_wrapper(scores_flat, seq_lens, top_k, next_n, return_val):
+        def indexer_top_k_wrapper(scores_flat, seq_lens, top_k, next_n, return_val, tie_break):
             values, indices = scores_flat.topk(top_k, dim=-1)
             if return_val:
                 return {"indices": indices.to(torch.int32), "values": values}
@@ -2400,8 +2567,11 @@ def test_cudnn_sparse_attn_target_pads_small_local_head_count(monkeypatch):
     assert seen["topk_indices_global"] is False
 
 
-def test_cudnn_sparse_loss_uses_selected_topk_scores(monkeypatch):
+@pytest.mark.parametrize("weights_dtype", [torch.bfloat16, torch.float32])
+def test_cudnn_sparse_loss_uses_selected_topk_scores(monkeypatch, weights_dtype):
     seen = {}
+    weights = torch.full((1, 1, 1), 1.0 + 2**-10, dtype=weights_dtype, requires_grad=True)
+    selected_scores = torch.tensor([3.0, 2.0, 0.0]) * weights.detach().float().view(())
 
     class FakeDSA:
         @staticmethod
@@ -2424,10 +2594,14 @@ def test_cudnn_sparse_loss_uses_selected_topk_scores(monkeypatch):
         ):
             assert topk_indices_global is True
             seen["index_score"] = index_score
+            assert weights.dtype == torch.bfloat16
+            torch.testing.assert_close(
+                weights[:, :, :1], torch.ones((1, 1, 1), dtype=torch.bfloat16)
+            )
             return {
                 "d_index_q": torch.zeros_like(q_indexer),
                 "d_index_k": torch.zeros_like(k_indexer),
-                "d_weights": torch.zeros_like(weights),
+                "d_weights": torch.ones_like(weights),
             }
 
     monkeypatch.setattr(dsa_cudnn_kernels, "_ensure_dsa_namespace", lambda: None)
@@ -2454,6 +2628,7 @@ def test_cudnn_sparse_loss_uses_selected_topk_scores(monkeypatch):
         packed_max_seqlen_k=None,
         packed_cp_size=1,
         varlen_is_plain_causal=False,
+        topk_tie_break=None,
     ):
         del (
             single_packed_thd_sequence,
@@ -2468,10 +2643,13 @@ def test_cudnn_sparse_loss_uses_selected_topk_scores(monkeypatch):
         )
         seen["return_scores"] = return_scores
         seen["return_topk_scores"] = return_topk_scores
+        torch.testing.assert_close(w_bsh, weights.permute(1, 0, 2), rtol=0, atol=0)
         return (
             torch.tensor([[[3, 1, 2, -1]]], dtype=torch.int32),
             torch.tensor([[3]], dtype=torch.int32),
-            torch.tensor([[[3.0, 2.0, 0.0, torch.finfo(torch.float32).min]]]),
+            torch.cat((selected_scores, torch.tensor([torch.finfo(torch.float32).min]))).view(
+                1, 1, 4
+            ),
         )
 
     def fake_flash_mla(q, kv, topk_idxs, softmax_scale, d_v, attn_sink, topk_length):
@@ -2486,13 +2664,16 @@ def test_cudnn_sparse_loss_uses_selected_topk_scores(monkeypatch):
     monkeypatch.setattr(dsa_cudnn_kernels, "_indexer_topk_bshd", fake_indexer_topk)
     monkeypatch.setattr(dsa_cudnn_kernels, "_dsa_fwd_flash_mla", fake_flash_mla)
     monkeypatch.setattr(dsa_cudnn_kernels, "_compute_attn_target", fake_attn_target)
+    monkeypatch.setattr(
+        dsa_cudnn_kernels, "_run_sparse_attention_backward", lambda **kwargs: (None, None)
+    )
 
-    dsa_cudnn_kernels.fused_indexer_sparse_attn(
+    _, indexer_loss = dsa_cudnn_kernels.fused_indexer_sparse_attn(
         torch.zeros((1, 1, 1, 1), dtype=torch.bfloat16),
         torch.zeros((4, 1, 1), dtype=torch.bfloat16),
         torch.zeros((1, 1, 1, 1), dtype=torch.bfloat16),
         torch.zeros((4, 1, 1), dtype=torch.bfloat16),
-        torch.zeros((1, 1, 1), dtype=torch.bfloat16),
+        weights,
         indexer_topk=4,
         softmax_scale=1.0,
         loss_coeff=0.01,
@@ -2508,9 +2689,22 @@ def test_cudnn_sparse_loss_uses_selected_topk_scores(monkeypatch):
     torch.testing.assert_close(
         seen["loss_topk"], torch.tensor([[[3, 1, 2, -1]]], dtype=torch.int32)
     )
-    expected = torch.softmax(torch.tensor([3.0, 2.0, 0.0]), dim=0)
-    torch.testing.assert_close(seen["index_score"][0, 0, :3], expected)
+    expected = torch.softmax(selected_scores, dim=0)
+    torch.testing.assert_close(seen["index_score"][0, 0, :3], expected, rtol=1e-6, atol=0)
     torch.testing.assert_close(seen["index_score"][0, 0, 3:], torch.zeros(125))
+    torch.testing.assert_close(indexer_loss, -0.01 * selected_scores.log_softmax(dim=0)[0])
+    grad_loss = torch.tensor(1.0 + 2**-10, dtype=torch.float32)
+    expected_weights_grad = torch.ones_like(weights) * grad_loss
+    indexer_loss.backward(grad_loss, retain_graph=True)
+    assert weights.grad.dtype == weights_dtype
+    torch.testing.assert_close(weights.grad, expected_weights_grad, rtol=0, atol=0)
+    if weights_dtype == torch.float32:
+        assert not torch.equal(weights.grad, torch.ones_like(weights))
+
+    weights.grad = None
+    indexer_loss.backward(grad_loss)
+    assert weights.grad.dtype == weights_dtype
+    torch.testing.assert_close(weights.grad, expected_weights_grad, rtol=0, atol=0)
 
 
 def test_cudnn_sparse_loss_masks_invalid_query_rows_for_backward(monkeypatch):
@@ -2951,7 +3145,8 @@ def test_cudnn_attention_backward_dummy_rows_add_no_cross_batch_gradient(monkeyp
 
 
 @pytest.mark.parametrize("layout", ["plain_causal", "local_varlen"])
-def test_cudnn_full_fusion_uses_nonempty_layout_certificate(monkeypatch, layout):
+@pytest.mark.parametrize("topk_tie_break", [None, 0, 1, 2])
+def test_cudnn_full_fusion_uses_nonempty_layout_certificate(monkeypatch, layout, topk_tie_break):
     seen = {}
     use_local_varlen = layout == "local_varlen"
 
@@ -2972,6 +3167,7 @@ def test_cudnn_full_fusion_uses_nonempty_layout_certificate(monkeypatch, layout)
 
     def fake_indexer_topk(*args, **kwargs):
         assert kwargs["use_local_indexer_varlen"] is use_local_varlen
+        assert kwargs["topk_tie_break"] == topk_tie_break
         return (
             torch.tensor([[[0, -1, -1], [0, 1, -1]]], dtype=torch.int32),
             torch.tensor([[1, 2]], dtype=torch.int32),
@@ -3003,6 +3199,7 @@ def test_cudnn_full_fusion_uses_nonempty_layout_certificate(monkeypatch, layout)
         varlen_starts=(torch.tensor([0, 0], dtype=torch.int64) if use_local_varlen else None),
         varlen_ends=(torch.tensor([1, 2], dtype=torch.int64) if use_local_varlen else None),
         use_local_indexer_varlen=use_local_varlen,
+        topk_tie_break=topk_tie_break,
     )
 
     output.float().sum().backward()
@@ -3299,25 +3496,82 @@ def test_cudnn_attention_backward_pads_small_local_head_count(monkeypatch):
     assert grad_kv.shape == (skv, batch_size, attn_dim)
 
 
-def test_cudnn_indexer_backward_head_padding_slices_to_actual_heads():
-    q = torch.randn(1, 2, 32, 4)
-    w = torch.randn(1, 2, 32)
+@pytest.mark.parametrize("weights_dtype", [torch.bfloat16, torch.float32])
+@pytest.mark.parametrize("num_heads", [32, 64])
+def test_cudnn_indexer_backward_head_padding_slices_to_actual_heads(weights_dtype, num_heads):
+    q = torch.randn(1, 2, num_heads, 4, dtype=torch.bfloat16)
+    w = torch.full((1, 2, num_heads), 1.0 + 2**-10, dtype=weights_dtype)
+    original_w = w.clone()
 
     padded_q, padded_w, actual_heads = dsa_cudnn_kernels._pad_indexer_heads_for_backward(q, w)
 
-    assert actual_heads == 32
+    assert actual_heads == num_heads
     assert padded_q.shape == (1, 2, 64, 4)
     assert padded_w.shape == (1, 2, 64)
-    torch.testing.assert_close(padded_q[:, :, :32], q)
-    torch.testing.assert_close(padded_w[:, :, :32], w)
-    torch.testing.assert_close(padded_q[:, :, 32:], torch.zeros(1, 2, 32, 4))
-    torch.testing.assert_close(padded_w[:, :, 32:], torch.zeros(1, 2, 32))
+    torch.testing.assert_close(padded_q[:, :, :num_heads], q, rtol=0, atol=0)
+    torch.testing.assert_close(padded_w[:, :, :num_heads], w.bfloat16(), rtol=0, atol=0)
+    torch.testing.assert_close(
+        padded_q[:, :, num_heads:], torch.zeros_like(padded_q[:, :, num_heads:])
+    )
+    torch.testing.assert_close(
+        padded_w[:, :, num_heads:], torch.zeros_like(padded_w[:, :, num_heads:])
+    )
+    torch.testing.assert_close(w, original_w, rtol=0, atol=0)
+    if num_heads == 64:
+        assert padded_q is q
+        if weights_dtype == torch.bfloat16:
+            assert padded_w is w
 
     grad_q, grad_w = dsa_cudnn_kernels._slice_indexer_backward_head_grads(
         padded_q, padded_w, actual_heads
     )
     torch.testing.assert_close(grad_q, q)
-    torch.testing.assert_close(grad_w, w)
+    torch.testing.assert_close(grad_w, w.bfloat16(), rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("layout", ["bshd", "packed_thd"])
+def test_cudnn_indexer_fp32_weights_preserve_sub_bf16_scores(layout):
+    """Real cuDNN indexer forward must preserve sub-BF16 FP32 head-weight precision."""
+    _skip_if_fused_dsa_unavailable(require_flash_mla=False)
+    device = "cuda"
+    idx_heads, idx_dim = 64, 128
+    q = torch.zeros((1, 4, idx_heads, idx_dim), dtype=torch.bfloat16, device=device)
+    k = torch.ones((1, 4, idx_dim), dtype=torch.bfloat16, device=device)
+    q[:, :, 0, :] = 1.0
+    w_fp32 = torch.zeros((1, 4, idx_heads), dtype=torch.float32, device=device)
+    w_fp32[:, :, 0] = 1.0 + 2**-10
+    w_bf16 = w_fp32.to(torch.bfloat16)
+    assert float(w_bf16[0, 0, 0]) == 1.0
+
+    kwargs = {}
+    if layout == "packed_thd":
+        cu = torch.tensor([0, 2, 4], dtype=torch.int32, device=device)
+        kwargs = {
+            "varlen_starts": torch.tensor([0, 0, 2, 2], dtype=torch.int64, device=device),
+            "varlen_ends": torch.tensor([1, 2, 3, 4], dtype=torch.int64, device=device),
+            "use_local_indexer_varlen": True,
+            "packed_cu_seqlens_q": cu,
+            "packed_cu_seqlens_k": cu,
+            "packed_max_seqlen_q": 2,
+            "packed_max_seqlen_k": 2,
+            "packed_cp_size": 1,
+            "local_packed_cp_rank": 0,
+        }
+
+    _, _, scores_fp32 = dsa_cudnn_kernels._indexer_topk_bshd(
+        q, k, w_fp32, topk=2, return_scores=False, return_topk_scores=True, **kwargs
+    )
+    _, _, scores_bf16 = dsa_cudnn_kernels._indexer_topk_bshd(
+        q, k, w_bf16, topk=2, return_scores=False, return_topk_scores=True, **kwargs
+    )
+    expected_fp32 = float(idx_dim) * (1.0 + 2**-10)
+    expected_bf16 = float(idx_dim)
+    torch.testing.assert_close(
+        scores_fp32[0, 0, 0], torch.tensor(expected_fp32, device=device), rtol=0, atol=0
+    )
+    torch.testing.assert_close(
+        scores_bf16[0, 0, 0], torch.tensor(expected_bf16, device=device), rtol=0, atol=0
+    )
 
 
 def test_cudnn_sparse_indexer_backward_chunks_sequence_and_preserves_scaling(monkeypatch):
@@ -3473,10 +3727,16 @@ def test_cudnn_dense_attn_lse_uses_full_causal_kv():
     torch.testing.assert_close(lse, expected)
 
 
-def test_cudnn_dense_loss_recomputes_full_kv_lse(monkeypatch):
+@pytest.mark.parametrize("weights_dtype", [torch.bfloat16, torch.float32])
+def test_cudnn_dense_loss_recomputes_full_kv_lse(monkeypatch, weights_dtype):
     seen = {}
     dense_lse = torch.tensor([[[0.25, 0.5], [0.75, 1.0]]], dtype=torch.float32)
     sparse_lse = torch.full((2, 2), 99.0, dtype=torch.float32)
+    weights = torch.full((2, 1, 1), 1.0 + 2**-10, dtype=weights_dtype, requires_grad=True)
+    index_scores = torch.tensor(
+        [[[0.0, float("-inf"), float("-inf")], [0.0, 1.0, float("-inf")]]], dtype=torch.float32
+    )
+    index_scores[0, 1, 1] = weights.detach()[1, 0, 0].float()
 
     class FakeDSA:
         @staticmethod
@@ -3505,25 +3765,27 @@ def test_cudnn_dense_loss_recomputes_full_kv_lse(monkeypatch):
             ratio,
             block_I,
         ):
-            del attn_score, attn_l1norm, index_score, index_lse
+            del attn_score, attn_l1norm, index_lse
             del sm_scale, loss_coeff, grad_loss, ratio, block_I
+            assert weights.dtype == torch.bfloat16
+            torch.testing.assert_close(
+                weights[:, :, :1], torch.ones((1, 2, 1), dtype=torch.bfloat16)
+            )
+            torch.testing.assert_close(index_score, index_scores, rtol=0, atol=0)
             return {
                 "d_index_q": torch.zeros_like(q_indexer),
                 "d_index_k": torch.zeros_like(k_indexer),
-                "d_weights": torch.zeros_like(weights),
+                "d_weights": torch.ones_like(weights),
             }
 
     def fake_indexer_topk(*args, **kwargs):
-        del args
+        torch.testing.assert_close(args[2], weights.permute(1, 0, 2), rtol=0, atol=0)
         seen["return_scores"] = kwargs["return_scores"]
         seen["return_topk_scores"] = kwargs["return_topk_scores"]
         return (
             torch.tensor([[[0], [1]]], dtype=torch.int32),
             torch.tensor([[1, 1]], dtype=torch.int32),
-            torch.tensor(
-                [[[0.0, float("-inf"), float("-inf")], [0.0, 1.0, float("-inf")]]],
-                dtype=torch.float32,
-            ),
+            index_scores.clone(),
         )
 
     def fake_flash_mla(q, kv, topk_idxs, softmax_scale, d_v, attn_sink, topk_length):
@@ -3543,13 +3805,16 @@ def test_cudnn_dense_loss_recomputes_full_kv_lse(monkeypatch):
     monkeypatch.setattr(dsa_cudnn_kernels, "_indexer_topk_bshd", fake_indexer_topk)
     monkeypatch.setattr(dsa_cudnn_kernels, "_dsa_fwd_flash_mla", fake_flash_mla)
     monkeypatch.setattr(dsa_cudnn_kernels, "_compute_dense_attn_lse", fake_dense_lse)
+    monkeypatch.setattr(
+        dsa_cudnn_kernels, "_run_sparse_attention_backward", lambda **kwargs: (None, None)
+    )
 
-    dsa_cudnn_kernels.fused_indexer_sparse_attn(
+    _, indexer_loss = dsa_cudnn_kernels.fused_indexer_sparse_attn(
         torch.zeros((2, 1, 2, 1), dtype=torch.bfloat16),
         torch.zeros((3, 1, 1), dtype=torch.bfloat16),
         torch.zeros((2, 1, 1, 1), dtype=torch.bfloat16),
         torch.zeros((3, 1, 1), dtype=torch.bfloat16),
-        torch.zeros((2, 1, 1), dtype=torch.bfloat16),
+        weights,
         indexer_topk=1,
         softmax_scale=1.0,
         loss_coeff=1.0,
@@ -3563,6 +3828,21 @@ def test_cudnn_dense_loss_recomputes_full_kv_lse(monkeypatch):
     assert seen["dense_lse_helper_called"] is True
     torch.testing.assert_close(seen["dense_lse"], dense_lse)
     assert not torch.allclose(seen["dense_lse"], sparse_lse.reshape(1, 2, 2))
+    target = torch.tensor([0.25, 0.75])
+    expected_loss = (target * (target.log() - index_scores[0, 1, :2].log_softmax(dim=0))).sum() / 2
+    torch.testing.assert_close(indexer_loss, expected_loss, rtol=1e-5, atol=1e-8)
+    grad_loss = torch.tensor(1.0 + 2**-10, dtype=torch.float32)
+    expected_weights_grad = torch.ones_like(weights) * grad_loss
+    indexer_loss.backward(grad_loss, retain_graph=True)
+    assert weights.grad.dtype == weights_dtype
+    torch.testing.assert_close(weights.grad, expected_weights_grad, rtol=0, atol=0)
+    if weights_dtype == torch.float32:
+        assert not torch.equal(weights.grad, torch.ones_like(weights))
+
+    weights.grad = None
+    indexer_loss.backward(grad_loss)
+    assert weights.grad.dtype == weights_dtype
+    torch.testing.assert_close(weights.grad, expected_weights_grad, rtol=0, atol=0)
 
 
 def test_cudnn_full_fusion_declines_absorbed_mla_without_up_v_weight(monkeypatch):
@@ -3665,8 +3945,14 @@ def test_cudnn_full_fusion_declines_unsupported_flashmla_value_dim(monkeypatch):
     )
 
 
-def test_cudnn_full_fusion_accepts_varlen_when_indexer_loss_disabled(monkeypatch):
+@pytest.mark.parametrize(
+    ("tie_break", "expected_mode"), [(None, None), ("none", 0), ("small", 1), ("large", 2)]
+)
+def test_cudnn_full_fusion_accepts_varlen_when_indexer_loss_disabled(
+    monkeypatch, tie_break, expected_mode
+):
     class Config:
+        dsa_indexer_topk_tie_break = tie_break
         dsa_kernel_backend = "cudnn"
         attention_backend = AttnBackend.auto
         kv_lora_rank = 512
@@ -3696,11 +3982,13 @@ def test_cudnn_full_fusion_accepts_varlen_when_indexer_loss_disabled(monkeypatch
         local_packed_cp_query_start=0,
         local_packed_cp_query_len=None,
         tp_group=None,
+        topk_tie_break=None,
     ):
         seen["sparse_loss"] = sparse_loss
         seen["loss_coeff"] = loss_coeff
         seen["varlen_starts"] = varlen_starts
         seen["use_local_indexer_varlen"] = use_local_indexer_varlen
+        seen["topk_tie_break"] = topk_tie_break
         return torch.zeros(
             (query.size(0), query.size(1), query.size(2) * d_v),
             dtype=query.dtype,
@@ -3752,11 +4040,13 @@ def test_cudnn_full_fusion_accepts_varlen_when_indexer_loss_disabled(monkeypatch
     assert seen["sparse_loss"] is False
     assert seen["loss_coeff"] == 0.0
     assert seen["use_local_indexer_varlen"] is True
+    assert seen["topk_tie_break"] == expected_mode
     torch.testing.assert_close(seen["varlen_starts"], torch.tensor([0, 2], dtype=torch.int64))
 
 
 def test_cudnn_full_fusion_skips_varlen_dense_indexer_loss_under_no_grad(monkeypatch):
     class Config:
+        dsa_indexer_topk_tie_break = None
         dsa_kernel_backend = "cudnn"
         attention_backend = AttnBackend.auto
         kv_lora_rank = 512
@@ -3786,6 +4076,7 @@ def test_cudnn_full_fusion_skips_varlen_dense_indexer_loss_under_no_grad(monkeyp
         local_packed_cp_query_start=0,
         local_packed_cp_query_len=None,
         tp_group=None,
+        topk_tie_break=None,
     ):
         seen["loss_coeff"] = loss_coeff
         seen["sparse_loss"] = sparse_loss
@@ -3844,6 +4135,7 @@ def test_cudnn_full_fusion_skips_varlen_dense_indexer_loss_under_no_grad(monkeyp
 
 def test_cudnn_full_fusion_accepts_local_varlen_for_sparse_indexer_loss(monkeypatch):
     class Config:
+        dsa_indexer_topk_tie_break = None
         dsa_kernel_backend = "cudnn"
         attention_backend = AttnBackend.auto
         kv_lora_rank = 512
@@ -3873,6 +4165,7 @@ def test_cudnn_full_fusion_accepts_local_varlen_for_sparse_indexer_loss(monkeypa
         local_packed_cp_query_start=0,
         local_packed_cp_query_len=None,
         tp_group=None,
+        topk_tie_break=None,
     ):
         seen["sparse_loss"] = sparse_loss
         seen["loss_coeff"] = loss_coeff
@@ -3995,6 +4288,7 @@ def test_cudnn_full_fusion_strips_flagged_plain_causal_varlen(monkeypatch):
     """
 
     class Config:
+        dsa_indexer_topk_tie_break = None
         dsa_kernel_backend = "cudnn"
         attention_backend = AttnBackend.auto
         kv_lora_rank = 512
@@ -4024,6 +4318,7 @@ def test_cudnn_full_fusion_strips_flagged_plain_causal_varlen(monkeypatch):
         local_packed_cp_query_start=0,
         local_packed_cp_query_len=None,
         tp_group=None,
+        topk_tie_break=None,
     ):
         seen["called"] = True
         seen["varlen_starts"] = varlen_starts
