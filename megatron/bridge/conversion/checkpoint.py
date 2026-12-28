@@ -35,6 +35,7 @@ from megatron.training.config import (
 )
 from megatron.training.models.base import ModelConfig
 from megatron.training.models.hybrid import HybridModelBuilder
+from megatron.training.models.transforms import ModelTransformConfig
 from megatron.training.utils.checkpoint_utils import (
     get_checkpoint_run_config_filename,
     read_run_config,
@@ -197,12 +198,6 @@ def save_megatron_model(
         raise TypeError("Expected models built by AutoBridge.get_model with native model_config")
     model = unwrap_model(model)
     has_modelopt_state = _is_modelopt_model(model)
-    if has_modelopt_state and config.get_builder_cls() is HybridModelBuilder:
-        raise NotImplementedError(
-            "Standalone ModelOpt checkpoint saves with megatron.training.models.hybrid."
-            "HybridModelBuilder are unsupported because its restore spec can miss fused "
-            "Transformer Engine layer norm weights."
-        )
     if config.restore_modelopt_state and not has_modelopt_state:
         raise ValueError(
             "Model config requires ModelOpt state, but the model has not been restored"
@@ -211,6 +206,15 @@ def save_megatron_model(
     # mutating the caller's configuration or requiring a manually set restore flag.
     config = copy(config)
     config.restore_modelopt_state = has_modelopt_state
+    if (
+        has_modelopt_state
+        and config.get_builder_cls() is HybridModelBuilder
+        and getattr(config, "transformations", None) is None
+    ):
+        # HybridModelBuilder's legacy restore_modelopt_state branch uses unfused norm keys
+        # (remap_te_layernorm=False), which would miss fused TE layernorm weights saved by a
+        # stock TE HybridModel. Recording default_te_spec=True preserves canonical TE norm keys.
+        config.transformations = ModelTransformConfig(default_te_spec=True)
     if not dist.is_initialized() or not parallel_state.is_initialized():
         raise RuntimeError("Save requires the process groups used to construct the model")
     root = Path(path)

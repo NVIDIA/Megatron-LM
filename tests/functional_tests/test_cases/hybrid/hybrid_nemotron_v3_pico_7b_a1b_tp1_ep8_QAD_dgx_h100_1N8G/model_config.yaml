@@ -20,7 +20,7 @@ BEFORE_SCRIPT: |
   export NCCL_IB_SL=1
   export NCCL_IB_TIMEOUT=22
   uv run --no-sync python -m torch.distributed.run --nproc_per_node=8 \
-    examples/post_training/modelopt/quantize.py \
+    tools/post_training/quantize.py \
     --deterministic-mode \
     --micro-batch-size 1 \
     --save-interval 100000 \
@@ -76,12 +76,12 @@ BEFORE_SCRIPT: |
     --calib-dataset-path-or-name cnn_dailymail \
     --calib-size 256 \
     --calib-batch-size 8 \
-    --skip-generate
-  #--export-default-te-spec         # TODO(aanoosheh): undo once TE fix is released
+    --skip-generate \
+    --export-default-te-spec
   echo -e "\n=== Stage 1 complete ===\n"
 MODEL_ARGS:
   # KD teacher/config
-  #--export-default-te-spec: true   # TODO(aanoosheh): undo once TE fix is released
+  --export-default-te-spec: true
   --export-kd-teacher-load: ${MODEL_BF16_CKPT}
   --auto-detect-ckpt-format: true
   --finetune: true
