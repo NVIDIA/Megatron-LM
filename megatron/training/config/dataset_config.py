@@ -27,6 +27,11 @@ Callback applications resolve their model input width before startup, including 
 for VLMs. The model's positional capacity is independent of these dataset and execution lengths.
 Entry points with their own data pipeline carry a loader-only section (``dataset is None``) and
 nothing here runs for them.
+
+CustomDatasetConfig implementations (including Bridge SFT datasets) use their own source builder and
+collator while sharing this same data section and native DataloaderConfig. Their runtime tokenizer
+is supplied to their builder in the build context. Loader compatibility is checked here;
+model/data length and parallelism consistency are checked by the run container.
 """
 
 from dataclasses import dataclass, field, fields
@@ -35,6 +40,7 @@ from typing import Any, Literal, get_args
 from megatron.core.datasets.gpt_dataset import GPTDataset, GPTDatasetConfig, MockGPTDataset
 from megatron.core.datasets.gpt_fim_dataset import GPTFIMDataset, GPTFIMDatasetConfig
 from megatron.training.config.utils import serialize_value
+from megatron.training.datasets.base import CustomDatasetConfig
 from megatron.training.datasets.sft_dataset import MockSFTDataset, SFTDataset, SFTDatasetConfig
 from megatron.training.datasets.varlen_dataset import MockVarlenDataset, VarlenDataset
 
@@ -87,8 +93,16 @@ class DataloaderConfig:
     """Keep DataLoader workers alive between epochs. Forced to False when num_workers == 0."""
 
     drop_last: bool = True
-    """Drop the last incomplete micro-batch. Declared only for now: the training
-    loop keeps its built-in value until the loader consumers read this config."""
+    """Drop the last incomplete batch (single sampler)."""
+
+    prefetch_factor: int | None = None
+    """Batches prefetched per worker; None keeps PyTorch's default. Ignored without workers."""
+
+    multiprocessing_context: str | None = None
+    """Worker start method; None keeps PyTorch's default. Ignored without workers."""
+
+    num_val_workers: int | None = None
+    """Optional validation-worker override for external loaders such as Energon."""
 
     dataloader_save: str | None = None
     """Directory to save external-dataloader state to alongside each checkpoint. Only loaders
@@ -110,6 +124,12 @@ class DataloaderConfig:
             )
         if self.num_workers < 0:
             raise ValueError(f"num_workers must be non-negative, got {self.num_workers}.")
+        if self.prefetch_factor is not None and self.prefetch_factor < 1:
+            raise ValueError("prefetch_factor must be positive when set.")
+        if self.multiprocessing_context not in (None, "fork", "spawn", "forkserver"):
+            raise ValueError("multiprocessing_context must be fork, spawn, forkserver, or None.")
+        if self.num_val_workers is not None and self.num_val_workers < 0:
+            raise ValueError("num_val_workers must be non-negative when set.")
 
     def finalize(self) -> None:
         """Apply the loader defaults (idempotent): unset type -> 'single', no workers -> no
@@ -233,9 +253,8 @@ class DataConfig:
     nothing dataset-related is validated, bound or built for it.
     """
 
-    dataset: GPTDatasetConfig | None = None
-    """GPT/FIM, SFT, or Varlen dataset config, handed to
-    ``BlendedMegatronDatasetBuilder`` as is."""
+    dataset: GPTDatasetConfig | CustomDatasetConfig | None = None
+    """Core GPT/FIM/SFT/Varlen settings, or a dataset-only custom source-builder config."""
 
     dataloader: DataloaderConfig = field(default_factory=DataloaderConfig)
     """Loader settings."""
@@ -286,6 +305,23 @@ class DataConfig:
         sample.
         """
         self.dataloader.validate()
+        if isinstance(self.dataset, CustomDatasetConfig):
+            self.dataset.validate()
+            if self.dataset_type is not None:
+                raise ValueError(
+                    "Custom dataset builders do not use data.dataset_type; leave it unset."
+                )
+            loader_type = self.dataloader.dataloader_type or "single"
+            if loader_type not in self.dataset.allowed_dataloader_types:
+                raise ValueError(
+                    f"{type(self.dataset).__name__} with these packing settings requires "
+                    f"dataloader_type in {self.dataset.allowed_dataloader_types}, got {loader_type!r}."
+                )
+            if self.dataset.requires_drop_last and not self.dataloader.drop_last:
+                raise ValueError(
+                    "This dataset's distributed routing requires dataloader.drop_last=True."
+                )
+            return
         if self.dataset is not None:
             self.dataset.validate_without_tokenizer()
             if (
@@ -316,7 +352,9 @@ class DataConfig:
     def finalize(self) -> None:
         """Apply the loader defaults and commit the resolved dataset class (idempotent)."""
         self.dataloader.finalize()
-        if self.dataset is not None:
+        if isinstance(self.dataset, CustomDatasetConfig):
+            self.dataset.finalize()
+        elif self.dataset is not None:
             self.dataset_type = resolve_dataset_class(self.dataset, self.dataset_type)
 
     def bind_tokenizer(self, tokenizer: Any) -> None:
@@ -327,7 +365,7 @@ class DataConfig:
         (the datasets built from this config share it by reference: build a new config for a
         differently configured run). Nothing happens for a loader-only section.
         """
-        if self.dataset is None:
+        if self.dataset is None or isinstance(self.dataset, CustomDatasetConfig):
             return
         if tokenizer is None:
             raise ValueError("bind_tokenizer() needs a tokenizer.")
@@ -361,6 +399,8 @@ class DataConfig:
         committed); None for a loader-only section."""
         if self.dataset is None:
             return None
+        if isinstance(self.dataset, CustomDatasetConfig):
+            return "sft" if self.dataset.is_sft else "custom"
         family, _mock = dataset_family_from_type(
             resolve_dataset_class(self.dataset, self.dataset_type)
         )
@@ -378,6 +418,8 @@ class DataConfig:
         than the source receive the batch by broadcast and the middle pipeline stages build only the
         packed metadata, so neither can find out from a sample. False for a loader-only section."""
         dataset = self.dataset
+        if isinstance(dataset, CustomDatasetConfig):
+            return dataset.has_cu_seqlens
         return dataset is not None and (self.is_sft() or bool(dataset.inter_document_masking))
 
     def use_per_sequence_balancing(self) -> bool:
@@ -388,10 +430,14 @@ class DataConfig:
         """
 
         dataset = self.dataset
+        if isinstance(dataset, CustomDatasetConfig):
+            return False
         return dataset is not None and bool(dataset.inter_document_masking) and not self.is_sft()
 
     def creates_attention_mask(self) -> bool:
         """Whether this dataset emits the explicit attention-mask tensor for TP broadcast."""
+        if isinstance(self.dataset, CustomDatasetConfig):
+            return self.dataset.creates_attention_mask
         return self._family() in ("gpt", "fim") and self.dataset.create_attention_mask
 
     def yields_unpacked_samples(self) -> bool:
@@ -400,6 +446,8 @@ class DataConfig:
         (the identity collate). ``False`` for every other family and for a loader-only section:
         SFT samples are packed (``is_packed_sequence``) but fixed-width, and go through the
         default collate."""
+        if isinstance(self.dataset, CustomDatasetConfig):
+            return self.dataset.yields_unpacked_samples
         return self._family() == "varlen" and not bool(self.dataset.varlen_sbhd_validation)
 
     def to_cfg_dict(self) -> dict[str, Any]:

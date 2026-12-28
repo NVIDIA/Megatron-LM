@@ -396,7 +396,9 @@ class TestDeepSeekV4QuantizedExport:
             model_bridge_module.parallel_state, "get_pipeline_model_parallel_rank", lambda: 0
         )
         monkeypatch.setattr(
-            model_bridge_module.parallel_state, "get_pipeline_model_parallel_group", lambda: None
+            model_bridge_module.parallel_state,
+            "get_pipeline_model_parallel_group",
+            lambda check_initialized=True: None,
         )
         auto_bridge = AutoBridge.__new__(AutoBridge)
         auto_bridge.hf_pretrained = hf_pretrained

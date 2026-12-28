@@ -1199,16 +1199,14 @@ class PagedStashRunner:
         for c in self._configs_to_sync_moe_paged_stash:
             c.moe_paged_stash = value
 
-    def _reset_qb_histograms(self) -> None:
-        """Discard histogram observations from a failed full-iteration attempt."""
+    def _reset_qb_statistics(self) -> None:
+        """Discard failed attempts from both micro- and global-batch quantile estimates."""
         for mlp in self.moe_layers + self.megakernel_moe_layers:
             router = getattr(mlp, 'router', None)
-            qb_histogram = getattr(router, 'qb_histogram', None)
-            if qb_histogram is not None:
-                qb_histogram.zero_()
-            qb_logit_span = getattr(router, "qb_logit_span", None)
-            if qb_logit_span is not None:
-                qb_logit_span.zero_()
+            for name in ('qb_histogram', 'qb_logit_span', 'qb_beta_accum', 'qb_beta_count'):
+                buffer = getattr(router, name, None)
+                if buffer is not None:
+                    buffer.zero_()
 
     def data_read(self, data_iterator, model, training, num_microbatches):
         """Read all microbatch inputs from Dataloader and copy to static buffers."""
@@ -1328,7 +1326,7 @@ class PagedStashRunner:
         # The dropless retry replays every microbatch. Preserve CUDA addresses while
         # discarding the failed attempt so each token contributes exactly once.
         if is_training:
-            self._reset_qb_histograms()
+            self._reset_qb_statistics()
 
         # Set grad to zero.
         for model_chunk in self.model:

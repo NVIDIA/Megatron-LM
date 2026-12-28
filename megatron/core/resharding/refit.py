@@ -317,11 +317,14 @@ def _setup_mxfp8_transform_on_plan(plan, target_model) -> None:
 
     If the *target_model* uses an inference-optimized layer spec with MXFP8,
     this function:
-      1. Quantizes eligible target decoder weights to MXFP8Tensor
+      1. Quantizes every target weight that has MXFP8 storage to MXFP8Tensor
          (creating persistent buffers whose addresses are later captured by
          CUDA graphs).
       2. Derives the converted parameter set from those buffers.
       3. Attaches an ``MXFP8ReshardTransform`` to ``plan.transform``.
+
+    Quantization starts at the unwrapped model root, the same scope as the
+    initial MXFP8 load, so buffer names are the plan's parameter names.
 
     Idempotent: skips re-setup if ``plan.transform`` is already populated.
     """
@@ -333,23 +336,20 @@ def _setup_mxfp8_transform_on_plan(plan, target_model) -> None:
 
     lm = target_model[0] if isinstance(target_model, (list, tuple)) else target_model
     core = unwrap_model(lm)
-    decoder = core.decoder if hasattr(core, 'decoder') else core
 
-    # 1. Quantize selected decoder weights -> persistent MXFP8Tensor buffers.
-    # Once built, routed FlashInfer MoE weights are written through from these canonical
-    # buffers (attach_routed_mxfp8_writeback), so the transform updates them directly.
+    # 1. Quantize MXFP8-stored weights -> persistent MXFP8Tensor buffers. BF16 weights
+    # are left untouched. Once built, routed FlashInfer MoE weights are written through
+    # from these canonical buffers (attach_routed_mxfp8_writeback), so the transform
+    # updates them directly.
     backend = resolve_mxfp8_backend(lm.config.inference_grouped_gemm_backend)
-    persistent_buffers = quantize_params_to_mxfp8(decoder, backend=backend)
+    persistent_buffers = quantize_params_to_mxfp8(core, backend=backend)
 
     # 2. Derive the transform set from the buffers that were actually quantized.
-    convertible = {f"decoder.{name}" for name in persistent_buffers}
+    convertible = set(persistent_buffers)
 
     # 3. Build the transform and attach it to the plan.
     plan.transform = MXFP8ReshardTransform(
-        convertible_params=convertible,
-        persistent_buffers=persistent_buffers,
-        buffer_key_prefix="decoder.",
-        backend=backend,
+        convertible_params=convertible, persistent_buffers=persistent_buffers, backend=backend
     )
 
 
@@ -381,7 +381,7 @@ def prepare_swap_model_weights(
     If the target_model uses an inference-optimized layer spec with MXFP8
     (config.transformer_impl == 'inference_optimized' and
     config.fp8 is not None and config.fp8_recipe == 'mxfp8'), this function also:
-      - quantizes eligible target decoder weights to persistent MXFP8Tensor buffers
+      - quantizes the target's MXFP8-stored weights to persistent MXFP8Tensor buffers
         (whose addresses are later baked into CUDA graphs),
       - derives the converted parameter set from those buffers,
       - creates an MXFP8ReshardTransform that subsequent

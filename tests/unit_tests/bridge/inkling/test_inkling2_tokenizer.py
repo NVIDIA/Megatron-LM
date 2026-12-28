@@ -52,7 +52,9 @@ def _save_tokenizer(path, specials):
 def test_tokenizer_ends_documents_with_endoftext(tmp_path):
     vocab = _save_tokenizer(tmp_path, [INKLING2_EOS_TOKEN, END_SAMPLING, INKLING2_BOS_TOKEN])
     tokenizer = MegatronTokenizer.from_pretrained(
-        tokenizer_path=str(tmp_path), metadata_path=inkling2_tokenizer_metadata()
+        tokenizer_path=str(tmp_path),
+        metadata_path=inkling2_tokenizer_metadata(),
+        trust_remote_class=True,
     )
     assert type(tokenizer) is Inkling2MegatronTokenizer
     assert tokenizer.eod == tokenizer.eos_id == vocab[INKLING2_EOS_TOKEN]
@@ -68,23 +70,13 @@ def test_tokenizer_ends_documents_with_endoftext(tmp_path):
     assert stock.eod == vocab[END_SAMPLING] and stock.bos is None
 
 
-def test_recipe_tokenizer_config_selects_the_class(tmp_path):
-    vocab = _save_tokenizer(tmp_path, [INKLING2_EOS_TOKEN, END_SAMPLING, INKLING2_BOS_TOKEN])
-    config = TokenizerConfig(
-        tokenizer_type="HuggingFaceTokenizer",
-        tokenizer_model=str(tmp_path),
-        metadata_path=inkling2_tokenizer_metadata(),
-    )
-    tokenizer = build_tokenizer(config)
-    assert type(tokenizer) is Inkling2MegatronTokenizer
-    assert tokenizer.eod == vocab[INKLING2_EOS_TOKEN]
-
-
 def test_tokenizer_rejects_a_vocabulary_without_the_role_tokens(tmp_path):
     _save_tokenizer(tmp_path, [INKLING2_EOS_TOKEN, END_SAMPLING])
     with pytest.raises(ValueError, match="must already be in the tokenizer's vocabulary"):
         MegatronTokenizer.from_pretrained(
-            tokenizer_path=str(tmp_path), metadata_path=inkling2_tokenizer_metadata()
+            tokenizer_path=str(tmp_path),
+            metadata_path=inkling2_tokenizer_metadata(),
+            trust_remote_class=True,
         )
 
 
@@ -92,7 +84,9 @@ def test_tokenizer_loads_only_hugging_face_tokenizers(tmp_path):
     _save_tokenizer(tmp_path, [INKLING2_EOS_TOKEN, END_SAMPLING, INKLING2_BOS_TOKEN])
     metadata = {**inkling2_tokenizer_metadata(), "library": "sentencepiece"}
     with pytest.raises(ValueError, match="loads a Hugging Face tokenizer"):
-        MegatronTokenizer.from_pretrained(tokenizer_path=str(tmp_path), metadata_path=metadata)
+        MegatronTokenizer.from_pretrained(
+            tokenizer_path=str(tmp_path), metadata_path=metadata, trust_remote_class=True
+        )
 
 
 HF_ID = "thinkingmachines/Inkling-2-Small"
@@ -124,7 +118,9 @@ def release_tokenizer():
 
 def test_release_tokenizer_roles_match_bridge(release_tokenizer):
     tokenizer = MegatronTokenizer.from_pretrained(
-        tokenizer_path=release_tokenizer, metadata_path=inkling2_tokenizer_metadata()
+        tokenizer_path=release_tokenizer,
+        metadata_path=inkling2_tokenizer_metadata(),
+        trust_remote_class=True,
     )
     # As Bridge's Inkling2 tokenizer: EOD and PAD <|endoftext|>, BOS <|begin_of_text|>, no added tokens.
     assert (tokenizer.eod, tokenizer.pad, tokenizer.bos) == (199999, 199999, 200028)

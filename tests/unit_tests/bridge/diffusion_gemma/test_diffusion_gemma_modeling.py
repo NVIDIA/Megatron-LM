@@ -34,7 +34,7 @@ from megatron.bridge.models.gemma.diffusion_gemma.modeling_diffusion_gemma.model
     _replace_attention_args,
 )
 from megatron.bridge.models.gemma.gemma_vl.modeling_gemma4_vl.model import Gemma4VLModel
-from megatron.bridge.models.gemma.modules import Gemma3LanguageModelEmbedding
+from megatron.bridge.models.gemma.modules import Gemma4LanguageModelEmbedding
 from megatron.core.models.common.embeddings.language_model_embedding import LanguageModelEmbedding
 from megatron.core.transformer.enums import AttnMaskType
 
@@ -179,7 +179,7 @@ def test_self_conditioning_adds_gated_signal_before_unscaled_post_norm():
 def test_init_converts_embedding_forces_eager_vision_and_builds_typed_self_conditioning(
     monkeypatch,
 ):
-    embedding = Gemma3LanguageModelEmbedding.__new__(Gemma3LanguageModelEmbedding)
+    embedding = Gemma4LanguageModelEmbedding.__new__(Gemma4LanguageModelEmbedding)
     nn.Module.__init__(embedding)
     vision_child = nn.Linear(2, 2)
     vision_child.config = SimpleNamespace(_attn_implementation="sdpa")

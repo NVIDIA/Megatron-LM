@@ -16,7 +16,8 @@ send and receive orders match.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+import functools
+from dataclasses import dataclass, replace
 from typing import List, Tuple
 
 from megatron.core.inference.disaggregation.utils import intersect
@@ -224,3 +225,46 @@ def plan_ssm_reshard(
                         )
                     )
     return out
+
+
+def coalesce_ssm_transfers(transfers: List[SSMReshardTransfer]) -> List[SSMReshardTransfer]:
+    """Merge transfers that continue each other on both sides into one range.
+
+    Two transfers merge when they move the same state kind of the same layer
+    between the same ranks and the second starts where the first ends on both
+    the source and the destination channel (or head) axis. When the prefill and
+    decode TP layouts match, every band of a layer merges, so each layer's
+    state moves as one contiguous range per slot. The result is ordered by
+    (src rank, dst rank, state kind, layer, source offset), so both sides of a
+    two-sided transport derive the same sequence.
+    """
+    ordered = sorted(
+        transfers,
+        key=lambda t: (t.src_rank, t.dst_rank, not t.is_conv, t.src_layer, t.dst_layer, t.src_lo),
+    )
+    out: List[SSMReshardTransfer] = []
+    for t in ordered:
+        prev = out[-1] if out else None
+        if (
+            prev is not None
+            and (prev.src_rank, prev.dst_rank, prev.is_conv, prev.src_layer, prev.dst_layer)
+            == (t.src_rank, t.dst_rank, t.is_conv, t.src_layer, t.dst_layer)
+            and prev.src_hi == t.src_lo
+            and prev.dst_hi == t.dst_lo
+        ):
+            out[-1] = replace(prev, band=f"{prev.band}+{t.band}", src_hi=t.src_hi, dst_hi=t.dst_hi)
+        else:
+            out.append(t)
+    return out
+
+
+@functools.lru_cache(maxsize=256)
+def coalesced_ssm_plan(
+    src_layouts: Tuple[SSMShardLayout, ...], dst_layouts: Tuple[SSMShardLayout, ...]
+) -> Tuple[SSMReshardTransfer, ...]:
+    """``coalesce_ssm_transfers(plan_ssm_reshard(...))``, cached.
+
+    Shard layouts do not change while an engine runs, so every handoff between
+    the same instances reuses one plan instead of rebuilding it per request.
+    """
+    return tuple(coalesce_ssm_transfers(plan_ssm_reshard(list(src_layouts), list(dst_layouts))))

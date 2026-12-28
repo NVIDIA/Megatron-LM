@@ -38,12 +38,12 @@ from megatron.core.parallel_state import (
     get_context_parallel_group,
     get_hierarchical_context_parallel_groups,
     get_tensor_model_parallel_group,
-    get_tensor_model_parallel_world_size,
     model_parallel_is_initialized,
     register_model_parallel_teardown,
 )
 from megatron.core.process_groups_config import (
     ProcessGroupCollection,
+    amax_reduction_group,
     resolve_gtp_remat_group,
     warn_global_process_group_fallback,
 )
@@ -486,7 +486,18 @@ def _get_fp8_model_init_for_quant_params(qparams: TEQuantizationParams | None, t
     return _get_fp8_model_init_for_quant_recipe(qrecipe)
 
 
-def _get_fp8_autocast_for_quant_recipe(qrecipe: TEQuantizationRecipe):
+def _get_fp8_autocast_for_quant_recipe(
+    qrecipe: TEQuantizationRecipe, *, pg_collection: Optional[ProcessGroupCollection] = None
+):
+    """Return the autocast context that applies a per-module quantization recipe.
+
+    Args:
+        qrecipe: Recipe of the module.
+        pg_collection: Process groups of the model that owns the module. A quantized autocast
+            reduces amaxes over ``amax_reduction_group(pg_collection, qrecipe.tp_only_amax_red)``.
+            When omitted, it uses the global amax reduction group of ``parallel_state`` if model
+            parallelism is initialized, and passes no group otherwise.
+    """
     if FP8GlobalStateManager.is_fp8_enabled():
         if not qrecipe.override_quantized_autocast:
             return nullcontext()
@@ -498,11 +509,14 @@ def _get_fp8_autocast_for_quant_recipe(qrecipe: TEQuantizationRecipe):
         # Force BF16 for this layer and override autocast
         return fp8_autocast(enabled=False)
     else:
-        amax_group = None
-        if model_parallel_is_initialized():
+        if pg_collection is not None:
+            amax_group = amax_reduction_group(pg_collection, qrecipe.tp_only_amax_red)
+        elif model_parallel_is_initialized():
             amax_group = get_amax_reduction_group(
                 with_context_parallel=True, tp_only_amax_red=qrecipe.tp_only_amax_red
             )
+        else:
+            amax_group = None
         if (
             qrecipe.fp8_quantization_recipe == Fp8Recipe.custom
             or qrecipe.fp4_quantization_recipe == Fp4Recipe.custom
@@ -589,9 +603,24 @@ def _get_fused_linears_quant_context(linear_fc1, linear_fc2, what: str):
     return nullcontext() if recipe is None else _get_fp8_autocast_for_quant_recipe(recipe)
 
 
-def _get_fp8_autocast_for_quant_params(qparams: TEQuantizationParams | None, training: bool):
+def _get_fp8_autocast_for_quant_params(
+    qparams: TEQuantizationParams | None,
+    training: bool,
+    *,
+    pg_collection: Optional[ProcessGroupCollection] = None,
+):
+    """Return the autocast context for the training or evaluation recipe in ``qparams``.
+
+    Args:
+        qparams: Per-module quantization parameters, or None if the module has none.
+        training: Whether the module is in training mode.
+        pg_collection: Process groups of the model that owns the module; see
+            ``_get_fp8_autocast_for_quant_recipe``.
+    """
     recipe = _get_fp8_autocast_recipe_for_quant_params(qparams, training)
-    return nullcontext() if recipe is None else _get_fp8_autocast_for_quant_recipe(recipe)
+    if recipe is None:
+        return nullcontext()
+    return _get_fp8_autocast_for_quant_recipe(recipe, pg_collection=pg_collection)
 
 
 def _get_should_context_be_quantized_recipe(
@@ -675,6 +704,60 @@ def _get_extra_te_kwargs(config: TransformerConfig):
         else:
             extra_transformer_engine_kwargs["device"] = torch.cuda.current_device()
     return extra_transformer_engine_kwargs
+
+
+def has_bf16_tp_comm_layers(config: TransformerConfig) -> bool:
+    """Return whether an FP8 model has BF16 layers that need BF16 TP communication user buffers."""
+    bf16_first_last_layers = config.first_last_layers_bf16 and (
+        config.num_layers_at_start_in_bf16 > 0 or config.num_layers_at_end_in_bf16 > 0
+    )
+    bf16_mtp = config.keep_mtp_in_bf16 and bool(config.mtp_num_layers)
+    return config.fp8 is not None and (bf16_first_last_layers or bf16_mtp)
+
+
+def _use_tp_comm_overlap(
+    config: TransformerConfig,
+    tp_comm_buffer_name: Optional[str],
+    quant_config: Optional[QuantizationConfig] = None,
+) -> bool:
+    """Return whether a TE linear layer overlaps its TP communication with its GEMM.
+
+    Transformer Engine registers user buffers for a fixed set of names only, and they do not
+    support FP4 or blockwise FP8. A layer with another name or one of these precisions runs
+    without overlap. So does a layer that ``quant_config`` keeps in BF16 when the FP8 model
+    registers no BF16 buffers. All layers share ``config``, so it is not modified.
+    """
+    if not config.tp_comm_overlap:
+        return False
+    if quant_config is not None and config.fp8 is not None:
+        recipe = TEQuantizationParams.parse_from_config(
+            quant_config, model_config=config
+        ).training_recipe
+        bf16_layer = (
+            recipe.fp8_quantization_recipe is None and recipe.fp4_quantization_recipe is None
+        )
+        if bf16_layer and not (is_te_min_version("2.7.0") and has_bf16_tp_comm_layers(config)):
+            warnings.warn(
+                "The FP8 model registers no BF16 user buffers for a layer its quantization recipe "
+                "keeps in BF16. Disabling TP communication overlap for this layer."
+            )
+            return False
+    if config.fp4 is not None or (
+        config.fp8 is not None and config.fp8_recipe == Fp8Recipe.blockwise
+    ):
+        warnings.warn(
+            "Transformer Engine user buffers do not support FP4 or blockwise FP8. "
+            "Disabling TP communication overlap for this layer."
+        )
+        return False
+    if tp_comm_buffer_name and tp_comm_buffer_name not in ["qkv", "proj", "fc1", "fc2"]:
+        warnings.warn(
+            f"The user buffer name {tp_comm_buffer_name} is not supported in "
+            "Transformer Engine. Disabling TP communication overlap "
+            "for this layer."
+        )
+        return False
+    return True
 
 
 def condition_init_method(config, init_method):
@@ -1137,14 +1220,20 @@ if HAVE_TE and is_te_min_version("1.13.0"):
                 f"{', '.join(missing_attrs)}."
             )
 
-    def _get_te_ops_tensor_parallel_context() -> (
-        Tuple[int, Optional[torch.distributed.ProcessGroup]]
-    ):
-        """Return tensor-parallel world size and group for TE ops."""
-        tp_world_size = get_tensor_model_parallel_world_size()
-        tp_group = None
-        if tp_world_size > 1:
-            tp_group = get_tensor_model_parallel_group()
+    def _get_te_ops_tensor_parallel_context(
+        tp_group: Optional[torch.distributed.ProcessGroup],
+    ) -> Tuple[int, Optional[torch.distributed.ProcessGroup]]:
+        """Return tensor-parallel world size and group for TE ops.
+
+        Args:
+            tp_group: Tensor-parallel group of the module that the TE ops implement.
+
+        Returns:
+            The size of ``tp_group``, and ``tp_group`` if that size is greater than 1, else None.
+        """
+        tp_world_size = get_pg_size(tp_group)
+        if tp_world_size == 1:
+            tp_group = None
         return tp_world_size, tp_group
 
     def _get_te_ops_rng_state_tracker_function() -> Optional[Callable]:
@@ -1493,20 +1582,11 @@ class TELinear(te.pytorch.Linear):
             else:
                 raise RuntimeError("Only TE with version >=2.3.0 supports delay_wgrad_compute now.")
 
-        if (
-            self.config.tp_comm_overlap
-            and tp_comm_buffer_name
-            and tp_comm_buffer_name not in ["qkv", "proj", "fc1", "fc2"]
-        ):
-            self.config.tp_comm_overlap = False
-            warnings.warn(
-                f"The user buffer name {tp_comm_buffer_name} is not supported in"
-                "Transformer Engine. Disabling TP communication overlap "
-                "for this layer."
-            )
+        quant_config = get_quant_config_or_none(name, config.quant_recipe)
+        tp_comm_overlap = _use_tp_comm_overlap(self.config, tp_comm_buffer_name, quant_config)
 
         if is_te_min_version("0.8.0"):
-            if self.config.tp_comm_overlap and parallel_mode != "duplicated":
+            if tp_comm_overlap and parallel_mode != "duplicated":
                 if is_te_min_version("1.5.0"):
                     # Use old overlap flags if they were supplied instead
                     extra_kwargs["ub_overlap_ag"] = (
@@ -1622,7 +1702,6 @@ class TELinear(te.pytorch.Linear):
                     extra_kwargs[key] = False
 
         self.te_quant_params: Optional[TEQuantizationParams] = None
-        quant_config = get_quant_config_or_none(name, config.quant_recipe)
         self.finish_init(quant_config)
         init_quant_context = _get_fp8_model_init_for_quant_params(
             self.te_quant_params, torch.is_grad_enabled()
@@ -1916,9 +1995,16 @@ class TELayerNormColumnParallelLinear(te.pytorch.LayerNormLinear):
                 f"Transformer Engine v{te_version} does not support {self.config.normalization}."
             )
 
+        quant_config = get_quant_config_or_none(name, config.quant_recipe)
         if is_te_min_version("0.8.0"):
-            if self.config.tp_comm_overlap:
+            if _use_tp_comm_overlap(self.config, tp_comm_buffer_name, quant_config):
                 extra_kwargs["ub_bulk_wgrad"] = self.config.tp_comm_bulk_wgrad
+                if self.config.delay_wgrad_compute and self.config.tp_comm_bulk_wgrad:
+                    warnings.warn(
+                        "Transformer Engine does not support bulk wgrad overlap with "
+                        "delay_wgrad_compute. Disabling tp_comm_bulk_wgrad for this layer."
+                    )
+                    extra_kwargs["ub_bulk_wgrad"] = False
                 extra_kwargs["ub_bulk_dgrad"] = self.config.tp_comm_bulk_dgrad
                 if is_te_min_version("1.5.0", check_equality=False):
                     # Use old overlap flags if they were supplied instead
@@ -1960,7 +2046,6 @@ class TELayerNormColumnParallelLinear(te.pytorch.LayerNormLinear):
         self.stride = stride
 
         self.te_quant_params: Optional[TEQuantizationParams] = None
-        quant_config = get_quant_config_or_none(name, config.quant_recipe)
         self.finish_init(quant_config)
         init_quant_context = _get_fp8_model_init_for_quant_params(
             self.te_quant_params, torch.is_grad_enabled()
@@ -2306,6 +2391,8 @@ class TELMHeadColumnParallelLinear(TEColumnParallelLinear):
         # Match ColumnParallelLinear.backward_dw's no-op so the LM head keeps
         # the same wgrad-timing behavior it had before this subclass existed.
         te_config.delay_wgrad_compute = False
+        # Transformer Engine has no user buffer for the vocabulary projection.
+        te_config.tp_comm_overlap = False
 
         super().__init__(
             input_size=input_size,
@@ -2623,9 +2710,11 @@ class TEDotProductAttention(te.pytorch.DotProductAttention):
     """Wrapper for the Transformer-Engine's `DotProductAttention` layer
     that also has "flash attention" enabled.
 
-    Note that if Megatron's parallel_state has not been initialized yet, the
-    tp_group and cp_group passed to TE will be None and must be set later
-    via set_tensor_parallel_group() and set_context_parallel_group().
+    Note that if no pg_collection is passed and Megatron's parallel_state has
+    not been initialized yet, the tp_group and cp_group passed to TE will be
+    None and must be set later via set_tensor_parallel_group() and
+    set_context_parallel_group(). A pg_collection that is passed must hold the
+    context-parallel group when context_parallel_size > 1.
     """
 
     cp_stream: torch.cuda.Stream = None
@@ -3845,7 +3934,8 @@ if HAVE_TE and is_te_min_version("1.13.0"):
             # Container for fusible ops
             fused_impl = te.pytorch.ops.Sequential()
 
-            tp_world_size, tp_group = _get_te_ops_tensor_parallel_context()
+            # The ops alias FC1's and FC2's weights, which MLP shards over self.tp_group.
+            tp_world_size, tp_group = _get_te_ops_tensor_parallel_context(self.tp_group)
             rng_state_tracker_function = _get_te_ops_rng_state_tracker_function()
 
             # Check submodule types
@@ -4032,7 +4122,7 @@ if HAVE_TE and is_te_min_version("1.13.0"):
         def _make_fused_impl(self) -> te.pytorch.ops.Sequential:
             """Construct fused module with GroupedLinear(num_groups=1) + ScaledSwiGLU."""
 
-            tp_world_size = get_tensor_model_parallel_world_size()
+            tp_world_size = get_pg_size(self.tp_group)
             if tp_world_size > 1:
                 return super()._make_fused_impl()
 
@@ -4138,7 +4228,7 @@ if HAVE_TE and is_te_min_version("1.13.0"):
         ) -> None:
             """Register hook forwarding for the grouped and normalization boundaries."""
 
-            if get_tensor_model_parallel_world_size() > 1:
+            if get_pg_size(self.tp_group) > 1:
                 super()._register_hooks_on_fused_impl(
                     fused_impl, pre_forward_submodules=pre_forward_submodules
                 )
@@ -4167,7 +4257,7 @@ if HAVE_TE and is_te_min_version("1.13.0"):
         def forward(self, hidden_states: torch.Tensor, **kwargs) -> Tuple[Tensor, Optional[Tensor]]:
             """Forward pass using GroupedLinear(num_groups=1) + ScaledSwiGLU."""
 
-            if get_tensor_model_parallel_world_size() > 1:
+            if get_pg_size(self.tp_group) > 1:
                 return super().forward(hidden_states, **kwargs)
 
             from megatron.core.transformer.peft.wrappers import AdapterWrapper

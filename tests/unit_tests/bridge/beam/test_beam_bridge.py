@@ -935,3 +935,27 @@ class TestTPGreaterThanKVHeads:
             torch.testing.assert_close(
                 v_l, (x @ v.t()).reshape(5, 2, groups, hd)[:, :, group : group + 1]
             )
+
+
+def test_beam_lora_exports_four_attention_projections_with_exact_targets():
+    config = SimpleNamespace(num_attention_heads=4, num_query_groups=2, kv_channels=2)
+    bridge = BeamBridge()
+    projections = ("q_proj", "k_proj", "v_proj", "gate_proj")
+    names = [f"model.layers.0.self_attn.{projection}.weight" for projection in projections]
+    # Two attention groups, each packed in Q, gate, K, V order.
+    fused = torch.arange(24 * 3).reshape(24, 3)
+    slices = bridge._get_fused_adapter_linear_out_slices(
+        [SimpleNamespace(config=config)], names, fused
+    )
+    expected_rows = (
+        [0, 1, 2, 3, 12, 13, 14, 15],
+        [8, 9, 20, 21],
+        [10, 11, 22, 23],
+        [4, 5, 6, 7, 16, 17, 18, 19],
+    )
+    for name, rows in zip(names, expected_rows):
+        torch.testing.assert_close(slices[name], fused[rows])
+    keys = [f'base_model.model.{name.removesuffix(".weight")}.lora_B.weight' for name in names]
+    assert bridge._adapter_target_modules(keys) == sorted(
+        name.removesuffix(".weight") for name in names
+    )

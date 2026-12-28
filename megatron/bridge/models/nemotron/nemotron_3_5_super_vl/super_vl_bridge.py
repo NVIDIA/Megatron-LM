@@ -301,6 +301,7 @@ from .configuration_radio import RADIOConfig as _RADIOConfig
         weight_dtype: ExportWeightDtype = "source",
         with_megatron_names: bool = False,
         current_pp_stage_only: bool = False,
+        merge_adapter_weights: bool = True,
     ) -> Iterable[HFWeightTuple | HFSourcedWeightTuple | None]:
         """Preserve task boundaries and recover source-only media weights."""
         video_exported = False
@@ -311,6 +312,7 @@ from .configuration_radio import RADIOConfig as _RADIOConfig
             show_progress=show_progress,
             conversion_tasks=conversion_tasks,
             weight_dtype=weight_dtype,
+            **({"merge_adapter_weights": False} if not merge_adapter_weights else {}),
             with_megatron_names=with_megatron_names,
             current_pp_stage_only=current_pp_stage_only,
         ):

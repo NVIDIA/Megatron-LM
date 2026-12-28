@@ -1,6 +1,7 @@
 # Copyright (c) 2026, NVIDIA CORPORATION. All rights reserved.
 
 import contextlib
+import dataclasses
 import math
 from types import SimpleNamespace
 from typing import Optional
@@ -15,7 +16,11 @@ from megatron.core.distributed import (
     DistributedDataParallelConfig,
     param_and_grad_buffer,
 )
-from megatron.core.distributed.param_and_grad_buffer import _ParamAndGradBuffer, partition_buckets
+from megatron.core.distributed.param_and_grad_buffer import (
+    _ParamAndGradBucketGroup,
+    _ParamAndGradBuffer,
+    partition_buckets,
+)
 from megatron.core.optimizer.distrib_optimizer import DistributedOptimizer
 from megatron.core.transformer import TransformerConfig
 from tests.unit_tests.test_utilities import TestModel, Utils
@@ -503,6 +508,171 @@ def test_start_param_sync_dp_size_1():
         assert not mock_all_gather.called, "all_gather should not be called when dp_size == 1"
 
     Utils.destroy_model_parallel()
+
+
+@pytest.mark.parametrize("model_kind", ["dense", "experts", "mixed_dtype"])
+def test_param_gather_in_forward_order(model_kind: str):
+    """With param_gather_in_forward_order, start_param_sync dispatches the bucket groups in
+    layer order (the first layer first), also when BF16 and FP32 layers alternate and so sit in
+    different buffers, and the gathered parameters are identical to the default order."""
+    Utils.initialize_model_parallel()
+    bucket_size = 10000  # One Linear(95, 95) layer per bucket.
+    with_experts = model_kind == "experts"
+
+    def run(forward_order: bool):
+        ddp_config = DistributedDataParallelConfig(
+            grad_reduce_in_fp32=True,
+            use_distributed_optimizer=True,
+            overlap_grad_reduce=True,
+            overlap_param_gather=True,
+            bucket_size=bucket_size,
+            param_gather_in_forward_order=forward_order,
+        )
+        torch.manual_seed(1234)
+        if with_experts:
+            module = TestModelWithExperts(95, 95, 4, 3, bias=True).bfloat16()
+            layers = list(module.dense_layers) + list(module.expert_layers)
+        else:
+            module = TestModel(95, 95, 5, bias=True, shared_embedding=False).bfloat16()
+            layers = list(module.layers)
+            if model_kind == "mixed_dtype":
+                # Layers 1 and 3 in FP32: two buffers that interleave across the layers.
+                for layer in layers[1::2]:
+                    layer.float()
+        param_layer = {param: i for i, layer in enumerate(layers) for param in layer.parameters()}
+        all_params = [p for p in module.parameters() if p.requires_grad]
+        full_param_layout = DistributedOptimizer.compute_full_param_layout(
+            all_params,
+            bucket_size,
+            parallel_state.get_data_parallel_world_size(
+                with_context_parallel=True, partial_data_parallel=True
+            ),
+            ddp_config,
+        )
+        model = DistributedDataParallel(
+            TransformerConfig(num_attention_heads=1, num_layers=1),
+            ddp_config=ddp_config,
+            module=module,
+            full_param_layout=full_param_layout,
+        )
+        assert len(model.bucket_groups) > 1
+        if with_experts:
+            assert len(model.expert_parallel_bucket_groups) > 1
+        if model_kind == "mixed_dtype":
+            assert len(model.buffers) == 2
+        bucket_groups = model.bucket_groups + model.expert_parallel_bucket_groups
+
+        # Every rank writes its own shard of each bucket with values that depend on the
+        # position and the bucket ID, and garbage elsewhere, so the result depends on every
+        # rank's shard and a swap of two buckets' shards changes it. All values are integers
+        # of at most 125 in magnitude, so they are exact in BF16.
+        expected = []
+        bucket_id = 0
+        for bucket_group in bucket_groups:
+            rank = bucket_group.intra_distributed_optimizer_instance_rank
+            size = bucket_group.intra_distributed_optimizer_instance_size
+            for bucket in bucket_group.buckets:
+                bucket_id += 1
+                flat = bucket.param_data.view(-1)
+                values = (
+                    torch.arange(flat.numel(), device=flat.device, dtype=torch.float32)
+                    .add(37 * bucket_id)
+                    .remainder(251)
+                    .sub(125)
+                    .to(flat.dtype)
+                )
+                expected.append(values)
+                flat.fill_(-1000.0 - rank)
+                shard = flat.numel() // size
+                flat[rank * shard : (rank + 1) * shard].copy_(
+                    values[rank * shard : (rank + 1) * shard]
+                )
+
+        dispatched = []
+        original = _ParamAndGradBucketGroup.start_param_sync
+
+        def record(bucket_group, *args, **kwargs):
+            dispatched.append(bucket_group)
+            return original(bucket_group, *args, **kwargs)
+
+        with mock.patch.object(_ParamAndGradBucketGroup, "start_param_sync", record):
+            model.start_param_sync()
+        for bucket_group in bucket_groups:
+            bucket_group.finish_param_sync(skip_next_bucket_dispatch=True)
+        torch.cuda.synchronize()
+
+        assert sorted(map(id, dispatched)) == sorted(map(id, bucket_groups))
+        assert dispatched == model.param_gather_bucket_groups()
+        if forward_order:
+            # The actual layer order: the first layer of each dispatched group increases.
+            first_layers = [
+                min(param_layer[p] for bucket in g.buckets for p in bucket.params_list)
+                for g in dispatched
+            ]
+            assert first_layers == sorted(first_layers), first_layers
+            assert first_layers[0] == 0
+            # One list drives the dispatch and the prefetch chain.
+            chain = [g.next_param_gather_bucket_group for g in dispatched]
+            assert chain == dispatched[1:] + [None]
+        else:
+            assert dispatched == bucket_groups
+        gathered = [
+            bucket.param_data.view(-1).clone()
+            for bucket_group in bucket_groups
+            for bucket in bucket_group.buckets
+        ]
+        for got, want in zip(gathered, expected):
+            assert torch.equal(got, want)
+        return gathered
+
+    default_order = run(False)
+    forward_order = run(True)
+    assert len(default_order) == len(forward_order)
+    for a, b in zip(default_order, forward_order):
+        assert torch.equal(a, b)
+
+    Utils.destroy_model_parallel()
+
+
+def test_param_gather_in_forward_order_must_agree_across_ranks():
+    """DDP setup fails on every rank when the ranks of a data-parallel group disagree on
+    param_gather_in_forward_order: their all-gathers would pair different bucket groups."""
+    Utils.initialize_model_parallel()
+    if parallel_state.get_data_parallel_world_size(with_context_parallel=True) == 1:
+        Utils.destroy_model_parallel()
+        pytest.skip("needs a data-parallel group with more than one rank")
+
+    def build(forward_order: bool):
+        ddp_config = DistributedDataParallelConfig(
+            grad_reduce_in_fp32=True,
+            use_distributed_optimizer=True,
+            overlap_grad_reduce=True,
+            overlap_param_gather=True,
+            bucket_size=10000,
+            param_gather_in_forward_order=forward_order,
+        )
+        return DistributedDataParallel(
+            TransformerConfig(num_attention_heads=1, num_layers=1),
+            ddp_config=ddp_config,
+            module=TestModel(95, 95, 2, bias=True).bfloat16(),
+        )
+
+    with pytest.raises(AssertionError, match="param_gather_in_forward_order"):
+        build(forward_order=torch.distributed.get_rank() == 0)
+    for forward_order in (False, True):  # Agreeing ranks build without error.
+        build(forward_order)
+    Utils.destroy_model_parallel()
+
+
+def test_param_gather_in_forward_order_is_keyword_only():
+    """The option does not shift the positional arguments of DistributedDataParallelConfig."""
+    config_fields = {f.name: f for f in dataclasses.fields(DistributedDataParallelConfig)}
+    assert config_fields["param_gather_in_forward_order"].kw_only
+    positional_names = [name for name, f in config_fields.items() if not f.kw_only]
+    index = positional_names.index("use_distributed_optimizer")
+    config = DistributedDataParallelConfig(*([False] * index + [True]))
+    assert config.use_distributed_optimizer
+    assert not config.param_gather_in_forward_order
 
 
 class TestFreeOverlapBuffers:

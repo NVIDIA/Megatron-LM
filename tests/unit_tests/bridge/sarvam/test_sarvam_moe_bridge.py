@@ -326,6 +326,40 @@ class TestSarvamMoEBridge:
         assert resolved is not None
         assert resolved.hf_param == "model.layers.12.attention.query_key_value.weight"
 
+    @pytest.mark.parametrize("canonical", [False, True])
+    def test_lora_concatenated_qkv_export(self, monkeypatch, request, canonical):
+        from tests.unit_tests.test_utilities import Utils
+
+        Utils.initialize_model_parallel()
+        request.addfinalizer(Utils.destroy_model_parallel)
+        config = SimpleNamespace(
+            num_query_groups=2, num_attention_heads=2, kv_channels=1, hidden_size=2
+        )
+        # Native B contains Q0,K0,V0,Q1,K1,V1. Its trailing dimension is rank 1.
+        b = torch.nn.Linear(1, 6, bias=False, device="cuda")
+        b.config = config
+        b.tensor_model_parallel, b.partition_dim = True, 0
+        b.weight.data.copy_(torch.arange(6, device="cuda").reshape(6, 1))
+        adapter = SimpleNamespace(
+            linear_in=torch.nn.Linear(2, 1, bias=False, device="cuda"), linear_out=b
+        )
+        prefix = "decoder.layers.0.self_attention.linear_qkv"
+        suffix = ".adapter.adapter_q" if canonical else ".adapter"
+        bridge = SarvamMoEBridge()
+        monkeypatch.setattr(
+            bridge,
+            "_megatron_global_adapters_info_all_pp_ranks",
+            lambda _: [(prefix + suffix, prefix, False, True, False, 1, 1, 0, 0)],
+        )
+        monkeypatch.setattr(bridge, "_get_adapter_wrap_module", lambda *_: (adapter, None))
+        if canonical:
+            with pytest.raises(ValueError, match="Cannot export canonical Q/K/V"):
+                bridge.build_adapter_conversion_tasks([torch.nn.Module()])
+            return
+        tasks = bridge.build_adapter_conversion_tasks([torch.nn.Module()])
+        result = bridge.materialize_adapter_weights(tasks[prefix])[0].linear_out_weight.weight
+        torch.testing.assert_close(result.flatten(), result.new_tensor([0, 3, 1, 4, 2, 5]))
+
     def test_mapping_registry_parameter_mappings(self):
         bridge = SarvamMoEBridge()
         registry = bridge.mapping_registry()

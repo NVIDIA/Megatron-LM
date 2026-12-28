@@ -15,7 +15,7 @@
 # Adapted from NVIDIA-NeMo/Megatron-Bridge, Apache-2.0.
 # Source: https://github.com/NVIDIA-NeMo/Megatron-Bridge/blob/c0d0e9aed1c15cbcf44d53eca6ba6c5d0dec2a0c/src/megatron/bridge/recipes/common.py
 
-"""Shared pretraining settings; model-specific recipes fill in the model and tokenizer."""
+"""Shared training settings; model-specific recipes fill in the model and tokenizer."""
 
 import os
 
@@ -106,4 +106,72 @@ def _pretrain_common() -> PretrainConfigContainer:
             fully_parallel_save=True,
         ),
         rng=RNGConfig(seed=1234),
+    )
+
+
+def _sft_common() -> PretrainConfigContainer:
+    """Build a fresh, editable native SFT template with packed SQuAD data.
+
+    The caller MUST set cfg.model and configure cfg.tokenizer before validation or
+    training. Dataset preparation is deferred until training. Every call creates
+    fresh config sections without validation/finalization or runtime initialization.
+    Recipes can edit the default checkpoint and TensorBoard paths under
+    ./megatron_experiments/default.
+
+    Returns:
+        A PretrainConfigContainer with SQuAD dataset and native loader settings.
+    """
+    # Optional dataset dependencies are needed only when building an SFT recipe.
+    from megatron.bridge.data.builders.gpt_sft import GPTSFTDatasetConfig
+    from megatron.bridge.data.packing.config import PackedSequenceSpecs
+    from megatron.bridge.data.sft_processing import PromptCompletionSFTPreprocessingConfig
+    from megatron.bridge.data.sources.hf import HFDatasetSourceConfig
+
+    run_dir = os.path.join(os.getcwd(), "megatron_experiments", "default")
+    checkpoint_dir = os.path.join(run_dir, "checkpoints")
+    optimizer, scheduler = distributed_fused_adam_with_cosine_annealing(
+        lr_warmup_iters=50, lr_decay_iters=None, max_lr=5e-6, min_lr=0.0, adam_beta2=0.98
+    )
+
+    return PretrainConfigContainer(
+        model=None,  # type: ignore[arg-type]  # Filled by the model-specific recipe before use.
+        train=TrainingConfig(train_iters=1000, global_batch_size=128, micro_batch_size=1),
+        validation=ValidationConfig(eval_interval=100, eval_iters=32),
+        optimizer=optimizer,
+        scheduler=scheduler,
+        ddp=DistributedDataParallelConfig(check_for_nan_in_grad=True, grad_reduce_in_fp32=True),
+        data=DataConfig(
+            dataset=GPTSFTDatasetConfig(
+                seq_length=2048,
+                hf_dataset=HFDatasetSourceConfig(dataset_name="squad"),
+                hf_validation_proportion=0.1,
+                do_test=False,
+                preprocessing=PromptCompletionSFTPreprocessingConfig(
+                    prompt_column="input", completion_column="output", separator=" "
+                ),
+                enable_offline_packing=True,
+                offline_packing_specs=PackedSequenceSpecs(
+                    packed_sequence_size=2048, pad_seq_to_mult=1
+                ),
+                dataset_kwargs={"pad_to_max_length": True},
+                seed=5678,
+            ),
+            dataloader=DataloaderConfig(
+                dataloader_type="cyclic", num_workers=1, persistent_workers=False
+            ),
+        ),
+        logger=LoggerConfig(
+            log_interval=1,
+            tensorboard_dir=os.path.join(run_dir, "tb_logs"),
+            log_timers_to_tensorboard=True,
+        ),
+        tokenizer=TokenizerConfig(tokenizer_type="HuggingFaceTokenizer"),
+        checkpoint=CheckpointConfig(
+            save_interval=100,
+            save=checkpoint_dir,
+            load=checkpoint_dir,
+            ckpt_format="torch_dist",
+            fully_parallel_save=True,
+        ),
+        rng=RNGConfig(seed=5678),
     )

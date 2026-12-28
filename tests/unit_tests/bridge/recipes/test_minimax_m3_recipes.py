@@ -1,6 +1,6 @@
 # Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 
-"""The MiniMax-M3 recipe builds, serializes and finalizes as a native MLM config, offline."""
+"""The MiniMax-M3 pretraining and SFT recipes build, serialize and finalize as native MLM configs, offline."""
 
 import functools
 from copy import deepcopy
@@ -9,15 +9,18 @@ import pytest
 import torch
 from transformers import MiniMaxM3VLConfig
 
+from megatron.bridge.data.builders.gpt_sft import GPTSFTDatasetConfig
 from megatron.bridge.models.minimax.minimax_m3.minimax_m3_config import MiniMaxM3ModelConfig
 from megatron.bridge.models.minimax.minimax_m3.recipes.h100.minimax_m3 import (
     minimax_m3_pretrain_256gpu_h100_bf16_config,
+    minimax_m3_sft_128gpu_h100_bf16_config,
 )
 from megatron.core.datasets.gpt_dataset import MockGPTDataset
 from megatron.core.fusions.fused_bias_geglu import quick_gelu
 from megatron.core.transformer.enums import AttnBackend
 from megatron.training.argument_utils import resolve_tokenizer_vocab_size
 from megatron.training.config import PretrainConfigContainer, container
+from megatron.training.datasets.utils import get_training_data_sequence_length
 from megatron.training.vocab_utils import build_tokenizer_and_pad_vocab_size
 
 MODEL_ID = "MiniMaxAI/MiniMax-M3"
@@ -229,3 +232,40 @@ def test_mock_vocabulary_is_the_tokenizer_vocabulary():
     )
     resolve_tokenizer_vocab_size(cfg)
     assert cfg.model.vocab_size == 32000 and tokenizer.eod == 31999
+
+
+def test_sft_recipe_validates_serializes_and_finalizes(hf_config_reads, tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(container, "safe_get_world_size", lambda: 128)
+    cfg = minimax_m3_sft_128gpu_h100_bf16_config()
+    assert hf_config_reads == [MODEL_ID]
+    assert type(cfg.model) is MiniMaxM3ModelConfig
+    assert cfg.forward_step == "megatron.training.forward_steps.llm_step:forward_step"
+    before = deepcopy(cfg.to_dict())
+    cfg.validate()
+    assert cfg.to_dict() == before
+    # Every call builds fresh config sections.
+    assert minimax_m3_sft_128gpu_h100_bf16_config().to_dict() == before
+
+    restored = PretrainConfigContainer.from_dict(before)
+    assert restored.to_dict() == before
+    restored.finalize()
+    # Offline packing: fixed-width 4096-token rows that carry sequence boundaries.
+    assert isinstance(restored.data.dataset, GPTSFTDatasetConfig) and restored.data.has_cu_seqlens()
+    assert get_training_data_sequence_length(restored) == 4096
+    assert restored.model.transformer.max_seq_length_per_sample == 4096
+    # The bf16_mixed preset resolves at finalize.
+    assert restored.model.transformer.bf16 and restored.optimizer.bf16
+    assert restored.model.transformer.params_dtype is torch.bfloat16
+    assert not (tmp_path / "megatron_experiments").exists()
+
+
+def test_offline_packed_sft_recipe_feeds_one_pack_per_micro_batch(monkeypatch):
+    """Core joins a micro batch's packed rows as if each row's boundaries reached the full width,
+    so offline packs need micro_batch_size 1, and every data-parallel rank gets whole packs."""
+    monkeypatch.setattr(container, "safe_get_world_size", lambda: 128)
+    cfg = minimax_m3_sft_128gpu_h100_bf16_config()
+    cfg.finalize()
+    assert cfg.data.dataset.enable_offline_packing
+    assert cfg.train.micro_batch_size == 1
+    assert cfg.train.global_batch_size % cfg.get_data_parallel_size() == 0

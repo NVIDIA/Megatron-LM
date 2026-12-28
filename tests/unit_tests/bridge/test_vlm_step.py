@@ -93,7 +93,7 @@ def test_hf_encoder_and_megatron_decoder_backward(step_runtime):
 
 @pytest.mark.parametrize(
     "step_runtime,packed",
-    [((1, 1), False), ((1, 1), True), ((2, 1), False), ((1, 2), True)],
+    [((1, 1), False), ((1, 1), True), ((2, 1), False), ((2, 1), True), ((1, 2), True)],
     indirect=["step_runtime"],
 )
 def test_qwen35_megatron_encoder_and_hybrid_decoder_backward(step_runtime, packed):
@@ -134,7 +134,8 @@ def test_qwen35_megatron_encoder_and_hybrid_decoder_backward(step_runtime, packe
     )
     if packed:
         sample.update(cu_seqlens_q=torch.tensor([0, 8, 16], dtype=torch.int32), max_seqlen_q=8)
-    output, loss_func = vlm_step.forward_step(iter([sample]), model)
+    iterator = iter([sample]) if model.pg_collection.tp.rank() == 0 else None
+    output, loss_func = vlm_step.forward_step(iterator, model)
     loss, count, _ = loss_func(output)
     assert torch.isfinite(loss) and count == 16 // cfg.transformer.context_parallel_size
     loss.backward()
@@ -176,5 +177,5 @@ def test_model_returned_mask_controls_loss(step_runtime):
 
 
 def test_missing_model_parallel_iterator_is_explicit():
-    with pytest.raises(ValueError, match="every model-parallel rank"):
+    with pytest.raises(ValueError, match="TP rank zero"):
         vlm_step.get_batch(None, pre_process=True, post_process=True, use_mtp=False)

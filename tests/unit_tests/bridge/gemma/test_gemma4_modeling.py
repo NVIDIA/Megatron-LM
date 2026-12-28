@@ -55,16 +55,22 @@ from megatron.bridge.models.gemma.modeling_gemma4.model import (
     _logit_softcapping,
     _patch_ple_block_threading,
     gemma4_block_spec,
+    gemma4_dense_te_attention_unavailable_reason,
     get_gemma4_layer_spec,
+    reject_gemma4_dense_document_masks,
     stack_gemma4_layer_masks,
     wire_gemma4_kv_sharing,
 )
 from megatron.core import parallel_state, tensor_parallel
+from megatron.core.datasets.gpt_dataset import _get_ltor_masks_and_position_ids
+from megatron.core.extensions.transformer_engine import HAVE_TE
 from megatron.core.models.common.embeddings.rotary_pos_embedding import apply_rotary_pos_emb
 from megatron.core.ops.norm.torch_norm import WrappedTorchNorm
+from megatron.core.packed_seq_params import PackedSeqParams
 from megatron.core.process_groups_config import ProcessGroupCollection
-from megatron.core.transformer.enums import AttnMaskType
+from megatron.core.transformer.enums import AttnBackend, AttnMaskType
 from megatron.core.transformer.transformer_layer import TransformerLayer
+from megatron.core.utils import get_batch_on_this_cp_rank
 from megatron.training.config.instantiate_utils import instantiate
 from tests.unit_tests.test_utilities import Utils, clear_nvte_env_vars
 
@@ -174,6 +180,115 @@ class TestGemma4LayerSpec:
         )
         assert layer_spec.submodules.post_self_attn_layernorm is Gemma4RMSNorm
         assert layer_spec.submodules.post_mlp_layernorm is Gemma4RMSNorm
+
+    def test_get_gemma4_layer_spec_with_te_builds_from_te(self):
+        """use_transformer_engine=True routes attention through TE, which is what allows CP > 1."""
+        pytest.importorskip("transformer_engine")
+        from megatron.core.extensions.transformer_engine import (
+            TEColumnParallelLinear,
+            TEDotProductAttention,
+        )
+
+        attention = get_gemma4_layer_spec(
+            _config(), use_transformer_engine=True
+        ).submodules.self_attention
+
+        assert attention.module is Gemma4DenseSelfAttention
+        assert attention.submodules.core_attention is TEDotProductAttention
+        assert attention.submodules.linear_qkv is TEColumnParallelLinear
+
+    @pytest.mark.parametrize("use_bidirectional_attention", [None, "vision"])
+    def test_get_gemma4_layer_spec_keeps_local_attention_for_vision_language(
+        self, use_bidirectional_attention
+    ):
+        """Causal vision-language models also pass masks (padding, document boundaries)."""
+        cfg = _config(
+            text_config=SimpleNamespace(use_bidirectional_attention=use_bidirectional_attention)
+        )
+
+        attention = get_gemma4_layer_spec(
+            cfg, use_transformer_engine=True
+        ).submodules.self_attention
+
+        assert attention.submodules.core_attention is Gemma4DotProductAttention
+
+    @pytest.mark.parametrize(
+        ("use_transformer_engine", "fields", "reason"),
+        [
+            (False, {}, "Transformer Engine is not available"),
+            (True, {}, None),
+            (True, {"transformer_impl": "local"}, "transformer_impl is local"),
+            (True, {"attention_backend": AttnBackend.local}, "attention_backend is local"),
+            (True, {"text_config": None}, "vision-language"),
+            (
+                True,
+                {"text_config": SimpleNamespace(use_bidirectional_attention=None)},
+                "vision-language",
+            ),
+            (
+                True,
+                {"text_config": SimpleNamespace(use_bidirectional_attention="vision")},
+                "vision-language",
+            ),
+        ],
+    )
+    def test_gemma4_dense_te_attention_unavailable_reason(
+        self, use_transformer_engine, fields, reason
+    ):
+        got = gemma4_dense_te_attention_unavailable_reason(
+            _config(**fields), use_transformer_engine
+        )
+
+        if reason is None:
+            assert got is None
+        else:
+            assert reason in got
+
+    @pytest.mark.parametrize(
+        ("packed_seq_params", "raises"),
+        [
+            (None, True),
+            (PackedSeqParams(qkv_format="sbhd", max_seqlen_q=4, max_seqlen_kv=4), True),
+            (PackedSeqParams(qkv_format="thd"), False),
+        ],
+        ids=["unpacked", "sbhd", "thd"],
+    )
+    def test_reject_gemma4_dense_document_masks(self, packed_seq_params, raises):
+        """Only THD packed sequences keep documents apart, so only they skip the mask check."""
+        tokens = torch.tensor([10, 0, 20, 21])  # 0 ends the first document
+        mask, _, _ = _get_ltor_masks_and_position_ids(
+            tokens,
+            eod_token=0,
+            reset_position_ids=False,
+            reset_attention_mask=True,
+            eod_mask_loss=False,
+            create_attention_mask=True,
+        )
+
+        if raises:
+            with pytest.raises(ValueError, match="reset_attention_mask"):
+                reject_gemma4_dense_document_masks(mask[None], packed_seq_params)
+        else:
+            reject_gemma4_dense_document_masks(mask[None], packed_seq_params)
+
+    @pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
+    def test_reject_gemma4_dense_document_masks_under_cuda_graph_capture(self):
+        """A causal mask passes inside CUDA graph capture, which cannot read a flag on the host."""
+        tokens = torch.tensor([10, 0, 20, 21], device="cuda")
+        mask, _, _ = _get_ltor_masks_and_position_ids(
+            tokens,
+            eod_token=0,
+            reset_position_ids=False,
+            reset_attention_mask=False,
+            eod_mask_loss=False,
+            create_attention_mask=True,
+        )
+
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            reject_gemma4_dense_document_masks(mask[None], None)
+        graph.replay()
+        torch.cuda.synchronize()
 
     def test_double_wide_mlp_only_applies_to_shared_kv_layers(self, monkeypatch):
         mlp_builders = []
@@ -1878,6 +1993,8 @@ class TestGemma4SharedKVTraining:
         # final norm stop assuming CUDA, and MCore's torch.compile'd activations run eagerly.
         monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
         monkeypatch.setattr(torch.cuda, "current_device", lambda: "cpu")
+        # Build the local spec even when TE is installed: TE layers need CUDA.
+        monkeypatch.setattr("megatron.bridge.models.gemma.gemma4_builder.HAVE_TE", False)
         monkeypatch.setattr(
             "megatron.core.transformer.transformer_block.LayerNormImpl", WrappedTorchNorm
         )
@@ -1990,6 +2107,198 @@ class TestGemma4SharedKVTraining:
         assert (
             torch.count_nonzero(model.decoder.layers[3].self_attention.k_layernorm.weight.grad) > 0
         )
+
+
+@pytest.mark.skipif(
+    not (torch.cuda.is_available() and HAVE_TE), reason="needs a GPU and Transformer Engine"
+)
+class TestGemma4DenseTEAttention:
+    """A small dense model on TE attention, as the builder makes it when TE is available."""
+
+    SEQ = 256
+
+    @staticmethod
+    def _hf_config(global_head_dim):
+        # Sliding and global layers alternate; the last two reuse the first two layers' K/V.
+        return Gemma4TextConfig(
+            hidden_size=256,
+            intermediate_size=512,
+            num_hidden_layers=4,
+            num_attention_heads=4,
+            num_key_value_heads=2,
+            num_global_key_value_heads=2,
+            head_dim=64,
+            global_head_dim=global_head_dim,
+            layer_types=["sliding_attention", "full_attention"] * 2,
+            sliding_window=64,
+            num_kv_shared_layers=2,
+            hidden_size_per_layer_input=16,
+            vocab_size=256,
+            vocab_size_per_layer_input=256,
+            enable_moe_block=False,
+            rope_parameters={
+                "full_attention": {
+                    "partial_rotary_factor": 0.25,
+                    "rope_theta": 1_000_000.0,
+                    "rope_type": "proportional",
+                },
+                "sliding_attention": {"rope_theta": 10_000.0, "rope_type": "default"},
+            },
+        )
+
+    def _build(self, hf_config, *, seed, context_parallel_size=1):
+        model_config = Gemma4Bridge().hf_config_to_model_config(hf_config)
+        model_config.seq_length = self.SEQ
+        model_config.make_vocab_size_divisible_by = 1
+        model_config.context_parallel_size = context_parallel_size
+        # TE runs sliding-window attention under CP only with all_gather or a2a, not with p2p.
+        model_config.cp_comm_type = "all_gather"
+        # At Gemma 4's softmax scale of 1.0, random-init attention is nearly argmax, and bf16
+        # rounding alone moves gradients by tens of percent. 1/8 = 1/sqrt(sliding head_dim 64).
+        model_config.softmax_scale = 0.125
+        model_config.bf16 = True
+        model_config.params_dtype = torch.bfloat16
+        model_config.gradient_accumulation_fusion = False
+        model_config.cross_entropy_loss_fusion = False
+        model_config.finalize()
+        torch.manual_seed(seed)
+        model = Gemma4DenseModelBuilder(model_config).build_model(
+            pg_collection=ProcessGroupCollection.use_mpu_process_groups()
+        )
+        # The per-layer-input modules the builder attaches after construction start on the CPU.
+        return model.cuda().to(torch.bfloat16)
+
+    def _loss_and_grads(self, hf_config, context_parallel_size, state_dict=None):
+        """Mean token loss and gradients of one forward and backward pass, summed over CP ranks."""
+        Utils.initialize_model_parallel(1, 1, context_parallel_size=context_parallel_size)
+        try:
+            tensor_parallel.model_parallel_cuda_manual_seed(0)
+            model = self._build(hf_config, seed=0, context_parallel_size=context_parallel_size)
+            if state_dict is not None:
+                model.load_state_dict(state_dict)
+            generator = torch.Generator().manual_seed(1)
+            batch = {
+                "tokens": torch.randint(0, 256, (2, self.SEQ), generator=generator).cuda(),
+                "labels": torch.randint(0, 256, (2, self.SEQ), generator=generator).cuda(),
+                "position_ids": torch.arange(self.SEQ, device="cuda").expand(2, -1).contiguous(),
+            }
+            cp_group = parallel_state.get_context_parallel_group()
+            if context_parallel_size > 1:
+                batch = get_batch_on_this_cp_rank(batch, dynamic_cp=False, cp_group=cp_group)
+            losses = model(
+                input_ids=batch["tokens"],
+                position_ids=batch["position_ids"],
+                attention_mask=None,
+                labels=batch["labels"],
+            )
+            # This rank's share of the mean over all 2 * SEQ tokens.
+            loss = losses.float().sum() / (2 * self.SEQ)
+            loss.backward()
+            loss = loss.detach()
+            torch.distributed.all_reduce(loss, group=cp_group)
+            grads = {}
+            for name, param in model.named_parameters():
+                if param.grad is not None:
+                    grads[name] = param.grad.detach().float().clone()
+                    # Parameters are replicated across CP ranks, as across data-parallel ranks.
+                    torch.distributed.all_reduce(grads[name], group=cp_group)
+            return loss.item(), grads, model.state_dict()
+        finally:
+            Utils.destroy_model_parallel()
+
+    @pytest.mark.parametrize("global_head_dim", [128, 512])
+    def test_context_parallel_matches_one_rank(self, global_head_dim):
+        """CP=2 gives CP=1's loss and gradients, for sliding, global and shared-K/V layers."""
+        if Utils.world_size % 2:
+            pytest.skip("needs an even number of ranks")
+        hf_config = self._hf_config(global_head_dim)
+        loss_cp1, grads_cp1, state_dict = self._loss_and_grads(hf_config, 1)
+        try:
+            loss_cp2, grads_cp2, _ = self._loss_and_grads(hf_config, 2, state_dict)
+        except ValueError as error:
+            if "No dot product attention backend" not in str(error):
+                raise
+            pytest.skip(f"TE has no context-parallel attention for head_dim {global_head_dim}")
+
+        # On B200, CP=2 is within 1e-4 (loss) and 4e-2 (gradients) of CP=1. Giving CP ranks
+        # the wrong RoPE positions moves them by more than 1.5e-3 and 0.6.
+        assert loss_cp2 == pytest.approx(loss_cp1, rel=5e-4)
+        for layer in range(hf_config.num_hidden_layers):
+            names = [name for name in grads_cp1 if name.startswith(f"decoder.layers.{layer}.")]
+            cp1 = torch.cat([grads_cp1[name].flatten() for name in names])
+            cp2 = torch.cat([grads_cp2[name].flatten() for name in names])
+            error = ((cp2 - cp1).norm() / cp1.norm()).item()
+            assert error < 0.1, f"layer {layer + 1}: relative gradient error {error:.1e}"
+
+    @pytest.mark.parametrize("reset_attention_mask", [False, True])
+    def test_rejects_masks_that_te_attention_would_ignore(self, reset_attention_mask):
+        """A document-reset mask raises, since TE causal attention would let documents mix."""
+        Utils.initialize_model_parallel(1, 1)
+        try:
+            tensor_parallel.model_parallel_cuda_manual_seed(0)
+            model = self._build(self._hf_config(128), seed=0)
+            tokens = torch.randint(1, 256, (self.SEQ,), device="cuda")
+            tokens[self.SEQ // 2] = 0  # the first document ends here
+            # The mask Megatron's GPT dataset makes; True hides a key.
+            mask, _, position_ids = _get_ltor_masks_and_position_ids(
+                tokens,
+                eod_token=0,
+                reset_position_ids=False,
+                reset_attention_mask=reset_attention_mask,
+                eod_mask_loss=False,
+                create_attention_mask=True,
+            )
+            inputs = {
+                "input_ids": tokens[None],
+                "position_ids": position_ids[None],
+                "attention_mask": mask[None],
+            }
+            if reset_attention_mask:
+                with pytest.raises(ValueError, match="reset_attention_mask"):
+                    model(**inputs)
+            else:
+                # A causal mask asks for nothing beyond what TE causal attention does.
+                model(**inputs)
+        finally:
+            Utils.destroy_model_parallel()
+
+    def test_loads_a_checkpoint_saved_with_the_local_attention(
+        self, monkeypatch, tmp_path_dist_ckpt
+    ):
+        """TE's core attention adds no checkpoint entries, so local-attention checkpoints load."""
+        from megatron.core import dist_checkpointing
+        from megatron.core.extensions.transformer_engine import TEDotProductAttention
+        from tests.unit_tests.dist_checkpointing import TempNamedDir
+
+        Utils.initialize_model_parallel(1, 1)
+        try:
+            tensor_parallel.model_parallel_cuda_manual_seed(0)
+            hf_config = self._hf_config(global_head_dim=128)
+            with monkeypatch.context() as patched:
+                patched.setattr("megatron.bridge.models.gemma.gemma4_builder.HAVE_TE", False)
+                local = self._build(hf_config, seed=0)
+            model = self._build(hf_config, seed=1)
+            qkv = "decoder.layers.1.self_attention.linear_qkv.weight"
+            # Different weights before loading, so equal weights after it come from the checkpoint.
+            assert not torch.equal(model.state_dict()[qkv], local.state_dict()[qkv])
+            assert isinstance(
+                local.decoder.layers[1].self_attention.core_attention, Gemma4DotProductAttention
+            )
+            assert isinstance(
+                model.decoder.layers[1].self_attention.core_attention, TEDotProductAttention
+            )
+
+            with TempNamedDir(tmp_path_dist_ckpt / "gemma4_dense_local_attention") as ckpt_dir:
+                dist_checkpointing.save(local.sharded_state_dict(), ckpt_dir)
+                model.load_state_dict(dist_checkpointing.load(model.sharded_state_dict(), ckpt_dir))
+
+            expected = dict(local.named_parameters())
+            loaded = dict(model.named_parameters())
+            assert loaded.keys() == expected.keys()
+            for name, param in loaded.items():
+                torch.testing.assert_close(param, expected[name], rtol=0, atol=0, msg=name)
+        finally:
+            Utils.destroy_model_parallel()
 
 
 class TestGemma4PLEHelpers:

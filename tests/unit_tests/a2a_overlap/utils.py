@@ -226,21 +226,19 @@ def get_test_config(num_layers=1, num_moe_experts=8, extra_kwargs={}, moe_groupe
 
 
 def get_valid_token_dispatcher_types():
-    from megatron.core.transformer.moe.fused_a2a import HAVE_DEEP_EP, HAVE_HYBRIDEP
+    from megatron.core.transformer.moe.fused_a2a import HAVE_HYBRIDEP
 
-    if HAVE_HYBRIDEP or HAVE_DEEP_EP:
+    if HAVE_HYBRIDEP:
         return ["alltoall", "flex"]
     else:
         return ["alltoall"]
 
 
 def get_valid_flex_dispatcher_backend():
-    from megatron.core.transformer.moe.fused_a2a import HAVE_DEEP_EP, HAVE_HYBRIDEP
+    from megatron.core.transformer.moe.fused_a2a import HAVE_HYBRIDEP
 
     if HAVE_HYBRIDEP:
         return "hybridep"
-    elif HAVE_DEEP_EP:
-        return "deepep"
     else:
         return None
 
@@ -248,9 +246,8 @@ def get_valid_flex_dispatcher_backend():
 def get_valid_flex_dispatcher_backends():
     """Flex backends to sweep in the overlap tests.
 
-    Returns the primary available backend (hybridep preferred, else deepep) plus ``ncclep`` when
-    its TransformerEngine NCCL EP build is present, so each overlap test exercises ncclep alongside
-    the existing reference backend.
+    Returns hybridep when it is available plus ``ncclep`` when its TransformerEngine NCCL EP build
+    is present, so each overlap test exercises ncclep alongside the existing reference backend.
     """
     from tests.unit_tests.test_utilities import is_nccl_ep_available
 

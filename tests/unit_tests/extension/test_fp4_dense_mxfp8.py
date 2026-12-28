@@ -251,6 +251,7 @@ class TestFp4DenseMxfp8Model:
                 moe_ffn_hidden_size=128,
                 moe_router_topk=2,
                 moe_grouped_gemm=True,
+                moe_token_dispatcher_type="alltoall",
             )
         kwargs.update(overrides)
         config = TransformerConfig(**kwargs)
@@ -332,7 +333,7 @@ class TestFp4DenseMxfp8Model:
         model = self._model()
         tokens = torch.randint(0, 256, (2, 128), device="cuda")
         position_ids = torch.arange(128, device="cuda").unsqueeze(0).expand(2, -1)
-        with get_fp4_context(model.config):
+        with get_fp4_context(model.config, pg_collection=model.pg_collection):
             logits = model(tokens, position_ids, attention_mask=None)
         logits.float().sum().backward()
         assert torch.isfinite(logits).all()

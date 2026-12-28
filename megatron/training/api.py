@@ -8,16 +8,12 @@ from functools import partial
 from megatron.core.enums import ModelType
 from megatron.training.callbacks import Callback, CallbackManager
 from megatron.training.config import PretrainConfigContainer
-from megatron.training.datasets.providers import build_gpt_datasets
+from megatron.training.datasets import providers
+from megatron.training.datasets.base import CustomDatasetConfig, get_dataset_provider
 from megatron.training.global_vars import set_run_config
 from megatron.training.models.gpt import GPTModelConfig
 from megatron.training.models.hybrid import HybridModelConfig
 from megatron.training.training import pretrain as pretrain_loop
-
-
-def _built_on_every_rank(vp_stage: int | None = None, is_packed_sequence: bool = False) -> bool:
-    """``build_gpt_datasets`` rank predicate that builds the datasets on every rank."""
-    return True
 
 
 def pretrain(
@@ -29,9 +25,7 @@ def pretrain(
 
     Supports builder-backed GPT/Hybrid models (including their VLM subclasses)
     with datasets and dataloaders described by ``config.data``. The VLM step
-    reads its own batch on every model-parallel rank, so with it the datasets
-    are built on every rank; other steps keep the GPT rule
-    (``megatron.training.datasets.providers.is_dataset_built_on_rank``). Custom
+    reads on TP rank zero of each pipeline stage and broadcasts within TP. Custom
     model providers use ``megatron.training.training.pretrain`` directly.
     Config-only checkpoint save/resume currently supports ``torch_dist``;
     legacy CLI MoE upcycling is not supported by this entrypoint.
@@ -67,9 +61,26 @@ def pretrain(
             )
     config.validate()
     set_run_config(config)
-    built_on_rank = _built_on_every_rank if step is vlm_step else None
-    provider = partial(build_gpt_datasets, data_config=config.data, built_on_rank=built_on_rank)
+    dataset = config.data.dataset
+    built_on_rank = (
+        providers.is_vlm_dataset_rank if step is vlm_step else providers.is_dataset_built_on_rank
+    )
+    if isinstance(dataset, CustomDatasetConfig):
+        provider = partial(
+            providers.call_dataset_provider,
+            provider=get_dataset_provider(dataset),
+            data_config=config.data,
+            built_on_rank=built_on_rank,
+        )
+    else:
+        provider = partial(
+            providers.build_gpt_datasets, data_config=config.data, built_on_rank=built_on_rank
+        )
     provider.is_distributed = True
     pretrain_loop(
-        config, provider, ModelType.encoder_or_decoder, forward_step_func, callbacks=callbacks
+        config,
+        provider,
+        ModelType.encoder_or_decoder,
+        forward_step_func,
+        callbacks=callbacks,
     )

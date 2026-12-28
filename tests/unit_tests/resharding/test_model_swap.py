@@ -288,6 +288,7 @@ def test_swap_grouped_hybrid_pipeline(src_pattern, dst_pattern):
                 pipeline_model_parallel_size=pp,
                 pipeline_dtype=torch.float32,
                 num_moe_experts=2,
+                moe_token_dispatcher_type="alltoall",
                 moe_grouped_gemm=True,
                 moe_router_enable_expert_bias=True,
                 moe_router_score_function="sigmoid",
@@ -762,6 +763,76 @@ def test_repeated_refit_matches_fresh_models_and_reuses_plan(src_tp: int, precis
     Utils.destroy_model_parallel()
     gc.collect()
     torch.cuda.empty_cache()
+
+
+@pytest.mark.parametrize(
+    "tp,src_ep,dst_ep", [(1, 2, 4), (1, 4, 2), (1, 4, 8), (1, 8, 1), (2, 4, 8)]
+)
+def test_refit_expert_weights_and_replicated_bias(tp, src_ep, dst_ep):
+    """Refit numbered grouped-expert FC2 weights and replicated biases across EP layouts."""
+    from megatron.core.inference.shards import build_inference_pg_collection
+
+    Utils.initialize_distributed()
+    world = dist.get_world_size()
+    if world % src_ep or world % dst_ep or world % tp:
+        pytest.skip("WORLD_SIZE must support both expert layouts")
+
+    Utils.initialize_model_parallel(
+        tensor_model_parallel_size=tp,
+        expert_model_parallel_size=src_ep,
+        expert_tensor_parallel_size=1,
+    )
+    src_pgs = ProcessGroupCollection.use_mpu_process_groups()
+    dst_pgs = build_inference_pg_collection(
+        world_size=world, tp_size=tp, ep_size=dst_ep, expt_tp_size=1
+    )
+    num_experts = 8
+    weights = torch.arange(num_experts * 64, device="cuda", dtype=torch.float32).view(-1, 8, 8)
+    biases = torch.arange(num_experts * 8, device="cuda", dtype=torch.float32).view(-1, 8)
+
+    def build(pg, *, source):
+        model = torch.nn.Module()
+        model.config = types.SimpleNamespace(num_moe_experts=num_experts)
+        model.pg_collection = pg
+        model.experts = torch.nn.Module()
+        fc2 = model.experts.linear_fc2 = torch.nn.Module()
+        count = num_experts // pg.ep.size()
+        start = pg.ep.rank() * count
+        use_expert_pgs = pg.ep.size() > 1 or pg.expt_tp.size() != pg.tp.size()
+        for local_idx in range(count):
+            expert = start + local_idx
+            weight = torch.nn.Parameter(
+                weights[expert].clone() if source else torch.full_like(weights[expert], -1)
+            )
+            bias = torch.nn.Parameter(
+                biases[expert].clone() if source else torch.full_like(biases[expert], -1)
+            )
+            weight.allreduce = bias.allreduce = not use_expert_pgs
+            # Mirror TEGroupedLinear metadata: weights stay TP-marked even at ETP=1, while
+            # FC2 biases are replicated across ETP.
+            weight.tensor_model_parallel = True
+            weight.partition_dim = 1
+            bias.tensor_model_parallel = False
+            fc2.register_parameter(f"weight{local_idx}", weight)
+            fc2.register_parameter(f"bias{local_idx}", bias)
+        return model
+
+    clear_all_caches()
+    try:
+        source = build(src_pgs, source=True)
+        target = build(dst_pgs, source=False)
+        swap_model_weights(source, target, refit_method="nccl")
+
+        fc2 = target.experts.linear_fc2
+        count = num_experts // dst_ep
+        for local_idx in range(count):
+            expert = dst_pgs.ep.rank() * count + local_idx
+            assert torch.equal(getattr(fc2, f"weight{local_idx}"), weights[expert])
+            assert torch.equal(getattr(fc2, f"bias{local_idx}"), biases[expert])
+    finally:
+        clear_all_caches()
+        _destroy_pg_collection(dst_pgs)
+        Utils.destroy_model_parallel()
 
 
 def test_refit_reshards_expert_tensor_parallel_weights_and_executes_them():

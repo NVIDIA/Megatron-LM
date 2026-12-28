@@ -21,6 +21,7 @@ from megatron.core.models.hybrid.shortcut_block import ShortcutMoEBlock
 from megatron.core.packed_seq_params import PackedSeqParams
 from megatron.core.process_groups_config import ProcessGroupCollection
 from megatron.core.tensor_observation import capture_tensor_observations
+from megatron.core.transformer.layer_interface import AuxInputs
 from megatron.core.transformer.module import Float16Module
 from megatron.core.transformer.moe.moe_layer import MoELayer, MoESubmodules
 from megatron.core.transformer.moe.moe_logging import MoEMetricsTracker, get_moe_metrics_tracker
@@ -64,7 +65,6 @@ HAVE_DENSE_ROUTER_FUSION = (
 @pytest.mark.parametrize(
     "backend,routing_map_mode,num_experts,capacity_factor,expected_dtype",
     [
-        ("deepep", "bool", 8, None, torch.int64),
         ("ncclep", "bool", 8, None, torch.int64),
         ("hybridep", "bool", 8, None, None),
         ("hybridep", "indices", 1 << 15, None, torch.int16),
@@ -329,7 +329,9 @@ def test_shortcut_router_receives_runtime_cp():
             mlp=mlp, _maybe_unflatten_for_moe=Mock(return_value=(hidden, padding_mask, None, None))
         ),
     )
-    ShortcutMoEBlock._moe_router_preprocess(block, hidden, padding_mask, packed)
+    ShortcutMoEBlock._moe_router_preprocess(
+        block, hidden, AuxInputs(padding_mask=padding_mask, packed_seq_params=packed)
+    )
     mlp.route.assert_called_once_with(hidden, padding_mask, packed_seq_params=packed)
 
 
@@ -431,6 +433,7 @@ class TestDynamicCPRouterDistributed:
             moe_router_load_balancing_type="aux_loss",
             moe_router_topk=2,
             moe_aux_loss_coeff=1.0,
+            moe_token_dispatcher_type="alltoall",
             calculate_per_token_loss=True,
             bf16=True,
             params_dtype=torch.bfloat16,
@@ -584,6 +587,7 @@ class TestPerTokenAuxLossCudaGraph:
             moe_router_load_balancing_type=load_balancing_type,
             moe_router_topk=2,
             moe_aux_loss_coeff=1e-2,
+            moe_token_dispatcher_type="alltoall",
             calculate_per_token_loss=True,
             bf16=True,
             params_dtype=torch.bfloat16,
@@ -680,6 +684,7 @@ class TestTop2Router:
             moe_router_load_balancing_type="aux_loss",
             moe_router_topk=2,
             moe_aux_loss_coeff=0,
+            moe_token_dispatcher_type="alltoall",
             bf16=True,
             params_dtype=torch.bfloat16,
             add_bias_linear=False,
@@ -787,10 +792,10 @@ class TestTop2Router:
         not torch.cuda.is_available() or not HAVE_DENSE_ROUTER_FUSION,
         reason="TE dense fused router output is not available",
     )
-    @pytest.mark.parametrize("backend", ["deepep", "ncclep"])
+    @pytest.mark.parametrize("backend", ["ncclep"])
     @pytest.mark.parametrize("topk", [2, 4])
     def test_router_diagnostics_accept_dense_routing_indices(self, monkeypatch, backend, topk):
-        """With TE dense fused output, flex deepep/ncclep return int64 [num_tokens, topk]
+        """With TE dense fused output, flex ncclep returns int64 [num_tokens, topk]
         indices next to compact probs; the diagnostics need the bool [num_tokens, num_experts]
         map (topk == num_experts used to misread ids as flags)."""
         monkeypatch.setattr(
@@ -987,6 +992,7 @@ class TestTop2Router:
             moe_aux_loss_coeff=0.001,
             moe_router_aux_loss_fusion=fused,
             moe_router_dtype="fp32",
+            moe_token_dispatcher_type="alltoall",
             params_dtype=torch.float32,
             add_bias_linear=False,
         )
@@ -1118,9 +1124,9 @@ class TestTop2Router:
     @pytest.mark.parametrize(
         "dispatcher,backend,capacity_factor,rank_capacity_factor",
         [
-            ("allgather", "deepep", None, None),
-            ("alltoall", "deepep", None, None),
-            ("flex", "deepep", None, None),
+            ("allgather", None, None, None),
+            ("alltoall", None, None, None),
+            ("flex", "ncclep", None, None),
             ("flex", "deepepv2", None, None),
             ("flex", "hybridep", 1.0, None),
             ("flex", "hybridep", None, 1.0),
@@ -1446,6 +1452,8 @@ class TestAuxLossFreeTop2Router:
             num_moe_experts=num_moe_experts,
             use_cpu_initialization=True,
             expert_model_parallel_size=8,
+            # Under the flex default, fused routing returns dense indices instead of a bool map.
+            moe_token_dispatcher_type="alltoall",
             moe_router_load_balancing_type="none",  # No aux loss
             moe_router_score_function="sigmoid",  # Using sigmoid scoring
             moe_router_enable_expert_bias=True,  # Enable expert bias
@@ -1522,7 +1530,7 @@ class TestAuxLossFreeTop2Router:
         self.router = self.router.cuda()
         self.router.config.moe_router_fusion = True
         self.router.config.moe_token_dispatcher_type = "flex"
-        self.router.config.moe_flex_dispatcher_backend = "deepep"
+        self.router.config.moe_flex_dispatcher_backend = "ncclep"
         self.router.local_tokens_per_expert.zero_()
         self.router.expert_bias.copy_(
             torch.arange(self.router.config.num_moe_experts, device="cuda", dtype=torch.float32)
@@ -1549,13 +1557,13 @@ class TestAuxLossFreeTop2Router:
         not torch.cuda.is_available() or not HAVE_ROUTER_FUSION,
         reason="TE fused router ops not available",
     )
-    @pytest.mark.parametrize("backend", ["deepep", "ncclep"])
+    @pytest.mark.parametrize("backend", ["ncclep"])
     @pytest.mark.parametrize("dense_te_indices", [False, True])
     def test_flex_dense_backends_get_compact_probs_from_router(
         self, monkeypatch, backend, dense_te_indices
     ):
-        """When TE emits dense indices (int64 [num_tokens, topk]) for the deepep/ncclep flex
-        backends, the router pairs them with compact [num_tokens, topk] probs: the alltoall
+        """When TE emits dense indices (int64 [num_tokens, topk]) for the ncclep flex
+        backend, the router pairs them with compact [num_tokens, topk] probs: the alltoall
         router's full-width probs gathered at the indices, bit for bit. Without dense indices the
         router returns the alltoall outputs."""
         if dense_te_indices and not HAVE_DENSE_ROUTER_FUSION:
@@ -1686,7 +1694,7 @@ def _float_bits(t: torch.Tensor) -> torch.Tensor:
 
 
 def _flex_preprocess(backend, routing_map, probs, num_experts, tp_size=1, ep_size=1):
-    """The eager 'deepep' / 'ncclep' dispatch preprocessing (MoEFlexTokenDispatcher's
+    """The eager 'ncclep' dispatch preprocessing (MoEFlexTokenDispatcher's
     _initialize_metadata, then the backend manager's setup_metadata) for dense indices.
     Returns the manager's (token_indices, token_probs)."""
     dispatcher = SimpleNamespace(
@@ -1697,10 +1705,7 @@ def _flex_preprocess(backend, routing_map, probs, num_experts, tp_size=1, ep_siz
     )
     init = token_dispatcher_module.MoEFlexTokenDispatcher._initialize_metadata
     routing_map, probs = init(dispatcher, routing_map, probs)
-    manager_cls = {
-        "deepep": token_dispatcher_module._DeepepManager,
-        "ncclep": token_dispatcher_module._NCCLEPManager,
-    }[backend]
+    manager_cls = {"ncclep": token_dispatcher_module._NCCLEPManager}[backend]
     manager = SimpleNamespace(capacity_factor=None)
     manager_cls.setup_metadata(manager, routing_map, probs)
     return manager.token_indices, manager.token_probs
@@ -1807,7 +1812,7 @@ class TestFusedAuxScoresRouter:
         assert probs.shape == (self.num_tokens, topk)
         if fused:
             assert probs.dtype == torch.float32
-        # The deepep / ncclep dispatch casts the probs to float32.
+        # The ncclep dispatch casts the probs to float32.
         route_probs = probs.float()
         (route_probs * grad_probs).sum().backward()
         return (
@@ -1822,7 +1827,7 @@ class TestFusedAuxScoresRouter:
             ),
         )
 
-    @pytest.mark.parametrize("backend", ["deepep", "ncclep"])
+    @pytest.mark.parametrize("backend", ["ncclep"])
     @pytest.mark.parametrize(
         "balancing",
         ["seq_aux_loss", "aux_loss", "global_aux_loss", "none", ["aux_loss", "seq_aux_loss"]],
@@ -1894,7 +1899,7 @@ class TestFusedAuxScoresRouter:
             )
         assert torch.equal(values[0], values[1])
 
-    @pytest.mark.parametrize("backend", ["deepep", "ncclep"])
+    @pytest.mark.parametrize("backend", ["ncclep"])
     @pytest.mark.parametrize("router_dtype", [None, "fp32"])
     @pytest.mark.parametrize("fused", [False, True], ids=["unfused", "fused"])
     def test_route_weights_match_previous_full_width_layout(self, backend, router_dtype, fused):
@@ -1924,7 +1929,7 @@ class TestFusedAuxScoresRouter:
                 assert router.fused_calls == [True] * fused
                 assert probs.shape == (self.num_tokens, router.topk)
                 indices, route_probs = _flex_preprocess(backend, routing_map, probs, num_experts)
-            # The deepep / ncclep dispatch casts the weights to float32.
+            # The ncclep dispatch casts the weights to float32.
             route_probs = route_probs.float()
             (route_probs * grad_probs).sum().backward()
             return indices, route_probs.detach(), x.grad, router.weight.grad.clone()
@@ -1941,10 +1946,8 @@ class TestFusedAuxScoresRouter:
     def test_falls_back_to_unfused_path(self, case):
         overrides = {}
         if case == "alltoall":
-            # 'ncclep' requires the flex dispatcher; deepep is a no-op setting under alltoall.
-            overrides = dict(
-                moe_token_dispatcher_type="alltoall", moe_flex_dispatcher_backend="deepep"
-            )
+            # 'ncclep' requires the flex dispatcher, so alltoall leaves the flex backend unset.
+            overrides = dict(moe_token_dispatcher_type="alltoall", moe_flex_dispatcher_backend=None)
         router = self._router(moe_router_fused_aux_scores=True, **overrides)
         bsz = 2 if case == "bsz2_seq_aux_loss" else 1
         hidden = torch.randn(256 // bsz, bsz, 64, device="cuda", dtype=torch.bfloat16)
@@ -1990,7 +1993,7 @@ class TestFusedAuxScoresRouter:
         (probs.float() * torch.randn_like(probs, dtype=torch.float32)).sum().backward()
         assert router.weight.grad.abs().sum() > 0
 
-    @pytest.mark.parametrize("backend", ["deepep", "ncclep"])
+    @pytest.mark.parametrize("backend", ["ncclep"])
     def test_te_cuda_graph_of_router_without_preprocess(self, backend):
         """A transformer_engine CUDA graph of moe_router without moe_preprocess keeps the fused
         path. Replay hands the router outputs to the eager preprocessing as new tensors; the
@@ -2033,11 +2036,11 @@ class TestFusedAuxScoresRouter:
             self._router(moe_router_fused_aux_scores=True, moe_router_aux_loss_fusion=False)
 
 
-@pytest.mark.parametrize("backend", ["deepep", "ncclep"])
+@pytest.mark.parametrize("backend", ["ncclep"])
 @pytest.mark.parametrize("tp_size", [1, 2])
 @pytest.mark.parametrize("topk", [4, 8], ids=["topk4", "topk_eq_num_experts"])
 def test_flex_dispatcher_compact_probs_match_previous_full_width_layout(backend, tp_size, topk):
-    """Compact [tokens, topk] probs reach the deepep / ncclep managers as the per-route weights
+    """Compact [tokens, topk] probs reach the ncclep manager as the per-route weights
     the managers used to gather from full-width probs, for any expert TP size and also with
     topk == num_experts and permuted indices; the gradient of the full-width probs is the same
     bit for bit."""
@@ -2188,6 +2191,7 @@ def _hash_routing_config(**overrides):
         moe_router_load_balancing_type="aux_loss",
         moe_aux_loss_coeff=0.0,
         moe_router_dtype="fp32",
+        moe_token_dispatcher_type="alltoall",
         add_bias_linear=False,
         use_cpu_initialization=True,
         moe_num_hash_layers=2,
@@ -2226,6 +2230,38 @@ class TestHashRouting:
     def teardown_method(self, method):
         Utils.destroy_model_parallel()
         RouterReplay.clear_global_router_replay_instances()
+
+    @pytest.mark.internal
+    @pytest.mark.skipif(
+        not torch.cuda.is_available() or not HAVE_DENSE_ROUTER_FUSION,
+        reason="TE dense fused router output is not available",
+    )
+    @pytest.mark.parametrize("num_hash_layers", [0, 1], ids=["learned", "hash"])
+    def test_te_megakernel_compact_routes(self, num_hash_layers):
+        """TE consumes the same routes and gradients as all-to-all, including aux loss."""
+        config = _hash_routing_config(
+            moe_num_hash_layers=num_hash_layers,
+            moe_router_fusion=True,
+            moe_aux_loss_coeff=0.01,
+            moe_flex_dispatcher_backend="hybridep",
+        )
+        router = _make_hash_router(config, layer_number=1).cuda()
+        logits = torch.randn(4, 2, config.num_moe_experts, device="cuda", requires_grad=True)
+        input_ids = torch.arange(8, device="cuda").reshape(2, 4)
+        full_probs, mask = router.routing(logits, input_ids=input_ids)
+
+        config.moe_megakernel_backend = "te"
+        probs, indices = router.routing(logits, input_ids=input_ids)
+        assert indices.dtype == torch.int64
+        assert indices.shape == probs.shape == (8, config.moe_router_topk)
+        assert torch.equal(torch.zeros_like(mask).scatter_(1, indices, True), mask)
+        expected = full_probs.gather(1, indices)
+        torch.testing.assert_close(probs, expected)
+        grad = torch.randn_like(probs)
+        torch.testing.assert_close(
+            torch.autograd.grad(probs, logits, grad)[0],
+            torch.autograd.grad(expected, logits, grad)[0],
+        )
 
     @pytest.mark.internal
     @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA not available")
@@ -2560,7 +2596,13 @@ class TestHashRouting:
 
 def test_moe_router_aux_loss_fusion_defaults_to_router_fusion():
     """Unset resolves to moe_router_fusion; an explicit value is left alone."""
-    kwargs = dict(num_layers=1, hidden_size=8, num_attention_heads=1, num_moe_experts=4)
+    kwargs = dict(
+        num_layers=1,
+        hidden_size=8,
+        num_attention_heads=1,
+        num_moe_experts=4,
+        moe_token_dispatcher_type="alltoall",
+    )
 
     for routing in (False, True):
         config = TransformerConfig(moe_router_fusion=routing, **kwargs)

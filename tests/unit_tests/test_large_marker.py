@@ -166,13 +166,24 @@ uv() {
 timeout() { shift 2; "$@"; }
 '''
 
+# Bash's "wait -n -p pid" can fail without naming the case that finished: it returns 127 and
+# leaves pid unset (#10598).
+WAIT_N_FAILS = r'''
+wait() {
+    if [[ "${1-} ${2-}" == "-n -p" ]]; then
+        unset "$3"
+        return 127
+    fi
+    builtin wait "$@"
+}
+'''
 
-# Scheduler can exit with an unset pid: https://github.com/NVIDIA/Megatron-LM/issues/10598
-@pytest.mark.flaky_in_dev
+
+@pytest.mark.parametrize("wait_n_fails", [False, True], ids=["wait-n", "wait-n-fails"])
 @pytest.mark.parametrize("failing", [False, True], ids=["pass", "fail"])
-def test_large_cases_share_the_gpus_one_process_each(tmp_path, failing):
+def test_large_cases_share_the_gpus_one_process_each(tmp_path, failing, wait_n_fails):
     """Each case runs in its own launch on as many GPUs as its marker's ranks, concurrently
-    with the others, and the job fails if a case does."""
+    with the others, and the job fails if a case does, even when wait -n fails."""
     bucket = tmp_path / "bucket"
     bucket.mkdir()
     # Spelled out at run time: this file applies no large mark of its own, which the bucket
@@ -188,6 +199,7 @@ def test_large_cases_share_the_gpus_one_process_each(tmp_path, failing):
     ]
     result = _run_bash(
         FAKE_UV
+        + (WAIT_N_FAILS if wait_n_fails else "")
         + "CASES=("
         + " ".join(f"'{case}'" for case in cases)
         + ")\nNODE_DEVICES=(0 1 2) NODE_GPUS=3 UNIT_TEST_REPEAT=1\n"

@@ -188,12 +188,11 @@ def test_scheduler_loader_preserves_graph_logical_offsets(
         assert params.cu_seqlens_q.tolist() == params.cu_seqlens_kv.tolist() == [0, 3, 8, 8, 8]
         end = 16 * cp_size if alignment == "max" else 12
         assert params.cu_seqlens_q_padded.tolist() == [0, 4, 12, end, end]
-        assert torch.equal(params.cu_seqlens_q_padded, params.cu_seqlens_kv_padded)
         assert params.max_seqlen_q == params.max_seqlen_kv == end
     else:
-        # Preserve main's ordinary ContextParallelBatch compatibility behavior.
-        expected = [0, 4, 12] if as_context_batch and cp_size == 1 else [0, 3, 8]
-        assert params.cu_seqlens_q.tolist() == params.cu_seqlens_kv.tolist() == expected
+        assert params.cu_seqlens_q.tolist() == params.cu_seqlens_kv.tolist() == [0, 3, 8]
+        assert params.cu_seqlens_q_padded.tolist() == [0, 4, 12]
+    assert torch.equal(params.cu_seqlens_q_padded, params.cu_seqlens_kv_padded)
 
 
 @pytest.mark.parametrize(

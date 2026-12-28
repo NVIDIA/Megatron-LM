@@ -32,7 +32,7 @@ from megatron.bridge.models.gemma.diffusion_gemma.joint_layout import (
     joint_position_index,
 )
 from megatron.bridge.models.gemma.gemma_vl.modeling_gemma4_vl.model import Gemma4VLModel
-from megatron.bridge.models.gemma.modules import Gemma3LanguageModelEmbedding
+from megatron.bridge.models.gemma.modules import Gemma4LanguageModelEmbedding
 from megatron.core.tensor_parallel.mappings import (
     gather_from_sequence_parallel_region,
     reduce_from_tensor_model_parallel_region,
@@ -45,7 +45,7 @@ if TYPE_CHECKING:
     from megatron.core.process_groups_config import ProcessGroupCollection
 
 
-class DiffusionGemmaLanguageModelEmbedding(Gemma3LanguageModelEmbedding):
+class DiffusionGemmaLanguageModelEmbedding(Gemma4LanguageModelEmbedding):
     """Gemma token embedding with HF DiffusionGemma's scale and padding semantics."""
 
     padding_idx: Optional[int] = None
@@ -53,7 +53,7 @@ class DiffusionGemmaLanguageModelEmbedding(Gemma3LanguageModelEmbedding):
     def forward(
         self, input_ids: torch.Tensor, position_ids: torch.Tensor, tokentype_ids: int = None
     ) -> torch.Tensor:
-        embeddings = super(Gemma3LanguageModelEmbedding, self).forward(
+        embeddings = super(Gemma4LanguageModelEmbedding, self).forward(
             input_ids, position_ids, tokentype_ids
         )
         if self.padding_idx is not None:
@@ -161,7 +161,7 @@ class DiffusionGemmaModel(Gemma4VLModel):
         )
         self._encoder_padding_mask: Optional[torch.Tensor] = None
         embedding = getattr(self.language_model, "embedding", None)
-        if isinstance(embedding, Gemma3LanguageModelEmbedding):
+        if isinstance(embedding, Gemma4LanguageModelEmbedding):
             embedding.__class__ = DiffusionGemmaLanguageModelEmbedding
             embedding.padding_idx = getattr(config.text_config, "pad_token_id", None)
         if pre_process:

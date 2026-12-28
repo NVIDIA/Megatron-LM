@@ -200,20 +200,27 @@ def _render(template: str, **context) -> str:
     """Render the GitHub expressions of a workflow string, e.g. a job name.
 
     Args:
-        template: Text with ``${{ expression }}`` parts that use ``&&``, ``||`` and ``format``.
+        template: Text with ``${{ expression }}`` parts, possibly spanning lines, that use
+            ``&&``, ``||``, ``format``, ``fromJSON`` and ``startsWith``.
         **context: The expression contexts, e.g. ``matrix``.
 
     Returns:
         The rendered text.
     """
-    names = {"format": lambda pattern, *values: pattern.format(*values), **context}
+    names = {
+        "format": lambda pattern, *values: pattern.format(*values),
+        "fromJSON": json.loads,
+        "startsWith": lambda text, prefix: isinstance(text, str)
+        and text.lower().startswith(prefix.lower()),
+        **context,
+    }
 
     def evaluate(expression: str) -> str:
         """Evaluate one GitHub expression with Python's boolean operators."""
         expression = expression.replace("&&", " and ").replace("||", " or ")
-        return str(eval(expression, {"__builtins__": {}}, names))
+        return str(eval(f"({expression})", {"__builtins__": {}}, names))
 
-    return re.sub(r"\$\{\{(.*?)\}\}", lambda match: evaluate(match[1]), template)
+    return re.sub(r"\$\{\{(.*?)\}\}", lambda match: evaluate(match[1]), template, flags=re.DOTALL)
 
 
 def _matrix(entry: dict) -> SimpleNamespace:
@@ -424,6 +431,7 @@ def _pre_shard_tree(root: Path) -> Path:
     """
     unit_tests = root / "tests/unit_tests"
     unit_tests.mkdir(parents=True)
+    shutil.copyfile(ROOT / "pyproject.toml", root / "pyproject.toml")
     for script in (
         "testmon_cache.py",
         "testmon_selector.py",
@@ -852,6 +860,7 @@ def test_action_helpers_get_the_shard_option_only_for_a_sharded_bucket(tmp_path,
     else:
         root = tmp_path / "tree"
         for relative in (
+            "pyproject.toml",
             "tests/unit_tests/testmon_cache.py",
             "tests/unit_tests/testmon_selector.py",
             "tests/unit_tests/testmon_plan.py",
@@ -927,6 +936,7 @@ def test_publisher_recomputes_the_key_with_the_landed_commits_helpers(tmp_path, 
     else:
         root = tmp_path / "tree"
         for relative in (
+            "pyproject.toml",
             "tests/unit_tests/testmon_cache.py",
             "tests/unit_tests/shard_selection.py",
             "tests/test_utils/python_scripts/download_unit_tests_dataset.py",
@@ -1312,11 +1322,11 @@ def configure_environment(
         "REF": "refs/heads/pull-request/6934",
         "FORCE_RUN_ALL": "false",
         "TEST_PR_LABEL_LOOKUP_EXIT": "0",
+        "UNIT_TEST_DIR": "",
         "H100_TRAFFIC_MODE": "aws",
         "PREFLIGHT_IS_MEMBER": "true",
         "IS_MAINTAINER": "true",
         "EPHEMERAL_RUNNER": "nvidia-ci-aws-gpu-x8-ephemeral",
-        "RUN_ATTEMPT": "1",
         "REGISTRY_AWS": "h100.example.test/team",
         "REGISTRY_GCP_H100": "gcp.example.test/team",
     }
@@ -1342,6 +1352,133 @@ def _run_configure(
         # coverage of each 50-50 routing outcome.
         script = f"RANDOM={random_seed}\n{script}"
     return _run(script, tmp_path, {**effective_environment, "TEST_PR_LABELS": json.dumps(labels)})
+
+
+def _unit_test_scope(tmp_path, pr_files_environment, paths):
+    """Feed the existing validated PR file list to the scope check."""
+    records = [{"filename": path} for path in paths]
+    Path(pr_files_environment["TEST_PR_RESPONSE"]).write_text(json.dumps(records))
+    pr_files_environment["PR_CHANGED_FILES"] = str(len(records))
+    files = _step("cicd-main.yml", "configure", "unit-test-pr-files")
+    result, outputs = _run(files["run"], tmp_path, pr_files_environment)
+    assert result.returncode == 0 and outputs["ready"] == "true", result.stderr
+
+    step = _step("cicd-main.yml", "configure", "test-scope")
+    rules = ROOT / ".github/workflows/config/unit-test-scopes.yml"
+    script = 'gh() { cat "$RULES"; }\n' + step["run"]
+    env = {
+        **pr_files_environment,
+        "GITHUB_EVENT_NAME": "push",
+        "RULES": str(rules),
+        "BASE_SHA": "base",
+    }
+    result, outputs = _run(script, tmp_path, env)
+    assert result.returncode == 0, result.stderr
+    return outputs
+
+
+@pytest.mark.parametrize(
+    "paths,scoped",
+    [
+        ([], False),
+        (["megatron/bridge/model.py", "examples/bridge/run.py"], True),
+        (["examples/bridge/run.py", "megatron/core/model.py"], False),
+        (["megatron/bridge_extra/model.py"], False),
+        (["megatron/bridge/model.py", "tests/unit_tests/bridge/test_model.py"], True),
+    ],
+)
+def test_unit_test_scope_requires_the_whole_diff(tmp_path, pr_files_environment, paths, scoped):
+    outputs = _unit_test_scope(tmp_path, pr_files_environment, paths)
+    assert outputs.get("unit_test_dir") == ("tests/unit_tests/bridge" if scoped else None)
+
+
+@pytest.mark.parametrize(
+    "platform,job",
+    [("dgx_h100", "cicd-parse-unit-tests"), ("dgx_gb200", "cicd-parse-unit-tests-gb200")],
+)
+def test_bridge_model_change_keeps_its_mandatory_tests(
+    tmp_path, shell_environment, pr_files_environment, platform, job
+):
+    """A Bridge-only run still schedules every test mapped to the changed Bridge source."""
+    change = "megatron/bridge/models/qwen/qwen35/qwen35_vl_config.py"
+    scope = _unit_test_scope(tmp_path, pr_files_environment, [change])
+    env = {
+        **shell_environment,
+        "UNIT_TEST_DIR": scope["unit_test_dir"],
+        "UNIT_TEST_EXTRA_DIRS": scope["unit_test_extra_dirs"],
+    }
+    result, outputs = _run(_step("cicd-main.yml", job, "parse-unit-tests")["run"], tmp_path, env)
+    assert result.returncode == 0, result.stderr
+    (matrix,) = outputs.values()
+
+    def mandatory(bucket: str) -> set[str]:
+        """Run the real mandatory-test mapping for one bucket of this platform."""
+        selection = tmp_path / "selected-tests"
+        selection.write_text("")
+        subprocess.run(
+            [
+                sys.executable,
+                str(ROOT / "tests/unit_tests/testmon_mandatory.py"),
+                "--changed-files",
+                str(tmp_path / "runner/unit-test-pr-files/changed-files"),
+                "--bucket",
+                bucket,
+                "--platform",
+                platform,
+                "--selection",
+                str(selection),
+            ],
+            cwd=ROOT,
+            check=True,
+        )
+        return set((tmp_path / "mandatory-tests").read_text().splitlines())
+
+    required = mandatory("tests/unit_tests/**/*.py")
+    kept = set().union(*(mandatory(entry["bucket"]) for entry in json.loads(matrix)))
+    assert required and kept == required
+
+
+@pytest.mark.parametrize("event,normal_mode", [("push", "enforce"), ("merge_group", "baseline")])
+def test_scoped_runs_skip_other_suites_and_testmon(
+    tmp_path, configure_environment, event, normal_mode
+):
+    """Disallow partial Testmon baselines and always run the scoped tests."""
+    jobs = yaml.safe_load((ROOT / ".github/workflows/cicd-main.yml").read_text())["jobs"]
+    github = SimpleNamespace(
+        event_name=event,
+        event=SimpleNamespace(merge_group=SimpleNamespace(base_ref="refs/heads/main")),
+    )
+    for directory, mode in [("", normal_mode), ("tests/unit_tests/bridge", "full")]:
+        env = {
+            **configure_environment,
+            "UNIT_TEST_DIR": directory,
+            "IS_MERGE_GROUP": str(event == "merge_group").lower(),
+            "EVENT_NAME": event,
+            "ENABLE_SELECTIVE_UNIT_TESTS": "true",
+        }
+        labels = ["Run large unit tests", "Run NeMoRL tests"]
+        result, outputs = _run_configure(tmp_path, env, labels)
+        assert result.returncode == 0, result.stderr
+        steps = {"configure": outputs, "test-scope": {"unit_test_dir": directory}}
+        expression = jobs["configure"]["outputs"]["unit_testmon_mode"]
+        assert _expression(expression, steps=steps, github=github) == mode
+        if directory:
+            assert outputs["unit_testmon_eligible"] == "false"
+            assert outputs["run_h100_functional"] == outputs["run_functional"] == "false"
+            assert outputs["run_large_unit_tests"] == outputs["run_nemo_rl"] == "false"
+
+
+def test_bridge_matrix_uses_only_bridge_on_each_platform(tmp_path, shell_environment):
+    """GB200 borrows the catch-all launch settings without scheduling its other tests."""
+    env = {**shell_environment, "UNIT_TEST_DIR": "tests/unit_tests/bridge"}
+    for suffix in ("", "-gb200"):
+        step = _step("cicd-main.yml", "cicd-parse-unit-tests" + suffix, "parse-unit-tests")
+        result, matrix = _run(step["run"], tmp_path, env)
+        assert result.returncode == 0, result.stderr
+        expected = {"bucket": "tests/unit_tests/bridge/**/*.py"}
+        if suffix == "-gb200":
+            expected["recipe_bucket"] = "tests/unit_tests/**/*.py"
+        assert json.loads(matrix["unit-tests" + suffix]) == [expected]
 
 
 @pytest.mark.parametrize(
@@ -1479,15 +1616,14 @@ def test_merge_queue_label_preserves_ephemeral_runner_boundaries(
     tmp_path: Path, configure_environment: dict[str, str], is_member: str, is_maintainer: str
 ) -> None:
     """Keep untrusted PRs on ephemeral runners despite selecting the queue profile."""
-    runner = "ephe-v2-example-a2"
+    runner = "ephe-v2-example"
     result, outputs = _run_configure(
         tmp_path,
         {
             **configure_environment,
             "PREFLIGHT_IS_MEMBER": is_member,
             "IS_MAINTAINER": is_maintainer,
-            "EPHEMERAL_RUNNER": "ephe-v2-example",
-            "RUN_ATTEMPT": "2",
+            "EPHEMERAL_RUNNER": runner,
             "H100_TRAFFIC_MODE": "gcp",
         },
         ["Run Merge-Queue jobs"],
@@ -1551,12 +1687,11 @@ def test_merge_queue_label_preserves_ephemeral_runner_boundaries(
                 "IS_MAINTAINER": "false",
                 "H100_TRAFFIC_MODE": "gcp",
                 "EPHEMERAL_RUNNER": "ephe-v2-example",
-                "RUN_ATTEMPT": "2",
             },
             None,
             "aws-h100",
-            "ephe-v2-example-a2",
-            "ephe-v2-example-a2",
+            "ephe-v2-example",
+            "ephe-v2-example",
             "h100.example.test/team",
             "false",
             id="external-pr-ephemeral-aws",
@@ -1611,6 +1746,105 @@ def test_h100_runner_traffic_routing(
     assert json.loads(outputs["h100_gpu_runs_on"]) == gpu_runner
     assert outputs["h100_registry"] == registry
     assert outputs["h100_use_gcp"] == use_gcp
+
+
+def _runs_on(workflow: str, job: str) -> str:
+    """Return the ``runs-on`` of a workflow job.
+
+    Args:
+        workflow: Workflow file name under ``.github/workflows``.
+        job: Job id.
+
+    Returns:
+        The job's ``runs-on`` text.
+    """
+    document = yaml.safe_load((ROOT / ".github/workflows" / workflow).read_text())
+    return document["jobs"][job]["runs-on"]
+
+
+UNTRUSTED_PR = {"PREFLIGHT_IS_MEMBER": "false", "IS_MAINTAINER": "false"}
+
+
+@pytest.mark.parametrize(
+    ("overrides", "attempt", "build_runner", "gpu_runner"),
+    [
+        pytest.param(
+            {**UNTRUSTED_PR, "EPHEMERAL_RUNNER": "ephe-v2-example"},
+            "1",
+            "ephe-v2-example-a1",
+            "ephe-v2-example-a1",
+            id="ephemeral-v2-first-attempt",
+        ),
+        pytest.param(
+            {**UNTRUSTED_PR, "EPHEMERAL_RUNNER": "ephe-v2-example"},
+            "2",
+            "ephe-v2-example-a2",
+            "ephe-v2-example-a2",
+            id="ephemeral-v2-rerun-of-failed-jobs",
+        ),
+        pytest.param(
+            UNTRUSTED_PR,
+            "2",
+            "nvidia-ci-aws-gpu-x8-ephemeral",
+            "nvidia-ci-aws-gpu-x8-ephemeral",
+            id="legacy-ephemeral",
+        ),
+        pytest.param(
+            {},
+            "2",
+            "nvidia-ci-aws-cpu",
+            {"group": "nemo-ci-gpu-x8", "labels": "nvidia-ci-aws-gpu-x8"},
+            id="member-aws",
+        ),
+        pytest.param(
+            {"H100_TRAFFIC_MODE": "gcp"},
+            "2",
+            "nvidia-ci-gcp-cpu-h100",
+            {"group": "nemo-ci-gpu-x8", "labels": "nvidia-ci-gcp-h100-x8"},
+            id="member-gcp",
+        ),
+    ],
+)
+def test_h100_jobs_run_on_the_runners_of_their_own_attempt(
+    tmp_path: Path,
+    configure_environment: dict[str, str],
+    overrides: dict[str, str],
+    attempt: str,
+    build_runner: str,
+    gpu_runner: dict[str, str] | str,
+) -> None:
+    """Ephemeral v2 runners serve only their own run attempt's label.
+
+    Re-running failed jobs reuses configure's outputs from the earlier attempt, so configure
+    emits the label without the attempt and every H100 job appends its own.
+    """
+    environment = {**configure_environment, **overrides}
+    result, outputs = _run_configure(tmp_path, environment, [])
+    assert result.returncode == 0, result.stderr
+    github = SimpleNamespace(run_attempt=attempt)
+    build = _runs_on("_build_ci_container.yml", "build-container")
+    build_inputs = SimpleNamespace(is_maintainer=environment["IS_MAINTAINER"] == "true")
+    build_matrix = SimpleNamespace(cloud=outputs["h100_cloud"], runner=outputs["h100_build_runner"])
+    configure = SimpleNamespace(outputs=SimpleNamespace(**outputs))
+    assert (
+        _render(
+            build.replace("inputs.is-maintainer", "inputs.is_maintainer"),
+            inputs=build_inputs,
+            matrix=build_matrix,
+            github=github,
+        )
+        == build_runner
+    )
+    assert _render(
+        _runs_on("_unit-tests.yml", "run"),
+        inputs=SimpleNamespace(runner=outputs["h100_gpu_runs_on"]),
+        github=github,
+    ) == str(gpu_runner)
+    assert _render(
+        _runs_on("cicd-main.yml", "cicd-integration-tests-latest-h100"),
+        needs=SimpleNamespace(configure=configure),
+        github=github,
+    ) == str(gpu_runner)
 
 
 def test_nemo_cicd_validator_declares_every_needs_reference_directly() -> None:

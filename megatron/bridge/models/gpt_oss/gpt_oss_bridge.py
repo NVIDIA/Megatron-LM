@@ -13,6 +13,7 @@
 # limitations under the License.
 
 # Adapted from https://github.com/NVIDIA-NeMo/Megatron-Bridge/blob/c209ed397fb36272c2216053058cda4e37802f2d/src/megatron/bridge/models/gpt_oss/gpt_oss_bridge.py
+# PEFT export adapted from https://github.com/NVIDIA-NeMo/Megatron-Bridge/blob/11e361527de041f292f7cb9e97c191bb063bf87d/src/megatron/bridge/models/gpt_oss/gpt_oss_bridge.py
 # Source license: Apache-2.0.
 
 from collections.abc import Mapping
@@ -38,7 +39,7 @@ from megatron.bridge.models.common.gpt.model_config import BridgeGPTModelConfig
 from megatron.bridge.utils.common import extract_expert_number_from_param
 from megatron.core.fusions.fused_bias_geglu import quick_gelu
 from megatron.core.models.gpt.gpt_model import GPTModel
-
+from megatron.core.utils import unwrap_model
 
 @MegatronModelBridge.register_bridge(
     source=GptOssForCausalLM, target=GPTModel, model_type="gpt_oss"
@@ -56,6 +57,36 @@ class GPTOSSBridge(MegatronModelBridge):
     """
 
     MODEL_CONFIG_CLASS = BridgeGPTModelConfig
+
+    def _get_fused_adapter_linear_out_slices(
+        self,
+        megatron_model: list[GPTModel],
+        base_hf_weight_names: list[str],
+        linear_out_tensor: torch.Tensor,
+        is_expert: bool = False,
+    ) -> dict[str, torch.Tensor] | None:
+        """Put expert LoRA-B output rows in HF's alternating gate/up order."""
+        if (
+            is_expert
+            and len(base_hf_weight_names) == 1
+            and base_hf_weight_names[0].endswith(".experts.gate_up_proj")
+        ):
+            # Adapter tasks use generic parallel mappings, bypassing the base
+            # weight's GPT-OSS permutation. Reorder B's output rows, but keep
+            # factors in [out, rank] form: only the base weight is transposed.
+            # Materialization concatenates expert-TP shards, each of which has
+            # its own [gate, up] halves. Permute within each shard before joining.
+            config = unwrap_model(megatron_model)[0].config
+            expert_tp_size = config.expert_tensor_parallel_size or 1
+            shards = torch.chunk(linear_out_tensor, expert_tp_size, dim=0)
+            return {
+                base_hf_weight_names[0]: torch.cat(
+                    [GPTOSSMLPGateUpProjMapping._uninterleave(shard) for shard in shards], dim=0
+                )
+            }
+        return super()._get_fused_adapter_linear_out_slices(
+            megatron_model, base_hf_weight_names, linear_out_tensor, is_expert=is_expert
+        )
 
     def hf_config_to_model_config_kwargs(self, hf_config: PretrainedConfig) -> dict[str, Any]:
         """Convert a Hugging Face GPT-OSS config to builder config kwargs."""
