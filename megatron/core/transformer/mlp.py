@@ -26,6 +26,12 @@ from megatron.core.fusions.fused_bias_gelu import bias_gelu_impl
 from megatron.core.fusions.fused_bias_swiglu import bias_swiglu_impl, weighted_bias_swiglu_impl
 from megatron.core.fusions.fused_weighted_squared_relu import weighted_squared_relu_impl
 from megatron.core.process_groups_config import ProcessGroupCollection
+from megatron.core.transformer.layer_interface import (
+    AuxInputs,
+    LayerAuxOutputs,
+    LayerInterface,
+    LayerOutput,
+)
 from megatron.core.transformer.module import MegatronModule
 from megatron.core.transformer.transformer_config import TransformerConfig
 from megatron.core.transformer.utils import (
@@ -154,7 +160,23 @@ class MLPSubmodules:
     """
 
 
-class MLP(MegatronModule):
+def _mlp_projection_flops(
+    total_real_tokens_in_batch: float, fc1_dims: tuple[int, int], fc2_dims: tuple[int, int]
+) -> float:
+    """Count both dense MLP projections using their global input and output widths."""
+    fc1_in, fc1_out = fc1_dims
+    fc2_in, fc2_out = fc2_dims
+    return 2 * total_real_tokens_in_batch * (fc1_in * fc1_out + fc2_in * fc2_out)
+
+
+def mlp_flops(config: TransformerConfig, tokens: float) -> float:
+    """Estimate a standard hidden-to-FFN-to-hidden MLP from its configuration."""
+    hidden, ffn = config.hidden_size, not_none(config.ffn_hidden_size)
+    fc1_width = 2 * ffn if config.gated_linear_unit else ffn
+    return _mlp_projection_flops(tokens, (hidden, fc1_width), (ffn, hidden))
+
+
+class MLP(MegatronModule, LayerInterface):
     """
     MLP will take the input with h hidden state, project it to 4*h
     hidden dimension, perform nonlinear transformation, and project the
@@ -171,23 +193,16 @@ class MLP(MegatronModule):
      s: sequence length
     """
 
-    @classmethod
     def estimate_flops(
-        cls,
-        config: TransformerConfig,
+        self,
         *,
         total_real_tokens_in_batch: float,
         seqlen_squared_sum_in_batch: float,
+        include_backward: bool = False,
     ) -> float:
-        """Estimate forward projection FLOPs for a dense MLP."""
-        projections = 3 if config.gated_linear_unit else 2
-        return (
-            2
-            * projections
-            * total_real_tokens_in_batch
-            * config.hidden_size
-            * config.ffn_hidden_size
-        )
+        """Estimate projection FLOPs for a dense MLP."""
+        forward = _mlp_projection_flops(total_real_tokens_in_batch, self._fc1_dims, self._fc2_dims)
+        return (3 if include_backward else 1) * forward
 
     def __init__(
         self,
@@ -236,9 +251,13 @@ class MLP(MegatronModule):
         # shared_experts.
         use_latent_size = (self.config.moe_latent_size is not None) and is_expert
 
-        self.linear_fc1 = submodules.linear_fc1(
+        # Keep the global projection dimensions before the linear backends partition them.
+        self._fc1_dims = (
             self.input_size if not use_latent_size else not_none(self.config.moe_latent_size),
             ffn_hidden_size,
+        )
+        self.linear_fc1 = submodules.linear_fc1(
+            *self._fc1_dims,
             config=self.config,
             init_method=not_none(self.config.init_method),
             gather_output=False,
@@ -257,11 +276,14 @@ class MLP(MegatronModule):
         else:
             self.activation_func = self.config.activation_func
 
-        self.linear_fc2 = submodules.linear_fc2(
+        self._fc2_dims = (
             not_none(self.config.ffn_hidden_size),
             not_none(
                 self.config.hidden_size if not use_latent_size else self.config.moe_latent_size
             ),
+        )
+        self.linear_fc2 = submodules.linear_fc2(
+            *self._fc2_dims,
             config=self.config,
             init_method=not_none(self.config.output_layer_init_method),
             bias=self.config.add_bias_linear,
@@ -274,8 +296,21 @@ class MLP(MegatronModule):
             name=(name + ".linear_fc2") if name is not None else None,
         )
 
+    def forward_interface(self, hidden_states: torch.Tensor, aux_inputs: AuxInputs) -> LayerOutput:
+        """Run the dense MLP and return any deferred output bias in LayerAuxOutputs.
+
+        Dense execution ignores ``padding_mask`` and needs no per-token scaling.
+        SequentialMLP calls each expert directly with routing weights as ``per_token_scale``.
+        """
+        output, bias = self(hidden_states)
+        return output, LayerAuxOutputs(bias=bias)
+
     def forward(
-        self, hidden_states: torch.Tensor, per_token_scale: torch.Tensor | None = None, **kwargs
+        self,
+        hidden_states: torch.Tensor,
+        per_token_scale: torch.Tensor | None = None,
+        *,
+        padding_mask: torch.Tensor | None = None,
     ):
         """Perform the forward pass through the MLP block."""
         # [s, b, 4 * h/p]

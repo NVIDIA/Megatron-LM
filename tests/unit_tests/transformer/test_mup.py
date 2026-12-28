@@ -24,6 +24,8 @@ from megatron.core.transformer.multi_token_prediction import process_mtp_loss
 from megatron.core.transformer.transformer_config import TransformerConfig
 from megatron.core.utils import init_method_normal, mup_scaled_init_method_normal
 
+pytestmark = pytest.mark.single_rank
+
 
 class TestMuPConfigValidation:
     """Tests for MuP config validation and width_mult computation."""

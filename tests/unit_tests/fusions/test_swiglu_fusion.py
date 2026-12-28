@@ -21,6 +21,7 @@ def _clamped_swiglu_config(**kwargs):
         hidden_size=16,
         num_attention_heads=4,
         num_moe_experts=4,
+        moe_token_dispatcher_type="alltoall",
         gated_linear_unit=True,
         activation_func=F.silu,
         activation_func_clamp_value=10.0,

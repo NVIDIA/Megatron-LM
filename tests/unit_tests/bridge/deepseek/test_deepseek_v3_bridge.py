@@ -27,21 +27,23 @@ import torch
 from safetensors.torch import load_file, save_file
 from transformers import DeepseekV3Config, DeepseekV3ForCausalLM
 
-from megatron.bridge.models import AutoBridge
-from megatron.bridge.models.common.base import ModelConfig
-from megatron.bridge.models.conversion import quantization_utils
-from megatron.bridge.models.conversion.mapping_registry import MegatronMappingRegistry
-from megatron.bridge.models.conversion.model_bridge import MegatronModelBridge, WeightConversionTask
-from megatron.bridge.models.conversion.utils import (
+from megatron.bridge.conversion import quantization_utils
+from megatron.bridge.conversion.mapping_registry import MegatronMappingRegistry
+from megatron.bridge.conversion.model_bridge import MegatronModelBridge, WeightConversionTask
+from megatron.bridge.conversion.utils import (
     carry_rope_into_rope_parameters,
     conform_config_to_reference,
 )
-from megatron.bridge.models.deepseek import deepseek_v3_bridge
-from megatron.bridge.models.deepseek.attention import get_deepseek_decoder_block_spec
-from megatron.bridge.models.deepseek.common import get_common_mapping_list
-from megatron.bridge.models.deepseek.deepseek_v3_bridge import DeepSeekV3Bridge
-from megatron.bridge.models.gpt.model_config import BridgeGPTMLAModelConfig
-from megatron.bridge.models.transformer_config import MLATransformerConfig
+from megatron.bridge.models import AutoBridge
+from megatron.bridge.models.common.base import ModelConfig
+from megatron.bridge.models.common.gpt.model_config import BridgeGPTMLAModelConfig
+from megatron.bridge.models.common.transformer_config import MLATransformerConfig
+from megatron.bridge.models.deepseek.deepseek_v3 import deepseek_v3_bridge
+from megatron.bridge.models.deepseek.deepseek_v3.common import get_common_mapping_list
+from megatron.bridge.models.deepseek.deepseek_v3.deepseek_v3_bridge import DeepSeekV3Bridge
+from megatron.bridge.models.deepseek.deepseek_v3.modeling.attention import (
+    get_deepseek_decoder_block_spec,
+)
 from tests.unit_tests.dist_checkpointing import TempNamedDir
 from tests.unit_tests.test_utilities import Utils
 
@@ -608,6 +610,56 @@ def _toy_hf_config(**overrides) -> DeepseekV3Config:
     return config
 
 
+def test_peft_reload_preserves_sparse_routed_and_dense_targets(tmp_path_dist_ckpt, monkeypatch):
+    """Only layer 1 has a routed gate/up adapter, and its rank is half the dense rank."""
+    peft = pytest.importorskip("peft", minversion="0.20.0")
+    from megatron.bridge.conversion.model_bridge import HFWeightTuple
+    from megatron.training.peft.config import LoRAConfig
+
+    hf = _toy_hf_config()
+    weights = []
+
+    def add(path, a, b):
+        weights.extend(
+            [HFWeightTuple(f"{path}.lora_A.weight", a), HFWeightTuple(f"{path}.lora_B.weight", b)]
+        )
+
+    for expert in range(hf.n_routed_experts):
+        a = torch.full((2, hf.hidden_size), float(expert + 1))
+        for projection, scale in [("gate_proj", 1.0), ("up_proj", 2.0)]:
+            add(
+                f"model.layers.1.mlp.experts.{expert}.{projection}",
+                a,
+                torch.full((hf.moe_intermediate_size, 2), scale),
+            )
+    for path, width in [
+        ("model.layers.0.mlp.down_proj", hf.intermediate_size),
+        ("model.layers.1.mlp.shared_experts.down_proj", hf.moe_intermediate_size),
+    ]:
+        add(path, torch.ones(4, width), torch.ones(hf.hidden_size, 4))
+
+    bridge = AutoBridge.from_hf_config(hf)
+    monkeypatch.setattr(bridge, "export_adapter_weights", lambda *args, **kwargs: iter(weights))
+    Utils.initialize_distributed()
+    path = tmp_path_dist_ckpt / "deepseek-selected-adapters"
+    bridge.save_hf_adapter([], path, LoRAConfig(dim=4, alpha=4), show_progress=False)
+    if Utils.rank != 0:
+        return
+    model = peft.PeftModel.from_pretrained(DeepseekV3ForCausalLM(hf), path)
+    layers = model.get_base_model().model.layers
+    # PEFT normally rewrites old projection names to target every routed layer.
+    assert not hasattr(layers[2].mlp.experts, "lora_A")
+    routed = layers[1].mlp.experts
+    assert routed.parameter_name == "gate_up_proj"
+    assert not hasattr(routed.base_layer, "lora_A")
+    gate, up = routed.get_delta_weight("default").chunk(2, dim=1)
+    for expert in range(hf.n_routed_experts):
+        assert torch.all(gate[expert] == 4 * (expert + 1))
+        assert torch.all(up[expert] == 8 * (expert + 1))
+    for down in [layers[0].mlp.down_proj, layers[1].mlp.shared_experts.down_proj]:
+        assert torch.all(down.get_delta_weight("default") == 4)
+
+
 class TestDeepSeekV3AutoBridge:
     """AutoBridge selection and checkpoint import for DeepSeek-V3."""
 
@@ -621,7 +673,7 @@ class TestDeepSeekV3AutoBridge:
 
         with (
             patch(
-                "megatron.bridge.models.conversion.checkpoint.temporary_distributed_context",
+                "megatron.bridge.conversion.checkpoint.temporary_distributed_context",
                 return_value=nullcontext(),
             ),
             patch.object(AutoBridge, "get_model", return_value=megatron_model) as mock_get_model,

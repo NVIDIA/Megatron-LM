@@ -10,6 +10,7 @@ import torch
 from megatron.core.inference.utils import InferenceMode
 from megatron.core.models.hybrid import shortcut_block as shortcut_module
 from megatron.core.models.hybrid.shortcut_block import ShortcutMoEBlock
+from megatron.core.transformer.layer_interface import AuxInputs, LayerAuxOutputs
 from tests.unit_tests.models.test_shortcut_block import (
     _FakeCompute,
     _FakeMoE,
@@ -57,17 +58,15 @@ def test_overlap_rejects_unsupported_execution_before_dispatch(monkeypatch, fail
         num_speculative_tokens=0,
     )
     calls = []
-    monkeypatch.setattr(block, "_launch_dispatch", lambda *args, **kwargs: calls.append(1))
+    monkeypatch.setattr(
+        block.moe_layer.mlp, "dispatch", lambda *args, **kwargs: calls.append(1), raising=False
+    )
     with torch.inference_mode(), InferenceMode.active(), pytest.raises(RuntimeError, match=message):
-        block(
+        block.forward_interface(
             hidden_states=torch.ones(4, 1, 8),
-            attention_mask=None,
-            inference_context=context,
-            rotary_pos_emb=None,
-            sequence_len_offset=None,
-            packed_seq_params=None,
-            padding_mask=None,
-            quant_context_factory=None,
+            aux_inputs=AuxInputs(
+                inference_context=context, quant_context_factory=lambda *args: nullcontext()
+            ),
         )
     assert not calls
 
@@ -77,10 +76,7 @@ def test_overlap_rejects_unsupported_execution_before_dispatch(monkeypatch, fail
 def test_overlap_setup_requires_collective_free_moe_modules_at_tp(
     monkeypatch, tp_size, inference_modules
 ):
-    """At TP>1 the shortcut stream may only run modules that issue no TP collectives."""
-
-    class Router:
-        pass
+    """At TP>1 the shortcut stream may only run experts that issue no TP collectives."""
 
     class Experts:
         pass
@@ -88,11 +84,9 @@ def test_overlap_setup_requires_collective_free_moe_modules_at_tp(
     monkeypatch.setattr(torch.cuda, "Event", lambda: object())
     monkeypatch.setattr(shortcut_module, "get_pg_size", lambda group: tp_size)
     if inference_modules:
-        monkeypatch.setattr(shortcut_module, "InferenceTopKRouter", Router)
         monkeypatch.setattr(shortcut_module, "InferenceGroupedMLP", Experts)
     config = _shortcut_config()
     block = ShortcutMoEBlock(_FakeCompute(config), _FakeMoE(config), overlap_a2a=False)
-    block.moe_layer.mlp.router = Router()
     block.moe_layer.mlp.experts = Experts()
     if tp_size > 1 and not inference_modules:
         with pytest.raises(RuntimeError, match="issue no TP-group collectives"):
@@ -131,12 +125,13 @@ def test_overlap_graph_replay_preserves_inputs_and_updates_live_cache_once(
     )
 
     class Compute(_FakeCompute):
-        def forward(self, hidden_states, **kwargs):
+        def forward_interface(self, hidden_states, aux_inputs):
+            assert aux_inputs.quant_context_factory is None
             projected = hidden_states + 1
             cache.add_(projected * live_rows.view(rows, 1, 1))
             updates.add_(live_rows)
             output = projected * 2 + hidden_states
-            return output if predecessor == "gdp" else (output, None)
+            return output, LayerAuxOutputs()
 
     class Dispatcher:
         routing_map = torch.ones(1, device="cuda")
@@ -155,27 +150,25 @@ def test_overlap_graph_replay_preserves_inputs_and_updates_live_cache_once(
     monkeypatch.setattr(ShortcutMoEBlock, "_parallel_stream", side)
     monkeypatch.setattr(block, "_read_shortcut_hidden", lambda hidden, **kwargs: hidden)
 
-    def route(shortcut_hidden, *, padding_mask, **kwargs):
-        mask = padding_mask.unsqueeze(-1)
+    def route(shortcut_hidden, aux_inputs):
+        mask = aux_inputs.padding_mask.unsqueeze(-1)
         return (shortcut_hidden * 3).masked_fill(mask, 0), torch.ones_like(
             shortcut_hidden
         ).masked_fill(mask, 0)
 
-    def dispatch(hidden, probs, *, async_op=False):
-        assert not async_op
+    def dispatch(hidden, probs):
         return hidden * 2, probs
 
-    def combine(output, *, async_op=False):
-        assert not async_op
+    def combine(output):
         return output * 4
 
     monkeypatch.setattr(block, "_moe_router_preprocess", route)
-    monkeypatch.setattr(block, "_launch_dispatch", dispatch)
-    monkeypatch.setattr(block, "_launch_combine", combine)
+    monkeypatch.setattr(block.moe_layer.mlp, "dispatch", dispatch, raising=False)
+    monkeypatch.setattr(block.moe_layer.mlp, "combine", combine, raising=False)
     monkeypatch.setattr(
         block,
         "_moe_shared_experts",
-        lambda hidden_states, **kwargs: (hidden_states * 3, None, hidden_states, None),
+        lambda hidden_states, aux_inputs: (hidden_states * 3, None, hidden_states, None),
     )
     monkeypatch.setattr(
         block,
@@ -187,27 +180,26 @@ def test_overlap_graph_replay_preserves_inputs_and_updates_live_cache_once(
     block.moe_layer.mlp.routed_experts_compute = lambda hidden, probs: (hidden + probs * 5, None)
     kwargs = dict(
         hidden_states=hidden,
-        attention_mask=None,
-        inference_context=context,
-        rotary_pos_emb=None,
-        sequence_len_offset=None,
-        packed_seq_params=None,
-        padding_mask=padding,
-        quant_context_factory=lambda *args: nullcontext(),
+        aux_inputs=AuxInputs(
+            inference_context=context,
+            padding_mask=padding,
+            quant_context_factory=lambda *args: nullcontext(),
+        ),
     )
     capture_stream = torch.cuda.Stream()
     capture_stream.wait_stream(torch.cuda.current_stream())
     with torch.inference_mode(), InferenceMode.active():
         with torch.cuda.stream(capture_stream):
             for _ in range(3):
-                block(**kwargs)
+                block.forward_interface(**kwargs)
         torch.cuda.current_stream().wait_stream(capture_stream)
         cache.zero_()
         updates.zero_()
         graph = torch.cuda.CUDAGraph()
         with torch.cuda.graph(graph, stream=capture_stream):
-            captured = block(**kwargs)
+            captured, aux_outputs = block.forward_interface(**kwargs)
 
+        assert aux_outputs.bias is None
         for step, count in enumerate((3, 7, 2)):
             hidden.copy_(torch.arange(hidden.numel(), device="cuda").view_as(hidden) + step)
             padding.copy_((torch.arange(rows, device="cuda") >= count).view_as(padding))
@@ -216,7 +208,7 @@ def test_overlap_graph_replay_preserves_inputs_and_updates_live_cache_once(
             cache.zero_()
             updates.zero_()
             context.config.inference_shortcut_moe_overlap = False
-            serial = block(**kwargs)
+            serial, _ = block.forward_interface(**kwargs)
             serial_cache = cache.clone()
             torch.testing.assert_close(updates, live_rows)
             cache.zero_()
@@ -228,3 +220,80 @@ def test_overlap_graph_replay_preserves_inputs_and_updates_live_cache_once(
             torch.testing.assert_close(updates, live_rows)
             torch.testing.assert_close(hidden, saved_hidden, atol=0, rtol=0)
             torch.testing.assert_close(padding, saved_padding)
+
+
+@pytest.mark.internal
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is required")
+def test_overlap_keeps_every_collective_on_the_calling_stream(monkeypatch):
+    """Dispatch and combine spin-wait on EP peers, so they must share one stream with every other
+    collective; only the routed experts' local compute may run on the shortcut stream."""
+    config = _shortcut_config()
+    config.transformer_impl = "inference_optimized"
+    config.mlp_chunks_for_prefill = 1
+    context = SimpleNamespace(
+        config=SimpleNamespace(inference_shortcut_moe_overlap=True),
+        is_dynamic_batching=lambda: True,
+        is_decode_only=lambda: True,
+        num_speculative_tokens=0,
+    )
+
+    class Dispatcher:
+        pass
+
+    class Compute(_FakeCompute):
+        def forward_interface(self, hidden_states, aux_inputs):
+            return record("mixer", hidden_states + 1), LayerAuxOutputs()
+
+    monkeypatch.setattr(shortcut_module, "MambaLayer", Compute)
+    monkeypatch.setattr(shortcut_module, "NVLSAllGatherVDispatcher", Dispatcher)
+    block = ShortcutMoEBlock(Compute(config), _FakeMoE(config), overlap_a2a=False).eval().cuda()
+    block.setup_inference_overlap()
+    block.moe_layer.mlp.token_dispatcher = Dispatcher()
+    side = torch.cuda.Stream()
+    monkeypatch.setattr(ShortcutMoEBlock, "_parallel_stream", side)
+    monkeypatch.setattr(block, "_read_shortcut_hidden", lambda hidden, **kwargs: hidden)
+    streams = {}
+
+    def record(name, value):
+        streams[name] = torch.cuda.current_stream()
+        return value
+
+    monkeypatch.setattr(
+        block,
+        "_moe_router_preprocess",
+        lambda shortcut_hidden, aux_inputs: record(
+            "router", (shortcut_hidden, torch.ones_like(shortcut_hidden))
+        ),
+    )
+    monkeypatch.setattr(
+        block.moe_layer.mlp, "dispatch", lambda h, p: record("dispatch", (h, p)), raising=False
+    )
+    monkeypatch.setattr(
+        block.moe_layer.mlp, "combine", lambda out: record("combine", out), raising=False
+    )
+    block.moe_layer.mlp.routed_experts_compute = lambda h, p: record("experts", (h + p, None))
+    monkeypatch.setattr(
+        block,
+        "_moe_shared_experts",
+        lambda hidden_states, aux_inputs: record(
+            "shared", (hidden_states, None, hidden_states, None)
+        ),
+    )
+    monkeypatch.setattr(
+        block,
+        "_postprocess",
+        lambda combined_output, shared_expert_output, *args, **kwargs: combined_output
+        + shared_expert_output,
+    )
+    main = torch.cuda.Stream()
+    with torch.inference_mode(), InferenceMode.active(), torch.cuda.stream(main):
+        block.forward_interface(
+            hidden_states=torch.ones(4, 1, config.hidden_size, device="cuda"),
+            aux_inputs=AuxInputs(
+                inference_context=context, quant_context_factory=lambda *args: nullcontext()
+            ),
+        )
+    torch.cuda.synchronize()
+    for name in ("router", "dispatch", "mixer", "shared", "combine"):
+        assert streams[name] == main, name
+    assert streams["experts"] == side

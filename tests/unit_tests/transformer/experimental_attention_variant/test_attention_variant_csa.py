@@ -42,6 +42,8 @@ except ImportError:
     HAVE_HADAMARD = False
     _hadamard_transform = None
 
+pytestmark = pytest.mark.single_rank
+
 
 def mock_hadamard_transform(x: torch.Tensor, scale: float = 1.0) -> torch.Tensor:
     """Mock implementation of hadamard_transform for testing without the library installed."""

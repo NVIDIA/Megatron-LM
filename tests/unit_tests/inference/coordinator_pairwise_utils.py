@@ -4,10 +4,9 @@
 
 import asyncio
 import copy
-import queue
+import multiprocessing
 import threading
-from contextlib import asynccontextmanager
-from types import SimpleNamespace
+from contextlib import asynccontextmanager, contextmanager
 
 import msgpack
 import torch
@@ -21,6 +20,7 @@ from megatron.core.inference.engines.dynamic_engine import EngineState
 from megatron.core.inference.headers import Headers
 from megatron.core.inference.inference_client import InferenceClient
 from megatron.core.inference.sampling_params import SamplingParams
+from megatron.core.process_groups_config import ProcessGroupCollection
 from megatron.core.transformer.attention import HAVE_FA4
 from megatron.core.transformer.cuda_graphs import delete_cuda_graphs
 from megatron.core.transformer.enums import AttnBackend
@@ -45,25 +45,40 @@ async def until(predicate, timeout=30):
     await asyncio.wait_for(poll(), timeout)
 
 
+@contextmanager
+def scenario(label):
+    """Name the scenario in any failure when one test item runs several scenarios."""
+    try:
+        yield
+    except AssertionError as error:
+        raise AssertionError(f"[{label}] {error}") from error
+    except Exception as error:
+        error.add_note(f"[{label}]")
+        raise
+
+
 class CoordinatorThread:
     """Run the unmodified blocking coordinator in its own socket-owning thread."""
 
     def __init__(self, dp_size, tokenizer, *, setup=None, **options):
         self.events = []
         self.errors = []
-        self.addresses = queue.Queue()
+        # The spawner's end of the startup pipe; closing it tells the coordinator to exit.
+        self.pipe, pipe_child = multiprocessing.Pipe()
         self.ready = threading.Event()
+        self.monitor_released = threading.Event()
         self.coordinator = None
         self.thread = threading.Thread(
-            target=self._run, args=(dp_size, tokenizer, setup, options), daemon=True
+            target=self._run, args=(dp_size, tokenizer, setup, options, pipe_child), daemon=True
         )
         self.thread.start()
-        self.address = self.addresses.get(timeout=30)
+        assert self.pipe.poll(30), "coordinator thread did not publish its address"
+        self.address = self.pipe.recv()
 
-    def _run(self, dp_size, tokenizer, setup, options):
+    def _run(self, dp_size, tokenizer, setup, options, pipe_child):
         try:
             coordinator = DataParallelInferenceCoordinator(
-                pipe_connection=SimpleNamespace(send=self.addresses.put, close=lambda: None),
+                pipe_connection=pipe_child,
                 data_parallel_size=dp_size,
                 tokenizer=tokenizer,
                 max_requests=8,
@@ -98,8 +113,10 @@ class CoordinatorThread:
         except BaseException as error:
             self.errors.append(error)
         finally:
+            pipe_child.close()
             if self.coordinator is not None:
                 self.coordinator.router_socket.disable_monitor()
+                self.monitor_released.set()
                 self.coordinator.stop()
 
     def assert_requests_retired(self):
@@ -272,8 +289,7 @@ class RoutedModel:
             await asyncio.wait_for(self.engine.engine_loop_task, timeout=60)
         await self.barrier()
         if self.rank == 0 and self.service is not None:
-            if self.clients:
-                self.clients[0].shutdown_coordinator()
+            self.service.pipe.close()
             await asyncio.to_thread(self.service.thread.join, 30)
             assert not self.service.thread.is_alive()
             assert not self.service.errors, self.service.errors
@@ -360,6 +376,7 @@ def batch_invariant_engine(config):
             vocab_size=config.vocab_size,
             max_sequence_length=config.max_sequence_length,
             position_embedding_type="rope",
+            pg_collection=ProcessGroupCollection.use_mpu_process_groups(),
         )
         .cuda()
         .eval()
