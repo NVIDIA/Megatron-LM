@@ -145,7 +145,8 @@ class DistributedDataParallelConfig:
     """Megatron-FSDP implementation version. Valid values are 1 and 2."""
 
     fsdp_rs_prefetch_window: int = 0
-    """Maximum number of unfused reduce-scatter inputs to prefetch in Megatron-FSDP v2."""
+    """Number of upcoming reduce-scatter inputs to prefetch in Megatron-FSDP v2.
+    Zero keeps the default fused-only lookahead."""
 
     overlap_outer_communication: bool = False
     """Overlap MFSDP v2's last-microbatch outer-DP gradient reduction with inner-DP
@@ -429,7 +430,9 @@ class DistributedDataParallelConfig:
                 )
         if self.megatron_fsdp_version not in (1, 2):
             raise ValueError("megatron_fsdp_version must be either 1 or 2")
-        if self.fsdp_rs_prefetch_window and not (
+        if self.fsdp_rs_prefetch_window < 0:
+            raise ValueError("fsdp_rs_prefetch_window must be non-negative.")
+        if self.fsdp_rs_prefetch_window > 0 and not (
             self.use_megatron_fsdp and self.megatron_fsdp_version == 2
         ):
             raise ValueError("fsdp_rs_prefetch_window requires Megatron-FSDP v2.")

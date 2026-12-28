@@ -19,8 +19,8 @@ from torch.distributed.tensor import Partial, Replicate, Shard
 from megatron.core.distributed.fsdp.src.megatron_fsdp.experimental import (
     FsdpContext,
     GradientFinalizationMode,
+    PartialGradPrefetch,
     Placements,
-    PrefetchOrder,
     RuntimePolicy,
     SchedulePolicy,
     fully_shard,
@@ -118,11 +118,7 @@ def test_recorded_execution_order(distributed_setup):
     )
     model = Model().to(device)
     unsharded_weights = {layer: layer.weight for layer in model.children()}
-    with fully_shard_context(
-        FsdpContext(
-            device=device, runtime_policy=RuntimePolicy(prefetch_order=PrefetchOrder.RECORDED)
-        )
-    ) as context:
+    with fully_shard_context(FsdpContext(device=device)) as context:
         for layer in model.children():
             fully_shard(layer, mesh, placements)
         fully_shard(model, mesh, placements)
@@ -174,15 +170,91 @@ def test_recorded_execution_order(distributed_setup):
         torch.testing.assert_close(grad, torch.full_like(grad, 12.0))
 
 
-@pytest.mark.parametrize("prefetch_order", [PrefetchOrder.REGISTRATION, PrefetchOrder.RECORDED])
-def test_repeated_evaluation_between_training_steps(distributed_setup, prefetch_order):
+@pytest.mark.parametrize("prefetch", list(PartialGradPrefetch), ids=lambda p: p.name)
+def test_prefetch_partial_grads_policy(distributed_setup, prefetch):
+    """Replay allocates non-fused inputs ahead only with PartialGradPrefetch.ALL."""
+    if distributed_setup.world_size < 2:
+        pytest.skip("Requires an inner reduce-scatter.")
+    device = distributed_setup.device
+    mesh = init_device_mesh(device.type, (distributed_setup.world_size,))
+    model = nn.Sequential(nn.Linear(16, 16, bias=False), nn.Linear(16, 16, bias=False)).to(device)
+    with fully_shard_context(FsdpContext(device=device)):
+        for layer in model:
+            fully_shard(
+                layer,
+                mesh=mesh,
+                placements=_default_placements(),
+                schedule_policy=SchedulePolicy(prefetch_partial_grads=prefetch),
+            )
+
+    inputs = torch.ones(2, 16, device=device)
+    model(inputs).sum().backward()
+
+    def check_prefetched(_parameter):
+        prefetched = model[0].parameter_groups[0].partial_grad is not None
+        assert prefetched == (prefetch is PartialGradPrefetch.ALL)
+
+    # Registered after FSDP's hook, so it runs once model[1] has queued its reduction, which is
+    # when the lookahead allocates model[0]'s input. model[0] hasn't packed its gradients yet.
+    model[1].parameter_groups[0].fsdp_parameters[0].unsharded.register_post_accumulate_grad_hook(
+        check_prefetched
+    )
+    model.zero_grad(set_to_none=True)
+    model(inputs).sum().backward()
+
+
+@pytest.mark.parametrize("window", [1, 2])
+def test_partial_grad_prefetch_window(distributed_setup, window):
+    """Replay allocates up to ``partial_grad_prefetch_window`` upcoming reduce-scatter inputs."""
+    if distributed_setup.world_size < 2:
+        pytest.skip("Requires an inner reduce-scatter.")
+    device = distributed_setup.device
+    mesh = init_device_mesh(device.type, (distributed_setup.world_size,))
+    model = nn.Sequential(
+        nn.Linear(16, 16, bias=False),
+        nn.Linear(16, 16, bias=False),
+        nn.Linear(16, 16, bias=False),
+    ).to(device)
+    for layer in model:
+        nn.init.ones_(layer.weight)
+    policy = SchedulePolicy(
+        prefetch_partial_grads=PartialGradPrefetch.ALL, partial_grad_prefetch_window=window
+    )
+    with fully_shard_context(FsdpContext(device=device)):
+        for layer in model:
+            fully_shard(layer, mesh=mesh, placements=_default_placements(), schedule_policy=policy)
+
+    inputs = torch.ones(2, 16, device=device)
+    model(inputs).sum().backward()
+    expected_grads = [p.grad.to_local().clone() for p in model.parameters()]
+
+    def check_prefetched(_parameter):
+        live = {
+            i
+            for i, layer in enumerate(model)
+            if layer.parameter_groups[0].partial_grad is not None
+        }
+        expected = {1} if window == 1 else {0, 1}
+        assert expected <= live
+        if window == 1:
+            assert 0 not in live
+
+    model[2].parameter_groups[0].fsdp_parameters[0].unsharded.register_post_accumulate_grad_hook(
+        check_prefetched
+    )
+    model.zero_grad(set_to_none=True)
+    model(inputs).sum().backward()
+    assert all(layer.parameter_groups[0].partial_grad is None for layer in model)
+    for parameter, expected_grad in zip(model.parameters(), expected_grads):
+        torch.testing.assert_close(parameter.grad.to_local(), expected_grad)
+
+
+def test_repeated_evaluation_between_training_steps(distributed_setup):
     """Repeated evaluation must leave the training execution order ready for backward."""
     device = distributed_setup.device
     mesh = init_device_mesh(device.type, (distributed_setup.world_size,))
     model = MultiChildModel(dim=16, num_children=2).to(device)
-    with fully_shard_context(
-        FsdpContext(device=device, runtime_policy=RuntimePolicy(prefetch_order=prefetch_order))
-    ):
+    with fully_shard_context(FsdpContext(device=device)):
         for layer in model.layers:
             fully_shard(layer, mesh, _default_placements())
         fully_shard(model, mesh, _default_placements())
@@ -200,30 +272,6 @@ def test_repeated_evaluation_between_training_steps(distributed_setup, prefetch_
     model.zero_grad(set_to_none=True)
     model(inputs).sum().backward()
     assert all(parameter.grad is not None for parameter in model.parameters())
-
-
-def test_registration_order_rejects_reordered_execution(distributed_setup):
-    """Execution must follow registration order when recording is disabled."""
-
-    class Model(nn.Module):
-        def __init__(self):
-            super().__init__()
-            self.first = nn.Linear(4, 4, bias=False)
-            self.second = nn.Linear(4, 4, bias=False)
-
-        def forward(self, x):
-            return self.first(self.second(x))
-
-    device = distributed_setup.device
-    mesh = init_device_mesh(device.type, (distributed_setup.world_size,))
-    model = Model().to(device)
-    with fully_shard_context(FsdpContext(device=device)):
-        for layer in model.children():
-            fully_shard(layer, mesh, _default_placements())
-        fully_shard(model, mesh, _default_placements())
-
-    with pytest.raises(RuntimeError, match="diverged from the expected execution order"):
-        model(torch.ones(2, 4, device=device))
 
 
 @pytest.mark.parametrize("overlap_allgather_reduction", [False, True])
@@ -305,7 +353,7 @@ def test_two_child_subtrees_then_parent_share_one_context(distributed_setup):
 
 
 def test_sibling_roots_share_context_and_cross_root_orders(distributed_setup):
-    """Independent roots should share streams and follow construction order."""
+    """Independent roots should share one context and record one order across roots."""
     device = distributed_setup.device
 
     mesh = init_device_mesh(device.type, (distributed_setup.world_size,))
@@ -315,19 +363,21 @@ def test_sibling_roots_share_context_and_cross_root_orders(distributed_setup):
         fully_shard(model.layers[0], mesh=mesh, placements=_default_placements())
         fully_shard(model.layers[1], mesh=mesh, placements=_default_placements())
 
-    with torch.no_grad():
-        model(torch.ones(2, 4, device=device))
+    model(torch.ones(2, 4, device=device)).sum().backward()
 
     context = model.layers[0].context
     assert model.layers[1].context is context
     assert model.layers[0].is_root()
     assert model.layers[1].is_root()
+    first, second = model.layers
+    Kind = ExecutionEvent.Kind
     assert list(context.execution_order) == [
-        ExecutionEvent(module, ExecutionEvent.Kind.PRE_FORWARD)
-        for module in [model.layers[0], model.layers[1]]
-    ] + [
-        ExecutionEvent(module, ExecutionEvent.Kind.PRE_BACKWARD)
-        for module in [model.layers[1], model.layers[0]]
+        ExecutionEvent(first, Kind.PRE_FORWARD),
+        ExecutionEvent(second, Kind.PRE_FORWARD),
+        ExecutionEvent(second, Kind.PRE_BACKWARD),
+        ExecutionEvent(second, Kind.POST_ACCUMULATE_GRAD),
+        ExecutionEvent(first, Kind.PRE_BACKWARD),
+        ExecutionEvent(first, Kind.POST_ACCUMULATE_GRAD),
     ]
 
 
@@ -363,8 +413,8 @@ def test_sibling_roots_finish_grad_sync_once_after_last_microbatch(
     finish_grad_sync.assert_called_once_with()
 
 
-def test_nested_prefetch_orders_use_dfs(distributed_setup):
-    """Nested FsdpModules should use DFS orders for one-step prefetch."""
+def test_nested_modules_record_execution_order(distributed_setup):
+    """Nested FsdpModules should record the hooks in the order they run."""
     device = distributed_setup.device
 
     mesh = init_device_mesh(device.type, (distributed_setup.world_size,))
@@ -376,16 +426,23 @@ def test_nested_prefetch_orders_use_dfs(distributed_setup):
         fully_shard(model.right, mesh=mesh, placements=_default_placements())
         fully_shard(model, mesh=mesh, placements=_default_placements())
 
-    with torch.no_grad():
-        model(torch.ones(2, 4, device=device))
+    model(torch.ones(2, 4, device=device)).sum().backward()
 
-    context = model.context
-    assert list(context.execution_order) == [
-        ExecutionEvent(module, ExecutionEvent.Kind.PRE_FORWARD)
-        for module in [model, model.left, model.left.inner, model.right]
-    ] + [
-        ExecutionEvent(module, ExecutionEvent.Kind.PRE_BACKWARD)
-        for module in [model, model.right, model.left, model.left.inner]
+    Kind = ExecutionEvent.Kind
+    assert list(model.context.execution_order) == [
+        ExecutionEvent(model, Kind.PRE_FORWARD),
+        ExecutionEvent(model.left, Kind.PRE_FORWARD),
+        ExecutionEvent(model.left.inner, Kind.PRE_FORWARD),
+        ExecutionEvent(model.right, Kind.PRE_FORWARD),
+        ExecutionEvent(model, Kind.PRE_BACKWARD),
+        ExecutionEvent(model.right, Kind.PRE_BACKWARD),
+        ExecutionEvent(model.right, Kind.POST_ACCUMULATE_GRAD),
+        # The root's bias gets its gradient before backward reaches the left subtree.
+        ExecutionEvent(model, Kind.POST_ACCUMULATE_GRAD),
+        ExecutionEvent(model.left, Kind.PRE_BACKWARD),
+        ExecutionEvent(model.left, Kind.POST_ACCUMULATE_GRAD),
+        ExecutionEvent(model.left.inner, Kind.PRE_BACKWARD),
+        ExecutionEvent(model.left.inner, Kind.POST_ACCUMULATE_GRAD),
     ]
 
 
@@ -411,7 +468,7 @@ def test_register_post_backward_hook_handles_parameterless_module(distributed_se
 
 
 def test_nested_and_sibling_roots_use_cross_root_orders(distributed_setup):
-    """Context orders should concatenate nested roots at construction boundaries."""
+    """A nested root and a sibling root should record one order across both."""
     device = distributed_setup.device
     mesh = init_device_mesh(device.type, (distributed_setup.world_size,))
     model = NestedSiblingModel(dim=4).to(device)
@@ -425,12 +482,20 @@ def test_nested_and_sibling_roots_use_cross_root_orders(distributed_setup):
     assert model.left.is_root()
     assert model.right.is_root()
     assert not model.left.inner.is_root()
+
+    model(torch.ones(2, 4, device=device)).sum().backward()
+
+    Kind = ExecutionEvent.Kind
     assert list(context.execution_order) == [
-        ExecutionEvent(module, ExecutionEvent.Kind.PRE_FORWARD)
-        for module in [model.left, model.left.inner, model.right]
-    ] + [
-        ExecutionEvent(module, ExecutionEvent.Kind.PRE_BACKWARD)
-        for module in [model.right, model.left, model.left.inner]
+        ExecutionEvent(model.left, Kind.PRE_FORWARD),
+        ExecutionEvent(model.left.inner, Kind.PRE_FORWARD),
+        ExecutionEvent(model.right, Kind.PRE_FORWARD),
+        ExecutionEvent(model.right, Kind.PRE_BACKWARD),
+        ExecutionEvent(model.right, Kind.POST_ACCUMULATE_GRAD),
+        ExecutionEvent(model.left, Kind.PRE_BACKWARD),
+        ExecutionEvent(model.left, Kind.POST_ACCUMULATE_GRAD),
+        ExecutionEvent(model.left.inner, Kind.PRE_BACKWARD),
+        ExecutionEvent(model.left.inner, Kind.POST_ACCUMULATE_GRAD),
     ]
 
 
@@ -546,4 +611,19 @@ def test_delayed_wgrad_requires_explicit_grad_wait(distributed_setup):
         fully_shard(model, mesh=mesh, placements=_default_placements())
 
     with pytest.raises(RuntimeError, match="Delayed weight gradients require"):
+        model(torch.ones(2, 16, device=device, requires_grad=True)).sum().backward()
+
+
+def test_delayed_wgrad_rejects_autograd_completed_execution(distributed_setup):
+    """backward_dw() runs after autograd completes, so the caller must complete execution."""
+    device = distributed_setup.device
+    mesh = init_device_mesh(device.type, (distributed_setup.world_size,))
+    model = te.Linear(16, 16, device=device, delay_wgrad_compute=True)
+    with fully_shard_context(FsdpContext(device=device)) as context:
+        fully_shard(model, mesh=mesh, placements=_default_placements())
+
+    with (
+        context.finalize_gradients(mode=GradientFinalizationMode.REDUCE_OUTER),
+        pytest.raises(RuntimeError, match="autograd_completes_execution=False"),
+    ):
         model(torch.ones(2, 16, device=device, requires_grad=True)).sum().backward()

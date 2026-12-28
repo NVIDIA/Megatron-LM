@@ -14,15 +14,7 @@
 
 """Shared runtime configuration for Megatron-FSDP contexts."""
 
-import enum
 from dataclasses import dataclass
-
-
-class PrefetchOrder(enum.Enum):
-    """How to choose the module order used for prefetching."""
-
-    REGISTRATION = enum.auto()
-    RECORDED = enum.auto()
 
 
 @dataclass(frozen=True)
@@ -42,31 +34,15 @@ class RuntimePolicy:
     overlap_outer_communication: bool = False
     """Run DP-outer reduction on a separate stream, independently of all-gather overlap."""
 
-    prefetch_order: PrefetchOrder = PrefetchOrder.REGISTRATION
-    """Use registration order, or record execution until context.post_backward().
-
-    Schedules call post_backward() once after all microbatch backwards. The first,
-    recorded iteration must be a training forward/backward pass. Later ones replay its
-    hooks on every data-parallel rank, and may stop early or wrap past the end, as with
-    a varying number of non-pipelined microbatches. Evaluation does not replay the trace.
-    Discard the context if recording fails.
-    """
-
     autograd_completes_execution: bool = True
     """Complete the execution order after each autograd backward.
+
+    The context records module hooks until the execution order completes and replays them
+    to prefetch. The first, recorded iteration must be a training forward/backward pass.
+    Later ones replay its hooks on every data-parallel rank, and may stop early or wrap
+    past the end, as with a varying number of non-pipelined microbatches. Evaluation does
+    not replay the trace. Discard the context if recording fails.
 
     Pipeline schedulers disable this and call context.post_backward()
     explicitly after the complete schedule. Deferred cleanup still runs per backward.
     """
-
-    rs_prefetch_window: int = 0
-    """Number of upcoming unfused reduce-scatter inputs to prepare on the reduction stream.
-
-    Zero disables prefetch. Each additional slot can keep one unsharded gradient buffer live.
-    The first backward records the order. Later backwards fall back to demand allocation if
-    that order changes.
-    """
-
-    def __post_init__(self) -> None:
-        if self.rs_prefetch_window < 0:
-            raise ValueError("rs_prefetch_window must be nonnegative")

@@ -425,6 +425,46 @@ state-dict differences:
   `decoder.final_layernorm`.
 - Expand per-layer settings such as attention-window schedules to the full
   HybridModel pattern.
+- Update custom HybridStack layers to implement `forward_interface(hidden_states, aux_inputs)`
+  and return `(hidden_states, LayerAuxOutputs())`. The
+  [custom layer example](../../examples/custom_layer/README.md#migrating-existing-custom-layers)
+  shows how to adapt an existing `forward` method.
+
+### Update MTP calls
+
+Pass shared inputs to the nested transformer layer or HybridStack through
+`AuxInputs`. Pass MTP-specific inputs as keyword arguments to the block.
+
+```python
+from megatron.core.transformer.layer_interface import AuxInputs, RotaryInputs
+
+layer_inputs = AuxInputs(
+    attention_mask=attention_mask,
+    rotary=RotaryInputs(pos_emb=rotary_pos_emb),
+    padding_mask=padding_mask,
+    packed_seq_params=packed_seq_params,
+)
+hidden_states = mtp(
+    hidden_states,
+    layer_inputs,
+    input_ids=input_ids,
+    position_ids=position_ids,
+    embedding=self.embedding,
+    mtp_input_mask=mtp_input_mask,
+)
+```
+
+To shift precomputed embeddings, pass `decoder_input=embeddings` in place of
+`input_ids`, `position_ids`, and `embedding`.
+
+The block advances tokens and masks for each depth and calls
+`layer(hidden_states, decoder_input, layer_inputs)` with the prepared embedding.
+Both MTP calls return a tensor. Only the nested layer uses `forward_interface`.
+
+Callers that previously used `prepare_cp_layout` should use `prepare_inputs`.
+It returns the aligned hidden states, layer inputs, and separate keyword
+arguments for the MTP block and `process_mtp_loss`. Supply the embedding
+callable directly to the block when using token IDs.
 
 ### Validate before scaling up
 

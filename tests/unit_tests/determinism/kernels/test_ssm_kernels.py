@@ -140,8 +140,8 @@ def chunkwise_gdn_pair():
 def test_fla_chunkwise_cp_unaligned_documents(chunkwise_gdn_pair):
     """Documents may cross contiguous rank boundaries; outputs and gradients match CP1."""
     local, reference, shard, full, params, groups = chunkwise_gdn_pair
-    actual, _ = local(shard, attention_mask=None, packed_seq_params=params)
-    expected, _ = reference(full, attention_mask=None, packed_seq_params=params)
+    actual, _ = local(shard, packed_seq_params=params)
+    expected, _ = reference(full, packed_seq_params=params)
     (actual.float().square().sum() / expected.numel()).backward()
     expected.float().square().mean().backward()
     for parameter in local.parameters():
@@ -165,7 +165,7 @@ def test_fla_chunkwise_cp_replays_fwd_bwd(chunkwise_gdn_pair):
     local, _, shard, _, params, _ = chunkwise_gdn_pair
     assert_module_replays_bit_exact(
         local,
-        dict(hidden_states=shard, attention_mask=None, packed_seq_params=params),
+        dict(hidden_states=shard, packed_seq_params=params),
         replays=3,
         what="FLA chunkwise CP2 convolution and recurrence",
     )

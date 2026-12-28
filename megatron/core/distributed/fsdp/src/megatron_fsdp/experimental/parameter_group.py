@@ -114,7 +114,7 @@ class FsdpParameterGroup:
     _model_weight_is_stale: bool
     main_grad: DBuffer | None
     # When allocated for inner reduction, partial_grad holds unscaled gradients.
-    # For fused local accumulation, it aliases main_grad.
+    # Without an inner reduction, it aliases main_grad.
     partial_grad: DBuffer | None
     # Optimizer-layout view into main_grad storage, avoiding a second allocation.
     # This is None exactly when main_grad is None.
@@ -653,21 +653,17 @@ class FsdpParameterGroup:
         """Allocate and retain the reduce-scatter input, zeroing it for fused accumulation."""
         assert self.main_grad is not None
         assert self.partial_grad is None
-        self.partial_grad = self.allocate_partial_grad_buffer()
-        if self.fuse_wgrad_accumulation:
-            # TE adds fused weight gradients into this buffer, so it must start at zero.
-            self.partial_grad.local_buffer.zero_()
-
-    def allocate_partial_grad_buffer(self) -> DBuffer:
-        """Allocate an input without binding it to a particular backward invocation."""
         with self._symmetric_memory_context():
-            return DBuffer(
+            self.partial_grad = DBuffer(
                 mesh=self.mesh,
                 placements=[Partial("avg")] * self.mesh.ndim,
                 layout=self.main_weight.layout,
                 dtype=self.grad_comm_dtype,
                 device=self.main_weight.device,
             )
+        if self.fuse_wgrad_accumulation:
+            # TE adds fused weight gradients into this buffer, so it must start at zero.
+            self.partial_grad.local_buffer.zero_()
 
     def bind_partial_gradients(self) -> None:
         """Bind TE's fused wgrad output views through each parameter's ``main_grad`` attribute.
@@ -761,6 +757,18 @@ class FsdpParameterGroup:
         if stale:
             self._main_grad_is_fresh_if_grads = True
             self._install_sharded_grads()
+
+    def has_finalized_gradients(self) -> bool:
+        """Whether the sharded ``.grad`` views hold finalized gradients, reduced over every DP axis.
+
+        They do not between a step's first backward and its outer reduction, i.e. after
+        ``REDUCE_INNER_ONLY`` microbatches, which reduce over DP-inner only. A group whose
+        optimizer view is ``main_grad`` itself has no outer reduction.
+        """
+        # reduce_outer_gradients() clears the flag, and the step's first backward sets it.
+        return (
+            self.pre_optimizer_main_grad is self.main_grad or not self._main_grad_is_fresh_if_grads
+        )
 
     def _main_grad_is_stale(self) -> bool:
         """Whether the next contribution must overwrite main_grad before accumulation."""

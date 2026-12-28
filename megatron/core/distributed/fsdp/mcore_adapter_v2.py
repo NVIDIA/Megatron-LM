@@ -43,8 +43,8 @@ try:
     from megatron.core.distributed.fsdp.src.megatron_fsdp.experimental import (
         FsdpContext,
         GradientFinalizationMode,
+        PartialGradPrefetch,
         Placements,
-        PrefetchOrder,
         RuntimePolicy,
         SchedulePolicy,
         ShardLayout,
@@ -58,6 +58,7 @@ try:
         copy_parameter_attributes,
     )
     from megatron.core.distributed.fsdp.src.megatron_fsdp.experimental.parameter_group import (
+        get_containing_parameter_group,
         sync_model_weights_from_main_weights,
     )
     from megatron.core.distributed.fsdp.src.megatron_fsdp.utils import get_sharding_strategy
@@ -270,6 +271,12 @@ class FullyShardedDataParallelV2(_BaseDataParallel):
             forward_prefetch_size=ddp_config.suggested_communication_unit_size,
             backward_prefetch_size=ddp_config.suggested_communication_unit_size,
             register_hooks=not config.overlap_moe_expert_parallel_comm,
+            prefetch_partial_grads=(
+                PartialGradPrefetch.ALL
+                if ddp_config.fsdp_rs_prefetch_window > 0
+                else PartialGradPrefetch.FUSED_ONLY
+            ),
+            partial_grad_prefetch_window=max(1, ddp_config.fsdp_rs_prefetch_window),
         )
         common_fully_shard_kwargs = dict(
             mixed_precision_policy=self.mp_policy,
@@ -290,20 +297,13 @@ class FullyShardedDataParallelV2(_BaseDataParallel):
                     device=device,
                     gradient_finalization_mode=GradientFinalizationMode.REDUCE_OUTER,
                     runtime_policy=RuntimePolicy(
-                        prefetch_order=PrefetchOrder.RECORDED,
                         autograd_completes_execution=False,
                         use_symmetric_memory=ddp_config.nccl_ub,
                         overlap_outer_communication=ddp_config.overlap_outer_communication,
-                        rs_prefetch_window=ddp_config.fsdp_rs_prefetch_window,
                     ),
                 )
             )
         else:
-            if active_context.prefetch_order is not PrefetchOrder.RECORDED:
-                raise ValueError(
-                    "MCore MFSDP v2 schedules require "
-                    "RuntimePolicy(prefetch_order=PrefetchOrder.RECORDED)."
-                )
             if active_context.autograd_completes_execution:
                 raise ValueError(
                     "The MCore adapter requires autograd_completes_execution=False because "
@@ -557,8 +557,9 @@ class FullyShardedDataParallelV2(_BaseDataParallel):
         grads = []
         for parameter in self.parameters():
             if parameter.grad is not None:
-                assert not any(
-                    placement.is_partial() for placement in parameter.grad.placements
+                parameter_group = get_containing_parameter_group(parameter)
+                assert (
+                    parameter_group.has_finalized_gradients()
                 ), "MFSDP v2 gradient scaling requires finalized gradients."
                 grads.append(parameter.grad.to_local())
         if grads:

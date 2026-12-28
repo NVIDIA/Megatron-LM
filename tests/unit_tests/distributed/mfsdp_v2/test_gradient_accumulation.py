@@ -1,10 +1,9 @@
 # Copyright (c) 2026, NVIDIA CORPORATION. All rights reserved.
 
-"""Gradient accumulation and reduction dtype tests for MFSDP v2.
+"""Tests for how MFSDP v2 accumulates and reduces gradients.
 
-The reduce-scatter input (partial_grad) must be allocated in ``grad_comm_dtype``, or in the
-main-gradient dtype when it is unset, independently of the compute-gradient dtype, and
-training must still track an unsharded baseline in either reduction dtype.
+Covers gradient and reduce-scatter dtypes, local accumulation across microbatches, repeated
+backward calls, and the layout and scaling of reduced gradients.
 """
 
 from contextlib import nullcontext
@@ -222,10 +221,7 @@ def test_mxfp8_partial_grad_buffer_follows_grad_comm_dtype(
         pytest.param(torch.bfloat16, 3e-3, id="bf16"),
     ],
 )
-@pytest.mark.parametrize("rs_prefetch_window", [0, 8])
-def test_grad_comm_dtype_losses_match_baseline(
-    distributed_setup, grad_comm_dtype, atol, rs_prefetch_window
-):
+def test_grad_comm_dtype_losses_match_baseline(distributed_setup, grad_comm_dtype, atol):
     """Mixed-precision FSDP Adam tracks an unsharded mixed-precision Adam baseline.
 
     The baseline keeps fp32 master weights and computes in bf16 autocast, i.e. the same
@@ -249,8 +245,7 @@ def test_grad_comm_dtype_losses_match_baseline(
         main_grads_dtype=torch.float32,
         grad_comm_dtype=grad_comm_dtype,
     )
-    runtime = RuntimePolicy(rs_prefetch_window=rs_prefetch_window)
-    with fully_shard_context(FsdpContext(device=device, runtime_policy=runtime)):
+    with fully_shard_context(FsdpContext(device=device)):
         for layer in (model.fc1, model.fc2):
             fully_shard(
                 layer, mesh=mesh, placements=_default_placements(), mixed_precision_policy=policy
@@ -531,10 +526,14 @@ def test_grad_keeps_optimizer_layout_through_outer_reduction(distributed_setup, 
     grad = weight.grad
     assert grad.placements == weight.placements
     assert grad.to_local().shape == weight.to_local().shape
+    # The placements no longer show it, but the gradient still awaits its outer reduction.
+    (parameter_group,) = model.parameter_groups
+    assert not parameter_group.has_finalized_gradients()
 
     # The outer reduction writes into the attached view instead of replacing it.
     model(torch.ones(1, 4, device=setup.device)).sum().backward()
     assert weight.grad is grad
+    assert parameter_group.has_finalized_gradients()
 
 
 @pytest.mark.parametrize("set_to_none", [False, True])
@@ -566,3 +565,24 @@ def test_local_accumulation_scales_before_narrowing(distributed_setup, set_to_no
     model(x.fill_(64)).sum().backward()
     actual = model.weight.grad.to_local()
     torch.testing.assert_close(actual, torch.full_like(actual, 49952), rtol=0, atol=0)
+
+
+def test_register_post_accumulate_grad_hook_keeps_fsdp_reduction(distributed_setup):
+    """Another post-accumulate hook fires once per backward without stopping FSDP's."""
+    device = distributed_setup.device
+    mesh = init_device_mesh(device.type, (distributed_setup.world_size,))
+    # Weight and bias, so the hook must wait for both gradients.
+    model = nn.Linear(16, 16).to(device)
+    nn.init.zeros_(model.weight)
+    with fully_shard_context(FsdpContext(device=device)):
+        fully_shard(model, mesh=mesh, placements=_default_placements())
+
+    callback_modules = []
+    model.register_post_accumulate_grad_hook(callback_modules.append)
+    for step in range(1, 3):
+        model(torch.ones(2, 16, device=device)).sum().backward()
+        assert callback_modules == [model] * step
+        # Each step adds 2 per weight and bias element: two rows, each with output gradient 1.
+        for parameter in model.parameters():
+            grad = parameter.grad.to_local()
+            torch.testing.assert_close(grad, torch.full_like(grad, 2.0 * step))

@@ -22,9 +22,8 @@ from weakref import WeakKeyDictionary
 import torch
 from torch import nn
 
-from .execution_order import ExecutionEvent, ExecutionOrder
-from .rs_prefetch import ReduceScatterPrefetch
-from .runtime_policy import PrefetchOrder, RuntimePolicy
+from .execution_order import ExecutionOrder
+from .runtime_policy import RuntimePolicy
 
 
 class GradientFinalizationMode(enum.Enum):
@@ -61,9 +60,8 @@ class FsdpContext:
     # Active mode, controlled by finalize_gradients().
     _gradient_finalization_mode: GradientFinalizationMode
     use_symmetric_memory: bool
-    # Prefetch uses construction order unless execution-order recording is enabled.
+    # Recorded in the first step, then replayed to prefetch.
     execution_order: ExecutionOrder
-    prefetch_order: PrefetchOrder
     # Topology metadata must not keep modules alive after construction.
     _roots: WeakKeyDictionary[nn.Module, None]
     # Names are relative to each FSDP root and absent until finalization.
@@ -109,8 +107,7 @@ class FsdpContext:
         self.autograd_completes_execution = runtime_policy.autograd_completes_execution
         self.use_symmetric_memory = runtime_policy.use_symmetric_memory
         self.execution_order = ExecutionOrder()
-        self.prefetch_order = runtime_policy.prefetch_order
-        self._recording_execution_order = runtime_policy.prefetch_order is PrefetchOrder.RECORDED
+        self._recording_execution_order = True
         self._post_autograd_hook_registered = False
         self._delayed_post_backward_callbacks: list[
             tuple[nn.Module, Callable[[nn.Module], None]]
@@ -132,11 +129,6 @@ class FsdpContext:
         # Outer all-gather separation is not implemented yet; the outer option
         # currently affects only reduction.
         self.inner_reduction_stream = torch.cuda.Stream(device)
-        self.rs_prefetch = (
-            ReduceScatterPrefetch(runtime_policy.rs_prefetch_window, self.inner_reduction_stream)
-            if runtime_policy.rs_prefetch_window
-            else None
-        )
         self.allgather_stream = (
             torch.cuda.Stream(device)
             if overlap_allgather_reduction
@@ -170,7 +162,7 @@ class FsdpContext:
         self._registered_modules.append(module)
 
     def finalize(self) -> None:
-        """Finalize roots, names, and cross-root prefetch orders."""
+        """Finalize roots and module names."""
         if self._is_finalized:
             raise RuntimeError("FSDP context is already finalized.")
 
@@ -189,14 +181,6 @@ class FsdpContext:
                 if module not in registered_modules:
                     continue
                 self._module_names[module] = name
-                if not self._recording_execution_order:
-                    self.execution_order.append(
-                        ExecutionEvent(module, ExecutionEvent.Kind.PRE_FORWARD)
-                    )
-
-        if not self._recording_execution_order:
-            for root in reversed(list(self._roots)):
-                _collect_backward_order(root, registered_modules, self.execution_order)
 
         self._registered_modules.clear()
         self.parameter_to_owner = None
@@ -328,8 +312,6 @@ class FsdpContext:
         while self._delayed_post_backward_callbacks:
             module, callback = self._delayed_post_backward_callbacks.pop()
             callback(module)
-        if self.rs_prefetch is not None:
-            self.rs_prefetch.finish()
 
     def _post_autograd(self) -> None:
         """Run deferred cleanup and the configured automatic completion and gradient wait."""
@@ -358,17 +340,6 @@ class FsdpContext:
         # requires a PyTorch version that includes it:
         # https://github.com/pytorch/pytorch/pull/193958
         torch.autograd.Variable._execution_engine.queue_callback(self._post_autograd)
-
-
-def _collect_backward_order(
-    module: nn.Module, registered_modules: set[nn.Module], order: ExecutionOrder
-) -> None:
-    """Collect one root's static backward prefetch order."""
-    if module in registered_modules:
-        order.append(ExecutionEvent(module, ExecutionEvent.Kind.PRE_BACKWARD))
-
-    for child in reversed(list(module.children())):
-        _collect_backward_order(child, registered_modules, order)
 
 
 def _collect_fsdp_children(
