@@ -162,6 +162,30 @@ def is_moe_expert_fake_quant_param(param: torch.Tensor) -> bool:
     return getattr(param, MOE_EXPERT_FAKE_QUANT_ATTR, None) == MOE_EXPERT_FAKE_QUANT_MXFP4
 
 
+def _is_quantized_te_tensor(tensor: torch.Tensor) -> bool:
+    """Return True if ``tensor`` is backed by quantized TE storage (FP8/FP4/quantized Grouped)."""
+    from megatron.core.fp4_utils import is_nvfp4tensor
+    from megatron.core.fp8_utils import is_float8tensor, is_grouped_tensor_with_quantized_storage
+
+    return (
+        is_float8tensor(tensor)
+        or is_nvfp4tensor(tensor)
+        or is_grouped_tensor_with_quantized_storage(tensor)
+    )
+
+
+def _unwrap_high_precision_buffer(tensor: torch.Tensor) -> torch.Tensor:
+    """Return the underlying detached tensor buffer for plain or high-precision GroupedTensor."""
+    from megatron.core.fp8_utils import is_grouped_tensor
+
+    if is_grouped_tensor(tensor):
+        rowwise_data = getattr(tensor, "rowwise_data", None)
+        if rowwise_data is None:
+            raise RuntimeError("High-precision GroupedTensor is missing rowwise_data.")
+        return rowwise_data.detach()
+    return tensor.detach()
+
+
 def convert_main_param_to_model_param(
     src: torch.Tensor,
     dst: Optional[torch.Tensor] = None,
@@ -170,17 +194,7 @@ def convert_main_param_to_model_param(
     shard_start: int = 0,
     out_dtype: Optional[torch.dtype] = None,
 ) -> torch.Tensor:
-    """Convert an FP32 master tensor or aligned shard into a fake-quantized model/buffer tensor.
-
-    Applies OCP MXFP4 fake quantization directly to ``src`` (typically FP32 master values)
-    and casts directly to ``dst.dtype`` (or ``out_dtype``) in a single fused kernel launch
-    without modifying ``src``.
-
-    For sharded optimizers (e.g. ``DistributedOptimizer``), ``shard_start`` is the element
-    offset of ``src`` within the flattened logical ``param``; both ``shard_start`` and
-    ``src.numel()`` must be multiples of ``MXFP4_BLOCK_SIZE`` (32) so every 1x32 MXFP4 block
-    is owned completely by a single rank.
-    """
+    """Fuse FP32->MXFP4->BF16/FP16 conversion on a full tensor or 32-element-aligned shard."""
     if not is_moe_expert_fake_quant_param(param):
         raise ValueError(
             "convert_main_param_to_model_param() called on a parameter not tagged for "
@@ -188,15 +202,7 @@ def convert_main_param_to_model_param(
         )
     if hasattr(param, "__fsdp_param__"):
         raise RuntimeError("MXFP4 fake QAT does not support Megatron FSDP weights.")
-
-    from megatron.core.fp4_utils import is_nvfp4tensor
-    from megatron.core.fp8_utils import (
-        is_float8tensor,
-        is_grouped_tensor,
-        is_grouped_tensor_with_quantized_storage,
-    )
-
-    if is_float8tensor(src) or is_nvfp4tensor(src) or is_grouped_tensor_with_quantized_storage(src):
+    if _is_quantized_te_tensor(src):
         raise RuntimeError(
             "convert_main_param_to_model_param() expects a high-precision source tensor, "
             f"got quantized TE tensor ({type(src).__name__})."
@@ -210,38 +216,26 @@ def convert_main_param_to_model_param(
 
     with torch.no_grad():
         src_detached = src.detach().contiguous()
+        target_dtype = out_dtype if out_dtype is not None else src_detached.dtype
         if src_detached.numel() == 0:
-            if dst is not None:
-                return dst
-            target_dtype = out_dtype if out_dtype is not None else src_detached.dtype
-            return torch.empty(src_detached.shape, dtype=target_dtype, device=src_detached.device)
+            return (
+                dst
+                if dst is not None
+                else torch.empty(src_detached.shape, dtype=target_dtype, device=src_detached.device)
+            )
 
         src_blocks = src_detached.view(-1, MXFP4_BLOCK_SIZE)
-
         if dst is None:
-            target_dtype = out_dtype if out_dtype is not None else src_detached.dtype
             out = torch.empty(src_detached.shape, dtype=target_dtype, device=src_detached.device)
             fake_quant_mxfp4(src_blocks, out=out.view(-1, MXFP4_BLOCK_SIZE))
             return out
 
-        if (
-            is_float8tensor(dst)
-            or is_nvfp4tensor(dst)
-            or is_grouped_tensor_with_quantized_storage(dst)
-        ):
+        if _is_quantized_te_tensor(dst):
             raise RuntimeError(
                 "convert_main_param_to_model_param() destination must be high-precision "
                 f"storage (BF16/FP16/FP32), got quantized TE tensor ({type(dst).__name__})."
             )
-
-        if is_grouped_tensor(dst):
-            rowwise_data = getattr(dst, "rowwise_data", None)
-            if rowwise_data is None:
-                raise RuntimeError("High-precision GroupedTensor is missing rowwise_data.")
-            dst_buf = rowwise_data.detach()
-        else:
-            dst_buf = dst.detach()
-
+        dst_buf = _unwrap_high_precision_buffer(dst)
         if not dst_buf.is_contiguous():
             raise ValueError(
                 "Destination tensor for MXFP4 master-to-model conversion must be contiguous."
@@ -263,35 +257,15 @@ def convert_main_param_to_model_param(
 def maybe_fake_quantize_expert_weight(
     param: torch.Tensor, src: Optional[torch.Tensor] = None, *, in_place: bool = False
 ) -> Optional[torch.Tensor]:
-    """Fake-quantize a tagged routed expert weight at the parameter publication boundary.
-
-    When ``src`` is provided, rounds ``src`` (using ``param.shape`` for the 1x32 block axis)
-    before quantization and returns the rounded tensor with ``src.shape``; ``in_place=True``
-    mutates contiguous temporary gather buffers in place, while ``in_place=False`` leaves
-    master weights untouched.
-
-    When ``src`` is ``None``, rounds a high-precision (BF16/FP16 or high-precision TE
-    ``GroupedTensor``) ``param`` in place.
-    """
-    if getattr(param, MOE_EXPERT_FAKE_QUANT_ATTR, None) != MOE_EXPERT_FAKE_QUANT_MXFP4:
+    """Fake-quantize a tagged expert weight (either ``src`` before copy, or ``param`` in place)."""
+    if not is_moe_expert_fake_quant_param(param):
         return src
     if hasattr(param, "__fsdp_param__"):
         raise RuntimeError("MXFP4 fake QAT does not support Megatron FSDP weights.")
 
-    from megatron.core.fp4_utils import is_nvfp4tensor
-    from megatron.core.fp8_utils import (
-        is_float8tensor,
-        is_grouped_tensor,
-        is_grouped_tensor_with_quantized_storage,
-    )
-
     with torch.no_grad():
         if src is not None:
-            if (
-                is_float8tensor(src)
-                or is_nvfp4tensor(src)
-                or is_grouped_tensor_with_quantized_storage(src)
-            ):
+            if _is_quantized_te_tensor(src):
                 raise RuntimeError(
                     "MXFP4 fake QAT expects a high-precision source tensor before quantization, "
                     f"got quantized TE tensor ({type(src).__name__})."
@@ -308,36 +282,18 @@ def maybe_fake_quantize_expert_weight(
                 return src
             return fake_quant_mxfp4(src_detached.contiguous().view(param.shape)).view(src.shape)
 
-        if (
-            is_float8tensor(param)
-            or is_nvfp4tensor(param)
-            or is_grouped_tensor_with_quantized_storage(param)
-        ):
+        if _is_quantized_te_tensor(param):
             raise RuntimeError(
                 "Cannot apply in-place MXFP4 fake quantization directly to a quantized TE "
                 "parameter; round its high-precision source before quantization."
             )
-
-        if is_grouped_tensor(param):
-            rowwise_data = getattr(param, "rowwise_data", None)
-            if rowwise_data is None:
-                raise RuntimeError("High-precision GroupedTensor is missing rowwise_data.")
-            buf = rowwise_data.detach()
-            if not buf.is_contiguous():
-                raise RuntimeError(
-                    "MXFP4 fake QAT requires contiguous GroupedTensor rowwise_data for "
-                    "in-place rounding."
-                )
-            view = buf.view(param.shape)
-            fake_quant_mxfp4(view, out=view)
-            return None
-
-        detached = param.detach()
-        if not detached.is_contiguous():
+        buf = _unwrap_high_precision_buffer(param)
+        if not buf.is_contiguous():
             raise RuntimeError(
                 "MXFP4 fake QAT requires contiguous expert weight tensors for in-place rounding."
             )
-        fake_quant_mxfp4(detached, out=detached)
+        view = buf.view(param.shape)
+        fake_quant_mxfp4(view, out=view)
         return None
 
 
