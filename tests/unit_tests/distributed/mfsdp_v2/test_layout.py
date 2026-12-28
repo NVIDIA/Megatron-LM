@@ -251,3 +251,10 @@ def test_get_tensor_range():
         rank_to_offset=(0, 12),
     )
     assert layout.get_tensor_range(1) == Range(12, 8)
+
+
+def test_hybrid_layout_handles_mixed_empty_tensors():
+    """Mixed empty and nonempty tensors fall back to the compact layout."""
+    shapes = [(5, 4), (1, 4), (1, 6), (0, 2)]
+    expected = layout_builder.build_for_row_atomic_unpadding(shapes, dp_size=4)
+    assert layout_builder.build_for_row_atomic_hybrid(shapes, mesh_shape=(2, 2)) == expected

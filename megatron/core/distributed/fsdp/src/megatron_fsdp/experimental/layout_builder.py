@@ -283,13 +283,18 @@ def build_for_row_atomic_hybrid(
     compact = build_for_row_atomic_unpadding(
         tensor_shapes, outer_size * inner_size, block_size=block_size
     )
-    # Skip padding if there is no outer axis or compact is already equal on the
-    # inner axis (which also covers inner_size == 1 and empty layouts).
-    if outer_size == 1 or (
-        compact.size % inner_size == 0
-        and all(
-            offset == i * (compact.size // inner_size)
-            for i, offset in enumerate(compact.rank_to_offset[::outer_size])
+    # Skip padding if there is no outer axis, any tensor is empty (padded layout
+    # does not pack mixed empty and nonempty tensors), or compact is already equal
+    # on the inner axis (which also covers inner_size == 1 and empty layouts).
+    if (
+        outer_size == 1
+        or any(shape.numel() == 0 for shape in compact.tensor_shapes)
+        or (
+            compact.size % inner_size == 0
+            and all(
+                offset == i * (compact.size // inner_size)
+                for i, offset in enumerate(compact.rank_to_offset[::outer_size])
+            )
         )
     ):
         return compact
