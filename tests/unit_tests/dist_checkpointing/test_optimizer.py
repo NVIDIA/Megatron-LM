@@ -3010,15 +3010,23 @@ class TestCheckpointParameterIdentity:
         param_range = SimpleNamespace(start=0, end=param.numel())
         ranges = [{torch.float32: [{"param_map": {param: {"param": param_range}}}]}]
         buffer = SimpleNamespace(buckets=[None], param_index_map={param: (0, param.numel(), 0)})
+        defer_unscale_calls = []
+
+        def _mock_get_states(_, defer_unscale=False):
+            defer_unscale_calls.append(defer_unscale)
+            return {"param": master, "exp_avg": moment}
+
         optimizer = SimpleNamespace(
             gbuf_ranges=ranges,
             buffers=[buffer],
             distributed_optimizer_instance_id=0,
             get_parameter_state_dp_zero=lambda **kwargs: {0: {torch.float32: {"exp_avg": moment}}},
-            _get_main_param_and_optimizer_states=lambda _: {"param": master, "exp_avg": moment},
+            _get_main_param_and_optimizer_states=_mock_get_states,
         )
         method = getattr(DistributedOptimizer, f"sharded_param_state_{layout}")
         state = method(optimizer, {"w": entry}, metadata={})
+        if layout == "fs_model_space":
+            assert defer_unscale_calls == [False]
         saved_moment = state[0]["exp_avg"]
         assert saved_moment.key == "optimizer.state.exp_avg.weight"
         assert saved_moment.data.dtype == torch.float32
