@@ -279,21 +279,17 @@ def test_mok_virtual_expert_config_supports_eager_native_routing():
         _mok_transformer_config(**kwargs, cuda_graph_impl="local")
 
 
-@pytest.mark.parametrize(
-    "overrides",
-    [
-        {"gated_linear_unit": False, "activation_func_tanh_clamp_scale_linear": None},
-        {"activation_func_clamp_value": 7.0},
-        {"activation_func": situlu},
-    ],
-    ids=["not-gated", "hard-clamp", "situlu-with-tanh-clamp"],
-)
-def test_mok_rejects_incompatible_situ_clamps(overrides):
+def test_mok_rejects_incompatible_situ_clamps():
     clamps = dict(
         activation_func_tanh_clamp_scale=4.0, activation_func_tanh_clamp_scale_linear=25.0
     )
-    with pytest.raises(ValueError, match="MOK supports activation_func_tanh_clamp_scale"):
-        _mok_transformer_config(**{**clamps, **overrides})
+    for overrides in (
+        {"gated_linear_unit": False, "activation_func_tanh_clamp_scale_linear": None},
+        {"activation_func_clamp_value": 7.0},
+        {"activation_func": situlu},
+    ):
+        with pytest.raises(ValueError, match="MOK supports activation_func_tanh_clamp_scale"):
+            _mok_transformer_config(**(clamps | overrides))
 
 
 @pytest.mark.parametrize(

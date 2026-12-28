@@ -646,15 +646,15 @@ With `mok`, MoonEP or an explicit `max_local_tokens` capacity selects standalone
 An explicit `cutemok` backend also supports BF16 MoonEP in eager mode, without `max_local_tokens`.
 
 The standalone MOK package is an optional dependency, imported only when it runs. The ARM64
-development image already installs the supported
-[MCore integration snapshot](https://github.com/QiZhangNV/mixture-of-kittens/tree/7a8cfb7fdd96a1cfba506caf4756c6c86073399a)
+development image installs the revision selected by
+[`MOK_COMMIT`](../../../../docker/Dockerfile.ci.dev)
 through `docker/common/install_mok.sh`. Use that image or its installation helper to retain the
 supported dependency and Blackwell build targets. The AMD64 image skips MOK because its H100
 target is unsupported.
 
 Routed-only execution and SiTU-GLU require a newer MOK build containing the
 [companion support](https://github.com/QiZhangNV/mixture-of-kittens/pull/9);
-the pinned snapshot above predates those features. Set `shared_expert_mode` inside
+check the installed revision before enabling those options. Set `shared_expert_mode` inside
 `moe_megakernel_backend_config`: `auto` (default) fuses compatible shared experts,
 `fused` requires compatibility, and `native` keeps shared experts in MCore.
 Latent projections always stay in MCore; TP>1, latent MoE, or incompatible shared
@@ -678,13 +678,13 @@ structure selects routed-only MOK in `auto` mode. Activation selection is indepe
 
 MoonEP maps a logical expert to one or more physical MoK slots across the EP group. The router still selects the logical experts and their gate weights. Before each grouped operation MCore publishes the selected expert weights and combines replica weight gradients on their logical owners. The optimizer and distributed checkpoint continue to refer to the owner parameters. Use a single NVLink domain with CUDA symmetric memory and multicast for every EP group.
 
-For the routed-only SiTU-GLU path, build the [tested public MoK source](https://github.com/QiZhangNV/mixture-of-kittens/tree/ee7bdaba515fd3d557105d71809ec74cd523d5a1) in a CUDA development environment. The helper needs Git, uv, a CUDA toolkit with nvcc and cuobjdump, and an active Python environment with PyTorch and the wheel build prerequisites. It prepares the pinned ThunderKittens submodule.
+For the routed-only SiTU-GLU path, build the [tested public MoK source](https://github.com/QiZhangNV/mixture-of-kittens/tree/b436379403215c61679c2d164dcbe8ac891b5e0f) in a CUDA development environment. The helper needs Git, uv, a CUDA toolkit with nvcc and cuobjdump, and an active Python environment with PyTorch and the wheel build prerequisites. It prepares the pinned ThunderKittens submodule.
 
 ```bash
 # From the Megatron-LM checkout, with a Python virtual environment active.
 export UV_PROJECT_ENVIRONMENT="$VIRTUAL_ENV"
 MOK_ARCH=SM103 bash docker/common/install_mok.sh \
-  ee7bdaba515fd3d557105d71809ec74cd523d5a1 "$(mktemp -d)"
+  b436379403215c61679c2d164dcbe8ac891b5e0f "$(mktemp -d)"
 ```
 
 A standalone MoK build with bounded workspace support also accepts a capacity.
@@ -695,12 +695,13 @@ use the current row count, which must match on all ranks of the EP group for
 each call. Inputs exceeding the configured limit raise an error. The kernel's
 `macrobatch_size` independently controls internal work scheduling.
 
-On a GB300 NVL72, run the following two checks with four GPUs per node. The first exercises the physical placement of masked routes. The second compares real kernel output, input and gate gradients, and every routed expert's owner gradient through checkpoint replay.
+The masked-route planner check runs with the default development image and four
+GPUs. It uses the NCCL symmetric memory backend. Run CUDA multicast replica
+comparisons in a separate process with the descriptor-enabled build above.
 
 ```bash
 torchrun --standalone --nproc-per-node=4 -m pytest -q \
-  tests/unit_tests/transformer/moe/test_virtual_experts.py::test_mok_virtual_expert_plan_preserves_masked_routes \
-  tests/unit_tests/transformer/moe/test_mok_virtual_experts.py
+  tests/unit_tests/transformer/moe/test_virtual_experts.py::test_mok_virtual_expert_plan_preserves_masked_routes
 ```
 
 Set `moe_megakernel_backend="mok"` and `moe_virtual_expert_load_balance=True`
