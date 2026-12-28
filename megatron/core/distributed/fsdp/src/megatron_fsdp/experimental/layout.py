@@ -22,6 +22,7 @@ from collections.abc import Iterable
 from typing import TypeAlias
 
 import torch
+import torch.distributed as dist
 from torch.distributed import DeviceMesh
 from torch.distributed.tensor import Shard
 from torch.distributed.tensor.placement_types import Placement
@@ -56,6 +57,9 @@ class GlobalLayout:
     tensor_to_offset: tuple[int, ...]
     size: int
     rank_to_offset: tuple[int, ...]
+    _equal_peer_sizes_cache: dict[tuple[DeviceMesh, tuple[Placement, ...], int], bool] = (
+        dataclasses.field(init=False, repr=False, compare=False)
+    )
 
     def __init__(
         self,
@@ -71,6 +75,7 @@ class GlobalLayout:
         object.__setattr__(self, "tensor_to_offset", tuple(tensor_to_offset))
         object.__setattr__(self, "size", size)
         object.__setattr__(self, "rank_to_offset", tuple(rank_to_offset))
+        object.__setattr__(self, "_equal_peer_sizes_cache", {})
         self.__post_init__()
 
     def __post_init__(self) -> None:
@@ -172,21 +177,22 @@ class GlobalLayout:
         """Whether every rank's segment has the same numel."""
         return len({self.rank_size(rank) for rank in range(self.dp_size)}) == 1
 
-    @functools.cached_property
-    def _equal_partitions(self) -> dict[int, bool]:
-        return {}
-
-    def has_equal_partitions(self, count: int) -> bool:
-        """Whether combining adjacent rank segments gives count equal shards."""
-        if count <= 0 or self.dp_size % count:
-            raise ValueError("Partition count must be positive and divide the number of shards")
-        if count not in self._equal_partitions:
-            step = self.dp_size // count
-            self._equal_partitions[count] = self.size % count == 0 and all(
-                offset == i * (self.size // count)
-                for i, offset in enumerate(self.rank_to_offset[::step])
+    def has_equal_peer_sizes(
+        self, mesh: DeviceMesh, placements: Iterable[Placement], axis: int
+    ) -> bool:
+        """Whether all peers along ``axis`` have equal shard sizes under ``placements``."""
+        if self.has_equal_shard_sizes:
+            return True
+        placements_tuple = tuple(placements)
+        key = (mesh, placements_tuple, axis)
+        cache = self._equal_peer_sizes_cache
+        if key not in cache:
+            peers = dist.get_process_group_ranks(mesh.get_group(axis))
+            cache[key] = (
+                len({self.get_rank_range(mesh, placements_tuple, rank).numel for rank in peers})
+                == 1
             )
-        return self._equal_partitions[count]
+        return cache[key]
 
     @functools.cached_property
     def _rank_range_cache(self) -> dict[tuple[DeviceMesh, tuple[Placement, ...], int], Range]:

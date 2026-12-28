@@ -27,21 +27,33 @@ from .placement import ShardLayout
 
 def build_row_atomic_layout(
     shapes: Iterable[Shape],
-    dp_size: int,
+    dp_size: int | tuple[int, ...],
     *,
     block_size: int = 1,
     shard_layout: ShardLayout,
-    inner_size: int | None = None,
 ) -> GlobalLayout:
-    """Build a RowAtomic/BlockAtomic layout with the builder selected by ``shard_layout``."""
+    """Build a RowAtomic/BlockAtomic layout with the builder selected by ``shard_layout``.
+
+    ``dp_size`` may be a total shard count or a ``DeviceMesh.shape`` tuple. Two-dimensional
+    ``(outer_size, inner_size)`` shapes allow ``ShardLayout.HYBRID`` to equalize inner shards.
+    """
+    if isinstance(dp_size, int) and not isinstance(dp_size, bool):
+        mesh_shape: tuple[int, ...] = (dp_size,)
+        total_dp = dp_size
+    else:
+        mesh_shape = tuple(dp_size)
+        if not mesh_shape or any(dim <= 0 for dim in mesh_shape):
+            raise ValueError(f"Mesh shape must contain positive dimensions, got {mesh_shape!r}.")
+        total_dp = math.prod(mesh_shape)
+
     if shard_layout is ShardLayout.PADDED:
-        return build_for_row_atomic(shapes, dp_size=dp_size, block_size=block_size)
-    if shard_layout is ShardLayout.HYBRID and inner_size is not None:
-        if inner_size <= 0 or dp_size % inner_size:
-            raise ValueError("inner_size must be positive and divide dp_size")
-        return _build_hybrid_layout(tuple(shapes), dp_size, inner_size, block_size)
+        return build_for_row_atomic(shapes, dp_size=total_dp, block_size=block_size)
+    if shard_layout is ShardLayout.HYBRID and len(mesh_shape) == 2:
+        return build_for_row_atomic_hybrid(
+            shapes, (mesh_shape[0], mesh_shape[1]), block_size=block_size
+        )
     if shard_layout in (ShardLayout.UNPADDED, ShardLayout.HYBRID):
-        return build_for_row_atomic_unpadding(shapes, dp_size=dp_size, block_size=block_size)
+        return build_for_row_atomic_unpadding(shapes, dp_size=total_dp, block_size=block_size)
     raise ValueError(f"Unsupported shard layout: {shard_layout!r}.")
 
 
@@ -255,22 +267,42 @@ def build_for_row_atomic_unpadding(
     return layout
 
 
-def _build_hybrid_layout(
-    shapes: tuple[Shape, ...], dp_size: int, inner_size: int, block_size: int
+def build_for_row_atomic_hybrid(
+    shapes: Iterable[Shape],
+    mesh_shape: tuple[int, int],
+    *,
+    block_size: int = 1,
+    max_padding_ratio: float = 0.2,
 ) -> GlobalLayout:
-    """Keep equal inner shards while subdividing them at outer row/block boundaries."""
-    compact = build_for_row_atomic_unpadding(shapes, dp_size, block_size=block_size)
+    """Keep equal inner shards while subdividing each inner segment at outer row/block boundaries.
+
+    On a 2D ``(outer_size, inner_size)`` hybrid mesh, pads for ``inner_size`` equal
+    segments when doing so adds at most ``max_padding_ratio`` over the compact layout,
+    then splits each inner segment across ``outer_size`` ranks without further padding.
+    Otherwise falls back to ``build_for_row_atomic_unpadding``.
+    """
+    if len(mesh_shape) != 2 or any(dim <= 0 for dim in mesh_shape):
+        raise ValueError(
+            f"Hybrid layout requires a positive 2D (outer, inner) mesh_shape, got {mesh_shape!r}."
+        )
+    if max_padding_ratio < 0:
+        raise ValueError(f"max_padding_ratio must be non-negative, got {max_padding_ratio}.")
+    outer_size, inner_size = mesh_shape
+    dp_size = outer_size * inner_size
+    tensor_shapes = tuple(shapes)
+    compact = build_for_row_atomic_unpadding(tensor_shapes, dp_size, block_size=block_size)
     if (
         compact.has_equal_shard_sizes
-        or inner_size in (1, dp_size)
+        or outer_size == 1
+        or inner_size == 1
         or any(not s.numel() for s in compact.tensor_shapes)
     ):
         return compact
 
     # Only the inner axis needs equal widths on every microbatch. Padding for
     # all optimizer shards can cost a full LCM-sized chunk per outer rank.
-    inner = build_for_row_atomic(shapes, inner_size, block_size=block_size)
-    if inner.size > compact.size * 1.2:
+    inner = build_for_row_atomic(tensor_shapes, inner_size, block_size=block_size)
+    if inner.size > compact.size * (1.0 + max_padding_ratio):
         return compact
 
     spans = sorted(

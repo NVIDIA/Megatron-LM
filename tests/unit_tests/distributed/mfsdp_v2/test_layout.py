@@ -111,16 +111,15 @@ def test_hybrid_layout_keeps_blocks_whole_and_bounds_padding():
 
     def build(blocks):
         return layout_builder.build_row_atomic_layout(
-            [(blocks * 32, 64)],
-            dp_size=4,
-            block_size=32,
-            inner_size=2,
-            shard_layout=ShardLayout.HYBRID,
+            [(blocks * 32, 64)], dp_size=(2, 2), block_size=32, shard_layout=ShardLayout.HYBRID
         )
 
     layout = build(5)
+    assert layout == layout_builder.build_for_row_atomic_hybrid(
+        [(5 * 32, 64)], (2, 2), block_size=32
+    )
     assert layout.size == 6 * 32 * 64
-    assert layout.has_equal_partitions(2)
+    assert layout.rank_to_offset[::2] == (0, 3 * 32 * 64)
     assert not layout.has_equal_shard_sizes
     layout.validate_for_row_atomic(block_size=32)
     assert build(1).size == 32 * 64

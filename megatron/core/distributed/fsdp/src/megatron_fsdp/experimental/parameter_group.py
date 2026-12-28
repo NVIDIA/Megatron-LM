@@ -269,8 +269,7 @@ class FsdpParameterGroup:
             # MXFP8 groups keep 32-row blocks on one rank; other dtypes pack rows.
             return layout_builder.build_row_atomic_layout(
                 shapes,
-                dp_size=self.mesh.size(),
-                inner_size=self.mesh.size(1) if self.mesh.ndim == 2 else None,
+                dp_size=self.mesh.shape,
                 block_size=32 if self.dtype == torch.uint8 else 1,
                 shard_layout=self.shard_layout,
             )

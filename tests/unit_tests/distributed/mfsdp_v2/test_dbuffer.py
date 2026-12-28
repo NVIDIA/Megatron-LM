@@ -764,6 +764,8 @@ def test_hybrid_shards_reduce_and_gather_over_both_axes(distributed_setup):
     buffer.local_buffer.zero_()
     buffer.get_tensor_view(0).copy_(reference + setup.rank)
     inner_shard = buffer.reduce_scatter(1, RowAtomic())
+    assert buffer.layout.has_equal_peer_sizes(mesh, (Partial(), RowAtomic()), 1)
+    assert not buffer.layout.has_equal_peer_sizes(mesh, (RowAtomic(), RowAtomic()), 0)
     assert inner_shard.local_buffer.numel() == 3 * shape[1]
     optimizer_shard = inner_shard.reduce_scatter(0, RowAtomic())
     assert optimizer_shard.local_buffer.numel() in (shape[1], 2 * shape[1])
