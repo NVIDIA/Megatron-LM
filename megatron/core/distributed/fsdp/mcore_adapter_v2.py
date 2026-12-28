@@ -422,8 +422,10 @@ class FullyShardedDataParallelV2(_BaseDataParallel):
         # FsdpContext is opened across all VPP model chunks (see
         # wrap_model_chunks_with_ddp / dist_utils._ddp_wrap). The data-parallel mesh is
         # built solely from dp_cp, so DP sharding is unaffected by how layers are split
-        # across pipeline stages or virtual stages.
-        unsupported_parallelisms = ["tensor_model_parallel_size"]
+        # across pipeline stages or virtual stages. Expert TP is rejected until the expert shards
+        # record their expert-TP split in their checkpoint coordinates and the interleaved GLU
+        # expert weights are split correctly.
+        unsupported_parallelisms = ["tensor_model_parallel_size", "expert_tensor_parallel_size"]
         if any(getattr(config, parallelism) != 1 for parallelism in unsupported_parallelisms):
             raise ValueError(
                 "MFSDP v2 does not currently support: "
@@ -435,7 +437,7 @@ class FullyShardedDataParallelV2(_BaseDataParallel):
 
         # The config validates the requested topology, while these checks validate the
         # materialized topology supplied by the caller's process-group collection.
-        for group_name in ("tp",):
+        for group_name in ("tp", "expt_tp"):
             group = getattr(pg_collection, group_name, None)
             if group is not None and group.size() != 1:
                 raise ValueError(
