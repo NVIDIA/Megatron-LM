@@ -1422,6 +1422,35 @@ def test_model_precision_is_derived_centrally(monkeypatch, run_config, fp8_recip
     )
 
 
+@pytest.mark.parametrize("fp4_param", [False, True])
+def test_fp4_param_is_derived_from_model(monkeypatch, run_config, fp4_param):
+    from megatron.core.optimizer import OptimizerConfig
+
+    monkeypatch.setattr(global_vars, "_GLOBAL_ARGS", None)
+    monkeypatch.setattr("megatron.training.config.container.safe_get_world_size", lambda: 1)
+    run_config.train.micro_batch_size = 1
+
+    run_config.model = GPTModelConfig(
+        transformer=TransformerConfig(
+            num_layers=2,
+            hidden_size=32,
+            num_attention_heads=4,
+            bf16=True,
+            params_dtype=torch.bfloat16,
+            fp4="e2m1",
+            fp4_param=fp4_param,
+            fp8_recipe="delayed",
+        ),
+        seq_length=64,
+    )
+    run_config.optimizer = OptimizerConfig(use_precision_aware_optimizer=True)
+    run_config.finalize()
+    assert run_config.optimizer.fp4_param is fp4_param
+    # NVFP4 params have no flat view, so the distributed optimizer must keep FP32 main params
+    # even though fp8_recipe is "delayed".
+    assert run_config.optimizer.use_precision_aware_optimizer_no_fp8_or_ds_fp8 is not fp4_param
+
+
 @pytest.mark.parametrize("missing_model", [False, True])
 @pytest.mark.parametrize("consumer", ["model", "dataset", "batch", "mimo_data", "radio"])
 def test_vlm_consumers_reject_incompatible_model_config(
