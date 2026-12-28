@@ -1325,9 +1325,8 @@ class Compressor(MegatronModule):
         # request a single overwrite of main_grad. Preserve their single-call
         # contract instead of splitting a projection into two invocations.
         projected_kv_score = None
-        if layout.requires_split_projection and (
-            pre_compacted_hidden is not None or self._cp_requires_single_projection()
-        ):
+        zigzag = isinstance(layout, thd_layout_kernels.PackedZigzagCompressorLayout)
+        if zigzag and (pre_compacted_hidden is not None or self._cp_requires_single_projection()):
             raise NotImplementedError(
                 "The zigzag CP compressor layout supports only the split projection path; "
                 "delay_wgrad_compute and FSDP-wrapped compressor weights are not supported."
@@ -1344,7 +1343,12 @@ class Compressor(MegatronModule):
                 self.compress_ratio,
             )
         else:
-            boundary = layout.compressor_boundary(boundary_hidden)
+            if zigzag:
+                boundary = layout.compressor_boundary(boundary_hidden)
+            else:
+                if boundary_hidden.shape[0] < layout.boundary_rows:
+                    raise ValueError("CP boundary is shorter than the compressor halo.")
+                boundary = boundary_hidden[-layout.boundary_rows :]
             projections = []
             with get_fp8_disabled_context(self.config):
                 for linear in linears:
@@ -2931,13 +2935,13 @@ class CompressedSparseAttention(MegatronModule):
         if cp_size > 1:
             zigzag_opt_in = bool(getattr(self.config, "dsv4_cp_zigzag", False))
             partition_mode = packed_seq_params.cp_partition_mode
-            if (partition_mode, zigzag_opt_in) not in (("contiguous", False), ("zigzag", True)):
+            if not zigzag_opt_in and partition_mode != "contiguous":
                 raise ValueError(
-                    "CompressedSparseAttention requires cp_partition_mode='contiguous', or "
-                    "'zigzag' with dsv4_cp_zigzag=True; got "
-                    f"cp_partition_mode={partition_mode!r} with dsv4_cp_zigzag={zigzag_opt_in}. "
+                    "CompressedSparseAttention requires cp_partition_mode='contiguous'. "
                     "CP partition conversion must be handled before entering CSA."
                 )
+            if zigzag_opt_in and partition_mode != "zigzag":
+                raise ValueError("dsv4_cp_zigzag=True requires cp_partition_mode='zigzag'.")
 
         if packed_seq_params is not None and packed_seq_params.qkv_format == 'thd':
             if self.pg_collection.cp is not None and self.pg_collection.cp.size() > 1:
@@ -3494,7 +3498,7 @@ class CompressedSparseAttention(MegatronModule):
         # Both zigzag layouts place all halo rows ahead of local KV rows.
         zigzag_layout = None
         zigzag_index_kwargs = {}
-        if packed_seq_params.cp_partition_mode == "zigzag":
+        if getattr(self.config, "dsv4_cp_zigzag", False):
             zigzag_layout = cp_utils.get_dsv4_zigzag_cp_layout(
                 packed_seq_params,
                 cu_seqlens,

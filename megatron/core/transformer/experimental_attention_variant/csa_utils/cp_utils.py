@@ -950,17 +950,12 @@ def validate_packed_inputs(packed_seq_params, config, cp_group):
             raise ValueError(
                 "DSv4 currently supports static CP; runtime group transitions are unsupported."
             )
-    if (
-        cp_group.size() > 1
-        and config.attention_cp_layout != "contiguous"
-        and not (
-            config.attention_cp_layout == "zigzag" and getattr(config, "dsv4_cp_zigzag", False)
-        )
-    ):
-        raise ValueError(
-            "DSv4 packed CP requires attention_cp_layout='contiguous', or 'zigzag' with "
-            "dsv4_cp_zigzag=True."
-        )
+    if cp_group.size() > 1:
+        if getattr(config, "dsv4_cp_zigzag", False):
+            if config.attention_cp_layout != "zigzag":
+                raise ValueError("dsv4_cp_zigzag=True requires attention_cp_layout='zigzag'.")
+        elif config.attention_cp_layout != "contiguous":
+            raise ValueError("DSv4 packed CP requires attention_cp_layout='contiguous'.")
     if packed_seq_params.max_seqlen_q is None or packed_seq_params.max_seqlen_kv is None:
         raise ValueError("Packed DSv4 requires host-known maximum query and KV sequence lengths.")
     q = packed_seq_params.cu_seqlens_q

@@ -7,7 +7,7 @@ from typing import Optional
 import numpy as np
 import torch
 
-from .thd_layout_kernels import CPCompressorLayout
+from .thd_layout_kernels import PackedZigzagCompressorLayout
 
 
 @dataclass
@@ -21,7 +21,7 @@ class PackedZigzagLayout:
     recv_order: torch.Tensor
     send_splits: list
     recv_splits: list
-    compressor_layout: Optional[CPCompressorLayout]
+    compressor_layout: Optional[PackedZigzagCompressorLayout]
     d_window: int
 
     @property
@@ -168,7 +168,7 @@ def build_packed_zigzag_layout(boundaries, cp_rank, cp_size, local_rows, ratio, 
         # Each compact slot is an independent, complete, non-overlapping ratio-sized group.
         # Group IDs retain document-relative positions for RoPE. No padded slot is indexed.
         compact_cu = np.array([0, capacity], dtype=np.int32)
-        compressor = CPCompressorLayout(
+        compressor = PackedZigzagCompressorLayout(
             on_device(forward_map),
             on_device(inverse),
             on_device(group_ids),
@@ -180,7 +180,6 @@ def build_packed_zigzag_layout(boundaries, cp_rank, cp_size, local_rows, ratio, 
             halo_rows,
             0,
             cp_size,
-            boundary_layout="packed",
         )
     return PackedZigzagLayout(
         on_device(q_pos),

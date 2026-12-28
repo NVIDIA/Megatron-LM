@@ -177,22 +177,23 @@ class _VirtualExpertStorage:
                 f"Virtual-expert weights could not allocate {config.symm_backend} symmetric memory "
                 "for the EP group; the EP group must lie within one NVLink domain."
             ) from exc
-        # The fast TMA reduction uses a descriptor with a constant positive peer stride.
-        # CUDA VMM can return irregular addresses; the MoK integration also supports
-        # direct peer reads through the window pointer table.
+        # HybridEP uses one TMA descriptor spanning uniformly mapped NCCL windows.
         bases = self.grad_handle.buffer_ptrs
         stride = bases[1] - bases[0] if len(bases) > 1 else 0
-        self.uniform_grad_stride = 0 < stride < 2**40 and all(
-            base == bases[0] + peer * stride for peer, base in enumerate(bases)
-        )
-        if config.symm_backend == "NCCL" and not self.uniform_grad_stride:
+        uniform = all(base == bases[0] + peer * stride for peer, base in enumerate(bases))
+        if config.symm_backend == "CUDA":
+            # MoK can read peers directly when CUDA VMM cannot supply a valid TMA stride.
+            self.uniform_grad_stride = uniform and 0 < stride < 2**40
+            for handle in (self.weight_handle, self.grad_handle):
+                if handle.signal_pad_size < 4 * self.world_size:
+                    raise RuntimeError(
+                        "Virtual-expert transport needs one signal word per EP rank."
+                    )
+        elif not uniform:
             raise RuntimeError(
                 "NCCL symmetric memory did not map the peers' gradient windows at a uniform "
                 f"stride: {bases}."
             )
-        for handle in (self.weight_handle, self.grad_handle):
-            if handle.signal_pad_size < 4 * self.world_size:
-                raise RuntimeError("Virtual-expert transport needs one signal word per EP rank.")
         self.weight_arena.zero_()
         self.grad_arena.zero_()
         self.weight_grid_barrier = torch.zeros(1, dtype=torch.int32, device=device)

@@ -18,6 +18,27 @@ from tests.unit_tests.determinism.kernels.harness import assert_replays_bit_exac
 from tests.unit_tests.test_utilities import Utils
 
 
+def test_owner_options_leave_subclass_positional_arguments_intact():
+    """A positional FSDP argument must not enable dense owner gradients."""
+    from dataclasses import fields
+
+    from megatron.core.distributed.torch_fully_sharded_data_parallel_config import (
+        TorchFullyShardedDataParallelConfig,
+    )
+
+    defaults = DistributedDataParallelConfig()
+    options = {"shard_dense_gradients_to_optimizer_owners", "dense_owner_reduce_coalesce_window"}
+    args = [
+        getattr(defaults, f.name)
+        for f in fields(defaults)
+        if f.init and not f.kw_only and f.name not in options
+    ]
+    config = TorchFullyShardedDataParallelConfig(*args, False)
+    assert config.reshard_after_forward is False
+    assert not config.shard_dense_gradients_to_optimizer_owners
+    assert config.dense_owner_reduce_coalesce_window == 0
+
+
 def test_small_reduces_follow_original_owners_and_reuse_window_storage(monkeypatch):
     reducer = object.__new__(DenseOwnerGradients)
     reducer.world, reducer.rank, reducer.coalesce_window = 8, 1, 5

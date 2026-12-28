@@ -128,13 +128,22 @@ def test_packed_zigzag_has_no_compressed_keys_when_every_document_is_short():
         assert compressor.seq_to_rank_row.numel() == 0
         assert compressor.seq_to_rank_row.dtype == torch.int32
         assert compressor.seq_to_rank_row.stride() == (1,)
-        assert compressor.requires_split_projection
+        assert isinstance(compressor, thd_layout_kernels.PackedZigzagCompressorLayout)
         assert compressor.group_ids.tolist() == [-1]
         assert (compressor.compact_to_source == -1).all()
         assert (compressor.source_to_compact == -1).all()
         assert layout.kv_position_ids.numel() == layout.halo_rows + 32
         halo = torch.arange(layout.halo_rows)
         assert torch.equal(compressor.compressor_boundary(halo), halo)
+
+
+def test_contiguous_compressor_layout_keeps_positional_contract(cpu_layout_kernels):
+    """Existing callers unpack eight row maps and three scalars."""
+    layout = thd_layout_kernels.build_cp_compressor_layout(_cu(1024), 256, 256, 4, 128)
+    assert type(layout) is thd_layout_kernels.CPCompressorLayout
+    _, _, _, _, _, _, _, rank_rows, boundary, start, size = layout
+    assert rank_rows is layout.seq_to_rank_row
+    assert (boundary, start, size) == (128, 256, 4)
 
 
 def test_zigzag_layout_is_cached_per_microbatch(cpu_layout_kernels):
@@ -235,7 +244,7 @@ def test_zigzag_compressor_layout_owns_every_block_once(
             cu, starts, segment_rows, cp_size, ratio
         )
         assert layout.boundary_rows == 2 * d_comp
-        assert layout.requires_split_projection
+        assert isinstance(layout, thd_layout_kernels.PackedZigzagCompressorLayout)
         # A wider attention window contributes only the suffix of each halo.
         halo = _halo_rows(starts, d_comp + 7)
         assert torch.equal(layout.compressor_boundary(halo), _halo_rows(starts, d_comp))
@@ -460,6 +469,8 @@ def test_rope_helpers_require_one_row_source(monkeypatch):
         return rope_input
 
     monkeypatch.setattr(cp_utils, "fused_mla_rope_inplace", fake_fused)
+    cp_utils.apply_thd_cp_local_rope_fused(x, None, None, 4, 4, cu, 0)
+    assert calls[-1]["thd_global_start"] == 0 and "position_ids" not in calls[-1]
     positions = torch.arange(4, dtype=torch.int32)
     cp_utils.apply_thd_cp_local_rope_fused(x, None, None, 4, 4, cu, None, position_ids=positions)
     assert calls[-1]["position_ids"] is positions and "thd_global_start" not in calls[-1]
@@ -636,8 +647,10 @@ def test_dsv4_cp_zigzag_config_guards(overrides, error):
     context = pytest.raises(ValueError, match=error) if error else nullcontext()
     with context:
         config = _dsv4_config(**overrides)
-    if error is None and overrides.get("dsv4_cp_zigzag"):
-        assert config.attention_cp_layout == config.linear_cp_layout == "zigzag"
+    if error is None:
+        assert config.dsv4_cp_zigzag is overrides.get("dsv4_cp_zigzag", False)
+        if config.dsv4_cp_zigzag:
+            assert config.attention_cp_layout == config.linear_cp_layout == "zigzag"
 
 
 def test_dsv4_cp_zigzag_flag_requires_dsv4():
@@ -657,9 +670,10 @@ def test_dsv4_attention_rejects_mismatched_partition_metadata():
     on, off = SimpleNamespace(dsv4_cp_zigzag=True), SimpleNamespace(dsv4_cp_zigzag=False)
     assert dsv4._uses_dsv4_zigzag_cp(on, zigzag_packed)
     assert not dsv4._uses_dsv4_zigzag_cp(off, contiguous_packed)
-    for config, packed in ((off, zigzag_packed), (on, contiguous_packed)):
-        with pytest.raises(ValueError, match="dsv4_cp_zigzag"):
-            dsv4._uses_dsv4_zigzag_cp(config, packed)
+    with pytest.raises(ValueError, match="requires a contiguous CP partition"):
+        dsv4._uses_dsv4_zigzag_cp(off, zigzag_packed)
+    with pytest.raises(ValueError, match="dsv4_cp_zigzag"):
+        dsv4._uses_dsv4_zigzag_cp(on, contiguous_packed)
 
 
 def test_validate_packed_inputs_accepts_opted_in_zigzag():

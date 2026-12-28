@@ -274,6 +274,9 @@ def build_attention_indices(
 ):
     """Lower document-relative keys without materializing each CUDA pointwise intermediate."""
     implementation = _compiled_attention_indices if cu_seqlens.is_cuda else _build_attention_indices
+    segments = {}
+    if segment_rows is not None or second_global_start is not None:
+        segments = dict(segment_rows=segment_rows, second_global_start=second_global_start)
     return implementation(
         cu_seqlens,
         global_start,
@@ -289,8 +292,7 @@ def build_attention_indices(
         compressed_rows=compressed_rows,
         cu_seqlens_unpadded=cu_seqlens_unpadded,
         output_alignment=output_alignment,
-        segment_rows=segment_rows,
-        second_global_start=second_global_start,
+        **segments,
     )
 
 

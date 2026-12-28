@@ -8,7 +8,7 @@ directly. Local THD RoPE reuses MCore's fused MLA implementation.
 """
 
 import math
-from typing import Literal, NamedTuple, Optional, Tuple
+from typing import NamedTuple, Optional, Tuple
 
 import torch
 
@@ -781,7 +781,7 @@ if _CUTE_AVAILABLE:
         segment_rows: cutlass.Int32,
         second_global_start: cutlass.Int32,
         halo_rows: cutlass.Int32,
-        has_packed_geometry: cutlass.Constexpr,
+        row_layout: cutlass.Constexpr,
     ):
         tidx, _, _ = cute.arch.thread_idx()
         bidx, _, _ = cute.arch.block_idx()
@@ -794,22 +794,27 @@ if _CUTE_AVAILABLE:
             row = bidx
 
         if row < l_local:
-            if cutlass.const_expr(has_packed_geometry):
+            # 0: original contiguous layout, 1: two mirrored segments, 2: packed zigzag.
+            if cutlass.const_expr(row_layout == 0):
+                global_q = global_start + row
+                row_start = global_start
+                halo_origin = global_start - d_window
+                local_offset = d_window
+            elif cutlass.const_expr(row_layout == 2):
                 global_q = packed_row_geometry[row, 0]
                 row_start = packed_row_geometry[row, 1]
-                halo_base = packed_row_geometry[row, 2]
-                local_base = packed_row_geometry[row, 3]
+                # Match the contiguous address formula using this segment's offsets.
+                halo_origin = -packed_row_geometry[row, 2]
+                local_offset = packed_row_geometry[row, 3] + row_start
             else:
-                # Contiguous CP has one segment. Single-document zigzag has two
-                # half-segments with their halos stored ahead of the local rows.
                 segment = cutlass.Int32(0)
                 row_start = global_start
                 if row >= segment_rows:
                     segment = cutlass.Int32(1)
                     row_start = second_global_start
                 global_q = row_start + row - segment * segment_rows
-                halo_base = segment * d_window - (row_start - d_window)
-                local_base = halo_rows + segment * segment_rows - row_start
+                halo_origin = row_start - (segment + 1) * d_window
+                local_offset = halo_rows + segment * segment_rows
             seq_start_found = cutlass.Int32(-1)
             seq_comp_start = cutlass.Int32(0)
             seq_comp_len = cutlass.Int32(0)
@@ -895,9 +900,9 @@ if _CUTE_AVAILABLE:
                                 if window_col < window_count:
                                     pos = window_start + window_col
                                     if pos < row_start:
-                                        topk_value = pos + halo_base
+                                        topk_value = pos - halo_origin
                                     else:
-                                        topk_value = pos + local_base
+                                        topk_value = local_offset + pos - row_start
                         else:
                             comp_count = cutlass.Int32(0)
                             if ratio > 1 and compressed_width > 0:
@@ -910,9 +915,9 @@ if _CUTE_AVAILABLE:
                             if col < window_count:
                                 pos = window_start + col
                                 if pos < row_start:
-                                    topk_value = pos + halo_base
+                                    topk_value = pos - halo_origin
                                 else:
-                                    topk_value = pos + local_base
+                                    topk_value = local_offset + pos - row_start
                             elif col < length:
                                 seq_major_id = seq_comp_start + col - window_count
                                 if seq_major_id < seq_major_rows:
@@ -948,9 +953,9 @@ if _CUTE_AVAILABLE:
                         if window_col < window_count:
                             pos = window_start + window_col
                             if pos < row_start:
-                                topk_idxs[row, write_col] = pos + halo_base
+                                topk_idxs[row, write_col] = pos - halo_origin
                             else:
-                                topk_idxs[row, write_col] = pos + local_base
+                                topk_idxs[row, write_col] = local_offset + pos - row_start
                             write_col = write_col + 1
 
                     if ratio > 1 and compressed_width > 0:
@@ -1001,7 +1006,7 @@ if _CUTE_AVAILABLE:
         segment_rows: cutlass.Int32,
         second_global_start: cutlass.Int32,
         halo_rows: cutlass.Int32,
-        has_packed_geometry: cutlass.Constexpr,
+        row_layout: cutlass.Constexpr,
         stream: cuda.CUstream,
     ):
         _launch_named(
@@ -1035,7 +1040,7 @@ if _CUTE_AVAILABLE:
                 segment_rows,
                 second_global_start,
                 halo_rows,
-                has_packed_geometry,
+                row_layout,
             ),
             grid=(cute.ceil_div(launch_work, 128), 1, 1),
             block=(128, 1, 1),
@@ -1124,10 +1129,10 @@ def _run_compiled_launch(
 class CPCompressorLayout(NamedTuple):
     """Reusable, fixed-capacity CP compressor row maps and pooling metadata.
 
-    Source rows address a conceptual buffer of selected boundary rows followed by
-    local rows. Contiguous layouts take one halo tail, mirrored layouts take the
-    tail of each of two equal halos, and packed layouts address the entire ragged
-    halo buffer. The inverse map is injective, so backward needs no atomics.
+    Source rows address the conceptual ``[boundary[-d_comp:], local]`` buffer;
+    neither the hidden states nor their concatenation is stored in this layout.
+    The inverse map is injective, so backward needs no atomics or reductions.
+    All tensor values are rebuilt on device for each pack, including graph replay.
     """
 
     compact_to_source: torch.Tensor
@@ -1141,31 +1146,36 @@ class CPCompressorLayout(NamedTuple):
     boundary_rows: int
     global_start: int
     cp_size: int
-    boundary_layout: Literal["contiguous", "mirrored", "packed"] = "contiguous"
 
-    @property
-    def requires_split_projection(self) -> bool:
-        """Only contiguous layouts can compact hidden states before projection."""
-        return self.boundary_layout != "contiguous"
+
+class PackedZigzagCompressorLayout(CPCompressorLayout):
+    """A ragged zigzag map addresses the entire halo buffer."""
+
+    __slots__ = ()
 
     def compressor_boundary(self, boundary: torch.Tensor) -> torch.Tensor:
-        """Gather the halo prefix addressed by this compressor's source map."""
+        """Return all halo rows in the exchange order."""
+        if boundary.shape[0] != self.boundary_rows:
+            raise ValueError("Packed compressor needs the complete ragged halo buffer.")
+        return boundary
+
+
+class _MirroredCompressorLayout(PackedZigzagCompressorLayout):
+    """A single document uses the suffix of each of two equal halos."""
+
+    __slots__ = ()
+
+    def compressor_boundary(self, boundary: torch.Tensor) -> torch.Tensor:
+        """Take one compressor window per segment when attention uses a wider halo."""
         rows = boundary.shape[0]
         if rows < self.boundary_rows:
             raise ValueError("CP boundary is shorter than the compressor halo.")
-        if self.boundary_layout == "packed":
-            if rows != self.boundary_rows:
-                raise ValueError("Packed compressor needs the complete ragged halo buffer.")
+        if rows % 2:
+            raise ValueError("Mirrored compressor needs two equal halos.")
+        if rows == self.boundary_rows:
             return boundary
-        if self.boundary_layout == "mirrored":
-            if rows % 2:
-                raise ValueError("Mirrored compressor needs two equal halos.")
-            if rows == self.boundary_rows:
-                return boundary
-            # The sliding window can be wider than the compressor's receptive field.
-            width = self.boundary_rows // 2
-            return torch.cat((boundary[rows // 2 - width : rows // 2], boundary[rows - width :]))
-        return boundary[rows - self.boundary_rows :]
+        width = self.boundary_rows // 2
+        return torch.cat((boundary[rows // 2 - width : rows // 2], boundary[rows - width :]))
 
 
 def _cp_compressor_capacity(l_local: int, ratio: int) -> Tuple[int, int]:
@@ -1383,14 +1393,13 @@ def build_cp_zigzag_compressor_layout(
     merged = merge_cp_zigzag_compressor_maps(
         tuple(segment_map[:4] for segment_map in segment_maps), d_comp, segment_rows, c_cap, ratio
     )
-    return CPCompressorLayout(
+    return _MirroredCompressorLayout(
         *merged,
         cu_seqlens_compressed,
         cp_zigzag_rank_rows(virtual_rank_rows, cp_size, c_cap),
         2 * d_comp,
         starts[0],
         cp_size,
-        boundary_layout="mirrored",
     )
 
 
@@ -1746,7 +1755,9 @@ def build_attention_indices(
                 "Rank-major DSv4 final indices require a sequence-to-physical-row map."
             )
         seq_major_rows = 0 if seq_to_rank_row is None else seq_to_rank_row.shape[0]
-    if seq_to_rank_row is None or seq_to_rank_row.numel() == 0:
+    if seq_to_rank_row is None or (
+        packed_row_geometry is not None and seq_to_rank_row.numel() == 0
+    ):
         # CuTe needs a valid device pointer even when every document is shorter than
         # the compression ratio. Keep seq_major_rows zero so this slot is never read.
         seq_to_rank_row = torch.empty((1,), dtype=torch.int32, device=cu_seqlens.device)
@@ -1754,6 +1765,7 @@ def build_attention_indices(
     if (segment_rows is None) != (second_global_start is None):
         raise ValueError("segment_rows and second_global_start must be passed together.")
     has_packed_geometry = packed_row_geometry is not None
+    row_layout = 2 if has_packed_geometry else int(segment_rows is not None)
     if has_packed_geometry != (packed_halo_rows is not None):
         raise ValueError("packed_row_geometry and packed_halo_rows must be passed together.")
     if has_packed_geometry:
@@ -1850,7 +1862,7 @@ def build_attention_indices(
             segment_rows,
             second_global_start,
             halo_rows,
-            has_packed_geometry,
+            row_layout,
         ),
         static_arg_indices=(11, 12, 13, 18),
     )

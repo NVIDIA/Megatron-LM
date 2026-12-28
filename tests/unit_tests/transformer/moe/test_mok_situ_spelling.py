@@ -31,7 +31,9 @@ def test_tanh_clamped_silu_glu_is_situlu(betas):
     torch.testing.assert_close(x.grad, y.grad, rtol=0, atol=0)
 
 
-def _backend(monkeypatch, backend, replicas, options, activation=F.silu, *, descriptors=True):
+def _backend(
+    monkeypatch, backend, replicas, options, activation=F.silu, *, descriptors=True, available=True
+):
     """Validate a real config and construct the adapter with only the optional libraries stubbed."""
     functional = ModuleType("mok.functional")
     functional.MoKConfig = SimpleNamespace
@@ -43,7 +45,7 @@ def _backend(monkeypatch, backend, replicas, options, activation=F.silu, *, desc
     mok.ops = SimpleNamespace(make_routed_d_weight_storage_table=Mock())
     monkeypatch.setitem(sys.modules, "mok", mok)
     monkeypatch.setitem(sys.modules, "mok.functional", functional)
-    monkeypatch.setattr(package, "cutemok_available", lambda: True)
+    monkeypatch.setattr(package, "cutemok_available", lambda: available)
     api = SimpleNamespace(
         CuteMoKConfig=lambda: SimpleNamespace(),
         CuteMoKSplitWeight=SimpleNamespace(from_experts=Mock()),
@@ -79,9 +81,8 @@ def _backend(monkeypatch, backend, replicas, options, activation=F.silu, *, desc
     "backend, replicas, options, activation, expect_cutemok",
     [
         ("mok", False, {}, F.silu, True),
-        ("mok", False, {"max_local_tokens": None}, situlu, True),
         ("mok", True, {}, situlu, False),
-        ("mok", False, {"max_local_tokens": 1024}, F.silu, False),
+        ("mok", True, {"max_local_tokens": 1024}, F.silu, False),
         ("cutemok", True, {}, F.silu, True),
     ],
 )
@@ -94,6 +95,17 @@ def test_mok_selects_backend_for_requested_options(
     assert module.situ_beta == ((4.0, 25.0) if activation is F.silu else (2.0, 8.0))
     if options.get("max_local_tokens") is not None:
         assert module.mok_config.max_local_tokens == options["max_local_tokens"]
+
+
+@pytest.mark.parametrize("capacity", [None, 1024])
+def test_owner_only_capacity_does_not_override_backend_resolution(monkeypatch, capacity):
+    """Forward options unchanged to the resolved backend, including unsupported options."""
+    options = {"max_local_tokens": capacity}
+    # The CuTe config stub only accepts its defaults. A stripped option would pass here.
+    with pytest.raises(ValueError, match="Invalid MOK option.*max_local_tokens"):
+        _backend(monkeypatch, "mok", False, options, situlu)
+    fallback = _backend(monkeypatch, "mok", False, options, situlu, available=False)
+    assert fallback.cutemok is None and vars(fallback.mok_config) == options
 
 
 def test_mok_virtual_experts_require_package_descriptors(monkeypatch):

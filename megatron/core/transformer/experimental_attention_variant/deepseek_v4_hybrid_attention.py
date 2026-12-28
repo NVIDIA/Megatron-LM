@@ -15,10 +15,7 @@ from megatron.core.dist_checkpointing.mapping import (
     ShardedTensor,
     ShardedTensorFactory,
 )
-from megatron.core.enums import Fp4Recipe, Fp8Recipe
 from megatron.core.extensions.transformer_engine import HAVE_TE
-from megatron.core.fp4_utils import get_fp4_align_size
-from megatron.core.fp8_utils import get_fp8_align_size
 from megatron.core.fusions.fused_mla_yarn_rope_apply import fused_mla_rope_inplace
 from megatron.core.models.common.embeddings import (
     RotaryEmbedding,
@@ -70,10 +67,13 @@ def _kv_projection_alignment(projection: torch.nn.Module) -> int:
     """Resolve the actual KV linear's quantization, including TE per-module overrides."""
     if not HAVE_TE:
         return 1
+    from megatron.core.enums import Fp4Recipe, Fp8Recipe
     from megatron.core.extensions.transformer_engine import (
         FP8GlobalStateManager,
         _get_fp8_autocast_recipe_for_quant_params,
     )
+    from megatron.core.fp4_utils import get_fp4_align_size
+    from megatron.core.fp8_utils import get_fp8_align_size
 
     override = _get_fp8_autocast_recipe_for_quant_params(
         getattr(projection, "te_quant_params", None), projection.training
@@ -121,16 +121,13 @@ def _uses_dsv4_zigzag_cp(config, packed_seq_params) -> bool:
     ``dsv4_cp_zigzag`` opt-in, and an opted-in config must receive zigzag rows.
     """
     mode = packed_seq_params.cp_partition_mode
-    opted_in = bool(getattr(config, "dsv4_cp_zigzag", False))
-    if mode == "contiguous" and not opted_in:
+    if not getattr(config, "dsv4_cp_zigzag", False):
+        if mode != "contiguous":
+            raise ValueError("DSv4 THD CP requires a contiguous CP partition.")
         return False
-    if mode == "zigzag" and opted_in:
-        return True
-    raise ValueError(
-        "DSv4 THD CP requires a contiguous CP partition, or a zigzag partition with "
-        f"dsv4_cp_zigzag=True; got cp_partition_mode={mode!r} with "
-        f"dsv4_cp_zigzag={opted_in}."
-    )
+    if mode != "zigzag":
+        raise ValueError("dsv4_cp_zigzag=True requires cp_partition_mode='zigzag'.")
+    return True
 
 
 class _GroupedOutputProjectionContext(Protocol):
@@ -1097,18 +1094,16 @@ class DSv4HybridSelfAttention(DSv4HybridAttention):
             q = _q_rms_norm(q, self.config.layernorm_epsilon)
 
             boundary_rows = 0
-            if boundary_kv_compressed is None:
-                kv, _ = self.linear_kv_proj(kv_compressed)
-            else:
+            if zigzag_cp_layout is not None and boundary_kv_compressed is not None:
                 boundary_rows = boundary_kv_compressed.shape[0]
-                if zigzag_cp_layout is not None:
-                    kv = _project_zigzag_kv(
-                        self.linear_kv_proj, boundary_kv_compressed, kv_compressed
-                    )
+                kv = _project_zigzag_kv(self.linear_kv_proj, boundary_kv_compressed, kv_compressed)
+            else:
+                if boundary_kv_compressed is not None:
+                    boundary_rows = boundary_kv_compressed.shape[0]
+                    kv_projection_input = torch.cat([boundary_kv_compressed, kv_compressed], dim=0)
                 else:
-                    kv, _ = self.linear_kv_proj(
-                        torch.cat((boundary_kv_compressed, kv_compressed), dim=0)
-                    )
+                    kv_projection_input = kv_compressed
+                kv, _ = self.linear_kv_proj(kv_projection_input)
             kv = self.kv_layernorm(kv)
             boundary_kv = None
 
