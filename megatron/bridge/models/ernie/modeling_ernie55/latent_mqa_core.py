@@ -101,7 +101,8 @@ multiplication.
 
 The fused attention's selection and key lists:
 
-* At CP = 1 the attention's top-k is the reference implementation's own: its cuDNN
+* At CP = 1 an explicit ``dsa_indexer_topk_tie_break`` uses the cuDNN hook's selection for
+  both attention and indexer loss. By default, attention follows the reference implementation's cuDNN
   ``indexer_forward_wrapper`` call on 512-row chunks (with ``q_causal_offsets``), the remote
   bounds as a ``-inf`` mask and ``torch.topk``, which leaves the keys in descending score order.
   FlashMLA gets ``[top-k | window]`` rows without their all-invalid 128-key blocks
@@ -1028,6 +1029,10 @@ class Ernie55LatentMQACoreAttention(MegatronModule):
             if result is not None:
                 return result
             hook = "run_fused_qk_topk_with_loss" if use_indexer_loss else "run_fused_qk_topk"
+            if self.config.dsa_indexer_topk_tie_break is not None:
+                raise RuntimeError(
+                    f"dsa_indexer_topk_tie_break requires cuDNN top-k, but {hook} declined."
+                )
             seqlen, batch = query.shape[:2]
             pack_rows = batch * (geometry.num_rows if geometry is not None else seqlen)
             if pack_rows > REFERENCE_FALLBACK_MAX_TOKENS:
@@ -1161,9 +1166,9 @@ class Ernie55LatentMQACoreAttention(MegatronModule):
     ) -> tuple[Tensor, Tensor | None] | None:
         """Top-k (and loss) on the fused path; ``None`` when a hook declines.
 
-        At CP = 1 the attention's top-k comes from :meth:`_reference_order_topk` (when cuDNN can
-        score the inputs); the loss hook still runs for the loss, and its top-k, the same keys in
-        key-id order, is discarded. Otherwise the hooks' top-k is the attention's. ``w_indexer`` are
+        By default CP = 1 uses :meth:`_reference_order_topk` when cuDNN can score the inputs.
+        An explicit tie policy requires the hook's own selection because torch.topk can pick
+        different keys at the cutoff. The loss hook still computes the loss. ``w_indexer`` are
         the weights the hooks take, ``w_reference`` the reference-convention weights (``w * d^0.5``).
         """
         cp_size = geometry.cp_size if geometry is not None else 1
@@ -1222,7 +1227,11 @@ class Ernie55LatentMQACoreAttention(MegatronModule):
                 selections[self] = (loss_ids, lengths, scores)
                 return pad_topk(attn_ids, self.index_topk), None
         reference_topk = None
-        if geometry is None and w_reference is not None:
+        if (
+            geometry is None
+            and w_reference is not None
+            and self.config.dsa_indexer_topk_tie_break is None
+        ):
             reference_topk = self._reference_order_topk(
                 q_indexer, k_indexer, w_reference, starts, kernel_ends
             )

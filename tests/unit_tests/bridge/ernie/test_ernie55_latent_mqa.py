@@ -1827,6 +1827,11 @@ class TestFusedPathWiring:
         )
         expected_hook = "run_fused_qk_topk_with_loss" if use_indexer_loss else "run_fused_qk_topk"
         assert set(declined) == {expected_hook} and len(declined) == 4
+        # A torch.topk fallback cannot honor an explicit cuDNN tie policy.
+        with monkeypatch.context() as patch:
+            patch.setattr(core.config, "dsa_indexer_topk_tie_break", "large")
+            with pytest.raises(RuntimeError, match="dsa_indexer_topk_tie_break"):
+                core._select_topk(*inputs)
         core.use_fused = False
         expected_topk, expected_loss = core._select_topk(*inputs)
         assert torch.equal(topk, expected_topk)
@@ -1939,11 +1944,15 @@ class TestReferenceOrderSelection:
         )
         assert torch.equal(kept, expected_kept) and torch.equal(length, expected_length)
 
-    def test_unavailable_scorer_falls_back_to_the_hooks(self, pg_collection, monkeypatch):
-        """Without cuDNN's scorer (CPU tensors, an old frontend) the attention takes the top-k hook's keys."""
+    @pytest.mark.parametrize("tie_break", [None, "small"])
+    def test_cp1_uses_hook_selection(self, pg_collection, monkeypatch, tie_break):
+        """Use the hook for an unavailable reference scorer or an explicit tie policy."""
         core = _build_fused_core(monkeypatch, pg_collection, seed=173)
         calls = _install_fused_stand_ins(monkeypatch)
-        monkeypatch.setattr(latent_mqa_core, "_reference_indexer_scorer", lambda q: None)
+        if tie_break is None:
+            monkeypatch.setattr(latent_mqa_core, "_reference_indexer_scorer", lambda q: None)
+        else:
+            monkeypatch.setattr(core.config, "dsa_indexer_topk_tie_break", tie_break)
         batch = _core_batch(seed=174, doc_lens=[1, 2, 15, 3, 20])
         with torch.no_grad():
             _run_core(core.eval(), batch)
