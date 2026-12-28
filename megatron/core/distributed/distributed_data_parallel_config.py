@@ -24,13 +24,6 @@ class DistributedDataParallelConfig:
     This flag validates those MFSDP settings; it does not override them.
     """
 
-    shard_dense_gradients_to_optimizer_owners: bool = False
-    """Accumulate dense FP32 gradients on their compact Muon or distributed Adam owners."""
-
-    dense_owner_reduce_coalesce_window: int = 0
-    """Coalesce Reduce inputs up to 1 MiB for each owner across this many ready buckets.
-    Zero disables coalescing. The window ends within the current microbatch."""
-
     overlap_grad_reduce: bool = False
     """If true, overlap grad all-reduce / reduce-scatter with backward compute."""
 
@@ -355,6 +348,13 @@ class DistributedDataParallelConfig:
     DP-Outer is prefetched one additional FSDP unit beyond the DP-Inner frontier.
     Only effective with ``outer_dp_sharding_strategy='optim'``.
     """
+
+    shard_dense_gradients_to_optimizer_owners: bool = False
+    """Accumulate dense FP32 gradients on their compact Muon or distributed Adam owners."""
+
+    dense_owner_reduce_coalesce_window: int = 0
+    """Coalesce Reduce inputs up to 1 MiB for each owner across this many ready buckets.
+    Zero disables coalescing. The window ends within the current microbatch."""
 
     def finalize(self) -> None:
         """Resolve local defaults after recipe edits and before wrapper construction.
