@@ -291,8 +291,13 @@ def build_for_row_atomic_hybrid(
     dp_size = outer_size * inner_size
     tensor_shapes = tuple(shapes)
     compact = build_for_row_atomic_unpadding(tensor_shapes, dp_size, block_size=block_size)
+    # Already equal on the inner axis (including globally equal shards): zero padding needed.
+    inner_already_equal = compact.size % inner_size == 0 and all(
+        offset == i * (compact.size // inner_size)
+        for i, offset in enumerate(compact.rank_to_offset[::outer_size])
+    )
     if (
-        compact.has_equal_shard_sizes
+        inner_already_equal
         or outer_size == 1
         or inner_size == 1
         or any(not s.numel() for s in compact.tensor_shapes)
@@ -310,19 +315,26 @@ def build_for_row_atomic_hybrid(
         for start, shape in zip(inner.tensor_to_offset, inner.tensor_shapes)
         if shape.numel()
     )
-    # Inner boundaries are already aligned. Snap only targets inside tensors,
-    # leaving targets in padding on whole blocks for the quantized scale planes.
+    # Preserve inner boundaries verbatim and subdivide each inner segment across
+    # outer ranks. Targets stay on whole blocks for quantized scale planes and
+    # snap to the nearest row/block boundary whenever they land inside a tensor.
     offsets = []
     index = 0
-    for rank in range(dp_size):
-        target = inner.size // block_size * rank // dp_size * block_size
-        while index < len(spans) and spans[index][1] <= target:
-            index += 1
-        if index < len(spans):
-            start, _, stride = spans[index]
-            if start < target:
-                target = start + (target - start + stride // 2) // stride * stride
-        offsets.append(target)
+    inner_blocks = inner.size // inner_size // block_size
+    for inner_start in inner.rank_to_offset:
+        offsets.append(inner_start)
+        for outer_rank in range(1, outer_size):
+            target = (
+                inner_start
+                + (inner_blocks * outer_rank + outer_size // 2) // outer_size * block_size
+            )
+            while index < len(spans) and spans[index][1] <= target:
+                index += 1
+            if index < len(spans):
+                start, _, stride = spans[index]
+                if start < target:
+                    target = start + (target - start + stride // 2) // stride * stride
+            offsets.append(target)
     layout = GlobalLayout(inner.tensor_shapes, inner.tensor_to_offset, inner.size, offsets)
     layout.validate_for_row_atomic(block_size=block_size)
     return layout
