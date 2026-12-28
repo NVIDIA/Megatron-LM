@@ -267,60 +267,51 @@ def build_for_row_atomic_unpadding(
     return layout
 
 
-def build_for_row_atomic_hybrid(
-    shapes: Iterable[Shape],
-    mesh_shape: tuple[int, int],
-    *,
-    block_size: int = 1,
-    max_padding_ratio: float = 0.2,
-) -> GlobalLayout:
-    """Keep equal inner shards while subdividing each inner segment at outer row/block boundaries.
+_HYBRID_MAX_PADDING_RATIO = 0.2
 
-    On a 2D ``(outer_size, inner_size)`` hybrid mesh, pads for ``inner_size`` equal
-    segments when doing so adds at most ``max_padding_ratio`` over the compact layout,
-    then splits each inner segment across ``outer_size`` ranks without further padding.
-    Otherwise falls back to ``build_for_row_atomic_unpadding``.
-    """
-    if len(mesh_shape) != 2 or any(dim <= 0 for dim in mesh_shape):
-        raise ValueError(
-            f"Hybrid layout requires a positive 2D (outer, inner) mesh_shape, got {mesh_shape!r}."
-        )
-    if max_padding_ratio < 0:
-        raise ValueError(f"max_padding_ratio must be non-negative, got {max_padding_ratio}.")
+
+def build_for_row_atomic_hybrid(
+    shapes: Iterable[Shape], mesh_shape: tuple[int, int], *, block_size: int = 1
+) -> GlobalLayout:
+    """Pad for equal inner shards (up to 20%) and split each across outer ranks."""
     outer_size, inner_size = mesh_shape
-    dp_size = outer_size * inner_size
+    if outer_size <= 0 or inner_size <= 0:
+        raise ValueError(f"Mesh dimensions must be positive, got {mesh_shape!r}.")
     tensor_shapes = tuple(shapes)
-    compact = build_for_row_atomic_unpadding(tensor_shapes, dp_size, block_size=block_size)
-    # Already equal on the inner axis (including globally equal shards): zero padding needed.
-    inner_already_equal = compact.size % inner_size == 0 and all(
-        offset == i * (compact.size // inner_size)
-        for i, offset in enumerate(compact.rank_to_offset[::outer_size])
+    compact = build_for_row_atomic_unpadding(
+        tensor_shapes, outer_size * inner_size, block_size=block_size
     )
-    if (
-        inner_already_equal
-        or outer_size == 1
-        or inner_size == 1
-        or any(not s.numel() for s in compact.tensor_shapes)
+    # Skip padding if there is no outer axis or compact is already equal on the
+    # inner axis (which also covers inner_size == 1 and empty layouts).
+    if outer_size == 1 or (
+        compact.size % inner_size == 0
+        and all(
+            offset == i * (compact.size // inner_size)
+            for i, offset in enumerate(compact.rank_to_offset[::outer_size])
+        )
     ):
         return compact
 
-    # Only the inner axis needs equal widths on every microbatch. Padding for
-    # all optimizer shards can cost a full LCM-sized chunk per outer rank.
+    # Pad only for equal inner shards (which run every microbatch); fall back to
+    # compact when padding a small or skewed group would exceed the 20% budget.
     inner = build_for_row_atomic(tensor_shapes, inner_size, block_size=block_size)
-    if inner.size > compact.size * (1.0 + max_padding_ratio):
+    if inner.size > compact.size * (1.0 + _HYBRID_MAX_PADDING_RATIO):
         return compact
 
+    # Index each nonempty tensor's (start, end, row/block stride) in buffer order
+    # so outer cuts that fall inside a tensor can snap to a valid row/block boundary.
     spans = sorted(
         (start, start + shape.numel(), block_size * non_leading_numel(shape))
         for start, shape in zip(inner.tensor_to_offset, inner.tensor_shapes)
         if shape.numel()
     )
-    # Preserve inner boundaries verbatim and subdivide each inner segment across
-    # outer ranks. Targets stay on whole blocks for quantized scale planes and
-    # snap to the nearest row/block boundary whenever they land inside a tensor.
-    offsets = []
-    index = 0
+    starts = [span[0] for span in spans]
+
+    # Keep inner boundaries verbatim and split each inner segment across outer ranks.
+    # Measure targets in whole block_size units so cuts in padding stay divisible by
+    # block_size (required for MXFP8 scale planes, whose offsets divide by 32).
     inner_blocks = inner.size // inner_size // block_size
+    offsets = []
     for inner_start in inner.rank_to_offset:
         offsets.append(inner_start)
         for outer_rank in range(1, outer_size):
@@ -328,13 +319,13 @@ def build_for_row_atomic_hybrid(
                 inner_start
                 + (inner_blocks * outer_rank + outer_size // 2) // outer_size * block_size
             )
-            while index < len(spans) and spans[index][1] <= target:
-                index += 1
-            if index < len(spans):
-                start, _, stride = spans[index]
-                if start < target:
-                    target = start + (target - start + stride // 2) // stride * stride
+            # If the target falls inside a tensor, snap to its nearest row/block boundary.
+            pos = bisect.bisect_right(starts, target) - 1
+            if pos >= 0 and target < spans[pos][1]:
+                start, _, stride = spans[pos]
+                target = start + (target - start + stride // 2) // stride * stride
             offsets.append(target)
+
     layout = GlobalLayout(inner.tensor_shapes, inner.tensor_to_offset, inner.size, offsets)
     layout.validate_for_row_atomic(block_size=block_size)
     return layout
