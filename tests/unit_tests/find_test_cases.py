@@ -67,9 +67,8 @@ def expand_pattern(pattern):
     elif '*' in pattern:
         base_dir, file_pattern = pattern.rsplit('/', 1)
         return [str(f) for f in Path(base_dir).glob(file_pattern) if f.is_file()]
-    elif Path(pattern).is_file():
-        return [pattern]
-    return []
+    # A CPU bucket can collect several explicit files in one pytest invocation.
+    return [path for path in pattern.split(",") if Path(path).is_file()]
 
 
 def main():

@@ -134,7 +134,7 @@ def cache_identity(
 
     Args:
         root: Repository root of the checkout under test.
-        bucket: Recipe bucket (``test_case``), a path under tests/unit_tests/.
+        bucket: Recipe pattern or comma-separated files under tests/unit_tests/.
         recipe_platform: Recipe platform, a key of PLATFORMS (e.g. ``dgx_h100``).
         image_id: Container image id, recorded for diagnostics only.
         shard: Bucket shard ``"<k>/<N>"``, or an empty string for an unsharded bucket.
@@ -149,7 +149,8 @@ def cache_identity(
     """
     if recipe_platform not in PLATFORMS:
         raise ValueError(f"unsupported Testmon platform: {recipe_platform}")
-    if not bucket.startswith("tests/unit_tests/") or "\n" in bucket:
+    members = bucket.split(",")
+    if "\n" in bucket or not all(path.startswith("tests/unit_tests/") for path in members):
         raise ValueError("invalid unit-test bucket")
     if runner not in ("", "cpu"):
         raise ValueError(f"invalid unit-test runner: {runner}")
@@ -167,7 +168,8 @@ def cache_identity(
     paths.update(
         path for pattern in COMPATIBILITY_GLOBS for path in root.glob(pattern) if path.is_file()
     )
-    paths.update(_bucket_conftests(root, bucket))
+    for member in members:
+        paths.update(_bucket_conftests(root, member))
     if shard:
         paths.update(root / path for path in SHARD_COMPATIBILITY_FILES)
     inputs = {str(path.relative_to(root)): _digest(path) for path in sorted(paths)}
