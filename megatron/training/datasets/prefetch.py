@@ -3,12 +3,13 @@
 """Read the next training step's batches while the current step finishes."""
 
 import inspect
+import sys
 import warnings
 from collections import deque
 from typing import Any, Iterator, TypeVar
 
 from torch.utils.data import DataLoader
-from torch.utils.data.dataloader import _SingleProcessDataLoaderIter
+from torch.utils.data.dataloader import _MultiProcessingDataLoaderIter
 
 from megatron.core.rerun_state_machine import RerunDataIterator
 
@@ -65,21 +66,30 @@ def _rerun_iterators(data_iterator: Any) -> list[RerunDataIterator]:
     return [it for it in iterators if isinstance(it, RerunDataIterator)]
 
 
-def _is_in_process_dataloader(source: Any, _seen: set[int] | None = None) -> bool:
-    """Return True if `source` reads a PyTorch `DataLoader` with `num_workers == 0`."""
-    if isinstance(source, _SingleProcessDataLoaderIter):
+def _is_multi_worker_cyclic_iter(source: Any) -> bool:
+    """Return True if `source` is `training.cyclic_iter` wrapping a multi-worker `DataLoader`."""
+    if not inspect.isgenerator(source) or source.gi_frame is None:
+        return False
+    training_mod = sys.modules.get("megatron.training.training")
+    cyclic_code = getattr(getattr(training_mod, "cyclic_iter", None), "__code__", None)
+    if cyclic_code is None or source.gi_code is not cyclic_code:
+        return False
+    iterable = source.gi_frame.f_locals.get("iterable")
+    return (
+        isinstance(iterable, DataLoader)
+        and type(iterable).__iter__ is DataLoader.__iter__
+        and iterable.num_workers > 0
+        and not hasattr(iterable, "save_state")
+    )
+
+
+def _supports_batch_prefetch(source: Any) -> bool:
+    """Return True only for sources known or declared safe for cross-step read-ahead."""
+    if type(source) is _MultiProcessingDataLoaderIter:
         return True
-    if isinstance(source, DataLoader):
-        return source.num_workers == 0
-    if inspect.isgenerator(source) and source.gi_frame is not None:
-        seen = set() if _seen is None else _seen
-        if id(source) in seen:
-            return False
-        seen.add(id(source))
-        return any(
-            _is_in_process_dataloader(local, seen) for local in source.gi_frame.f_locals.values()
-        )
-    return False
+    if _is_multi_worker_cyclic_iter(source):
+        return True
+    return bool(getattr(source, "supports_batch_prefetch", False))
 
 
 def enable_batch_prefetch(data_iterator: Any) -> None:
@@ -87,8 +97,10 @@ def enable_batch_prefetch(data_iterator: Any) -> None:
 
     The wrapper sits below the `RerunDataIterator`, so its replay buffer only holds the batches a
     step consumed. Iterators sharing a source share one wrapper. Sources that checkpoint their own
-    position (`save_state`) or run a `DataLoader` in-process (`num_workers == 0`) are left alone:
-    reading ahead would advance checkpointed iterator or process RNG state past unconsumed batches.
+    position (`save_state`) are left alone, as are in-process `DataLoader`s (`num_workers == 0`)
+    and opaque external iterators (wrappers, transforms, custom generators) unless they opt in with
+    `supports_batch_prefetch = True`: reading ahead in the parent process would advance
+    checkpointed iterator or process RNG state past unconsumed batches.
 
     Args:
         data_iterator: The training data iterator, a list of them (one per model chunk), or None.
@@ -105,10 +117,12 @@ def enable_batch_prefetch(data_iterator: Any) -> None:
                 stacklevel=2,
             )
             continue
-        if _is_in_process_dataloader(source):
+        if not _supports_batch_prefetch(source):
             warnings.warn(
-                "prefetch_next_step_batches is ignored for a DataLoader with num_workers=0, as "
-                "reading ahead in-process would advance saved RNG state past unconsumed batches.",
+                "prefetch_next_step_batches is ignored for this data iterator; only multi-worker "
+                "PyTorch DataLoaders (num_workers > 0) or external iterators with "
+                "supports_batch_prefetch=True are wrapped, to preserve checkpoint-restart RNG "
+                "determinism.",
                 stacklevel=2,
             )
             continue

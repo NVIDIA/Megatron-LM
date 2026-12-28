@@ -28,6 +28,8 @@ class CountingSource:
     raises StopIteration, so tests can check that errors and exhaustion stay in order.
     """
 
+    supports_batch_prefetch = True
+
     def __init__(self, items) -> None:
         self.items = list(items)
         self.reads = 0
@@ -66,18 +68,92 @@ class _RandomSampleDataset(Dataset):
         return index, torch.randint(0, 10**6, (4,))
 
 
-def _make_dataloader_iterator(
-    dataloader_type: str, consumed_samples: int, num_workers: int = 0
-) -> RerunDataIterator:
+class _DeterministicSampleDataset(Dataset):
+    """Dataset returning deterministic tensors for parent-process transform tests."""
+
+    def __init__(self, size: int) -> None:
+        self.size = size
+
+    def __len__(self) -> int:
+        return self.size
+
+    def __getitem__(self, index: int) -> tuple[int, torch.Tensor]:
+        return index, torch.full((4,), index, dtype=torch.int64)
+
+
+class _OpaqueIteratorWrapper:
+    """Custom iterator object wrapping a DataLoader without opting into batch prefetch."""
+
+    def __init__(self, loader: DataLoader, add_parent_noise: bool = False) -> None:
+        self._it = iter(loader)
+        self._add_parent_noise = add_parent_noise
+
+    def __iter__(self):
+        return self
+
+    def __next__(self):
+        idx, vals = next(self._it)
+        if self._add_parent_noise:
+            vals = vals + torch.randint(0, 10**6, vals.shape)
+        return idx, vals
+
+
+def _make_loader(
+    consumed_samples: int, num_workers: int, random_dataset: bool = True
+) -> DataLoader:
     generator = torch.Generator()
     generator.manual_seed(0)
-    loader = DataLoader(
-        _RandomSampleDataset(20),
+    dataset = _RandomSampleDataset(20) if random_dataset else _DeterministicSampleDataset(20)
+    return DataLoader(
+        dataset,
         batch_sampler=[[i] for i in range(consumed_samples, 20)],
         num_workers=num_workers,
         generator=generator,
     )
-    source = iter(loader) if dataloader_type == "single" else iter(training_mod.cyclic_iter(loader))
+
+
+def _add_parent_random_noise(batch: tuple[torch.Tensor, torch.Tensor]):
+    idx, vals = batch
+    return idx, vals + torch.randint(0, 10**6, vals.shape)
+
+
+def _make_dataloader_iterator(
+    source_kind: str, consumed_samples: int, num_workers: int = 0
+) -> RerunDataIterator:
+    if source_kind == "single":
+        source = iter(_make_loader(consumed_samples, num_workers))
+    elif source_kind == "cyclic":
+        source = iter(training_mod.cyclic_iter(_make_loader(consumed_samples, num_workers)))
+    elif source_kind == "external_map":
+        source = map(lambda batch: batch, _make_loader(consumed_samples, num_workers=0))
+    elif source_kind == "external_wrapper_obj":
+        source = _OpaqueIteratorWrapper(_make_loader(consumed_samples, num_workers=0))
+    elif source_kind == "external_lazy_gen":
+
+        def _lazy_gen():
+            loader = _make_loader(consumed_samples, num_workers=0)
+            yield from loader
+
+        source = _lazy_gen()
+    elif source_kind == "external_multi_worker_map_transform":
+        source = map(
+            _add_parent_random_noise,
+            _make_loader(consumed_samples, num_workers=1, random_dataset=False),
+        )
+    elif source_kind == "external_multi_worker_gen_transform":
+
+        def _transform_gen():
+            for batch in _make_loader(consumed_samples, num_workers=1, random_dataset=False):
+                yield _add_parent_random_noise(batch)
+
+        source = _transform_gen()
+    elif source_kind == "external_multi_worker_obj_transform":
+        source = _OpaqueIteratorWrapper(
+            _make_loader(consumed_samples, num_workers=1, random_dataset=False),
+            add_parent_noise=True,
+        )
+    else:
+        raise ValueError(f"Unknown source_kind: {source_kind}")
     return RerunDataIterator(source)
 
 
@@ -250,12 +326,26 @@ class TestEnableAndPrefetchBatches:
         assert source.reads == 1
         assert rerun_iterator.iterable.save_state() == {"reads": 1}
 
-    @pytest.mark.parametrize("dataloader_type", ["single", "cyclic"])
-    def test_leaves_in_process_dataloader_alone_for_checkpoint_resume(self, dataloader_type):
+    @pytest.mark.parametrize(
+        "source_kind",
+        [
+            "single",
+            "cyclic",
+            "external_map",
+            "external_wrapper_obj",
+            "external_lazy_gen",
+            "external_multi_worker_map_transform",
+            "external_multi_worker_gen_transform",
+            "external_multi_worker_obj_transform",
+        ],
+    )
+    def test_leaves_in_process_and_opaque_external_sources_alone_for_checkpoint_resume(
+        self, source_kind
+    ):
         torch.manual_seed(1234)
-        continuous = _make_dataloader_iterator(dataloader_type, consumed_samples=0, num_workers=0)
+        continuous = _make_dataloader_iterator(source_kind, consumed_samples=0, num_workers=0)
 
-        with pytest.warns(UserWarning, match="num_workers=0"):
+        with pytest.warns(UserWarning, match="supports_batch_prefetch"):
             enable_batch_prefetch(continuous)
         assert not isinstance(continuous.iterable, PrefetchIterator)
 
@@ -268,14 +358,22 @@ class TestEnableAndPrefetchBatches:
 
         # Resume from consumed_samples=2 with the saved RNG state.
         torch.set_rng_state(saved_rng_state)
-        resumed = _make_dataloader_iterator(dataloader_type, consumed_samples=2, num_workers=0)
-        with pytest.warns(UserWarning, match="num_workers=0"):
+        resumed = _make_dataloader_iterator(source_kind, consumed_samples=2, num_workers=0)
+        with pytest.warns(UserWarning, match="supports_batch_prefetch"):
             enable_batch_prefetch(resumed)
         resumed_step2 = [next(resumed) for _ in range(2)]
 
         for (c_idx, c_vals), (r_idx, r_vals) in zip(continuous_step2, resumed_step2):
             assert torch.equal(c_idx, r_idx)
             assert torch.equal(c_vals, r_vals)
+
+    def test_leaves_opaque_external_iterator_alone_without_opt_in(self):
+        source = iter(range(10))
+        rerun_iterator = RerunDataIterator(source)
+
+        with pytest.warns(UserWarning, match="supports_batch_prefetch"):
+            enable_batch_prefetch(rerun_iterator)
+        assert rerun_iterator.iterable is source
 
     @pytest.mark.parametrize("dataloader_type", ["single", "cyclic"])
     def test_wraps_multi_worker_dataloader(self, dataloader_type):

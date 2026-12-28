@@ -24,9 +24,10 @@ class TrainingConfig:
     step is launched, so the host loads data while the GPU runs the optimizer instead of at the
     start of the next step. Holds one step of batches (as many as this rank read in the previous
     step) in host memory, so the iterator must not reuse one buffer across batches. Applies only to
-    training data built by `pretrain` (not to a caller-provided `next_train_iterator`) and is
-    ignored for data iterators that checkpoint their own state (`save_state`) or PyTorch
-    `DataLoader`s with `num_workers == 0` (whose in-process reads advance saved RNG state).
+    training data built by `pretrain` (not to a caller-provided `next_train_iterator`), and only
+    wraps multi-worker PyTorch `DataLoader`s (`num_workers > 0`) or external iterators that opt in
+    with `supports_batch_prefetch = True` (without `save_state`), leaving in-process loaders and
+    opaque external wrappers untouched to preserve checkpoint-restart determinism.
     """
 
     vision_pretraining_type: Literal["classify", "inpaint", "dino"] | None = None
