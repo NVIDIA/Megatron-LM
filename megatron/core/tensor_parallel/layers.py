@@ -510,6 +510,7 @@ class VocabParallelEmbedding(torch.nn.Module):
             and not torch.is_grad_enabled()
             and self.gtp_remat_size == 1
             and self.weight.is_cuda
+            and self.weight.stride(1) == 1
         )
 
     def forward(self, input_):

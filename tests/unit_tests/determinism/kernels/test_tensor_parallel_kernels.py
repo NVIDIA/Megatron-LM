@@ -145,9 +145,9 @@ class TestTensorParallelLayers:
             gtp.reset_gtp_state()
             gtp._GTP_PARAMS.clear()
 
-    def test_vocab_parallel_embedding_inference_lookup_replays(self, monkeypatch):
-        """Under tensor parallelism, inference takes the one-launch lookup
-        (``vocab_parallel_lookup``): it replays bit-exactly and gives the masked path's output."""
+    @pytest.mark.parametrize("strided", [False, True], ids=["contiguous", "strided"])
+    def test_vocab_parallel_embedding_inference_lookup_replays(self, monkeypatch, strided):
+        """Check inference dispatch and exact replay for contiguous and strided weights."""
         world = torch.distributed.get_world_size()
         if world < 2:
             pytest.skip("Requires at least two ranks")
@@ -158,10 +158,14 @@ class TestTensorParallelLayers:
         module = VocabParallelEmbedding(
             8192, 1024, init_method=init_method_normal(0.02), config=config
         ).cuda()
+        if strided:
+            module.weight = torch.nn.Parameter(module.weight.detach().t().contiguous().t())
+            assert module.weight.stride(1) != 1
         ids = torch.randint(0, 8192, (2, 1024), device="cuda")
         with torch.no_grad():
             expected = module(ids)
             monkeypatch.setattr(InferenceMode, "_is_active", True)
+            assert module._use_fused_inference_lookup() == (not strided)
             assert_replays_bit_exact(
                 module,
                 (ids,),
