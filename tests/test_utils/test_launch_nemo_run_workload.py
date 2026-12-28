@@ -75,6 +75,7 @@ class _FakeExperiment:
         status_file_text: Optional[str] = None,
         container_output: str = "",
     ) -> None:
+        self.executor: SimpleNamespace
         self.jobs = []
         self.status_calls = 0
         self._recorded_state = recorded_state
@@ -152,7 +153,13 @@ class _FakeClock:
 
 
 def _launch(
-    monkeypatch, tmp_path, attempts: list[_FakeExperiment], clock: Optional[_FakeClock] = None
+    monkeypatch,
+    tmp_path,
+    attempts: list[_FakeExperiment],
+    clock: Optional[_FakeClock] = None,
+    *,
+    scope: str = "unit-tests",
+    unit_testmon_mode: str = "full",
 ) -> tuple[int, int]:
     """Run the launcher against fake attempts.
 
@@ -161,6 +168,8 @@ def _launch(
         tmp_path: Empty working directory, so no stray log files are collected.
         attempts: Attempts to hand out, one per ``Experiment`` the launcher creates.
         clock: Fake time for status re-queries; a fresh one when omitted.
+        scope: Workload scope for the launcher.
+        unit_testmon_mode: Test selection mode passed to the container.
 
     Returns:
         The launcher's exit code and the number of attempts it started.
@@ -169,10 +178,12 @@ def _launch(
 
     def _next_attempt(*args, **kwargs) -> _FakeExperiment:
         assert pending_attempts, "launcher started more attempts than expected"
-        return pending_attempts.pop(0)
+        attempt = pending_attempts.pop(0)
+        attempt.executor = kwargs["executor"]
+        return attempt
 
     fake_run = SimpleNamespace(
-        Script=Mock(), DockerExecutor=Mock(), Packager=Mock(), Experiment=_next_attempt
+        Script=Mock(), DockerExecutor=SimpleNamespace, Packager=Mock(), Experiment=_next_attempt
     )
     workload = SimpleNamespace(
         type="unit-test", spec={"test_case": "case", "name": "{test_case}", "script": "true"}
@@ -186,14 +197,60 @@ def _launch(
 
     with pytest.raises(SystemExit) as exit_info:
         launch_nemo_run_workload.main.callback(
-            scope="unit-tests",
+            scope=scope,
             model="unit-tests",
             test_case="case",
             environment="dev",
             platform="dgx_h100",
             container_image="image",
+            hf_home="/mnt/shared/hf",
+            unit_testmon_mode=unit_testmon_mode,
         )
     return exit_info.value.code, len(attempts) - len(pending_attempts)
+
+
+def test_cpu_unit_suite_runs_one_rank_without_gpu_access(monkeypatch, tmp_path):
+    """CPU hosts need neither the GPU runtime nor a shared HF cache mount."""
+    monkeypatch.setenv("UNIT_TEST_RUNNER", "cpu")
+    attempt = _FakeExperiment(recorded_state=AppState.SUCCEEDED)
+
+    assert _launch(monkeypatch, tmp_path, [attempt], unit_testmon_mode="baseline") == (0, 1)
+
+    assert attempt.executor.num_gpus == 0
+    assert attempt.executor.runtime == "runc"
+    assert attempt.executor.volumes == [f"{tmp_path}:/opt/megatron-lm"]
+    env = attempt.executor.env_vars
+    assert env["UNIT_TEST_RUNNER"] == "cpu"
+    assert env["NVIDIA_VISIBLE_DEVICES"] == "void"
+    assert env["CUDA_VISIBLE_DEVICES"] == ""
+    assert env["GPUS_PER_NODE"] == "1"
+    assert env["UNIT_TEST_PACK"] == "0"
+    assert env["UNIT_TESTMON_MODE"] == "baseline"
+
+
+@pytest.mark.parametrize(
+    "scope,runner", [("unit-tests", None), ("unit-tests", "gpu"), ("L1", "cpu")]
+)
+def test_other_workloads_keep_gpu_access_and_rank_settings(monkeypatch, tmp_path, scope, runner):
+    """Preserve the GPU executor for default unit tests and other scopes."""
+    if runner is None:
+        monkeypatch.delenv("UNIT_TEST_RUNNER", raising=False)
+    else:
+        monkeypatch.setenv("UNIT_TEST_RUNNER", runner)
+    attempt = _FakeExperiment(recorded_state=AppState.SUCCEEDED)
+
+    assert _launch(monkeypatch, tmp_path, [attempt], scope=scope) == (0, 1)
+
+    assert attempt.executor.num_gpus == -1
+    assert attempt.executor.runtime == "nvidia"
+    assert "/mnt/shared/hf:/mnt/hf_home" in attempt.executor.volumes
+    assert {
+        "UNIT_TEST_RUNNER",
+        "NVIDIA_VISIBLE_DEVICES",
+        "CUDA_VISIBLE_DEVICES",
+        "GPUS_PER_NODE",
+        "UNIT_TEST_PACK",
+    }.isdisjoint(attempt.executor.env_vars)
 
 
 def test_nccl_watchdog_timeout_is_flaky():

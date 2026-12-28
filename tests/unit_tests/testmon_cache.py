@@ -117,16 +117,20 @@ def _bucket_conftests(root: Path, bucket: str) -> set[Path]:
 
 
 def cache_identity(
-    root: Path, bucket: str, recipe_platform: str, image_id: str = "unknown", shard: str = ""
+    root: Path,
+    bucket: str,
+    recipe_platform: str,
+    image_id: str = "unknown",
+    shard: str = "",
+    runner: str = "",
 ) -> dict:
     """Separate cache lookup from compatibility checks and diagnostic image identity.
 
     A bucket shard ("<k>/<N>", from a recipe bucket with ``shards: N``) records and selects only
     its own tests, so each shard has its own cache key and compatibility contract, which also
     covers shard_selection.py: a change to the shard assignment invalidates the shard's
-    baseline. The key hashes the bucket and shard joined by a newline, which no bucket
-    contains, so it never matches an unsharded bucket's key; unsharded buckets keep their
-    existing keys and contracts.
+    baseline. CPU buckets use a single rank and can collect different tests from GPU jobs.
+    Append the shard and runner only when set to keep existing GPU keys and contracts.
 
     Args:
         root: Repository root of the checkout under test.
@@ -134,18 +138,21 @@ def cache_identity(
         recipe_platform: Recipe platform, a key of PLATFORMS (e.g. ``dgx_h100``).
         image_id: Container image id, recorded for diagnostics only.
         shard: Bucket shard ``"<k>/<N>"``, or an empty string for an unsharded bucket.
+        runner: ``"cpu"`` for a one-rank CPU bucket, empty for the platform's GPU runner.
 
     Returns:
         ``{"compatibility": contract, "image_id": image_id, "cache_prefix": prefix}``, where
         the contract must match a restored baseline's manifest and the prefix keys its cache.
 
     Raises:
-        ValueError: If the platform, bucket or shard is invalid.
+        ValueError: If the platform, bucket, shard or runner is invalid.
     """
     if recipe_platform not in PLATFORMS:
         raise ValueError(f"unsupported Testmon platform: {recipe_platform}")
     if not bucket.startswith("tests/unit_tests/") or "\n" in bucket:
         raise ValueError("invalid unit-test bucket")
+    if runner not in ("", "cpu"):
+        raise ValueError(f"invalid unit-test runner: {runner}")
     match = re.fullmatch(r"([1-9][0-9]*)/([1-9][0-9]*)", shard)
     if shard and (match is None or int(match[1]) > int(match[2])):
         raise ValueError(f"invalid unit-test bucket shard: {shard}")
@@ -176,6 +183,9 @@ def cache_identity(
     if shard:
         contract["shard"] = shard
     cache_name = f"{bucket}\n{shard}" if shard else bucket
+    if runner:
+        contract.update(runner=runner, world_size=1)
+        cache_name += f"\n{runner}"
     bucket_hash = hashlib.sha256(cache_name.encode()).hexdigest()[:16]
     return {
         "compatibility": contract,
@@ -314,6 +324,7 @@ def main(argv: list[str] | None = None) -> int:
     identity_parser.add_argument("--root", type=Path, default=Path("."))
     identity_parser.add_argument("--bucket", required=True)
     identity_parser.add_argument("--shard", default="", help="Bucket shard <k>/<N>, if any")
+    identity_parser.add_argument("--runner", choices=("cpu",), default="")
     identity_parser.add_argument("--platform", required=True)
     identity_parser.add_argument("--image-id", default="unknown")
     identity_parser.add_argument("--output", type=Path, required=True)
@@ -332,7 +343,12 @@ def main(argv: list[str] | None = None) -> int:
             print(json.dumps(PLATFORMS))
         elif args.command == "identity":
             identity = cache_identity(
-                args.root, args.bucket, args.platform, args.image_id, shard=args.shard
+                args.root,
+                args.bucket,
+                args.platform,
+                args.image_id,
+                shard=args.shard,
+                runner=args.runner,
             )
             _write_json(args.output, identity)
             print(f"cache_prefix={identity['cache_prefix']}")

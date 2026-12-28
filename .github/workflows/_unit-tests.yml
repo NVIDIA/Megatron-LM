@@ -20,6 +20,10 @@ on:
         description: JSON-encoded runner label or object with group and labels; ephe-v2 labels omit the run attempt
         type: string
         required: true
+      cpu_runner:
+        description: CPU label selected for this cloud and contributor
+        type: string
+        default: ""
       container-image:
         type: string
         required: true
@@ -157,16 +161,18 @@ jobs:
   run:
     name: ${{ matrix.shard && format('{0} [{1}]', matrix.bucket, matrix.shard) || matrix.bucket }}
     needs: select
-    # CPU failures stop GPU dispatch; empty selections never allocate a GPU.
+    # Selection failures stop dispatch. Empty selections need no test runner.
     # Full-suite requests and unsupported target branches bypass selective planning.
     if: ${{ !cancelled() && (inputs.unit_testmon_mode != 'enforce' || inputs.unit_testmon_target_branch != 'main' || (needs.select.result == 'success' && needs.select.outputs.has_tests == 'true')) }}
     strategy:
       fail-fast: false
       matrix:
         include: ${{ fromJSON(needs.select.outputs.matrix || inputs.buckets) }}
+    # Ephemeral PRs stay on their attempt-specific runner, including for CPU suites.
     runs-on: >-
       ${{ startsWith(fromJSON(inputs.runner), 'ephe-v2-')
           && format('{0}-a{1}', fromJSON(inputs.runner), github.run_attempt)
+          || matrix.runner == 'cpu' && inputs.cpu_runner
           || fromJSON(inputs.runner) }}
     timeout-minutes: 60
     env:
@@ -197,6 +203,7 @@ jobs:
         uses: ./.github/actions
         env:
           UNIT_TEST_RECIPE_BUCKET: ${{ matrix.recipe_bucket }}
+          UNIT_TEST_RUNNER: ${{ matrix.runner || '' }}
         with:
           script: ""
           test_case: ${{ matrix.bucket }}

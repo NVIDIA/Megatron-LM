@@ -6,7 +6,11 @@
 # tests/unit_tests/shard_selection.py assigns to it, so the N jobs run each test once.
 # Usage: jq -L .github/scripts 'include "unit_test_buckets"; [.products[] | unit_test_entries]'
 def unit_test_entries:
-  (.shards // 1) as $count
+  # Recipes may request CPU execution. Runner labels stay in the trusted workflow.
+  (if .runner == "cpu" then {runner: "cpu"}
+   elif .runner == null then {}
+   else error("unit-test recipe: runner must be cpu or omitted") end) as $routing
+  | (.shards // 1) as $count
   | if ($count | type) != "number" or $count < 1 or $count != ($count | floor) then
       error("unit-test recipe: shards must be a positive integer, got \($count | tojson)")
     else
@@ -16,7 +20,8 @@ def unit_test_entries:
         else
           range(1; $count + 1) | {bucket: $bucket, shard: "\(.)/\($count)"}
         end
-    end;
+    end
+  | . + $routing;
 
 # Keep the whole matrix unless one directory owns the diff ($UNIT_TEST_DIR).
 # Include child buckets because find_test_cases.py excludes them from the parent.

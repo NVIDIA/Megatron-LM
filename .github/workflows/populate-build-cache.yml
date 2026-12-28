@@ -116,7 +116,7 @@ jobs:
                  elif $build.cloud == "gb-gpu" then {platform: "dgx_gb200", products: $gb200[0]}
                  else error("Unsupported unit-test platform") end) as $suite
               | $suite.products[] | unit_test_entries
-              | . + {platform: $suite.platform, runner: $build.runner,
+              | . + {platform: $suite.platform, gpu_runner: $build.runner,
                  image: ($build.registry + "/megatron-lm:" + $sha + "-" + $build.cloud)}]')
           echo "matrix=$MATRIX" >> "$GITHUB_OUTPUT"
 
@@ -128,7 +128,8 @@ jobs:
       fail-fast: false
       matrix:
         include: ${{ fromJSON(needs.parse-unit-tests.outputs.matrix) }}
-    runs-on: ${{ matrix.runner }}
+    # The recovery producer builds only AWS baselines. Match normal per-suite routing.
+    runs-on: ${{ matrix.runner == 'cpu' && 'nvidia-ci-aws-cpu' || matrix.gpu_runner }}
     timeout-minutes: 90
     steps:
       - name: Checkout cache source
@@ -137,6 +138,8 @@ jobs:
           ref: ${{ github.sha }}
       - name: Record and publish the complete bucket
         uses: ./.github/actions
+        env:
+          UNIT_TEST_RUNNER: ${{ matrix.runner || '' }}
         with:
           script: ""
           test_case: ${{ matrix.bucket }}
