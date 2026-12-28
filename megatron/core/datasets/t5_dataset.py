@@ -94,35 +94,14 @@ class T5MaskedWordPieceDataset(MaskedWordPieceDataset):
 
     @staticmethod
     def _build_b1ss_attention_mask(
-        source_block: torch.tensor, target_block: torch.tensor, make_history_mask: bool = False
-    ) -> torch.tensor:
-        """Build an attention-mask having shape (bs, 1, q_len, kv_len)
-        from source_block and target_block
-
-        Args:
-            source_block (torch.tensor): A 2-D array of tokens (bs, q_len)
-            target_block (torch.tensor): A 2-D array of tokens (bs, kv_len)
-            make_history_mask (bool): Whether to turn mask into causal mask
-
-        Returns:
-            torch.tensor: The 4-D attention mask (bs, 1, q_len, kv_len)
-        """
-        batch_size = source_block.shape[0]
-        attention_mask = []
-        for i in range(batch_size):
-            source_sample = source_block[i]
-            target_sample = target_block[i]
-            mask = (target_sample[None, :] >= 1) * (source_sample[:, None] >= 1)
-            if make_history_mask:
-                arange = numpy.arange(source_sample.shape[0])
-                history_mask = arange[None,] <= arange[:, None]
-                history_mask = torch.tensor(history_mask).to(mask.device)
-                mask = mask * history_mask
-            mask = ~(mask)  # flip True to False
-            attention_mask.append(mask)
-        attention_mask = torch.stack(attention_mask)
-        attention_mask = attention_mask.unsqueeze(1)
-        return attention_mask
+        query_mask: torch.Tensor, key_mask: torch.Tensor, make_history_mask: bool = False
+    ) -> torch.Tensor:
+        """Expand padding masks (True for padding) to [batch, 1, query, key]."""
+        mask = query_mask[:, None, :, None] | key_mask[:, None, None, :]
+        if make_history_mask:
+            positions = torch.arange(query_mask.size(1), device=query_mask.device)
+            mask |= positions[None, :] > positions[:, None]
+        return mask
 
     @staticmethod
     def config_attention_mask(
@@ -140,8 +119,8 @@ class T5MaskedWordPieceDataset(MaskedWordPieceDataset):
         Args:
             encoder_tokens (torch.tensor): A 2-D array of tokens (bs, kv_len)
             decoder_tokens (torch.tensor): A 2-D array of tokens (bs, q_len)
-            encoder_mask (torch.tensor): A 2-D array of tokens (bs, kv_len)
-            decoder_mask (torch.tensor): A 2-D array of tokens (bs, q_len)
+            encoder_mask (torch.tensor): Boolean padding mask (bs, kv_len), True for padding.
+            decoder_mask (torch.tensor): Boolean padding mask (bs, q_len), True for padding.
             use_local (bool): Whether the current T5 model uses local (vs TE)
                 transformer implmentation
             test_te_version (str): The Transformer Engine version to test against. Defaults to None.
@@ -152,19 +131,21 @@ class T5MaskedWordPieceDataset(MaskedWordPieceDataset):
             torch.tensor: configured decoder attention mask
             torch.tensor: configured encoder-decoder attention mask
         """
+        # Token zero can be valid, and inference can retain a nonzero padding ID.
+        encoder_padding, decoder_padding = encoder_mask, decoder_mask
         # If using local transformer implementation (not transformer_engine):
         # re-organize all attention masks, because local and transformer_engine
         # backbones use different masks shapes. E.g.:
         # (local: b1ss - transformer_engine: b11s)
         if use_local:
             encoder_mask = T5MaskedWordPieceDataset._build_b1ss_attention_mask(
-                encoder_tokens, encoder_tokens
+                encoder_padding, encoder_padding
             )
             decoder_mask = T5MaskedWordPieceDataset._build_b1ss_attention_mask(
-                decoder_tokens, decoder_tokens, make_history_mask=True
+                decoder_padding, decoder_padding, make_history_mask=True
             )
             encoder_decoder_mask = T5MaskedWordPieceDataset._build_b1ss_attention_mask(
-                decoder_tokens, encoder_tokens
+                decoder_padding, encoder_padding
             )
 
         else:
@@ -199,20 +180,20 @@ class T5MaskedWordPieceDataset(MaskedWordPieceDataset):
             if (te_version < PkgVersion("1.10.0")) and (te_version >= PkgVersion("1.7.0")):
                 if not (flash_attention_enabled) and not (fused_attention_enabled):
                     encoder_mask = T5MaskedWordPieceDataset._build_b1ss_attention_mask(
-                        encoder_tokens, encoder_tokens
+                        encoder_padding, encoder_padding
                     )
                     encoder_decoder_mask = T5MaskedWordPieceDataset._build_b1ss_attention_mask(
-                        decoder_tokens, encoder_tokens
+                        decoder_padding, encoder_padding
                     )
                 else:
                     pass
             elif te_version < PkgVersion("1.7.0"):
                 if not (flash_attention_enabled) and not (fused_attention_enabled):
                     encoder_mask = T5MaskedWordPieceDataset._build_b1ss_attention_mask(
-                        encoder_tokens, encoder_tokens
+                        encoder_padding, encoder_padding
                     )
                     encoder_decoder_mask = T5MaskedWordPieceDataset._build_b1ss_attention_mask(
-                        decoder_tokens, encoder_tokens
+                        decoder_padding, encoder_padding
                     )
                 else:
                     assert not flash_attention_enabled and not fused_attention_enabled, (
@@ -247,7 +228,7 @@ class T5MaskedWordPieceDataset(MaskedWordPieceDataset):
         tokens = tokens[:target_sequence_length]
 
         # Masking
-        (tokens, _, _, _, masked_spans) = self._create_masked_lm_predictions(
+        tokens, _, _, _, masked_spans = self._create_masked_lm_predictions(
             tokens, target_sequence_length, numpy_random_state
         )
 
