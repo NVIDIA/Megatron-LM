@@ -43,6 +43,7 @@ try:
     from megatron.core.distributed.fsdp.src.megatron_fsdp.experimental import (
         FsdpContext,
         GradientFinalizationMode,
+        PartialGradPrefetch,
         Placements,
         RuntimePolicy,
         SchedulePolicy,
@@ -270,6 +271,12 @@ class FullyShardedDataParallelV2(_BaseDataParallel):
             forward_prefetch_size=ddp_config.suggested_communication_unit_size,
             backward_prefetch_size=ddp_config.suggested_communication_unit_size,
             register_hooks=not config.overlap_moe_expert_parallel_comm,
+            prefetch_partial_grads=(
+                PartialGradPrefetch.ALL
+                if ddp_config.fsdp_rs_prefetch_window > 0
+                else PartialGradPrefetch.FUSED_ONLY
+            ),
+            partial_grad_prefetch_window=max(1, ddp_config.fsdp_rs_prefetch_window),
         )
         common_fully_shard_kwargs = dict(
             mixed_precision_policy=self.mp_policy,

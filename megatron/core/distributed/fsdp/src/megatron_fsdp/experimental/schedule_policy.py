@@ -50,6 +50,9 @@ class SchedulePolicy:
             backward. With ALL, the non-fused inputs are too, which costs their memory from
             the previous reduction until this module's. With FUSED_ONLY, they are allocated
             when packing.
+        partial_grad_prefetch_window: Number of upcoming reductions whose reduce-scatter inputs
+            are allocated before queuing this module's reduction. Defaults to 1. Larger values
+            overlap more in-flight reduce-scatters at the cost of holding more input buffers.
     """
 
     forward_prefetch_size: int | None = None
@@ -57,9 +60,10 @@ class SchedulePolicy:
     register_hooks: bool = True
     unshard_all_planes_in_backward: bool = False
     prefetch_partial_grads: PartialGradPrefetch = PartialGradPrefetch.FUSED_ONLY
+    partial_grad_prefetch_window: int = 1
 
     def __post_init__(self) -> None:
-        """Validate non-negative prefetch budgets."""
+        """Validate prefetch settings."""
         if self.forward_prefetch_size is not None and self.forward_prefetch_size < 0:
             raise ValueError(
                 "forward_prefetch_size must be non-negative, " f"got {self.forward_prefetch_size}."
@@ -68,4 +72,9 @@ class SchedulePolicy:
             raise ValueError(
                 "backward_prefetch_size must be non-negative, "
                 f"got {self.backward_prefetch_size}."
+            )
+        if self.partial_grad_prefetch_window < 1:
+            raise ValueError(
+                "partial_grad_prefetch_window must be at least 1, "
+                f"got {self.partial_grad_prefetch_window}."
             )

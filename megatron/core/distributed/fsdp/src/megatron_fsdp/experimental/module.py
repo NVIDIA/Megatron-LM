@@ -528,13 +528,14 @@ class FsdpModule:
             self.bind_sharded_parameters()
 
     def _prefetch_next_partial_gradients(self, order: ExecutionOrder) -> None:
-        """Allocate the next reduction's inputs before queuing this module's.
+        """Allocate upcoming reductions' inputs before queuing this module's.
 
         Both run on the inner reduction stream, so allocating after this module's
-        reduce-scatter would make the next module wait for it: in backward for fused
+        reduce-scatter would make later modules wait for it: in backward for fused
         inputs, which Transformer Engine writes into, and when packing for the others.
         https://github.com/NVIDIA/Megatron-LM/blob/main/megatron/core/distributed/fsdp/src/docs/runtime_schedule.md#fused-weight-gradients
         """
+        remaining = self._schedule_policy.partial_grad_prefetch_window
         for next_event in order.remaining():
             if next_event.kind is ExecutionEvent.Kind.PRE_FORWARD:
                 # This backward has no more reductions. The next one belongs to the next
@@ -547,7 +548,9 @@ class FsdpModule:
                 next_module._allocate_partial_gradients(
                     fused_wgrad_only=prefetch is PartialGradPrefetch.FUSED_ONLY
                 )
-                return
+                remaining -= 1
+                if remaining == 0:
+                    return
 
     def _reduce_gradient_groups(self) -> None:
         """Pack gradients and launch their reductions.

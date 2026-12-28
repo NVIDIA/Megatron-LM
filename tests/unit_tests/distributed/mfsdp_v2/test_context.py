@@ -203,6 +203,48 @@ def test_prefetch_partial_grads_policy(distributed_setup, prefetch):
     model(inputs).sum().backward()
 
 
+@pytest.mark.parametrize("window", [1, 2])
+def test_partial_grad_prefetch_window(distributed_setup, window):
+    """Replay allocates up to ``partial_grad_prefetch_window`` upcoming reduce-scatter inputs."""
+    if distributed_setup.world_size < 2:
+        pytest.skip("Requires an inner reduce-scatter.")
+    device = distributed_setup.device
+    mesh = init_device_mesh(device.type, (distributed_setup.world_size,))
+    model = nn.Sequential(
+        nn.Linear(16, 16, bias=False), nn.Linear(16, 16, bias=False), nn.Linear(16, 16, bias=False)
+    ).to(device)
+    for layer in model:
+        nn.init.ones_(layer.weight)
+    policy = SchedulePolicy(
+        prefetch_partial_grads=PartialGradPrefetch.ALL, partial_grad_prefetch_window=window
+    )
+    with fully_shard_context(FsdpContext(device=device)):
+        for layer in model:
+            fully_shard(layer, mesh=mesh, placements=_default_placements(), schedule_policy=policy)
+
+    inputs = torch.ones(2, 16, device=device)
+    model(inputs).sum().backward()
+    expected_grads = [p.grad.to_local().clone() for p in model.parameters()]
+
+    def check_prefetched(_parameter):
+        live = {
+            i for i, layer in enumerate(model) if layer.parameter_groups[0].partial_grad is not None
+        }
+        expected = {1} if window == 1 else {0, 1}
+        assert expected <= live
+        if window == 1:
+            assert 0 not in live
+
+    model[2].parameter_groups[0].fsdp_parameters[0].unsharded.register_post_accumulate_grad_hook(
+        check_prefetched
+    )
+    model.zero_grad(set_to_none=True)
+    model(inputs).sum().backward()
+    assert all(layer.parameter_groups[0].partial_grad is None for layer in model)
+    for parameter, expected_grad in zip(model.parameters(), expected_grads):
+        torch.testing.assert_close(parameter.grad.to_local(), expected_grad)
+
+
 def test_repeated_evaluation_between_training_steps(distributed_setup):
     """Repeated evaluation must leave the training execution order ready for backward."""
     device = distributed_setup.device
