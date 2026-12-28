@@ -694,24 +694,38 @@ class FsdpParameterGroup:
         for index, fsdp_parameter in enumerate(self.fsdp_parameters):
             fsdp_parameter.unsharded.main_grad = buffer.get_tensor_view(index)
 
-    def copy_partial_gradients(self) -> None:
-        """Collect autograd gradients into the reduce-scatter input alongside fused wgrads."""
+    def copy_partial_gradient(self, index: int) -> None:
+        """Move one completed gradient into the reduce-scatter input on the caller's stream.
+
+        Call exactly once per parameter per reduction, from one of two places. With
+        PartialGradPrefetch.ALL and registered hooks, the per-parameter hook calls this during
+        backward, as soon as the gradient is ready. Otherwise FsdpModule calls it through
+        copy_partial_gradients() once all of the module's gradients are ready.
+        """
         partial_grad = self.partial_grad
         assert partial_grad is not None
-        for index, fsdp_parameter in enumerate(self.fsdp_parameters):
-            parameter = fsdp_parameter.unsharded
-            if self.fuse_wgrad_accumulation:
-                if parameter.grad is not None:
-                    # A tied weight can receive an autograd gradient in addition to its fused wgrad.
-                    parameter.main_grad.add_(parameter.grad)
-                del parameter.main_grad
-            else:
-                if parameter.grad is None:
-                    raise RuntimeError(
-                        f"Missing gradient for FSDP parameter {fsdp_parameter.fqns!r}."
-                    )
-                partial_grad.get_tensor_view(index).copy_(parameter.grad)
-            parameter.grad = None
+        # Without inner reduction, accumulate_local_gradients() handles gradients instead.
+        assert partial_grad is not self.main_grad
+        fsdp_parameter = self.fsdp_parameters[index]
+        parameter = fsdp_parameter.unsharded
+        if self.fuse_wgrad_accumulation:
+            # Transformer Engine already wrote the wgrad into its main_grad view.
+            if parameter.grad is not None:
+                # A tied weight can receive an autograd gradient in addition to its fused wgrad.
+                parameter.main_grad.add_(parameter.grad)
+                parameter.grad = None
+            del parameter.main_grad
+            return
+
+        if parameter.grad is None:
+            raise RuntimeError(f"Missing gradient for FSDP parameter {fsdp_parameter.fqns!r}.")
+        partial_grad.get_tensor_view(index).copy_(parameter.grad)
+        parameter.grad = None
+
+    def copy_partial_gradients(self) -> None:
+        """Move all of this group's completed gradients into the reduce-scatter input."""
+        for index in range(len(self.fsdp_parameters)):
+            self.copy_partial_gradient(index)
 
     def accumulate_local_gradients(self) -> None:
         """Accumulate on compute, retaining source gradients for caller cleanup.
