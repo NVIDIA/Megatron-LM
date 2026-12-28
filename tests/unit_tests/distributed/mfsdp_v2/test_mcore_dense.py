@@ -473,7 +473,7 @@ def test_small_1d_units_keep_replicated_weights(process_group_collection):
     )
     model = torch.nn.Sequential(
         torch.nn.LayerNorm(16),
-        torch.nn.LayerNorm(1 << 19),  # 2 MiB in BF16 (weight + bias) exceeds the 1 MiB cap.
+        torch.nn.LayerNorm(1 << 23),  # 32 MiB in BF16 (weight + bias) exceeds the 16 MiB cap.
         torch.nn.Linear(16, 16),
     ).to(device="cuda", dtype=config.params_dtype)
     wrapped = FullyShardedDataParallel(

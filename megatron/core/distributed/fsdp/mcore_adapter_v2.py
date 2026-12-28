@@ -256,7 +256,7 @@ class FullyShardedDataParallelV2(_BaseDataParallel):
                 gradient=[axis.gradient],
                 optimizer=[axis.optimizer],
             )
-        # Small 1D-only dense units (<= 1 MiB, e.g. standalone norms or root final_layernorm)
+        # Small 1D-only dense units (<= 16 MiB, e.g. standalone norms or root final_layernorm)
         # keep replicated compute weights and accumulate gradients locally until the step's last
         # microbatch so tiny collectives do not stall larger reductions on the reduction stream.
         replicated_dense_placements = replace(

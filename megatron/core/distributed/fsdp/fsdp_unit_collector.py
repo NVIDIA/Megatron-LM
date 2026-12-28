@@ -99,7 +99,7 @@ class FsdpUnitCollector:
         """
         return unit in self._partially_recomputed_units
 
-    def is_small_1d_unit(self, unit: nn.Module, *, max_bytes: int = 1 << 20) -> bool:
+    def is_small_1d_unit(self, unit: nn.Module, *, max_bytes: int = 16 << 20) -> bool:
         """Return whether this unit owns only <= 1D parameters totaling at most ``max_bytes``."""
         owned = self._collect_owned_parameters(unit)
         return (
