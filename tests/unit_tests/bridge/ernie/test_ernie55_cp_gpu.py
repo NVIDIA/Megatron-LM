@@ -1120,10 +1120,24 @@ def test_d_layer_cp4_key_gather_backward(cp4, monkeypatch, layout):
     import torch.distributed as dist
 
     from megatron.bridge.models.ernie.modeling_ernie55 import context_parallel
+    from megatron.bridge.models.ernie.modeling_ernie55.checkpoint_topk import (
+        checkpoint_selections,
+        prepare_checkpoint_topk,
+    )
 
     doc_lens, padded_lens = _D_LAYOUTS[layout]
     total = sum(padded_lens or doc_lens)
-    cp_module, _ = _twins("dsa_layer", cp4, seed=4242)
+    cp_module, _ = _twins(
+        "dsa_layer",
+        cp4,
+        seed=4242,
+        config_overrides=dict(
+            recompute_granularity="full",
+            recompute_method="uniform",
+            recompute_num_layers=1,
+            ernie_reuse_checkpoint_topk=True,
+        ),
+    )
     core = cp_module.core_attention
     hidden, grad_output = _inputs(cp_module.config.hidden_size, total, seed=43)
     rows = _rank_rows(total, cp4.rank)
@@ -1149,6 +1163,8 @@ def test_d_layer_cp4_key_gather_backward(cp4, monkeypatch, layout):
         )
         record = {"geometry": geometry, "group": cp_group, "inverse_grad": inverse_grad}
         if local.requires_grad and output.requires_grad:
+            record["local"] = local.detach()
+            record["gathered"] = output.detach()
             local.register_hook(store(record, "input_grad"))
             output.register_hook(store(record, "output_grad"))
         records.append(record)
@@ -1201,13 +1217,26 @@ def test_d_layer_cp4_key_gather_backward(cp4, monkeypatch, layout):
 
         # Drive the unmodified index_select autograd path with the exact same real
         # cotangent. This isolates gather arithmetic from a second cuDNN backward.
-        local = torch.zeros_like(record["input_grad"], requires_grad=True)
+        local = record["local"].requires_grad_()
         baseline = original_gather(
             local, geometry=geometry, cp_group=record["group"], inverse_grad=False
         )
+        if not torch.equal(_bits(baseline), _bits(record["gathered"])):
+            failures.append(f"gather {index}: forward bytes differ on identical keys")
         (reference_input_grad,) = torch.autograd.grad(baseline, local, grad)
         if not torch.equal(reference_input_grad, record["input_grad"]):
             failures.append(f"gather {index}: different gradients on the same cotangent")
+
+    # Compare the backward implementations on one real selection. Independent
+    # cuDNN top-k calls can pick different keys at a tied cutoff. Keep the
+    # forward keys fixed while recomputing the loss and gradients on every run.
+    kwargs = {"packed_seq_params": params}
+    prepare_checkpoint_topk(kwargs)
+    replay_params = kwargs["packed_seq_params"]
+    with torch.no_grad():
+        cp_module(hidden[rows], None, packed_seq_params=replay_params)
+    if core not in checkpoint_selections(replay_params):
+        failures.append("the no-grad forward did not save its top-k selection")
 
     # Balance the order of independent fused backwards (AB, BA, BA, AB).
     settings = {"inverse_permutation": True, "index_select": False}
@@ -1218,11 +1247,8 @@ def test_d_layer_cp4_key_gather_backward(cp4, monkeypatch, layout):
         order = settings if repeat in (0, 3) else reversed(settings)
         for name in order:
             monkeypatch.setattr(core, "cp_key_gather_inverse_grad", settings[name])
-            run_params = _packed_seq_params(
-                doc_lens, padded_lens=padded_lens, prebuild_group=cp4.cp.cp
-            )
             runs[name].append(
-                _run(cp_module, hidden[rows], grad_output[rows], run_params, scale=float(CP))
+                _run(cp_module, hidden[rows], grad_output[rows], replay_params, scale=float(CP))
             )
             torch.cuda.synchronize()
     if backward_rows != [total, total] * repeats:
