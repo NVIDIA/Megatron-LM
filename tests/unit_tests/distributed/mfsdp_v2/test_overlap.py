@@ -165,7 +165,7 @@ def test_overlaps_communication_and_compute(
                 mode=(
                     GradientFinalizationMode.REDUCE_OUTER_AND_WAIT
                     if microbatch_index == 1
-                    else GradientFinalizationMode.SKIP_OUTER
+                    else GradientFinalizationMode.REDUCE_INNER_ONLY
                 )
             ):
                 model(x).sum().backward()
@@ -301,7 +301,7 @@ def test_prefetch_size_zero_disables_allgather_overlap(distributed_setup):
                 mode=(
                     GradientFinalizationMode.REDUCE_OUTER_AND_WAIT
                     if microbatch_index == 1
-                    else GradientFinalizationMode.SKIP_OUTER
+                    else GradientFinalizationMode.REDUCE_INNER_ONLY
                 )
             ):
                 model(x).sum().backward()

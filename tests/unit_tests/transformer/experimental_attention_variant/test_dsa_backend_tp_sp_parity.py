@@ -683,6 +683,7 @@ def test_packed_cp_tp2_sequence_parallel_shared_skip_backend_matches_unfused_ref
         Utils.destroy_model_parallel()
 
 
+@pytest.mark.single_rank
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is required")
 def test_indexer_loss_tracker_grows_for_hybrid_mtp_layer_numbers():
     """Hybrid MTP layers can have a layer number beyond the nominal layer count."""
@@ -703,6 +704,7 @@ def test_indexer_loss_tracker_grows_for_hybrid_mtp_layer_numbers():
         DSAIndexerLossLoggingHelper.tracker = {}
 
 
+@pytest.mark.single_rank
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is required")
 def test_indexer_metrics_average_only_ratio4_layers(monkeypatch: pytest.MonkeyPatch):
     """Window and compressed-only layers must not dilute the indexer-loss average."""

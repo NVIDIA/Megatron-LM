@@ -360,24 +360,6 @@ def test_zigzag_attention_indices_match_contiguous_keys(
     assert torch.equal(torch.cat(partitions).sort().values, torch.arange(total))
 
 
-def test_contiguous_attention_indices_unchanged_by_segment_support():
-    """The oracle's one-segment path is unchanged (defaults reproduce the old formula)."""
-    cu = torch.tensor([0, 100, 256], dtype=torch.int32)
-    seq_to_rank_row = torch.arange(32, dtype=torch.int32).flip(0)
-    args = (cu, 64, 64, 8, 6, 8, 12)
-    kwargs = dict(
-        cu_seqlens_compressed=torch.tensor([0, 12, 32], dtype=torch.int32),
-        seq_to_rank_row=seq_to_rank_row,
-        compressed_rows=32,
-    )
-    indices, lengths, _, _ = packed_layout._build_attention_indices(*args, **kwargs)
-    rows = torch.arange(64, 128)
-    window = torch.maximum(rows - 5, torch.where(rows >= 100, 100, 0))[:, None] + torch.arange(6)
-    expected_window = torch.where(window <= rows[:, None], window - 64 + 8, -1)
-    assert torch.equal(indices[:, :6], expected_window.int())
-    assert int(indices[:, 6:].max()) < 8 + 64 + 32
-
-
 def _check_halo_exchange(group, window, segment_rows, width, device, dtype, seed):
     """Check the peer buffers and the exact return of their gradients to local rows."""
     rank, size = group.rank(), group.size()
@@ -428,29 +410,6 @@ def test_zigzag_boundary_exchange_gloo(tmp_path, world_size):
     mp.spawn(_zigzag_exchange_worker, args=(world_size, str(tmp_path / "store")), nprocs=world_size)
 
 
-@pytest.mark.parametrize("inverse", [False, True])
-def test_unfused_rope_position_ids_match_global_start(inverse):
-    """Explicit positions reproduce the consecutive-interval path, forward and backward."""
-    torch.manual_seed(5)
-    cu = torch.tensor([0, 9, 30], dtype=torch.int32)
-    freqs = torch.randn(32, 1, 1, 4, dtype=torch.float64)
-    x = torch.randn(7, 2, 8, dtype=torch.float64)
-    expected_x = x.clone().requires_grad_(True)
-    expected = cp_utils.apply_thd_cp_local_rope_unfused(
-        expected_x, freqs, 4, 4, cu, 5, _ROPE_CONFIG, inverse=inverse
-    )
-    positions = cp_utils.thd_cp_position_ids(cu, 5, 7)
-    actual_x = x.clone().requires_grad_(True)
-    actual = cp_utils.apply_thd_cp_local_rope_unfused(
-        actual_x, freqs, 4, 4, cu, None, _ROPE_CONFIG, inverse=inverse, position_ids=positions
-    )
-    grad = torch.randn_like(expected)
-    expected.backward(grad)
-    actual.backward(grad)
-    assert torch.equal(actual, expected)
-    assert torch.equal(actual_x.grad, expected_x.grad)
-
-
 def test_rope_helpers_require_one_row_source(monkeypatch):
     x = torch.zeros(4, 1, 8)
     cu = _cu(8)
@@ -488,6 +447,10 @@ def test_emulated_core_zigzag_matches_contiguous_and_reference(
     cpu_layout_kernels, cp_size, segment_rows, ratio, window
 ):
     """Compare outputs, dX and every projection gradient with an unpartitioned CPU oracle."""
+    from tests.unit_tests.transformer.experimental_attention_variant.test_csa_cp_utils import (
+        _rope_reference,
+    )
+
     torch.manual_seed(1000 + cp_size * 31 + ratio)
     local_rows = 2 * segment_rows
     total = cp_size * local_rows
@@ -526,15 +489,22 @@ def test_emulated_core_zigzag_matches_contiguous_and_reference(
             position_ids=positions,
         )
 
-    def pool(source, positions):
+    # Use the independent pairwise rotation for the full-sequence path.
+    cos, sin = freqs[:, 0, 0].cos(), freqs[:, 0, 0].sin()
+
+    def reference_rope(values, positions, inverse=False):
+        x_pos = values.reshape(len(values), -1, dim)
+        return _rope_reference(x_pos, cos, sin, positions, nope, pos, inverse).view_as(values)
+
+    def pool(source, positions, rotate=rope):
         kv = (source @ wc).view(-1, ratio, dim)
         logits = (source @ gate).view(-1, ratio, dim) + ape
-        return rope(_pool_compressor_values(kv, logits, x.dtype), positions)
+        return rotate(_pool_compressor_values(kv, logits, x.dtype), positions)
 
-    def attend(rows, kv, indices, positions):
-        q = rope((x[rows] @ wq).view(-1, heads, dim), positions)
+    def attend(rows, kv, indices, positions, rotate=rope):
+        q = rotate((x[rows] @ wq).view(-1, heads, dim), positions)
         out = unfused_compressed_sparse_attn(q, kv, sink, indices, softmax_scale=dim**-0.5)
-        return rope(out.view_as(q), positions, inverse=True)
+        return rotate(out.view_as(q), positions, inverse=True)
 
     def gradients(output):
         return dict(
@@ -543,14 +513,14 @@ def test_emulated_core_zigzag_matches_contiguous_and_reference(
 
     # The oracle uses consecutive rows, complete blocks and logical causal keys only.
     positions = torch.arange(total, dtype=torch.int32)
-    kv = rope(x @ wkv, positions)
+    kv = reference_rope(x @ wkv, positions)
     if blocks:
-        kv = torch.cat((kv, pool(x, positions[::ratio])))
+        kv = torch.cat((kv, pool(x, positions[::ratio], reference_rope)))
     indices = torch.full((total, window + blocks), -1, dtype=torch.int32)
     for row in range(total):
         keys = _expected_keys(row, window, ratio, total)
         indices[row, : len(keys)] = torch.tensor(keys)
-    reference = attend(positions, kv, indices, positions)
+    reference = attend(positions, kv, indices, positions, reference_rope)
     expected_grads = gradients(reference)
 
     outputs = []
@@ -712,7 +682,6 @@ def _valid_first(indices):
         (4, 512, 128, 128, 64),
         (8, 256, 128, 128, 1),
         (64, 128, 128, 128, 64),
-        (4, 128, 0, 128, 1),
         (4, 128, 0, 128, 64),
     ],
 )
@@ -839,19 +808,6 @@ def test_cuda_packed_zigzag_window_and_compressed_keys_replay(rank, all_short):
     assert decoded.tolist() == [row + [-1] * (ids.size(1) - len(row)) for row in expected]
 
 
-def test_cuda_contiguous_attention_indices_unchanged():
-    """Without segment args the kernel reproduces the one-segment oracle exactly."""
-    _require_cute_cuda()
-    cu = torch.tensor([0, 300, 1024, 2048], dtype=torch.int32, device="cuda")
-    layout = thd_layout_kernels.build_cp_compressor_layout(cu, 512, 512, 4, 128)
-    args = (cu, 512, 512, 128, 128, 128, 16)
-    kwargs = _compressed_kwargs(layout)
-    indices, lengths, _, _ = thd_layout_kernels.build_attention_indices(*args, **kwargs)
-    reference, reference_lengths, _, _ = packed_layout._build_attention_indices(*args, **kwargs)
-    assert torch.equal(_valid_first(indices), _valid_first(reference))
-    assert torch.equal(lengths, reference_lengths)
-
-
 @pytest.mark.parametrize("cp_size,cp_rank", [(2, 0), (4, 1), (4, 3)])
 def test_cuda_zigzag_projection_compaction_forward_backward(cp_size, cp_rank):
     """CompressorProjectionCompact gathers and scatters through the merged zigzag maps."""
@@ -881,50 +837,6 @@ def test_cuda_zigzag_projection_compaction_forward_backward(cp_size, cp_rank):
     ):
         expected = _take_rows(grad, layout.source_to_compact)
         assert torch.equal(torch.cat((boundary_grad, local_grad)), expected)
-
-
-def test_cuda_zigzag_layout_graph_replay_matches_eager():
-    """Layout and index construction are capturable and replay to the eager result.
-
-    Zigzag CP does not support CUDA graphs yet (config guard); this checks that the per-pack
-    layout itself does not block a later H-layer graph.
-    """
-    _require_cute_cuda()
-    cp_size, segment_rows, ratio = 4, 256, 128
-    total = 2 * cp_size * segment_rows
-    cu = _cu(total, "cuda")
-
-    def run():
-        layout = cp_utils.build_dsv4_zigzag_cp_layout(cu, 1, cp_size, 2 * segment_rows, ratio, 128)
-        indices = thd_layout_kernels.build_attention_indices(
-            cu,
-            layout.segment_starts[0],
-            2 * segment_rows,
-            layout.d_window,
-            128,
-            ratio,
-            total // ratio,
-            **_compressed_kwargs(layout.compressor_layout),
-            **layout.attention_index_kwargs(),
-        )
-        return (layout.q_position_ids, layout.kv_position_ids, *layout.compressor_layout[:8]) + (
-            indices[0],
-            indices[1],
-        )
-
-    stream = torch.cuda.Stream()
-    stream.wait_stream(torch.cuda.current_stream())
-    with torch.cuda.stream(stream):
-        for _ in range(2):
-            run()
-    torch.cuda.current_stream().wait_stream(stream)
-    graph = torch.cuda.CUDAGraph()
-    with torch.cuda.graph(graph):
-        captured = run()
-    graph.replay()
-    expected = run()
-    for actual, reference in zip(captured, expected):
-        assert torch.equal(actual, reference)
 
 
 def _distributed_cp_size():

@@ -117,6 +117,7 @@ fp8_available, _ = check_fp8_support()
 mxfp8_available, _ = check_mxfp8_support()
 
 
+@pytest.mark.single_rank
 def test_cuda_graph_runner_stream_pool_is_bounded(monkeypatch):
     created_streams = []
 
@@ -238,6 +239,7 @@ def test_delete_cuda_graphs_releases_created_training_graphs(isolated_cuda_graph
     assert CudaGraphManager.global_mempool is None
 
 
+@pytest.mark.single_rank
 @pytest.mark.parametrize("has_te_modules", [False, True])
 @pytest.mark.parametrize("failure_phase", ["before_capture", "capture", "warmup", None])
 def test_failed_capture_restores_global_state(monkeypatch, has_te_modules, failure_phase):
@@ -298,6 +300,7 @@ def test_failed_capture_restores_global_state(monkeypatch, has_te_modules, failu
     assert torch.autograd.function.FunctionCtx.save_for_backward is original_save
 
 
+@pytest.mark.single_rank
 @pytest.mark.parametrize("freeze", [False, True])
 @pytest.mark.parametrize("freeze_gc", [False, True])
 @pytest.mark.parametrize("gc_enabled", [True, False])
@@ -333,6 +336,7 @@ def test_no_gc_during_capture_restores_collection_state(
             gc.disable()
 
 
+@pytest.mark.single_rank
 def test_nested_capture_guard_keeps_the_outer_freeze(monkeypatch):
     """A freezing guard inside another leaves the outer guard's freeze in place: gc.unfreeze() at
     its exit would thaw the whole heap while the outer capture still runs."""
@@ -354,6 +358,7 @@ def test_nested_capture_guard_keeps_the_outer_freeze(monkeypatch):
     assert alive() is None
 
 
+@pytest.mark.single_rank
 @pytest.mark.parametrize("has_runner", [False, True])
 def test_delete_cuda_graphs_collects_only_after_resetting_graphs(monkeypatch, has_runner):
     """Teardown runs a full collection (~0.4 s on a large heap) only after it reset graphs; it
@@ -389,6 +394,7 @@ def test_delete_cuda_graphs_collects_only_after_resetting_graphs(monkeypatch, ha
         assert runner.fwd_graph is None and runner.bwd_graph is None
 
 
+@pytest.mark.single_rank
 class TestCudaGraphSavedTensorObserver:
     @pytest.fixture
     def record(self):
@@ -515,6 +521,7 @@ def _validated_cuda_graph_cli_args(monkeypatch, cli_args=None, **overrides):
     return args, warning_messages, print_messages
 
 
+@pytest.mark.single_rank
 class TestCudaGraphConfigAndArguments:
     def test_initialize_dsa_tracker_finalizes_pp_agreed_capacity(self, monkeypatch):
         class MetricModule(torch.nn.Module):
@@ -1252,6 +1259,7 @@ class TestCudaGraphConfigAndArguments:
         assert cfg.cuda_graph_scope is None
 
 
+@pytest.mark.single_rank
 class TestCudaGraphReplay:
     def test_gtp_forward_ensures_captured_params_ready_before_replay(self, monkeypatch):
         calls = []
@@ -1424,7 +1432,7 @@ class TestPackedSeqCudagraphs:
             pad_between_seqs=True,
         )
 
-    @pytest.mark.parametrize("cp_size", [1, 2])
+    @pytest.mark.parametrize("cp_size", [pytest.param(1, marks=pytest.mark.single_rank), 2])
     def test_thd_capture_with_pad_between_seqs(self, cp_size, monkeypatch):
         initialize_rng_tracker(use_te_rng_tracker=True, force_reset=True)
         Utils.initialize_model_parallel(context_parallel_size=cp_size)
@@ -1601,7 +1609,9 @@ class TestPackedSeqCudagraphs:
 @pytest.mark.parametrize(
     "total_num_layers, pp, vpp, account_for_embedding_in_pipeline_split, account_for_loss_in_pipeline_split, num_layers_in_first_pipeline_stage, num_layers_in_last_pipeline_stage, pp_layout, first_layer_numbers_golden, last_layer_numbers_golden",
     [
-        (4, 1, None, False, False, None, None, None, [1], [4]),
+        pytest.param(
+            4, 1, None, False, False, None, None, None, [1], [4], marks=pytest.mark.single_rank
+        ),
         (8, 2, None, False, False, None, None, None, [1, 5], [4, 8]),
         (8, 2, 2, False, False, None, None, None, [1, 3, 5, 7], [2, 4, 6, 8]),
         (14, 4, None, True, True, None, None, None, [1, 4, 8, 12], [3, 7, 11, 14]),
@@ -1756,6 +1766,7 @@ def test_cuda_graph_determine_first_last_layer_logic(
     CudaGraphManager.bwd_mempools = None
 
 
+@pytest.mark.single_rank
 class TestLLaVACudaGraph:
     """Test CUDA graphs with LLaVA model focusing on is_last_layer logic for encoder/decoder transitions."""
 
@@ -2691,7 +2702,7 @@ class TestTECudaGraphHelper:
     @pytest.mark.parametrize(
         "pp_size,cp_size,chunks",
         [
-            (1, 1, 1),
+            pytest.param(1, 1, 1, marks=pytest.mark.single_rank),
             (2, 1, 1),
             (2, 2, 1),
             pytest.param(
@@ -4359,6 +4370,7 @@ class TestHybridLayerPairCudaGraph:
         monkeypatch.setattr(cuda_graphs_module, "log_on_each_pipeline_stage", record)
         return warnings
 
+    @pytest.mark.single_rank
     @pytest.mark.parametrize(
         "cuda_graph_impl,pair", [("transformer_engine", False), ("local", True), ("none", True)]
     )
@@ -4370,6 +4382,7 @@ class TestHybridLayerPairCudaGraph:
         assert not cuda_graphs_module._pair_hybrid_layers_enabled(config)
         assert not logged
 
+    @pytest.mark.single_rank
     @pytest.mark.parametrize(
         "feature,value",
         [
@@ -4398,6 +4411,7 @@ class TestHybridLayerPairCudaGraph:
         level, msg = logged[0]
         assert level == logging.WARNING and feature in msg
 
+    @pytest.mark.single_rank
     @pytest.mark.parametrize(
         "cuda_graph_modules,features,blocking_feature",
         [
@@ -4470,6 +4484,7 @@ class TestHybridLayerPairCudaGraph:
         else:
             assert len(blocking_features) == 1 and blocking_feature in blocking_features[0]
 
+    @pytest.mark.single_rank
     @pytest.mark.parametrize(
         "model_recipe,mtp_layer_recipe,expected_differences",
         [
@@ -4869,6 +4884,7 @@ class TestHybridLayerPairCudaGraph:
             with pytest.raises(RuntimeError, match="right after its mixer"):
                 pair.partner(mixer_output.clone(), attention_mask=None)
 
+    @pytest.mark.single_rank
     @pytest.mark.skipif(
         not (HAVE_TE and is_te_min_version("2.10.0")),
         reason="Partial CUDA graph UT support requires TransformerEngine version >= 2.10.0",
@@ -5091,6 +5107,7 @@ class TestHybridLayerPairCudaGraph:
             paired_helper.delete_cuda_graphs()
         torch.cuda.current_stream().wait_stream(stream)
 
+    @pytest.mark.single_rank
     @pytest.mark.skipif(
         not (HAVE_TE and is_te_min_version("2.10.0")),
         reason="Partial CUDA graph UT support requires TransformerEngine version >= 2.10.0",
@@ -5235,6 +5252,7 @@ class TestHybridLayerPairCudaGraph:
             assert [len(layer.te_cuda_graph_manual_hooks) for layer in decoder.layers] == [0] * 4
         torch.cuda.current_stream().wait_stream(stream)
 
+    @pytest.mark.single_rank
     @pytest.mark.parametrize(
         "pattern,overrides,expected_pairs,blocking_feature",
         [
@@ -5316,6 +5334,7 @@ class TestHybridLayerPairCudaGraph:
         else:
             assert len(logged) == 1 and blocking_feature in logged[0][1]
 
+    @pytest.mark.single_rank
     @pytest.mark.skipif(
         not (HAVE_TE and is_te_min_version("2.10.0")),
         reason="Partial CUDA graph UT support requires TransformerEngine version >= 2.10.0",
@@ -5468,6 +5487,7 @@ class TestHybridLayerPairCudaGraph:
             paired_helper.delete_cuda_graphs()
         torch.cuda.current_stream().wait_stream(stream)
 
+    @pytest.mark.single_rank
     @pytest.mark.skipif(
         not (HAVE_TE and is_te_min_version("2.10.0")),
         reason="Partial CUDA graph UT support requires TransformerEngine version >= 2.10.0",
@@ -5532,6 +5552,7 @@ class TestHybridLayerPairCudaGraph:
             paired_helper.delete_cuda_graphs()
         torch.cuda.current_stream().wait_stream(stream)
 
+    @pytest.mark.single_rank
     def test_set_current_microbatch_reaches_hybrid_mtp_layers_of_a_vlm(self):
         """Graph replay selects the graph of each layer by its te_cuda_graph_current_microbatch.
 
@@ -5795,6 +5816,7 @@ class TestRepeatedParameterCapture:
             torch.testing.assert_close(module.weight.main_grad, reference_wgrad)
 
 
+@pytest.mark.single_rank
 class TestInlineCaptureManager:
     """Tests for CudaGraphManager with inline_capture, function_name, eager, and cache_key."""
 
@@ -5976,6 +5998,7 @@ class TestInlineCaptureManager:
         ), f"Expected 0 warmup steps (manager override), got {runner.num_warmup_steps}"
 
 
+@pytest.mark.single_rank
 class TestSkipFp8WeightUpdateTensor:
     """Regression test for the TE 2.15 ``set_skip_fp8_weight_update_tensor`` removal."""
 
@@ -6017,6 +6040,30 @@ class TestSkipFp8WeightUpdateTensor:
             assert self._read_skip_tensor().item() == 0.0
         finally:
             self._reset_skip_tensor()
+
+
+@pytest.mark.skipif(not fp8_available, reason="FP8 is not available on this device")
+def test_cuda_graph_runner_keeps_module_fp8_recipe(monkeypatch):
+    """Outside fp8_autocast, a runner uses its module's recipe, not TE's global default."""
+    from transformer_engine.common.recipe import DelayedScaling, Float8CurrentScaling
+
+    monkeypatch.setattr(
+        cuda_graphs_module.FP8GlobalStateManager,
+        "get_fp8_recipe",
+        classmethod(lambda cls: DelayedScaling()),
+    )
+    config = TransformerConfig(
+        num_layers=1, hidden_size=64, num_attention_heads=4, fp8="hybrid", fp8_recipe="tensorwise"
+    )
+    try:
+        TestSkipFp8WeightUpdateTensor._reset_skip_tensor()
+        runner = cuda_graphs_module._CudaGraphRunner(
+            MegatronModule(config), None, [], {}, None, need_backward=False
+        )
+    finally:
+        TestSkipFp8WeightUpdateTensor._reset_skip_tensor()
+
+    assert isinstance(runner.fp8_recipe, Float8CurrentScaling)
 
 
 if __name__ == "__main__":

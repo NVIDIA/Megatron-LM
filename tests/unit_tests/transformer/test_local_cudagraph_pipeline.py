@@ -22,6 +22,7 @@ from megatron.core.utils import is_te_min_version
 from tests.unit_tests.test_utilities import Utils
 
 
+@pytest.mark.single_rank
 def test_make_pipeline_output_viewless_guard_and_passthrough():
     """Exercise the helper's guard, non-tensor passthrough, and autograd preservation."""
     runner = object.__new__(_CudaGraphRunner)

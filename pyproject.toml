@@ -18,7 +18,6 @@ include = [
 ]
 
 [tool.setuptools.package-data]
-"megatron.bridge" = ["models/*/*.jinja", "models/*/modeling_*/*.cu"]
 "megatron.core.allocator" = ["csrc/*.cpp"]
 
 [tool.setuptools.dynamic]
@@ -312,9 +311,6 @@ markers = [
 ]
 
 [tool.coverage.run]
-# Include imported Bridge and training modules alongside the unit runner's
-# explicit Core source directory, including in spawned distributed workers.
-source_pkgs = ["megatron"]
 concurrency = ["thread", "multiprocessing"]
 omit = [
     "/tmp/*",

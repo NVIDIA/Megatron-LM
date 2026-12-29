@@ -15,6 +15,8 @@ import pytest
 from tests.unit_tests.determinism.kernels import manifest
 from tools import check_kernel_determinism_coverage as coverage
 
+pytestmark = pytest.mark.single_rank
+
 REPO_ROOT = Path(__file__).resolve().parents[4]
 
 
@@ -87,9 +89,7 @@ def test_registered_test_imports_kernel(entry):
         return
     sources = {_module_of(src) for src in entry.sources if src.endswith(".py")}
     for test in entry.tests:
-        is_replay_module = test.startswith(
-            ("tests/unit_tests/determinism/kernels/", "tests/unit_tests/bridge/determinism/")
-        ) or (
+        is_replay_module = test.startswith("tests/unit_tests/determinism/kernels/") or (
             test.startswith("tests/unit_tests/context_parallel/runtime/")
             and test.endswith("_replay.py")
         )
@@ -179,6 +179,7 @@ EXTERNAL_DISPATCH_SNIPPETS = {
     "mamba_decode": "def f(s, x, dt, A, B, C, D):\n    return selective_state_update(s, x, dt, A, B, C, D)\n",
     "fla": "def f(q, k, v, g, beta):\n    return chunk_gated_delta_rule(q, k, v, g, beta)\n",
     "fla_l2norm": "def f(q):\n    return l2_norm(q)\n",
+    "fla_kda": "def f(q, k, v, g, beta):\n    return chunk_kda(q, k, v, g, beta)\n",
     "deep_ep": "def f(self, x, handle):\n    return self.buffer.dispatch(x, handle=handle)\n",
     "deep_ep_fused": "def f(x, group):\n    return fused_dispatch(x, group)\n",
     "cutile": "import cuda.tile as ct\n\n@ct.kernel\ndef k(x):\n    pass\n",
@@ -247,6 +248,7 @@ def test_ci_tool_flags_unregistered_external_dispatch_file(tmp_path):
         "megatron/core/transformer/multi_latent_attention.py",
         "megatron/core/fp8_utils.py",
         "megatron/core/inference/sampling/flashinfer_sampling.py",
+        "megatron/bridge/models/kimi/modeling_kimi_k3/ops.py",
     ],
 )
 def test_known_dispatch_files_stay_kernel_bearing(path):

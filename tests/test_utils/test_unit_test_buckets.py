@@ -16,7 +16,11 @@ RUNTIME_BUCKET = "tests/unit_tests/context_parallel/runtime/**/*.py"
 
 @pytest.mark.parametrize("platform,gpus", [("h100", 8), ("gb200", 4)])
 def test_runtime_cp_bucket_has_exclusive_ownership(monkeypatch, capsys, platform, gpus):
-    """Exercise real bucket expansion, child exclusions, and GB200 marker filtering."""
+    """Exercise real bucket expansion, child exclusions, and GB200 marker filtering.
+
+    Each runtime-CP file runs in exactly one runtime-CP bucket; a platform may run a file in
+    its own, narrower bucket (GB200 runs test_gdn_parallel.py apart).
+    """
     monkeypatch.chdir(REPO_ROOT)
     recipe_path = Path(f"tests/test_utils/recipes/{platform}/unit-tests.yaml")
     recipe = yaml.safe_load(recipe_path.read_text())
@@ -47,4 +51,7 @@ def test_runtime_cp_bucket_has_exclusive_ownership(monkeypatch, capsys, platform
         selected = set(find_test_cases.expand_pattern(bucket)) - ignored
         for path in expected & selected:
             owners[path].append(bucket)
-    assert all(value == [RUNTIME_BUCKET] for value in owners.values()), owners
+    assert all(
+        len(value) == 1 and value[0].startswith("tests/unit_tests/context_parallel/runtime/")
+        for value in owners.values()
+    ), owners

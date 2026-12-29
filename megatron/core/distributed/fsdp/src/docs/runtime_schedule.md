@@ -60,9 +60,20 @@ with a record-and-replay mechanism.
 3. Different input sizes may require different runtime orders for efficiency. We could
    capture or compute multiple orders for the runtime to choose from.
 
+## Fused Weight Gradients
+
+![MFSDP backward runtime schedule with fused weight gradients][mfsdp-fused-wgrad-backward-schedule]
+
+Fused backward writes directly into the reduce-scatter input, so AI (allocate and zero
+the input) must finish before backward starts.
+
+MFSDP prefetches AI one layer ahead, before queuing the current layer’s reduce-scatter.
+Otherwise, the next layer’s backward would wait for that reduce-scatter to finish,
+preventing the two from overlapping.
+
 # Alternatives considered
 
-## FSDP1
+## Torch FSDP1
 
 FSDP1 uses `record_stream` to avoid deallocating allgather output too early. This has caused
 [non-determinism](https://dev-discuss.pytorch.org/t/fsdp-cudacachingallocator-an-outsider-newb-perspective/1486)
@@ -71,7 +82,7 @@ in memory usage. Therefore, FSDP2
 Instead, it adds extra stream synchronization so allocation and deallocation of a buffer
 happen on the same stream.
 
-## FSDP2
+## Torch FSDP2
 
 Due to per-parameter sharding, FSDP2 issues more data copy than MFSDP. This simplifies the
 implementation: for example, we don’t have to prefetch AG i+1 (or delay DO i) to overlap
@@ -107,6 +118,16 @@ on some workloads have shown performance gains from this overlap, so consolidati
 communication onto one stream may trade away performance for lower allocator fragmentation.
 The trade-off is workload- and system-dependent and should be measured.
 
+## Allocating the Reduce-Scatter Input on the Default Stream
+
+PyTorch’s CUDA caching allocator reuses memory blocks per stream. Allocating the
+reduce-scatter input on the default stream could let it reuse blocks freed by compute.
+To avoid `record_stream`, MFSDP would also release it (DI) on that stream. In the current
+schedule, DI must wait for the current layer’s reduce-scatter and is queued before the
+next layer’s backward. That wait would prevent the two from overlapping. Keeping AI and
+DI on the reduce-scatter stream preserves overlap. Any benefit to peak reserved memory
+from moving them would need measurement. [PR #8856 discussion](https://github.com/NVIDIA/Megatron-LM/pull/8856#pullrequestreview-6126619505)
+
 ## Prefetching via Delayed Execution
 
 [PR #5124](https://github.com/NVIDIA/Megatron-LM/pull/5124) implements prefetching via
@@ -139,6 +160,8 @@ overlap.
 [mfsdp-forward-schedule]: images/runtime_schedule/mfsdp_forward_schedule.png
 
 [mfsdp-backward-schedule]: images/runtime_schedule/mfsdp_backward_schedule.png
+
+[mfsdp-fused-wgrad-backward-schedule]: images/runtime_schedule/mfsdp_fused_wgrad_backward_schedule.svg
 
 [pytorch-fsdp2-forward-schedule]: images/runtime_schedule/pytorch_fsdp2_forward_schedule.png
 

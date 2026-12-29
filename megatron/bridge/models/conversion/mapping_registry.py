@@ -253,8 +253,11 @@ class MegatronMappingRegistry:
     def resolve_mapping(
         self, mapping: MegatronParamMapping, captures: tuple[str, ...]
     ) -> MegatronParamMapping:
-        """Resolve a mapping while preserving this registry's process groups."""
-        return self._prepare_mapping(mapping.resolve(captures))
+        """Resolve a mapping while preserving this registry's process groups and export policy."""
+        resolved = mapping.resolve(captures)
+        # Mappings with their own resolve() rebuild themselves from names alone.
+        resolved.export_if_missing_from_source = mapping.export_if_missing_from_source
+        return self._prepare_mapping(resolved)
 
     def megatron_to_hf_lookup(self, megatron_param_name: str) -> Optional[MegatronParamMapping]:
         """
@@ -337,6 +340,18 @@ class MegatronMappingRegistry:
                             captures = self._captures_for_resolve(mapping.hf_param[key], match)
                             return self.resolve_mapping(mapping, captures)
         return None
+
+    def exports_if_missing_from_source(self, hf_param_name: str) -> bool:
+        """Whether the mapping for this HF name saves it although the source checkpoint lacks it.
+
+        Args:
+            hf_param_name: A resolved HF parameter name, as export yields it.
+
+        Returns:
+            True if a mapping produces this name and sets ``export_if_missing_from_source``.
+        """
+        mapping = self.hf_to_megatron_lookup(hf_param_name)
+        return mapping is not None and mapping.export_if_missing_from_source
 
     def get_all_mappings(self) -> List[MegatronParamMapping]:
         """Get all mappings in this MegatronMappingRegistry."""
