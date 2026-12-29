@@ -161,8 +161,10 @@ def forward_step(data, wrapped, *, packets=None):
             if model.decoder.post_process:
                 hooks.enter_context(model.decoder.final_norm.register_forward_hook(capture_norm))
             hooks.enter_context(model.mtp.register_forward_hook(capture_drafts))
-        if packets is not None and model.post_process and (
-            not model.mtp_process or getattr(model.config, "loop_ring_mtp_split_depth", 0)
+        if (
+            packets is not None
+            and model.post_process
+            and (not model.mtp_process or getattr(model.config, "loop_ring_mtp_split_depth", 0))
         ):
             received = model.decoder.input_tensor
             packets["received"].append((idx, received.detach().cpu()))
@@ -215,8 +217,10 @@ def check_cp_prefix_adjoint(group):
     """Shard CP-global KV across PP lanes and verify its two real NCCL adjoints."""
     rows, hidden, width = 8, 16, 4
     local_key = (
-        torch.arange(rows * width, dtype=torch.float32, device="cuda") + group.rank() * 48
-    ).view(rows, 1, 1, width).requires_grad_()
+        (torch.arange(rows * width, dtype=torch.float32, device="cuda") + group.rank() * 48)
+        .view(rows, 1, 1, width)
+        .requires_grad_()
+    )
     canonical = gather_from_sequence_parallel_region(local_key, group=group)
     states = [torch.randn(rows, 1, hidden, device="cuda") for _ in range(4)]
     output = pack_mtp_prefix(states, canonical, group)
@@ -282,15 +286,21 @@ def match_serial(stages, *, check_packets=False, split_depth=0, core_counts=None
             if check_packets and split_depth:
                 producer, consumer = rank == stages - 2, rank == stages - 1
                 assert bool(reports) == consumer
-                assert [i for i, _ in ring_packets["norm"]] == (list(range(BATCH)) if producer else [])
-                assert [i for i, _ in ring_packets["drafts"]] == (list(range(BATCH)) if producer or consumer else [])
-                assert [i for i, _ in ring_packets["received"]] == (list(range(BATCH)) if consumer else [])
+                assert [i for i, _ in ring_packets["norm"]] == (
+                    list(range(BATCH)) if producer else []
+                )
+                assert [i for i, _ in ring_packets["drafts"]] == (
+                    list(range(BATCH)) if producer or consumer else []
+                )
+                assert [i for i, _ in ring_packets["received"]] == (
+                    list(range(BATCH)) if consumer else []
+                )
                 targets = dict(serial_packets["drafts"])
                 for idx, value in ring_packets["drafts"] + ring_packets["received"]:
                     if value.size(0) == SEQUENCE:
-                        states = value[..., :(1 + split_depth) * cfg.hidden_size]
+                        states = value[..., : (1 + split_depth) * cfg.hidden_size]
                         value = torch.cat(states.split(cfg.hidden_size, dim=-1), dim=0)
-                        target = targets[idx][:(1 + split_depth) * SEQUENCE]
+                        target = targets[idx][: (1 + split_depth) * SEQUENCE]
                     else:
                         assert value.size(0) == SEQUENCE * (1 + DEPTHS)
                         target = targets[idx]
@@ -391,7 +401,8 @@ def check_split_core(monkeypatch, widths, core_sources):
     def record_read(scope, module, name):
         result = read(scope, module, name)
         if (
-            name == "dsa_topk" and ps.get_pipeline_model_parallel_world_size() == 4
+            name == "dsa_topk"
+            and ps.get_pipeline_model_parallel_world_size() == 4
             and not in_forward_replay()
         ):
             assert not scope.is_source

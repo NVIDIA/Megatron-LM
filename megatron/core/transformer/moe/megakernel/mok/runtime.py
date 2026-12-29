@@ -89,6 +89,7 @@ class _MoKCallSpec(NamedTuple):
     def pack(cls, schedule, activation):
         # MoK exposes tensor-valued dataclasses. MXFP8 activation fields can be
         # (payload, scale) pairs. Preserve field order, views and the native record types.
+        """Separate the MoK call metadata from the saved activation tensors."""
         records = tuple(
             tuple(getattr(record, field.name) for field in fields(record))
             for record in (schedule, activation)
@@ -97,6 +98,7 @@ class _MoKCallSpec(NamedTuple):
         return cls(type(schedule), type(activation), structure), tensors
 
     def unpack(self, tensors):
+        """Restore a schedule and its context from saved tensors."""
         schedule, activation = _pytree.tree_unflatten(tensors, self.structure)
         return self.schedule_type(*schedule), self.activation_type(*activation)
 
@@ -208,7 +210,12 @@ class _MoKAutograd(torch.autograd.Function):
                 if param_tensor is not None:
                     off_interface.mark_not_offload(param_tensor)
         ctx.save_for_backward(
-            x, router_weights, shared_output_gate_weight, *routed_parameters, shared_fc1, shared_fc2,
+            x,
+            router_weights,
+            shared_output_gate_weight,
+            *routed_parameters,
+            shared_fc1,
+            shared_fc2,
             *call_tensors,
         )
         return output
@@ -234,12 +241,9 @@ class _MoKAutograd(torch.autograd.Function):
             weight_args = _MoKWeightArguments.from_combined(
                 shared_fc1, shared_fc2, backward_fc1, backward_fc2, ctx.module.intermediate_size
             )
-            (
-                main_grads,
-                main_grad_storage_tables,
-                egtp_fc1_wgrads,
-                egtp_fc2_wgrads,
-            ) = ctx.module.egtp_wgrad_arguments()
+            main_grads, main_grad_storage_tables, egtp_fc1_wgrads, egtp_fc2_wgrads = (
+                ctx.module.egtp_wgrad_arguments()
+            )
         else:
             fc1_weight_view, fc2_weight_view = ctx.routed_weight_views
             if layout is not None:

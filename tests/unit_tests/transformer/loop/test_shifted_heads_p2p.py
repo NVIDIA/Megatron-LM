@@ -32,8 +32,12 @@ def test_static_receive_shapes(pp_size, stage, microbatches, monkeypatch):
     expected_fwd, expected_bwd = [], []
     for offset in range(0, microbatches, 8):
         width = min(8, microbatches - offset)
-        expected_fwd.extend([narrow] * (3 * width) + [wide if stage == pp_size - 1 else narrow] * width)
-        expected_bwd.extend([wide if stage == pp_size - 2 else narrow] * width + [narrow] * (3 * width))
+        expected_fwd.extend(
+            [narrow] * (3 * width) + [wide if stage == pp_size - 1 else narrow] * width
+        )
+        expected_bwd.extend(
+            [wide if stage == pp_size - 2 else narrow] * width + [narrow] * (3 * width)
+        )
     lead = 3
     for i in range(len(expected_fwd) + lead):
         recv_prev, recv_next = i < len(expected_fwd), i >= lead

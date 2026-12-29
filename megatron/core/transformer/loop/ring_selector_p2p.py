@@ -41,9 +41,7 @@ def selector_edges(config, offset, length, role):
         return source_dsa_compute_layer(block, start, config.dsa_indexer_topk_freq)
 
     incoming = source(first) if source(first) != first else None
-    outgoing = (
-        source(last + 1) if last < end and source(last + 1) <= last else None
-    )
+    outgoing = source(last + 1) if last < end and source(last + 1) <= last else None
     if outgoing is not None and outgoing < first:
         raise ValueError(f"A {role} selector sharing group may cross only one pipeline edge")
     return incoming, outgoing
@@ -115,6 +113,7 @@ class SelectorLink:
 
     @contextmanager
     def bind(self):
+        """Make this selector link available to the current pipeline task."""
         token = _ACTIVE.set(self)
         try:
             yield self
@@ -122,6 +121,7 @@ class SelectorLink:
             _ACTIVE.reset(token)
 
     def prepost(self, batch, rows, device):
+        """Allocate and post the receive buffer for the next selector payload."""
         if self.receive is not None:
             raise RuntimeError("Duplicate ring selector receive")
         n = batch * rows
@@ -130,6 +130,7 @@ class SelectorLink:
         self.receive = (dist.batch_isend_irecv([op]), packet, batch, rows)
 
     def consume(self):
+        """Return the received indices and lengths after the producer completes."""
         if self.consumed or self.receive is None:
             raise RuntimeError("Ring selector receive was not posted exactly once for this visit")
         requests, packet, batch, rows = self.receive
@@ -143,12 +144,13 @@ class SelectorLink:
         )
 
     def publish(self, indices, lengths, *, skv, fused):
+        """Export this visit's payload for its later consumer."""
         if self.send is not None or self.ends.send_pair is None:
             raise RuntimeError("Unexpected or duplicate selector publication")
         if lengths is None:
             if fused:
                 # Match FlashMLA's ordinary handling of absent lengths (compact and sort).
-                from megatron.core.transformer.experimental_attention_variant.dsa_cudnn_kernels import (
+                from ..experimental_attention_variant.dsa_cudnn_kernels import (
                     _prepare_attention_topk_indices,
                 )
 
@@ -170,6 +172,7 @@ class SelectorLink:
         self.send = (dist.batch_isend_irecv([op]), packet)
 
     def finish_send(self):
+        """Wait for the send before releasing the selector storage."""
         if self.send is not None:
             for req in self.send[0]:
                 req.wait()
@@ -193,6 +196,7 @@ class RingSelectorCommunicator(ShiftedHeadsCommunicator):
         )
 
     def for_microbatch(self, view, microbatch):
+        """Return the transport state for this microbatch."""
         links = self._links.get(view)
         return links[microbatch].bind() if links is not None else nullcontext()
 
@@ -211,6 +215,7 @@ class RingSelectorCommunicator(ShiftedHeadsCommunicator):
         return super()._communicate(recv_prev=recv_prev, tensor_shape=tensor_shape, **kwargs)
 
     def finish(self):
+        """Complete outstanding transfers and retire this schedule's state."""
         for links in self._links.values():
             for link in links:
                 if link.ends.recv_pair is not None and not link.consumed:
@@ -224,7 +229,10 @@ def prewarm_selector_link(decoder):
     """The single synthetic layer-prewarm request uses real cross-rank selectors."""
     return SelectorLink(
         _Endpoints(
-            decoder.pg_collection.pp, decoder.config, decoder, include_mtp=False,
+            decoder.pg_collection.pp,
+            decoder.config,
+            decoder,
+            include_mtp=False,
             role=decoder.loop_ring.role,
         ),
         prewarm=True,

@@ -50,7 +50,6 @@ from megatron.core.transformer.experimental_attention_variant.dsa_masking import
 from megatron.core.transformer.loop.guards import validate_hybrid_loop_inputs
 from megatron.core.transformer.loop.param_store_schedule import SegmentKey
 from megatron.core.transformer.loop.program import (
-    OnlineExitCriterion,
     CODA_PORTS,
     CORE_PORTS,
     PRELUDE_PORTS,
@@ -58,6 +57,7 @@ from megatron.core.transformer.loop.program import (
     CoreBlock,
     LoopPhase,
     LoopProgram,
+    OnlineExitCriterion,
     Port,
     SampleInputs,
     find_port,
@@ -491,7 +491,8 @@ class CoreRound:
         program = self.program
         phase = LoopPhase(phase)
         if replay_exit is not None and (
-            phase != LoopPhase.RECOMPUTE or alive is not None
+            phase != LoopPhase.RECOMPUTE
+            or alive is not None
             or not isinstance(program.criterion, OnlineExitCriterion)
         ):
             raise ValueError("a recorded exit is only valid for an online single-sample replay")
@@ -514,10 +515,7 @@ class CoreRound:
             self._check_inputs(sample, round_input, injection, crit_state, exited, depth, alive)
         # Reverse block replay resolves the same per-sample, per-pass DSA indices as its sweep.
         label = f"{_label(sample)}/loop={r}"
-        with (
-            loop_range(f"{label}/phase={phase.name.lower()}"),
-            ctx.outer_quant_context,
-        ):
+        with loop_range(f"{label}/phase={phase.name.lower()}"), ctx.outer_quant_context:
             x = self.prologue(round_input, injection) if block.with_prologue else round_input
             first_leaf = None
             if segments is not None:
@@ -627,10 +625,7 @@ class CoreRound:
         stack, first = program.stack, program.roles.core_start
         label = f"{_label(sample)}/loop={r}"
         captured, traced, outputs, versions = {}, [], None, {}
-        with (
-            loop_range(f"{label}/phase={phase.name.lower()}"),
-            ctx.outer_quant_context,
-        ):
+        with loop_range(f"{label}/phase={phase.name.lower()}"), ctx.outer_quant_context:
             x = self.prologue(round_input, injection)
             if detach_every_sublayer:
                 x = x.detach()
@@ -755,10 +750,7 @@ class CodaHeadCell:
                 sequence=sample.sequence,
             )
         label = f"{_label(sample)}/coda"
-        with (
-            loop_range(label),
-            request_selective_recompute(program.coda_recompute_modules),
-        ):
+        with loop_range(label), request_selective_recompute(program.coda_recompute_modules):
             with ctx.outer_quant_context:
                 if segments is None:
                     hidden_states = stack._run_edge(

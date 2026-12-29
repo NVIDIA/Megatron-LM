@@ -23,13 +23,13 @@ import torch.distributed as dist
 
 from .cross_loop_kv import CrossLoopPass
 
-
 _ACTIVE = WeakKeyDictionary()
 _PAIR_GROUP = WeakKeyDictionary()
 _LATENT, _INDICES, _LENGTHS = "dsa_latent", "dsa_topk", "dsa_topk_length"
 
 
 def get_core_cache(pp):
+    """Return the active cache for this pipeline group."""
     return _ACTIVE[pp]
 
 
@@ -58,9 +58,11 @@ class _Geometry:
     latent_dtype: torch.dtype
 
     def selector(self, layer):
+        """Find the source selector for this local layer."""
         return layer - (layer - self.layers.start) % self.frequency
 
     def shape(self, name):
+        """Return the local shape and dtype for a field in the cache."""
         if name == _LATENT:
             return (self.rows, self.batch, 1, self.latent_dim), self.latent_dtype
         if name == _INDICES:
@@ -70,6 +72,7 @@ class _Geometry:
         raise ValueError(f"Unknown cross-stage DSA tensor {name}")
 
     def forward_fields(self):
+        """Yield each latent and distinct selector payload in wire order."""
         for layer in self.layers:
             yield layer, _LATENT
             if self.selector(layer) == layer:
@@ -77,6 +80,7 @@ class _Geometry:
                 yield layer, _LENGTHS
 
     def selector_layers(self):
+        """List the layers that produce their own selections."""
         return [l for l in self.layers if self.selector(l) == l]
 
 
@@ -88,6 +92,7 @@ class _GradInbox:
         self.receives = {}
 
     def merge(self, layer, gradient):
+        """Add the remote second-visit gradient to the first visit's local contribution."""
         buffer = self.receives.pop(layer)
         self.transport.gradient_merges += 1
         return gradient + buffer
@@ -104,6 +109,7 @@ class _GradOutbox:
         self.expected = len(transport.geometry.layers)
 
     def ready(self, layer, gradient):
+        """Queue an available gradient in the order expected by its peer."""
         if layer in self.pending or layer > self.next_layer:
             raise RuntimeError(f"Duplicate recurrent KV adjoint for core layer {layer}")
         self.pending[layer] = gradient.detach().contiguous()
@@ -141,9 +147,7 @@ class _SourcePass(CrossLoopPass):
             raise RuntimeError(f"Out-of-order GLM cache publication for {layer} {name}")
         shape, dtype = geometry.shape(name)
         if name == _INDICES and value.size(-1) < geometry.width:
-            value = torch.nn.functional.pad(
-                value, (0, geometry.width - value.size(-1)), value=-1
-            )
+            value = torch.nn.functional.pad(value, (0, geometry.width - value.size(-1)), value=-1)
         if name != _LATENT:
             value = value.to(dtype=dtype)
         if value.dtype != dtype or tuple(value.shape) != shape:
@@ -159,9 +163,7 @@ class _SourcePass(CrossLoopPass):
             self.lengths.append(detached)
         if name == _LATENT and self.inbox is not None:
             if not value.requires_grad:
-                raise RuntimeError(
-                    "Original source KV must be differentiable under checkpointing"
-                )
+                raise RuntimeError("Original source KV must be differentiable under checkpointing")
             inbox = self.inbox
             value.register_hook(lambda grad: inbox.merge(layer, grad))
 
@@ -227,6 +229,7 @@ class ContiguousCoreCache:
 
     @classmethod
     def begin(cls, pp, config, count, seq_length, batch, forward_only):
+        """Create one cache exchange for a pipeline step."""
         if config.dynamic_context_parallel:
             rows = config.max_seqlen_per_dp_cp_rank
             batch = 1
@@ -255,6 +258,7 @@ class ContiguousCoreCache:
         return result
 
     def before_p2p(self, recv_prev, recv_next, send_next=False, send_prev=False):
+        """Order cache transfers with the corresponding pipeline exchanges."""
         if self.stage not in (1, 2):
             return
         ops = []
@@ -277,7 +281,9 @@ class ContiguousCoreCache:
                 ops.append(dist.P2POp(dist.isend, p_idx, self.peer, group=self.pair_group))
                 ops.append(dist.P2POp(dist.isend, p_len, self.peer, group=self.pair_group))
             if recv_next:
-                recv_bwd_buf = torch.empty((n_layers, *lat_shape), dtype=lat_dtype, device=self.device)
+                recv_bwd_buf = torch.empty(
+                    (n_layers, *lat_shape), dtype=lat_dtype, device=self.device
+                )
                 ops.append(dist.P2POp(dist.irecv, recv_bwd_buf, self.peer, group=self.pair_group))
         elif self.stage == 2:
             if recv_prev:
@@ -322,6 +328,7 @@ class ContiguousCoreCache:
                 inbox.receives[layer] = recv_bwd_buf[i]
 
     def for_microbatch(self, mb):
+        """Return the transport state for this microbatch."""
         if mb != self.visits or mb >= self.count:
             raise RuntimeError(
                 f"Unexpected GLM core visit {mb}; expected {self.visits}/{self.count}"
@@ -335,10 +342,9 @@ class ContiguousCoreCache:
         return _SourcePass(self, inbox)
 
     def finish(self):
+        """Complete outstanding transfers and retire this schedule's state."""
         if self.stage in (1, 2) and self.visits != self.count:
-            raise RuntimeError(
-                f"Only {self.visits}/{self.count} GLM core visits completed"
-            )
+            raise RuntimeError(f"Only {self.visits}/{self.count} GLM core visits completed")
         if self.stage in (1, 2) and not self.forward_only:
             expected = self.count * len(self.geometry.layers)
             observed = self.gradient_merges if self.stage == 1 else self.gradient_sends
@@ -347,7 +353,5 @@ class ContiguousCoreCache:
                     f"PP{self.stage} processed {observed}/{expected} recurrent KV gradients"
                 )
         if self.consumer_inputs or self.inboxes or self.pending_fwd_sends or self.pending_bwd_sends:
-            raise RuntimeError(
-                "GLM pipeline finished with unconsumed cache microbatches"
-            )
+            raise RuntimeError("GLM pipeline finished with unconsumed cache microbatches")
         _ACTIVE.pop(self.pp, None)

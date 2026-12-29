@@ -88,7 +88,10 @@ def test_gtp_vpp_packing_replay(mtp_num_layers):
         originals = [[next(iterator) for _ in range(rounds)] for iterator in packed]
         expected = [[_snapshot(sample) for sample in chunk] for chunk in originals]
         metadata_keys = {
-            'cu_seqlens', 'cu_seqlens_padded', 'max_seqlen', 'local_cp_size',
+            'cu_seqlens',
+            'cu_seqlens_padded',
+            'max_seqlen',
+            'local_cp_size',
             'zigzag_cp_min_chunk_size',
         }
         for vp in range(2):

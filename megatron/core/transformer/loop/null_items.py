@@ -657,7 +657,9 @@ def segment_entries(entries: Sequence[LockstepEntry], segment) -> tuple:
     return ()
 
 
-def _null_forward_chain(plan, entries, *, sequence, device, inner_context, keep_backward, output=None):
+def _null_forward_chain(
+    plan, entries, *, sequence, device, inner_context, keep_backward, output=None
+):
     """The null calls of ``entries``, chained from ``output`` (a fresh zero leaf when None)."""
     for entry in entries:
         signature = plan.signature[entry.module]
@@ -707,7 +709,11 @@ def _run_store_null(
         if selected and op.direction == "fwd":
             with torch.enable_grad(), outer_context:
                 output = _null_forward_chain(
-                    plan, selected, sequence=sequence, device=device, inner_context=inner_context,
+                    plan,
+                    selected,
+                    sequence=sequence,
+                    device=device,
+                    inner_context=inner_context,
                     keep_backward=backward_type and op.policy != "sweep",
                 )
             calls += len(selected)
@@ -771,7 +777,11 @@ def run_null(
     for segment in segments:
         with torch.enable_grad(), outer_context:
             output = _null_forward_chain(
-                plan, segment.entries, sequence=sequence, device=device, inner_context=inner_context,
+                plan,
+                segment.entries,
+                sequence=sequence,
+                device=device,
+                inner_context=inner_context,
                 keep_backward=segment.backward,
             )
             if segment.backward and output.requires_grad:

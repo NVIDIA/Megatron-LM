@@ -446,8 +446,7 @@ def _egtp_split_weight_view(
         if cached is not None:
             return cached
         view = functional.SplitRoutedWeight(
-            data=payloads[0],
-            storage_table=ops.make_routed_weight_storage_table_bf16(payloads),
+            data=payloads[0], storage_table=ops.make_routed_weight_storage_table_bf16(payloads)
         )
         cache_dict[key] = view
         return view
@@ -470,7 +469,8 @@ def _egtp_split_weight_view(
             )
             if tuple(rs.shape) != (rows, columns // 32):
                 raise RuntimeError(
-                    f"MOK EGTP MXFP8 rowwise scale shape mismatch: {tuple(rs.shape)} != {(rows, columns // 32)}"
+                    "MOK EGTP MXFP8 rowwise scale shape mismatch: "
+                    f"{tuple(rs.shape)} != {(rows, columns // 32)}"
                 )
             row_scales.append(rs)
 
@@ -494,7 +494,8 @@ def _egtp_split_weight_view(
             )
             if tuple(cs.shape) != (rows // 32, columns):
                 raise RuntimeError(
-                    f"MOK EGTP MXFP8 colwise scale shape mismatch: {tuple(cs.shape)} != {(rows // 32, columns)}"
+                    "MOK EGTP MXFP8 colwise scale shape mismatch: "
+                    f"{tuple(cs.shape)} != {(rows // 32, columns)}"
                 )
             col_scales.append(cs.transpose(-2, -1))
 

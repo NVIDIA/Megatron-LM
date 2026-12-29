@@ -1,4 +1,4 @@
-# Copyright (c) 2026, NVIDIA CORPORATION. All rights reserved.
+# Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 """Static receive shapes for the MTP-block to output-head edge of an interleaved ring."""
 
 from megatron.core.pipeline_parallel.p2p_communication import P2PCommunicator
@@ -24,7 +24,9 @@ class ShiftedHeadsCommunicator(P2PCommunicator):
         self._wide_bwd = iter(chunk == 0 for _, chunk in table)
         self._split_depth = getattr(config, "loop_ring_mtp_split_depth", 0)
         self._streams = 1 + (self._split_depth or config.mtp_num_layers)
-        self._latent_width = config.kv_lora_rank + config.qk_pos_emb_head_dim if self._split_depth else 0
+        self._latent_width = (
+            config.kv_lora_rank + config.qk_pos_emb_head_dim if self._split_depth else 0
+        )
 
     def _static_recv_shapes(self, tensor_shape, recv_prev, recv_next):
         prev_shape = next_shape = tensor_shape

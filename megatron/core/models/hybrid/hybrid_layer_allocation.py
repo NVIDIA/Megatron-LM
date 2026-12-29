@@ -1,4 +1,4 @@
-# Copyright (c) 2024-2026, NVIDIA CORPORATION. All rights reserved.
+# Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 
 import logging
 from dataclasses import dataclass
@@ -543,8 +543,11 @@ def select_pipeline_segment(
         from megatron.core.transformer.loop.contiguous_layout import contiguous_stages
         from megatron.core.transformer.loop.guards import resolve_hybrid_loop_roles
 
-        if len(segments) != 1 or pp_size != 4 or vp_stage is not None or any(
-            value is not None for value in (first_stage_layers, last_stage_layers)
+        if (
+            len(segments) != 1
+            or pp_size != 4
+            or vp_stage is not None
+            or any(value is not None for value in (first_stage_layers, last_stage_layers))
         ):
             raise ValueError("Contiguous GLM requires a unique unsplit pattern on PP4 without VPP")
         _validate_pattern(main_pattern)
@@ -553,9 +556,13 @@ def select_pipeline_segment(
         pattern = main_pattern[stage.offset : stage.offset + stage.size]
         layer_utils.validate_tp_comm_overlap(config, pattern)
         log_on_each_pipeline_stage(
-            logger, logging.INFO,
-            f"Contiguous GLM PP{pp_rank}: logical sublayers {stage.offset + 1}–{stage.offset + stage.size}, "
-            f"core pass {stage.core_pass}", tp_group=tp_group, dp_cp_group=dp_cp_group,
+            logger,
+            logging.INFO,
+            f"Contiguous GLM PP{pp_rank}: logical sublayers "
+            f"{stage.offset + 1}–{stage.offset + stage.size}, "
+            f"core pass {stage.core_pass}",
+            tp_group=tp_group,
+            dp_cp_group=dp_cp_group,
         )
         return validate_segment_layers(pattern, config), stage.offset
 

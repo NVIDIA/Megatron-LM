@@ -90,9 +90,7 @@ def _run_stage(rank, init_file):
                         received = scope.read(module, "dsa_topk")
                         torch.testing.assert_close(received[..., :2], indices)
                         assert (received[..., 2] == -1).all()
-                        torch.testing.assert_close(
-                            scope.read(module, "dsa_topk_length"), lengths
-                        )
+                        torch.testing.assert_close(scope.read(module, "dsa_topk_length"), lengths)
                         arg = arg + layer * kv.sin()
                     return arg
 

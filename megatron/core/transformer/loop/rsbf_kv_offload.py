@@ -69,6 +69,7 @@ class SparseKVOffload:
         return restored
 
     def publish(self, key, value):
+        """Export this visit's payload for its later consumer."""
         slot = self.slots.get(key)
         if slot is None or slot.host.shape != value.shape or slot.host.dtype != value.dtype:
             if slot is not None:
@@ -80,16 +81,20 @@ class SparseKVOffload:
                 torch.empty(value.shape, dtype=value.dtype, device="cpu", pin_memory=True)
             )
             self.pinned_bytes += slot.host.nbytes
-            self.stats["peak_pinned_bytes"] = max(self.stats["peak_pinned_bytes"], self.pinned_bytes)
+            self.stats["peak_pinned_bytes"] = max(
+                self.stats["peak_pinned_bytes"], self.pinned_bytes
+            )
         slot.has_adjoint = False
         self._spill(slot, value, "kv_d2h")
 
     def read(self, key, *, backward):
+        """Retrieve the requested stored tensor for this phase."""
         slot = self.slots[key]
         if slot.has_adjoint:
             raise RuntimeError("A two-pass RSBF sparse KV consumer read after its backward")
         restored = self._load(slot, "kv_h2d")
         if backward:
+
             def spill_adjoint(grad):
                 # Autograd combines all contributions to this one consumer leaf. Later
                 # rounds would require a separate lifetime and gradient accumulation.
@@ -102,6 +107,7 @@ class SparseKVOffload:
         return restored
 
     def connect_source(self, key, value):
+        """Attach a hook for the cross-round gradient to the producer."""
         slot = self.slots[key]
         if value.requires_grad and slot.has_adjoint:
             value.register_hook(lambda grad: grad + self._load(slot, "grad_h2d"))
@@ -119,6 +125,7 @@ class SparseKVOffload:
         torch.cuda.current_stream(self.device).synchronize()
 
     def close(self):
+        """Finish pending copies before closing this activation store."""
         if self.timings:
             for kind, start, end in self.timings:
                 key = kind + "_ms"

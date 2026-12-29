@@ -3,8 +3,8 @@
 
 import copy
 import importlib.util
-from pathlib import Path
 from datetime import timedelta
+from pathlib import Path
 
 import torch
 import torch.distributed as dist
@@ -39,8 +39,9 @@ def _local_loss(blocks, x, second):
 
 
 def _rank_worker(rank, rendezvous):
-    dist.init_process_group('gloo', init_method=rendezvous, rank=rank, world_size=3,
-                            timeout=timedelta(seconds=45))
+    dist.init_process_group(
+        'gloo', init_method=rendezvous, rank=rank, world_size=3, timeout=timedelta(seconds=45)
+    )
     try:
         if rank not in (1, 2):
             dist.barrier()
@@ -52,7 +53,7 @@ def _rank_worker(rank, rendezvous):
             layer.expert.weight.allreduce = False
         if rank == 2:
             for p in blocks.parameters():
-                p.data.fill_(17.)
+                p.data.fill_(17.0)
         runtime = CorePipelineReplica(blocks, dist.group.WORLD)
         owned = [p for p in blocks.parameters() if not getattr(p, 'loop_core_replica', False)]
         assert bool(owned) == (rank == 1)
@@ -85,7 +86,7 @@ def _rank_worker(rank, rendezvous):
             if optimizer:
                 for p, ref in zip(blocks.parameters(), reference.parameters()):
                     torch.testing.assert_close(p.grad, ref.grad, rtol=1e-12, atol=1e-12)
-                assert (blocks[0].local_tokens_per_expert == 3.).all()
+                assert (blocks[0].local_tokens_per_expert == 3.0).all()
                 optimizer.step()
             serial_optimizer.step()
         dist.barrier()

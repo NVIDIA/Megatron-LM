@@ -1,4 +1,4 @@
-# Copyright (c) 2026, NVIDIA CORPORATION. All rights reserved.
+# Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 
 """Per-head matmul of token-major activations, without layout copies.
 
@@ -30,7 +30,7 @@ def _token_major_bmm(a: Tensor, b: Tensor, out_width: int) -> Tensor:
 
 
 class _HeadBatchedMatmul(torch.autograd.Function):
-    """``out[t, h] = x[t, h] @ w[h]`` for token-major ``x`` ``[tokens, n, d]``, ``w`` ``[n, d, k]``."""
+    """Project each token row with the corresponding per-head weight matrix."""
 
     @staticmethod
     def forward(ctx, x: Tensor, weight: Tensor) -> Tensor:
@@ -40,7 +40,7 @@ class _HeadBatchedMatmul(torch.autograd.Function):
 
     @staticmethod
     def backward(ctx, grad_out: Tensor) -> Tuple[Tensor, Tensor]:
-        """``dx[t, h] = dout[t, h] @ w[h]^T`` (token-major) and ``dw[h] = x[:, h]^T @ dout[:, h]``."""
+        """Compute token-major dX and per-head dW with batched matrix products."""
         x, weight = ctx.saved_tensors
         grad_x = grad_weight = None
         if grad_out.stride(-1) != 1:

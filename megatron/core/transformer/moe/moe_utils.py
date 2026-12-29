@@ -25,7 +25,6 @@ from megatron.core.tensor_parallel.mappings import reduce_from_tensor_model_para
 from megatron.core.transformer.custom_layers.batch_invariant_kernels import (
     is_batch_invariant_mode_enabled,
 )
-from megatron.core.transformer.enums import CudaGraphModule
 from megatron.core.transformer.forward_replay import (
     forced_router_draw,
     in_forward_replay,
@@ -1702,6 +1701,7 @@ class RandomSTE(torch.autograd.Function):
         Returns:
             torch.Tensor: The random logits.
         """
+
         def draw():
             with get_cuda_rng_tracker().fork(get_expert_parallel_rng_tracker_name()):
                 return logits.clone().normal_()

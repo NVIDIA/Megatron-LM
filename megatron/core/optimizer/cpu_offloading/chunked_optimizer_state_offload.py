@@ -145,6 +145,7 @@ class _PinnedStateSlabs:
         return best_slots
 
     def allocate(self, tensor, state_key):
+        """Allocate storage for one tensor of the requested optimizer state."""
         numel = tensor.numel()
         key = (state_key, tensor.dtype, numel)
         opened = self._open.get(key)

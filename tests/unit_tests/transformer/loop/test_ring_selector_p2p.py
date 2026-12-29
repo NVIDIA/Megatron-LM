@@ -34,8 +34,7 @@ def test_coda_group_ownership():
 )
 def test_core_group_ownership(widths, expected):
     config = SimpleNamespace(
-        num_layers=156, loop_prelude_sublayers=52, loop_coda_sublayers=48,
-        dsa_indexer_topk_freq=4,
+        num_layers=156, loop_prelude_sublayers=52, loop_coda_sublayers=48, dsa_indexer_topk_freq=4
     )
     offset = 52
     edges = []

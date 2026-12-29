@@ -86,6 +86,7 @@ class MoKVirtualLayout:
         self.clear()
 
     def clear(self):
+        """Discard cached virtual expert weight descriptors."""
         self.transport.clear()
         self.native_views = None
         self.owner_members = None
@@ -96,6 +97,7 @@ class MoKVirtualLayout:
     def prepare_weights(self, module, plan, native_views, *, backward):
         # MoK refreshes its converted scales in place after an optimizer update. A new native
         # view may also change a backing address, e.g. on model reload; rebuild descriptors then.
+        """Prepare local and replica expert views for the selected pass."""
         if self.native_views is None or any(
             view is not cached for view, cached in zip(native_views, self.native_views, strict=True)
         ):

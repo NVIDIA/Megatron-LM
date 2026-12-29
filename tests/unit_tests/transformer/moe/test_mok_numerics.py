@@ -176,8 +176,12 @@ def test_real_mok_ddp_numerics(gated, main_grad_dtype, dense_gtp):
             for linear in (model.shared_experts.linear_fc1, model.shared_experts.linear_fc2):
                 assert linear.weight.shape in ((512, 256), (256, 256))
                 assert not getattr(linear.weight, "is_gtp_weight_remat", False)
-            assert model.megakernel_experts.shared_fc1_weight is model.shared_experts.linear_fc1.weight
-            assert model.megakernel_experts.shared_fc2_weight is model.shared_experts.linear_fc2.weight
+            assert (
+                model.megakernel_experts.shared_fc1_weight is model.shared_experts.linear_fc1.weight
+            )
+            assert (
+                model.megakernel_experts.shared_fc2_weight is model.shared_experts.linear_fc2.weight
+            )
             generator.manual_seed(12001 + torch.distributed.get_rank())
         ddp = DistributedDataParallel(
             config,

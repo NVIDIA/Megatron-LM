@@ -40,10 +40,12 @@ class RingOnlineExit:
     def send(self, sample, state):
         # The metadata row has no gradient path into the model. Native backward transfers
         # an identically shaped tensor, with zero gradient for this row.
+        """Attach the current depth decision to the outgoing activation."""
         header = state.new_full((1, *state.shape[1:]), self.stopped.get(sample, 0))
         return torch.cat((state, header), dim=0)
 
     def gate(self, sample, lap, state, *, padding_mask=None):
+        """Apply the stopping policy to this sample and record its decision."""
         from megatron.core.transformer.loop.online_exit import online_exit_decision
 
         if sample in self.stopped or (sample, lap) in self.events:
@@ -68,6 +70,7 @@ class RingOnlineExit:
         return stop
 
     def finish(self, samples, *, owner):
+        """Complete outstanding transfers and retire this schedule's state."""
         if self.stopped.keys() != set(range(samples)):
             raise RuntimeError("Online ring did not receive a terminal depth for every sample")
         depths = tuple(self.stopped[i] for i in range(samples))
@@ -82,4 +85,5 @@ class RingOnlineExit:
         return depths
 
     def records(self):
+        """Return decisions ordered by sample and round."""
         return tuple((i, r, stop, score) for (i, r), (stop, score) in sorted(self.events.items()))

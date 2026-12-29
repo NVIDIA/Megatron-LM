@@ -14,12 +14,15 @@ from torch import nn
 
 from megatron.core import parallel_state
 from megatron.core.fp8_utils import (
-    copy_back_gathered_bf16_into_fp8_param, copy_tensor_to_quantized_param,
+    copy_back_gathered_bf16_into_fp8_param,
+    copy_tensor_to_quantized_param,
     get_grouped_quantized_members,
 )
 from megatron.core.transformer.loop.core_replica import CorePipelineReplica
 from megatron.core.transformer.moe.megakernel.mok.weights import (
-    _native_single_grouped_weight_view, _native_split_weight_view, _parameter_storage_attr,
+    _native_single_grouped_weight_view,
+    _native_split_weight_view,
+    _parameter_storage_attr,
 )
 from tests.unit_tests.test_utilities import Utils
 
@@ -48,11 +51,20 @@ def _grouped_experts(single_grouped):
     with quantized_model_init(enabled=True, recipe=MXFP8BlockScaling()):
         # Four local experts, matching the production 256-expert / EP64 shard.
         # FC1 contains the packed gate and up projections.
-        return nn.ModuleList([
-            GroupedLinear(4, k, m, bias=False, params_dtype=torch.bfloat16, device='cuda',
-                          single_grouped_weight=single_grouped)
-            for m, k in ((512, 512), (512, 256))
-        ])
+        return nn.ModuleList(
+            [
+                GroupedLinear(
+                    4,
+                    k,
+                    m,
+                    bias=False,
+                    params_dtype=torch.bfloat16,
+                    device='cuda',
+                    single_grouped_weight=single_grouped,
+                )
+                for m, k in ((512, 512), (512, 256))
+            ]
+        )
 
 
 def _parameters(module):
@@ -65,7 +77,12 @@ def _packed_storage(module):
         return {
             f'{name}_{i}': _parameter_storage_attr(p, name)
             for i, p in enumerate(params)
-            for name in ('rowwise_data', 'columnwise_data', '_rowwise_scale_inv', '_columnwise_scale_inv')
+            for name in (
+                'rowwise_data',
+                'columnwise_data',
+                '_rowwise_scale_inv',
+                '_columnwise_scale_inv',
+            )
         }
     param = params[0]
     # Independent of CorePipelineReplica's traversal: inspect native packed TE
@@ -82,14 +99,20 @@ def _mok_views(module, cached=None):
     rows, cols = params[0].shape[-2:]
     if len(params) == 1:
         view = _native_single_grouped_weight_view(
-            params[0], num_experts=4, rows=rows, columns=cols, use_mxfp8=True, cached_view=cached,
+            params[0], num_experts=4, rows=rows, columns=cols, use_mxfp8=True, cached_view=cached
         )
         return view, view[:4]
     view = _native_split_weight_view(
-        params, rows=rows, columns=cols, use_mxfp8=True, cached_view=cached,
+        params, rows=rows, columns=cols, use_mxfp8=True, cached_view=cached
     )
-    return view, (view.data, view.scale, view.transposed_data, view.transposed_scale,
-                  *view.scale_tensors, *view.transposed_scale_tensors)
+    return view, (
+        view.data,
+        view.scale,
+        view.transposed_data,
+        view.transposed_scale,
+        *view.scale_tensors,
+        *view.transposed_scale_tensors,
+    )
 
 
 @torch.no_grad()
@@ -114,7 +137,9 @@ def _run_pair(stage, group, single_grouped, control):
         with _checked(control, f"version {version} before publish"):
             for module, ref in zip(actual, oracle):
                 for p, ref_p in zip(_parameters(module), _parameters(ref)):
-                    values = torch.randn(p.shape, device=p.device, dtype=torch.bfloat16, generator=rng)
+                    values = torch.randn(
+                        p.shape, device=p.device, dtype=torch.bfloat16, generator=rng
+                    )
                     values.mul_(2 ** (version * 3))
                     copy_model_weight(ref_p, values)
                     if stage == 1:
@@ -139,17 +164,17 @@ def _run_pair(stage, group, single_grouped, control):
                 p = _parameters(module)[0]
                 packed, expected = _packed_storage(module), _packed_storage(ref)
                 for name, tensor in packed.items():
-                    assert torch.equal(tensor.view(torch.uint8), expected[name].view(torch.uint8)), (
-                        f'FC{i+1} {name} differs at optimizer version {version}'
-                    )
+                    assert torch.equal(
+                        tensor.view(torch.uint8), expected[name].view(torch.uint8)
+                    ), f'FC{i+1} {name} differs at optimizer version {version}'
                 # The MoK views cache row/column payload addresses and separately
                 # swizzle E8M0 scales each update. Verify what the kernel consumes.
                 view, current = _mok_views(module, cached[i])
                 _, reference = _mok_views(ref)
                 for index, (got, want) in enumerate(zip(current, reference)):
-                    assert torch.equal(got.view(torch.uint8), want.view(torch.uint8)), (
-                        f'FC{i+1} MoK view {index} differs at optimizer version {version}'
-                    )
+                    assert torch.equal(
+                        got.view(torch.uint8), want.view(torch.uint8)
+                    ), f'FC{i+1} MoK view {index} differs at optimizer version {version}'
                 pointers = tuple(t.data_ptr() for t in current)
                 if last_pointers[i] is not None:
                     assert pointers == last_pointers[i]
@@ -162,12 +187,17 @@ def _run_pair(stage, group, single_grouped, control):
                     'scale_dtype': str(current[1].dtype),
                 }
     if stage == 2:
-        print('PP2 validated three MXFP8 expert publications:',
-              json.dumps({'single_grouped': single_grouped, **info}), flush=True)
+        print(
+            'PP2 validated three MXFP8 expert publications:',
+            json.dumps({'single_grouped': single_grouped, **info}),
+            flush=True,
+        )
 
 
-@pytest.mark.skipif(os.environ.get('WORLD_SIZE') != '4' or not torch.cuda.is_available(),
-                    reason='requires four CUDA ranks')
+@pytest.mark.skipif(
+    os.environ.get('WORLD_SIZE') != '4' or not torch.cuda.is_available(),
+    reason='requires four CUDA ranks',
+)
 @pytest.mark.parametrize('single_grouped', [False, True], ids=['split-experts', 'single-grouped'])
 def test_mxfp8_mok_expert_payload_and_scales_across_updates(single_grouped):
     Utils.initialize_model_parallel(pipeline_model_parallel_size=4)
@@ -175,7 +205,8 @@ def test_mxfp8_mok_expert_payload_and_scales_across_updates(single_grouped):
     group = parallel_state.get_pipeline_model_parallel_group()
     world_control = dist.new_group(backend='gloo', timeout=timedelta(seconds=90))
     pair_control = dist.new_group(
-        [dist.get_global_rank(group, i) for i in (1, 2)], backend='gloo',
+        [dist.get_global_rank(group, i) for i in (1, 2)],
+        backend='gloo',
         timeout=timedelta(seconds=60),
     )
     with _checked(world_control, "MXFP8 owner/replica parity"):

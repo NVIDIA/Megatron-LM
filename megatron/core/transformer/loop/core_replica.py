@@ -1,9 +1,9 @@
 # Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 """One optimizer owner for a contiguous, twice-visited pipeline core."""
 
-from datetime import timedelta
 import hashlib
 from contextlib import nullcontext
+from datetime import timedelta
 from functools import partial
 
 import torch
@@ -52,7 +52,9 @@ class CorePipelineReplica:
         self.secondary = stage == 2
         backend = dist.get_backend(pp_group)
         self.groups = [
-            dist.new_group(pair, backend=backend, timeout=timedelta(minutes=30), use_local_synchronization=True)
+            dist.new_group(
+                pair, backend=backend, timeout=timedelta(minutes=30), use_local_synchronization=True
+            )
             for _ in range(2)
         ]
         self.params = []
@@ -159,8 +161,10 @@ class CorePipelineReplica:
                     p.main_grad.zero_()
                 elif id(p) not in self.receives:
                     target = getattr(p, 'main_grad', None)
-                    dtype = target.dtype if target is not None else (
-                        torch.float32 if self.grad_reduce_in_fp32 else p.dtype
+                    dtype = (
+                        target.dtype
+                        if target is not None
+                        else (torch.float32 if self.grad_reduce_in_fp32 else p.dtype)
                     )
                     self.receives[id(p)] = torch.empty(p.shape, device=p.device, dtype=dtype)
 
@@ -172,11 +176,13 @@ class CorePipelineReplica:
             self.waited_layers.add(index)
 
     def wait_weights(self):
+        """Wait until the shared-core parameters can be read locally."""
         for worklist in self.weight_work:
             for work in worklist:
                 work.wait()
 
     def begin_final_backward(self):
+        """Prepare the replica for the final backward pass of the step."""
         self.in_last_backward = True
         self.next_batch = 0
         self.pending = [len(batch) for batch in self.grad_batches]
@@ -184,6 +190,7 @@ class CorePipelineReplica:
         self.post_gradient_receives()
 
     def post_gradient_receives(self):
+        """Post receives for the remote contributions to the owned gradients."""
         if self.secondary or self.grad_work:
             return
         for index, batch in enumerate(self.grad_batches):
@@ -202,7 +209,9 @@ class CorePipelineReplica:
             index = self.membership[id(p)]
             if id(p) in self.seen_final:
                 if index < self.next_batch:
-                    raise RuntimeError('A core parameter received another gradient after it was sent')
+                    raise RuntimeError(
+                        'A core parameter received another gradient after it was sent'
+                    )
                 return
             self.seen_final.add(id(p))
             self.pending[index] -= 1
@@ -216,6 +225,7 @@ class CorePipelineReplica:
         self.next_batch += 1
 
     def end_final_backward(self):
+        """Verify that every expected gradient transfer was issued."""
         if self.secondary:
             while self.next_batch < len(self.grad_batches):
                 self._send_next()
@@ -225,7 +235,9 @@ class CorePipelineReplica:
     def finish_gradients(self):
         """Join the PP transfer before DDP consumes the combined owner contributions."""
         if len(self.grad_work) != len(self.grad_batches):
-            raise RuntimeError('The final shared-core backward did not issue all gradient transfers')
+            raise RuntimeError(
+                'The final shared-core backward did not issue all gradient transfers'
+            )
         for index, (batch, works) in enumerate(zip(self.grad_batches, self.grad_work)):
             with self._range(f'gradient_wait/batch{index}'):
                 for work in works:

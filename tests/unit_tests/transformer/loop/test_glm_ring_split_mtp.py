@@ -117,7 +117,9 @@ def test_split_heads_match_colocated_loss_and_gradients(objective):
         torch.testing.assert_close(actual, expected)
 
 
-@pytest.mark.parametrize(("size", "flag"), [(4, "loop_ring_split_heads"), (7, "loop_ring_shifted_heads")])
+@pytest.mark.parametrize(
+    ("size", "flag"), [(4, "loop_ring_split_heads"), (7, "loop_ring_shifted_heads")]
+)
 def test_model_and_batch_ownership(monkeypatch, size, flag):
     from megatron.core.transformer import multi_token_prediction as mtp
 
@@ -145,7 +147,9 @@ def test_model_and_batch_ownership(monkeypatch, size, flag):
             )
 
 
-@pytest.mark.parametrize(("size", "flag"), [(4, "loop_ring_split_heads"), (7, "loop_ring_shifted_heads")])
+@pytest.mark.parametrize(
+    ("size", "flag"), [(4, "loop_ring_split_heads"), (7, "loop_ring_shifted_heads")]
+)
 @pytest.mark.parametrize("role", ["embedding", "interior", "mtp", "loss"])
 def test_packed_scheduler_keeps_data_for_split_mtp(size, flag, role, monkeypatch):
     from megatron.core.datasets import data_schedule
@@ -178,9 +182,7 @@ def test_packed_scheduler_keeps_data_for_split_mtp(size, flag, role, monkeypatch
         padded_seq_len=torch.tensor(8),
         original_seq_len=torch.tensor(8),
     )
-    cfg = SimpleNamespace(
-        virtual_pipeline_model_parallel_size=3, mtp_num_layers=7, **{flag: True}
-    )
+    cfg = SimpleNamespace(virtual_pipeline_model_parallel_size=3, mtp_num_layers=7, **{flag: True})
     scheduler = data_schedule.DefaultDynamicCPScheduler(16, 1, 1, None)
     iterators, num_microbatches, *_ = scheduler.run(
         [iter([sample]), None, None], 1, singleton, singleton, pipeline, singleton, "cpu", cfg

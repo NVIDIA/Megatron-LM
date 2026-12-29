@@ -50,6 +50,7 @@ class MTPPipelineReplica:
     def sum_gradients(self, mtp):
         # Gradients here are native DP all-reduces. The final pairwise sum puts the
         # same bits on both stages, including on different LayerWise Muon owners.
+        """Reduce draft gradients over the two physical owners."""
         grads_by_type = {}
         for param in mtp.parameters():
             if param.requires_grad:

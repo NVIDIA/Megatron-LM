@@ -1,3 +1,4 @@
+# Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # Copyright (c) 2025, NVIDIA CORPORATION and Alibaba PAI. All rights reserved.
 import dataclasses
 from collections import defaultdict
@@ -631,7 +632,11 @@ class HybridDeviceOptimizer(torch.optim.Optimizer):
         """
         for param, inner_param in self.param_to_inner_param.items():
             if inner_param is not param:
-                inner_param.copy_(_local_data(param) if _is_dtensor(param) and not _is_dtensor(inner_param) else param)
+                inner_param.copy_(
+                    _local_data(param)
+                    if _is_dtensor(param) and not _is_dtensor(inner_param)
+                    else param
+                )
 
     def _register_load_state_dict_hooks(self):
         def pre_load_state_dict_hook(self, state_dict):

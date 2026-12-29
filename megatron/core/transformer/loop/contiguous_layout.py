@@ -38,6 +38,7 @@ def contiguous_stages(config):
 
 
 def validate_contiguous_config(config):
+    """Check the topology and activation policy for contiguous Loop stages."""
     if not (
         config.loop_architecture == "huginn"
         and config.experimental_attention_variant == "dsa"
@@ -50,7 +51,8 @@ def validate_contiguous_config(config):
         and config.cuda_graph_impl == "none"
     ):
         raise ValueError(
-            "Contiguous GLM requires an eager fixed two-pass PP4 DSA loop with shared KV and indices"
+            "Contiguous GLM requires an eager fixed two-pass "
+            "PP4 DSA loop with shared KV and indices"
         )
     stages = contiguous_stages(config)
     counts = config.loop_contiguous_recompute_blocks
