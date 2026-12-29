@@ -11,8 +11,7 @@ else:
     from summarize import summarize
 
 
-def _log(gbs=8, end=33):
-    valid = 1015809
+def _log(gbs=8, end=33, valid=1015809):
     for i in range(1, end + 1):
         yield (
             f"packed sequence stats iteration {i}: tokens={valid*gbs}.0 "
@@ -40,6 +39,20 @@ class SummaryTests(unittest.TestCase):
             self.assertAlmostEqual(
                 r['pooled_tokens_per_second_per_gpu'], 1015809 * gbs / 256 / 22.5
             )
+
+    def test_pp7_preserves_total_work(self):
+        log = list(_log(64, valid=126977))
+        small = summarize(log, "128k", world_size=224)
+        large = summarize(log, "128k", world_size=256)
+        self.assertAlmostEqual(
+            small["median_useful_tf_per_gpu"] * 224, large["median_useful_tf_per_gpu"] * 256
+        )
+        self.assertEqual(
+            small["median_valid_tokens_per_second"], large["median_valid_tokens_per_second"]
+        )
+        self.assertAlmostEqual(small["pooled_valid_tokens_per_second"], 126977 * 64 / 22.5)
+        with self.assertRaises(ValueError):
+            summarize(_log(), "1m", world_size=224)
 
     def test_rejects_truncated_and_unhealthy_runs(self):
         with self.assertRaises(ValueError):

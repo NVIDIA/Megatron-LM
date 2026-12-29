@@ -29,8 +29,10 @@ def insert(store, i, value):
         raise ValueError(f"Conflicting records for update {i}. Use one log per invocation.")
 
 
-def summarize(lines, context):
+def summarize(lines, context, *, world_size=WORLD_SIZE):
     """Infer GBS, validate token geometry and compute distribution and pooled rates."""
+    if world_size != WORLD_SIZE and (context, world_size) != ("128k", 224):
+        raise ValueError("The 224-GPU workload uses the 128K PP7 ring")
     times = {}
     sizes = {}
     batches = set()
@@ -73,11 +75,12 @@ def summarize(lines, context):
     if any(row != (batch * valid, batch * valid**2, batch) for row in sizes.values()):
         raise ValueError("Document lengths differ from the fixed workload")
     seconds = [times[i] for i in range(13, 33)]
-    work = REFERENCE_TF[context] * batch / reference_gbs
-    tokens = batch * valid / WORLD_SIZE
+    work = REFERENCE_TF[context] * batch / reference_gbs * WORLD_SIZE / world_size
+    tokens = batch * valid / world_size
     return dict(
         context=context,
         gbs=batch,
+        world_size=world_size,
         valid_tokens_per_update=batch * valid,
         updates=20,
         median_s=statistics.median(seconds),
@@ -86,6 +89,8 @@ def summarize(lines, context):
         pooled_useful_tf_per_gpu=work / statistics.mean(seconds),
         median_tokens_per_second_per_gpu=statistics.median(tokens / t for t in seconds),
         pooled_tokens_per_second_per_gpu=tokens / statistics.mean(seconds),
+        median_valid_tokens_per_second=statistics.median(batch * valid / t for t in seconds),
+        pooled_valid_tokens_per_second=batch * valid / statistics.mean(seconds),
         step_cv_pct=100 * statistics.pstdev(seconds) / statistics.mean(seconds),
         seconds_u13_to_u32=seconds,
     )
@@ -95,6 +100,8 @@ if __name__ == '__main__':
     cli = argparse.ArgumentParser(description=__doc__)
     cli.add_argument("sequence", choices=CONTEXTS)
     cli.add_argument("log", type=Path)
+    cli.add_argument("--world-size", type=int, choices=(224, 256), default=WORLD_SIZE)
     args = cli.parse_args()
     with args.log.open(errors="replace") as stream:
-        print(json.dumps(summarize(stream, args.sequence), indent=2, allow_nan=False))
+        totals = summarize(stream, args.sequence, world_size=args.world_size)
+        print(json.dumps(totals, indent=2, allow_nan=False))

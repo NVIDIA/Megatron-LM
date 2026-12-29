@@ -1,8 +1,8 @@
-# GLM-5.4 text training on 256 GB300 GPUs
+# GLM-5.4 text training on GB300 GPUs
 
 [Measured results](RESULTS.md) · [Worker launcher](run.py) · [Model and recipe options](recipe.py) · [Timing summary](summarize.py) · [SendRecv analysis](pp_exposure.py)
 
-**PP1 and PP4 describe the pipeline schedule.** MoK and EPCO are the expert backends. At 1M, PP1 runs four independent replicas with CP64. Ring PP4 runs one replica with CP64, three physical chunks per stage and four logical visits. Both configurations use TP1, EP64, expert GTP1 and 16,384 rows per GPU per microbatch.
+**Loop GTP uses PP1.** The launcher uses `pp1`, `pp4` and `pp7` for the number of pipeline stages. MoK and EPCO are the expert backends. At 1M, PP1 runs four independent replicas with CP64. Ring PP4 runs one replica with CP64, three physical chunks per stage and four logical visits. Both 1M configurations use TP1, EP64, expert GTP1 and 16,384 rows per GPU per microbatch.
 
 These are throughput experiments on randomly initialized weights and packed synthetic text. The released two-pass residual gates, trained indexer, MXFP8, LayerWise Muon and FP32 weight-gradient accumulation and reduction are enabled. Forced expert balancing, the fast indexer and the seven visits to the shared MTP block are performance settings. These results do not establish convergence or BF16 reference parity.
 
@@ -29,7 +29,7 @@ Use a Linux aarch64 GB300 environment with the compiled operators visible in eac
 
 ## Launch on an allocation
 
-Use 64 nodes with four GPUs each. Rank order matters. Every contiguous set of 64 global ranks should occupy one high-bandwidth NVLink domain. In PP4 that is one pipeline stage per domain. Check placement before running. Use the same allocation, node order, runtime and binding for a comparison.
+For PP1 and PP4, use 64 nodes with four GPUs each. Rank order matters. Every contiguous set of 64 global ranks should occupy one high-bandwidth NVLink domain. In PP4 that is one pipeline stage per domain. Check placement before running. Use the same allocation, node order, runtime and binding for a comparison. [PP7 uses 56 nodes](#128k-ring-pp7).
 
 Run one `torchrun` **per node**, setting `NODE_RANK` to 0–63 on the corresponding host. The rendezvous address and port must be shared by all nodes. The launcher does not request nodes.
 
@@ -61,6 +61,28 @@ srun --nodes=64 --ntasks=256 --ntasks-per-node=4 --distribution=block:block \
 ```
 
 The Slurm example assumes block-ordered allocation hosts with task zero on the first host. Where rank zero is assigned differently, use its actual address. Make sure the job environment exposes the full four-GPU node to each task. Run each variant as a new process group.
+
+### 128K Ring PP7
+
+Use 56 four-GPU nodes. Keep each consecutive group of 32 ranks within a single NVLink domain. Check actual device UUIDs, process-group membership and the pipeline stage on every rank. Multiple groups can fit in one domain. The sequence has 126,977 valid tokens in 131,072 positions and each GPU receives 4,096 padded rows. The run uses GBS64, MBS1, TP1, CP32, EP32, GTP1 and EGTP1. Each rank owns eight experts. The 36,864-row receive capacity includes alignment slack and overflow must abort.
+
+This partition uses seven stages, three physical chunks per stage, four logical traversals and groups of eight microbatches. The prelude splits 2/4/4/4/4/4/4, each core pass splits 5/3/4/5/5/5/1 and the coda splits 4/6/5/4/4/1/0. MTP depths split 3+4 on the last two stages. The first configuration retains all trunk visits and uses selective LayerNorm recomputation. The repeated MTP forward keeps its per-invocation selection and KV tensors separate from the static CP layout memos shared across steps.
+
+Run one command per node with the same unique experiment name on all workers. Assign a different name and output directory to each arm. The native W&B writer records on the last rank. Offline logging needs no credentials on the compute nodes.
+
+```bash
+export WANDB_MODE=offline
+R=examples/moe_recipes/glm5_4_loop/release
+torchrun --nnodes=56 --nproc-per-node=4 --node-rank="$NODE_RANK" \
+  --master-addr="$MASTER_ADDR" --master-port="$MASTER_PORT" \
+  "$R/run.py" pp7 128k epco --profile \
+  --wandb-entity "$WANDB_ENTITY" --wandb-project "$WANDB_PROJECT" \
+  --wandb-exp-name "$RUN_ID"
+```
+
+The three tracking arguments also work with PP1 and PP4. The launcher uses the experiment name as the run ID and saves W&B files beneath `$GLM_RUN_DIR/wandb`. After the writer finishes, sync the corresponding offline run from an authenticated host. Check the uploaded loss, gradient norm, iteration times and step count against the training log. Keep credentials outside command arguments and recorded environment files.
+
+For PP7 use `python3 "$R/summarize.py" 128k "$GLM_RUN_DIR/train.log" --world-size 224`. The useful work at GBS64 is the 256-GPU reference work times 256/224 per GPU. The global numerator for valid tokens/s remains 8,126,528. The default U33 profile ranks are 0, 32, 64, 96, 128, 160 and 192.
 
 ### Choose a variant
 

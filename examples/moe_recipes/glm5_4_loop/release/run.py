@@ -58,7 +58,7 @@ def parser() -> argparse.ArgumentParser:
         allow_abbrev=False,
     )
     cli.add_argument(
-        "schedule", choices=["pp1", "pp4"], help="Independent replicas or ring pipeline"
+        "schedule", choices=["pp1", "pp4", "pp7"], help="Independent replicas or ring pipeline"
     )
     cli.add_argument("sequence", choices=recipe.CONTEXTS)
     cli.add_argument("backend", choices=["mok", "epco"])
@@ -134,6 +134,11 @@ def parser() -> argparse.ArgumentParser:
         "--rank", type=int, help="Global rank to render with --dry-run (default RANK or 0)"
     )
     cli.add_argument("--local-rank", "--local_rank", type=int, help=argparse.SUPPRESS)
+    cli.add_argument("--wandb-project", help="W&B destination project")
+    cli.add_argument("--wandb-entity", help="W&B destination entity")
+    cli.add_argument(
+        "--wandb-exp-name", help="Unique name and run ID shared by all ranks of one arm"
+    )
     return cli
 
 
@@ -141,16 +146,17 @@ def _rank(opts: argparse.Namespace, env: dict[str, str]) -> int:
     if opts.rank is not None and not opts.dry_run:
         raise ValueError("--rank only selects a worker for --dry-run. Use torchrun to launch.")
     rank = opts.rank if opts.rank is not None else int(env.get("RANK", "0"))
-    if rank not in range(recipe.WORLD_SIZE):
-        raise ValueError("RANK must be a global rank in [0,255]")
+    size = recipe.world_size(opts.schedule)
+    if rank not in range(size):
+        raise ValueError(f"RANK must be a global rank in [0,{size - 1}]")
     if opts.dry_run:
         return rank
     required = ("RANK", "LOCAL_RANK", "WORLD_SIZE", "MASTER_ADDR", "MASTER_PORT")
     missing = [k for k in required if not env.get(k)]
     if missing:
         raise ValueError("Launch with torchrun. Missing " + ", ".join(missing))
-    if int(env["WORLD_SIZE"]) != recipe.WORLD_SIZE:
-        raise ValueError("The release benchmarks require 256 global ranks")
+    if int(env["WORLD_SIZE"]) != size:
+        raise ValueError(f"This benchmark requires {size} global ranks")
     if int(env.get("LOCAL_WORLD_SIZE", "4")) != 4 or int(env["LOCAL_RANK"]) != rank % 4:
         raise ValueError("Place four consecutive ranks per node with LOCAL_RANK = RANK % 4")
     if opts.local_rank is not None and opts.local_rank != int(env["LOCAL_RANK"]):
@@ -183,12 +189,41 @@ def worker(
         TORCHINDUCTOR_CACHE_DIR=str(cache / "inductor"),
     )
     unset = ["PYTORCH_ALLOC_CONF"]
-    if opts.schedule == "pp4":
+    if opts.schedule in ("pp4", "pp7"):
         exports["NCCL_BUFFSIZE"] = "1048576"
     else:
         unset.append("NCCL_BUFFSIZE")
 
     settings["tensorboard_dir"] = str(out / "tensorboard")
+    identity = (opts.wandb_project, opts.wandb_entity, opts.wandb_exp_name)
+    if any(value is not None for value in identity):
+        if (
+            not all(identity)
+            or not all(c.isascii() and (c.isalnum() or c in "-_.") for c in opts.wandb_exp_name)
+            or opts.wandb_exp_name in (".", "..")
+        ):
+            raise ValueError("Provide a W&B entity, project and unique path-safe experiment name")
+        mode = env.get("WANDB_MODE", "offline")
+        if mode not in ("online", "offline"):
+            raise ValueError("W&B requires WANDB_MODE=online or offline")
+        folder = str(out / "wandb")
+        settings.update(
+            wandb_project=opts.wandb_project,
+            wandb_entity=opts.wandb_entity,
+            wandb_exp_name=opts.wandb_exp_name,
+            wandb_run_id=opts.wandb_exp_name,
+            wandb_save_dir=folder,
+        )
+        exports.update(
+            WANDB_MODE=mode,
+            WANDB_DIR=folder,
+            WANDB_RUN_ID=opts.wandb_exp_name,
+            WANDB_PROJECT=opts.wandb_project,
+            WANDB_ENTITY=opts.wandb_entity,
+            WANDB_CONSOLE="off",
+            WANDB_DISABLE_CODE="true",
+            WANDB_DISABLE_GIT="true",
+        )
     # Reuse the existing YAML-to-CLI encoder for list-valued and switch arguments.
     if str(REPO) not in sys.path:
         sys.path.insert(0, str(REPO))

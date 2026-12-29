@@ -3503,7 +3503,7 @@ class TransformerConfig(ModelParallelConfig):
                 raise ValueError(
                     "The opt-in packed attention kernels require a fixed two-visit TP1 GLM "
                     "loop with cuDNN MLA, shared sparse KV and KPool1, using standard PP1 "
-                    "or the live split-head PP4 ring with retained outputs and packed zigzag CP."
+                    "or a split-head PP4 or PP7 ring with retained outputs and packed zigzag CP."
                 )
         contiguous = self.loop_schedule == "contiguous"
         if contiguous:

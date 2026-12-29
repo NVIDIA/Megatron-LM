@@ -42,8 +42,13 @@ def validate_epco(c):
         return
     if c.expert_gtp_weight_remat_size != 1 or c.expert_tensor_parallel_size != 1:
         raise ValueError("TE requires unsharded local experts, EGTP1 and ETP1")
-    if c.pipeline_model_parallel_size not in (1, 4):
-        raise ValueError("The TE Loop backend supports PP1 or the PP4 ring")
+    if c.pipeline_model_parallel_size == 7:
+        from megatron.core.transformer.loop.guards import fixed_packed_kernel_ring
+
+        if not fixed_packed_kernel_ring(c):
+            raise ValueError("TE PP7 requires the split-head CP32/EP32 128K ring")
+    elif c.pipeline_model_parallel_size not in (1, 4):
+        raise ValueError("The TE Loop backend supports PP1, Ring PP4 and Ring PP7")
     if c.gtp_weight_remat_size > 1 and not (
         c.loop_schedule == "standard"
         and c.tensor_model_parallel_size == 1
@@ -213,7 +218,7 @@ def checkpointed_epco_ring(c):
 
 
 def dropless_epco_ring(c):
-    """Accept only isolated TE buffers with hard overflow errors on the fixed PP4 ring."""
+    """Require independent TE buffers and hard overflow errors on each pipeline stage."""
     if getattr(c, "moe_megakernel_backend", None) != "te":
         return False
     from megatron.core.transformer.loop.guards import fixed_packed_kernel_ring
@@ -224,7 +229,7 @@ def dropless_epco_ring(c):
         and c.loop_exit_criterion == "fixed"
         and c.loop_iterations == 2
         and c.cuda_graph_impl == "full_iteration"
-        and c.expert_model_parallel_size == 64
+        and (c.pipeline_model_parallel_size, c.expert_model_parallel_size) in ((4, 64), (7, 32))
         and c.moe_router_topk == 8
         and c.num_moe_experts == 256
     ):

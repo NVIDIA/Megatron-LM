@@ -1,6 +1,6 @@
 # Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 
-"""Build GLM-5.4 mock-training arguments for the 256-GB300 release benchmarks."""
+"""Build GLM-5.4 mock-training arguments for the GB300 release benchmarks."""
 
 import json
 from argparse import Namespace
@@ -19,6 +19,7 @@ CONTEXTS = {
 }
 PP1_RANKS = {"4k": [0, 64], "128k": [0, 31, 64, 95], "1m": [0, 63, 64, 127]}
 PP4_RANKS = [0, 64, 128, 192]
+PP7_RANKS = list(range(0, 224, 32))
 # The core is physically shared between the two rounds. A fourth empty
 # Coda partition is intentional, as that stage owns the final draft heads.
 PRELUDE = (6, 4, 8, 8)
@@ -60,12 +61,18 @@ def _live_matrix(value: str, layout: str) -> str:
     return "/".join(",".join(map(str, row)) for row in rows)
 
 
+def world_size(schedule: str) -> int:
+    """Each stage occupies one 32-GPU group for PP7 or a 64-GPU domain for PP4."""
+    return 224 if schedule == "pp7" else WORLD_SIZE
+
+
 def _pattern(layout: str | None) -> str:
     trunk = "D-" * 3 + "DE" * 75
     if layout:
         chunks = []
         start = 0
-        for count in PRELUDE + CORE + CODA[layout]:
+        counts = PP7_SPLIT if layout == "pp7" else PRELUDE + CORE + CODA[layout]
+        for count in counts:
             end = start + 2 * count
             chunks.append(trunk[start:end])
             start = end
@@ -147,17 +154,23 @@ def _pp1(args: dict, opts: Namespace) -> None:
         _offload(args, 76)
 
 
-def _pp4(args: dict, opts: Namespace, gtp: int) -> None:
-    layout = opts.layout or ("balance" if opts.sequence == "4k" else "margin")
+# Four logical visits share three physical partitions. Leave the final
+# stage room for the loss and the last four shared MTP applications.
+PP7_SPLIT = (2, 4, 4, 4, 4, 4, 4) + (5, 3, 4, 5, 5, 5, 1) + (4, 6, 5, 4, 4, 1, 0)
+
+
+def _ring(args: dict, opts: Namespace, gtp: int) -> None:
+    pp7 = opts.schedule == "pp7"
+    layout = "pp7" if pp7 else opts.layout or ("balance" if opts.sequence == "4k" else "margin")
     args.update(
         hybrid_layer_pattern=_pattern(layout),
         loop_schedule="ring",
-        pipeline_model_parallel_size=4,
+        pipeline_model_parallel_size=7 if pp7 else 4,
         loop_ring_separate_edges=True,
-        microbatch_group_size_per_virtual_pipeline_stage=4,
+        microbatch_group_size_per_virtual_pipeline_stage=8 if pp7 else 4,
         pipeline_model_parallel_prewarm=True,
         loop_ring_split_heads=True,
-        loop_ring_mtp_split_depth=5,
+        loop_ring_mtp_split_depth=3 if pp7 else 5,
         no_deallocate_pipeline_outputs=True,
         mtp_tv_head_chunk_size=2048,
     )
@@ -180,7 +193,7 @@ def _pp4(args: dict, opts: Namespace, gtp: int) -> None:
             args["loop_kv_rebuild_mode"] = "prefetch"
     else:
         args.update(
-            loop_ring_recompute_plan="nnnn/nnnn/nnnn/nnnn",
+            loop_ring_recompute_plan="/".join(["nnnn"] * (7 if pp7 else 4)),
             recompute_granularity="selective",
             recompute_modules=["layernorm"],
         )
@@ -190,6 +203,10 @@ def _pp4(args: dict, opts: Namespace, gtp: int) -> None:
 def _validate(opts: Namespace, gtp: int) -> None:
     pp1 = opts.schedule == "pp1"
     long_context = opts.sequence == "1m"
+    if opts.schedule == "pp7" and (
+        opts.sequence != "128k" or opts.backend != "epco" or opts.layout is not None
+    ):
+        raise ValueError("PP7 uses the fixed 128K EPCO layout")
     if pp1 and gtp != (32 if long_context else 8):
         raise ValueError("PP1 requires GTP32 at 1M and GTP8 at 4K or 128K")
     if not pp1 and (gtp not in (1, 4, 8) or (not long_context and gtp != 1)):
@@ -211,8 +228,9 @@ def _validate(opts: Namespace, gtp: int) -> None:
 
 
 def resolve(opts: Namespace) -> dict:
-    """Compose the release command from the shared GLM architecture and measured options."""
+    """Compose the release command from the shared GLM architecture and benchmark options."""
     pp1 = opts.schedule == "pp1"
+    stage_width = 32 if opts.schedule == "pp7" else 64
     long_context = opts.sequence == "1m"
     length, valid, batch, rows, pp1_cp = CONTEXTS[opts.sequence]
     if opts.gbs is not None:
@@ -230,11 +248,11 @@ def resolve(opts: Namespace) -> dict:
         glm54_release_gate=True,
         seq_length=length,
         global_batch_size=batch,
-        expert_model_parallel_size=64,
+        expert_model_parallel_size=stage_width,
         expert_tensor_parallel_num_weight_shards=1,
         tensor_parallel_num_weight_shards=gtp,
         tensor_parallel_num_sequence_shards=gtp,
-        context_parallel_size=(pp1_cp if pp1 else 64) // gtp,
+        context_parallel_size=(pp1_cp if pp1 else stage_width) // gtp,
         dynamic_context_parallel=True,
         sequence_packing_scheduler="default_dynamic_cp",
         min_dynamic_context_parallel_size=1,
@@ -285,21 +303,20 @@ def resolve(opts: Namespace) -> dict:
     if pp1:
         _pp1(args, opts)
     else:
-        _pp4(args, opts, gtp)
+        _ring(args, opts, gtp)
     if opts.profile_ranks is not None and not opts.profile:
         raise ValueError("--profile-ranks requires --profile")
     if opts.profile:
+        default_ranks = {"pp1": PP1_RANKS[opts.sequence], "pp4": PP4_RANKS, "pp7": PP7_RANKS}
         ranks = (
-            opts.profile_ranks
-            if opts.profile_ranks is not None
-            else (PP1_RANKS[opts.sequence] if pp1 else PP4_RANKS)
+            opts.profile_ranks if opts.profile_ranks is not None else default_ranks[opts.schedule]
         )
         if (
             not ranks
             or len(set(ranks)) != len(ranks)
-            or any(r not in range(WORLD_SIZE) for r in ranks)
+            or any(r not in range(world_size(opts.schedule)) for r in ranks)
         ):
-            raise ValueError("Profile ranks must be distinct global ranks in [0,255]")
+            raise ValueError("Profile ranks must be distinct ranks in this allocation")
         args.update(
             profile=True,
             nvtx_ranges=True,

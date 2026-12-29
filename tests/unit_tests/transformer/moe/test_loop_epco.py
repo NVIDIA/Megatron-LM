@@ -8,6 +8,7 @@ import pytest
 import torch
 from torch.utils.checkpoint import checkpoint
 
+from megatron.core.transformer.loop.guards import packed_ep32_ring
 from megatron.core.transformer.moe.epco_contract import (
     epco_budgets,
     fixed_receive_capacity,
@@ -121,6 +122,40 @@ def test_receive_capacity_does_not_enable_token_dropping():
     config.moe_expert_capacity_factor = 1.125
     with pytest.raises(ValueError, match="token-dropping"):
         fixed_receive_capacity(config, 16384, 256)
+
+
+def test_ep32_ring_layout_and_padding():
+    config = SimpleNamespace(
+        pipeline_model_parallel_size=7,
+        tensor_model_parallel_size=1,
+        expert_model_parallel_size=32,
+        context_parallel_size=32,
+        num_moe_experts=256,
+        moe_router_topk=8,
+        moe_megakernel_backend="te",
+        max_seq_length_per_sample=131072,
+        max_seqlen_per_dp_cp_rank=4096,
+        microbatch_group_size_per_vp_stage=8,
+        loop_iterations=2,
+        mtp_num_layers=7,
+        loop_reuse_sparse_kv=True,
+        moe_megakernel_backend_config={"max_tokens_per_rank": 4096},
+        moe_expert_capacity_factor=None,
+        moe_expert_rank_capacity_factor=1.125,
+        moe_pad_expert_input_to_capacity=False,
+    )
+    assert packed_ep32_ring(config)
+    assert fixed_receive_capacity(config, 4096, 256) == 36864
+    for name, value in (
+        ("context_parallel_size", 64),
+        ("expert_model_parallel_size", 64),
+        ("max_seqlen_per_dp_cp_rank", 8192),
+        ("microbatch_group_size_per_vp_stage", 7),
+    ):
+        assert not packed_ep32_ring(SimpleNamespace(**{**vars(config), name: value}))
+    config.moe_expert_rank_capacity_factor = 1.03125
+    with pytest.raises(ValueError, match="alignment slack"):
+        fixed_receive_capacity(config, 4096, 256)
 
 
 def test_non_te_backend_does_not_own_epco_activations():

@@ -40,6 +40,42 @@ def _flags(arguments):
 class TestReleaseRecipes(unittest.TestCase):
     """Check resolved native flags independently of how the recipes are composed."""
 
+    def test_pp7_geometry(self):
+        flags = _flags("pp7 128k epco --profile")
+        self.assertEqual(flags["pipeline-model-parallel-size"], ["7"])
+        self.assertEqual(flags["profile-ranks"], [str(r) for r in range(0, 224, 32)])
+        self.assertEqual(flags["expert-model-parallel-size"], ["32"])
+        self.assertEqual(flags["context-parallel-size"], ["32"])
+        self.assertEqual(flags["global-batch-size"], ["64"])
+        self.assertEqual(flags["loop-ring-mtp-split-depth"], ["3"])
+        self.assertEqual(flags["microbatch-group-size-per-virtual-pipeline-stage"], ["8"])
+        self.assertEqual(flags["loop-ring-recompute-plan"], ["/".join(["nnnn"] * 7)])
+        self.assertEqual(flags["recompute-modules"], ["layernorm"])
+        self.assertEqual(flags["offload-modules"], ["fused_moe_op"])
+        self.assertIn("accumulate-allreduce-grads-in-fp32", flags)
+        self.assertNotIn("grad-reduce-in-bf16", flags)
+        self.assertNotIn("loop-recompute", flags)
+        trunk = flags["hybrid-layer-pattern"][0].split("/")[0].split("|")
+        self.assertEqual(len(trunk), 21)
+        self.assertEqual([sum(map(len, trunk[i : i + 7])) for i in (0, 7, 14)], [52, 56, 48])
+        self.assertEqual(trunk[-1], "")
+        for args in ("pp7 4k epco", "pp7 128k mok", "pp7 128k epco --rank 224"):
+            with self.assertRaises(ValueError):
+                _worker(args + " --dry-run")
+
+    def test_tracking(self):
+        opts = "pp7 128k epco --wandb-project p --wandb-entity e --wandb-exp-name name-1"
+        flags = _flags(opts)
+        self.assertEqual(flags["wandb-run-id"], ["name-1"])
+        self.assertEqual(flags["wandb-exp-name"], flags["wandb-run-id"])
+        _, env, _ = _worker(opts + " --dry-run")
+        self.assertEqual(env["WANDB_MODE"], "offline")
+        self.assertEqual([env["WANDB_DIR"]], flags["wandb-save-dir"])
+        with self.assertRaises(ValueError):
+            _worker(opts + " --dry-run", {"WANDB_MODE": "disabled"})
+        with self.assertRaises(ValueError):
+            _worker("pp7 128k epco --dry-run --wandb-project p")
+
     def test_contexts(self):
         contexts = [
             ("4k", 4096, 3969, 2048, 4096, 2),

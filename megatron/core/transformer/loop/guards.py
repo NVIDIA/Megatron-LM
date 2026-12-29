@@ -263,6 +263,28 @@ def fixed_glm_ring(config: Any) -> bool:
     )
 
 
+def packed_ep32_ring(config: Any) -> bool:
+    """Check the single-document layout of the seven-stage TE ring.
+
+    Each stage owns one CP32 group and the same 32 ranks own all experts.
+    A virtual group of eight tiles the 64 microbatches without a short tail.
+    """
+    return (
+        config.pipeline_model_parallel_size == 7
+        and config.tensor_model_parallel_size == 1
+        and config.expert_model_parallel_size == config.context_parallel_size == 32
+        and config.num_moe_experts == 256
+        and config.moe_router_topk == 8
+        and config.moe_megakernel_backend == "te"
+        and config.max_seq_length_per_sample == 131072
+        and config.max_seqlen_per_dp_cp_rank == 4096
+        and config.microbatch_group_size_per_vp_stage == 8
+        and config.loop_iterations == 2
+        and config.mtp_num_layers == 7
+        and config.loop_reuse_sparse_kv
+    )
+
+
 def fixed_packed_kernel_ring(config: Any) -> bool:
     """Scope the packed mask and direct Q/dQ kernels to the live split-head ring.
 
@@ -275,7 +297,7 @@ def fixed_packed_kernel_ring(config: Any) -> bool:
         fixed_glm_ring(config)
         and is_hybrid_loop_config(config)
         and config.loop_architecture == "huginn"
-        and config.pipeline_model_parallel_size == 4
+        and (config.pipeline_model_parallel_size == 4 or packed_ep32_ring(config))
         and config.virtual_pipeline_model_parallel_size == 3
         and config.gtp_weight_remat_size == config.expert_gtp_weight_remat_size == 1
         and config.loop_ring_split_heads
