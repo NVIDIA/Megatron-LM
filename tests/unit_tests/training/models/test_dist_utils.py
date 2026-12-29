@@ -397,6 +397,40 @@ class TestDdpWrap:
         mock_ddp.assert_not_called()
         mock_torch_fsdp.assert_not_called()
 
+    @pytest.mark.parametrize("meta,cpu", [(True, False), (True, True), (False, False)])
+    def test_mfsdp_v2_materialization_device(self, meta, cpu):
+        cfg = _make_transformer_config(
+            cuda_graph_impl="none",
+            init_model_with_meta_device=meta,
+            use_cpu_initialization=cpu,
+            overlap_moe_expert_parallel_comm=False,
+            pipeline_model_parallel_size=1,
+            mtp_use_repeated_layer=False,
+        )
+        self.ddp_config.megatron_fsdp_version = 2
+        with (
+            patch("megatron.training.models.dist_utils.get_model_config", return_value=cfg),
+            patch("megatron.training.models.dist_utils.FullyShardedDataParallel") as fsdp,
+            patch("megatron.training.models.dist_utils.FsdpContext"),
+            patch("megatron.training.models.dist_utils.fully_shard_context"),
+            patch("torch.cuda.current_stream") as current_stream,
+            patch("torch.cuda.stream"),
+        ):
+            current_stream.return_value.device = torch.device("cuda:1")
+            _ddp_wrap(
+                self.model,
+                False,
+                self.ddp_config,
+                False,
+                use_megatron_fsdp=True,
+                pg_collection=self.pg,
+            )
+        assert fsdp.call_count == len(self.model)
+        for call in fsdp.call_args_list:
+            assert call.kwargs.get("device") == (
+                torch.device("cuda:1") if meta and not cpu else None
+            )
+
     @patch("megatron.training.models.dist_utils.TorchFullyShardedDataParallel")
     @patch("megatron.training.models.dist_utils.FullyShardedDataParallel")
     @patch("megatron.training.models.dist_utils.DistributedDataParallel")
