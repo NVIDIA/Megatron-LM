@@ -18,7 +18,7 @@ import contextlib
 import logging
 from contextlib import nullcontext
 from dataclasses import replace
-from typing import List, NamedTuple, Optional, Type
+from typing import List, NamedTuple, Optional, Tuple, Type
 
 import torch
 import torch.distributed as dist
@@ -229,8 +229,26 @@ class FullyShardedDataParallelV2(_BaseDataParallel):
         )
 
         device_type = device.type if device is not None else "cuda"
-        dp_mesh = _build_dp_mesh(ddp_config, pg_collection, device_type)
-        expert_dp_mesh = _build_expert_dp_mesh(config, ddp_config, pg_collection, device_type)
+
+        if has_outer_dp_axis := ddp_config.num_distributed_optimizer_instances > 1:
+            # There is no HSDP/HFSDP special case:
+            # each axis takes the placements of its own strategy, so no_shard outer over
+            # ZeRO-3 inner is HSDP and ZeRO-1 outer over ZeRO-3 inner is HFSDP.
+            dp_mesh = _build_hybrid_dp_mesh(
+                pg_collection.inter_dist_opt, pg_collection.intra_dp_cp, device_type
+            )
+            dense_axes = (
+                _DATA_PARALLEL_PLACEMENTS[ddp_config.outer_dp_sharding_strategy],
+                _DATA_PARALLEL_PLACEMENTS[ddp_config.data_parallel_sharding_strategy],
+            )
+        else:
+            dp_mesh = DeviceMesh.from_group(
+                pg_collection.dp_cp, device_type=device_type, mesh_dim_names=("dp",)
+            )
+            dense_axes = (_DATA_PARALLEL_PLACEMENTS[ddp_config.data_parallel_sharding_strategy],)
+        expert_dp_mesh, expert_placements = _build_expert_mesh_and_placements(
+            config, ddp_config, pg_collection, device_type
+        )
         dense_grad_scale, expert_grad_scale = _get_grad_scales(config, dp_mesh, expert_dp_mesh)
 
         # NCCL symmetric memory requires UB. MFSDP v2 intentionally does not support UB
@@ -292,18 +310,28 @@ class FullyShardedDataParallelV2(_BaseDataParallel):
                 is_expert = isinstance(submodule, (TEGroupedMLP, SequentialMLP))
                 if config.init_model_with_meta_device:
                     _materialize_owned_meta_modules(submodule, device)
-                # Small 1D-only dense FSDP units (such as standalone norms or a root
-                # final_layernorm) hold only a few KiB of parameters, yet sharding them runs
-                # full-group all-gather and reduce-scatter collectives on every microbatch and
-                # blocks larger reductions queued behind them on the reduction stream. Keep their
-                # compute weights replicated and accumulate gradients locally until the step's last
-                # microbatch (preserving optimizer sharding).
-                replicate_params_and_grads = not is_expert and collector.is_small_1d_unit(submodule)
-                placements = _build_placements(
-                    ddp_config,
-                    is_expert=is_expert,
-                    replicate_params_and_grads=replicate_params_and_grads,
-                )
+                if is_expert:
+                    placements = expert_placements
+                elif collector.is_small_1d_unit(submodule):
+                    # Small 1D-only dense FSDP units (such as standalone norms or a root
+                    # final_layernorm) hold only a few KiB of parameters, yet sharding them runs
+                    # full-group all-gather and reduce-scatter collectives on every microbatch and
+                    # blocks larger reductions queued behind them on the reduction stream. Keep
+                    # their compute weights replicated and accumulate gradients locally until the
+                    # step's last microbatch (preserving optimizer sharding).
+                    placements = Placements(
+                        dp_axes=list(range(len(dense_axes))),
+                        parameter=[Replicate()] * len(dense_axes),
+                        gradient=[Partial("avg")] * len(dense_axes),
+                        optimizer=[axis.optimizer for axis in dense_axes],
+                    )
+                else:
+                    placements = Placements(
+                        dp_axes=list(range(len(dense_axes))),
+                        parameter=[axis.parameter for axis in dense_axes],
+                        gradient=[axis.gradient for axis in dense_axes],
+                        optimizer=[axis.optimizer for axis in dense_axes],
+                    )
                 fully_shard(
                     submodule,
                     mesh=expert_dp_mesh if is_expert else dp_mesh,
@@ -659,77 +687,45 @@ def _get_grad_scales(
     return dense_grad_scale, expert_grad_scale
 
 
-def _build_dp_mesh(
-    ddp_config: DistributedDataParallelConfig,
-    pg_collection: ProcessGroupCollection,
-    device_type: str,
-) -> DeviceMesh:
-    """Build the 1D or 2D hybrid data-parallel mesh for dense units."""
-    if ddp_config.num_distributed_optimizer_instances > 1:
-        return _build_hybrid_dp_mesh(
-            pg_collection.inter_dist_opt, pg_collection.intra_dp_cp, device_type
-        )
-    return DeviceMesh.from_group(
-        pg_collection.dp_cp, device_type=device_type, mesh_dim_names=("dp",)
-    )
-
-
-def _build_expert_dp_mesh(
+def _build_expert_mesh_and_placements(
     config: TransformerConfig,
     ddp_config: DistributedDataParallelConfig,
     pg_collection: ProcessGroupCollection,
     device_type: str,
-) -> DeviceMesh | None:
-    """Build the expert data-parallel mesh for MoE models, including when EP has only one rank."""
+) -> Tuple[DeviceMesh | None, Placements | None]:
+    """Build expert placements for MoE models, including when EP has only one rank."""
     if config.num_moe_experts is None:
-        return None
+        return None, None
+
+    inner_strategy = get_sharding_strategy(ddp_config, is_expert_param=True)
+
     if ddp_config.expert_num_distributed_optimizer_instances > 1:
         # Experts use the expert-DP inner and inter-instance groups. With equal instance counts
         # this matches v1, where dense and experts share the outer axis.
-        return _build_hybrid_dp_mesh(
+        dp_mesh = _build_hybrid_dp_mesh(
             pg_collection.inter_expt_dist_opt, pg_collection.intra_expt_dp, device_type
         )
-    return DeviceMesh.from_group(
+        inner = _DATA_PARALLEL_PLACEMENTS[inner_strategy]
+        outer = _DATA_PARALLEL_PLACEMENTS[ddp_config.expert_outer_dp_sharding_strategy]
+        placements = Placements(
+            dp_axes=[0, 1],
+            parameter=[outer.parameter, inner.parameter],
+            gradient=[outer.gradient, inner.gradient],
+            optimizer=[outer.optimizer, inner.optimizer],
+        )
+        return dp_mesh, placements
+
+    dp_mesh = DeviceMesh.from_group(
         pg_collection.expt_dp, device_type=device_type, mesh_dim_names=("expert_dp",)
     )
-
-
-def _build_placements(
-    ddp_config: DistributedDataParallelConfig,
-    *,
-    is_expert: bool,
-    replicate_params_and_grads: bool = False,
-) -> Placements:
-    """Build MFSDP v2 placements for one dense or expert unit."""
-    # There is no HSDP/HFSDP special case:
-    # each axis takes the placements of its own strategy, so no_shard outer over
-    # ZeRO-3 inner is HSDP and ZeRO-1 outer over ZeRO-3 inner is HFSDP.
-    if is_expert:
-        has_outer = ddp_config.expert_num_distributed_optimizer_instances > 1
-        outer_strategy = ddp_config.expert_outer_dp_sharding_strategy
-        inner_strategy = get_sharding_strategy(ddp_config, is_expert_param=True)
-    else:
-        has_outer = ddp_config.num_distributed_optimizer_instances > 1
-        outer_strategy = ddp_config.outer_dp_sharding_strategy
-        inner_strategy = ddp_config.data_parallel_sharding_strategy
-
-    axes = (
-        (_DATA_PARALLEL_PLACEMENTS[outer_strategy], _DATA_PARALLEL_PLACEMENTS[inner_strategy])
-        if has_outer
-        else (_DATA_PARALLEL_PLACEMENTS[inner_strategy],)
+    axis = _DATA_PARALLEL_PLACEMENTS[inner_strategy]
+    placements = Placements(
+        dp_axes=[0],
+        parameter=[axis.parameter],
+        gradient=[axis.gradient],
+        optimizer=[axis.optimizer],
     )
-    if replicate_params_and_grads:
-        parameter = [Replicate()] * len(axes)
-        gradient = [Partial("avg")] * len(axes)
-    else:
-        parameter = [axis.parameter for axis in axes]
-        gradient = [axis.gradient for axis in axes]
-    return Placements(
-        dp_axes=list(range(len(axes))),
-        parameter=parameter,
-        gradient=gradient,
-        optimizer=[axis.optimizer for axis in axes],
-    )
+    return dp_mesh, placements
 
 
 def _build_hybrid_dp_mesh(outer_group, inner_group, device_type):
