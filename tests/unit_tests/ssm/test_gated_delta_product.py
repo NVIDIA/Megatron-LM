@@ -186,6 +186,7 @@ HAVE_CUDNN_CONV_GDP_DEPS = (
 )
 
 
+@pytest.mark.launch_on_gb200
 @pytest.mark.skipif(
     not HAVE_CUDNN_CONV_GDP_DEPS,
     reason="requires cuDNN GDP with strided cudnn.ops.causal_conv1d, mamba-ssm, einops, and causal-conv1d",
@@ -236,6 +237,7 @@ def test_cudnn_backend_uses_cudnn_causal_conv1d_and_matches_reference(
         Utils.destroy_model_parallel()
 
 
+@pytest.mark.launch_on_gb200
 @pytest.mark.skipif(
     not HAVE_CUDNN_CONV_GDP_DEPS,
     reason="requires cuDNN GDP with strided cudnn.ops.causal_conv1d, mamba-ssm, einops, and causal-conv1d",
