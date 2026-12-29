@@ -151,17 +151,79 @@ def configure_ddp_for_layer_wise_optimizer(
     )
 
 
-def _all_gather_param_group_metadata(param_group, pg_collection):
-    """Gather optimizer-group metadata within the group that owns the parameters."""
-    process_group = (
-        pg_collection.expt_dp
-        if param_group.get('is_expert_parallel', False)
-        else pg_collection.dp_cp
-    )
-    assert process_group is not None, "LayerWise optimizer checkpoint group is not initialized"
-    all_rank_groups = [None for _ in range(get_pg_size(process_group))]
-    torch.distributed.all_gather_object(all_rank_groups, param_group, group=process_group)
-    return all_rank_groups
+def _to_cpu(obj):
+    """Copy the tensors nested in dicts, lists and tuples of ``obj`` to CPU."""
+    if isinstance(obj, torch.Tensor):
+        return obj.detach().cpu()
+    if isinstance(obj, dict):
+        return {key: _to_cpu(value) for key, value in obj.items()}
+    if isinstance(obj, list):
+        return [_to_cpu(value) for value in obj]
+    if isinstance(obj, tuple):
+        return tuple(_to_cpu(value) for value in obj)
+    return obj
+
+
+def _sync_checkpoint_metadata(wrapped_sharded_state_dict, process_group):
+    """Give every rank the optimizer metadata of the ranks that own parameters.
+
+    LayerWise gives each parameter to a single rank, so a rank can own no parameter of a
+    sub-optimizer or of a param group: e.g. rank 0 when the data-parallel size exceeds the
+    number of parameters, or every rank of a pipeline stage without parameters of a group.
+    Such a rank has no ``common_step`` and stale group metadata (e.g. a group-level ``step``),
+    yet rank 0 writes the common state of the checkpoint.
+
+    One gather over all ranks of the optimizer collects this metadata; every rank then takes
+    ``common_step`` and each param group's metadata from the first rank that holds them, so the
+    common state is the same on every rank.
+
+    Args:
+        wrapped_sharded_state_dict: Sharded state dict of each sub-optimizer, keyed like the
+            chained optimizer state dict. Updated in place.
+        process_group: Group spanning every rank of this optimizer (``None`` for WORLD).
+    """
+    local_metadata = {}
+    for key, sd in wrapped_sharded_state_dict.items():
+        param_groups = [
+            (
+                bool(group['params'].unwrap()),
+                _to_cpu({k: v for k, v in group.items() if k != 'params'}),
+            )
+            for group in sd['optimizer']['param_groups']
+        ]
+        common_step = _to_cpu(sd['optimizer']['state'].get('common_step'))
+        local_metadata[key] = (common_step, param_groups)
+
+    all_metadata = [None] * torch.distributed.get_world_size(group=process_group)
+    torch.distributed.all_gather_object(all_metadata, local_metadata, group=process_group)
+
+    for key, sd in wrapped_sharded_state_dict.items():
+        common_step = next(
+            (metadata[key][0] for metadata in all_metadata if metadata[key][0] is not None), None
+        )
+        if common_step is not None:
+            sd['optimizer']['state']['common_step'] = common_step
+        param_groups = sd['optimizer']['param_groups']
+        for i, group in enumerate(param_groups):
+            owner_group = next(
+                (metadata[key][1][i][1] for metadata in all_metadata if metadata[key][1][i][0]),
+                None,
+            )
+            if owner_group is not None:
+                param_groups[i] = {**owner_group, 'params': group['params']}
+
+
+def _unsharded_bucket_params_list(bucket, group) -> List[List[torch.nn.Parameter]]:
+    """Per-rank bucket param lists for a group whose LayerWise owner list is ``None``.
+
+    A single-rank group owns every param of the bucket. A larger group reaches this only when
+    no rank owns a LayerWise param in it, so there is nothing to gather; the list still needs
+    one (empty) entry per rank to match the group size of the all-gather.
+    """
+    group_size = get_pg_size(group)
+    if group_size == 1:
+        return [list(bucket.params_list)]
+    return [[] for _ in range(group_size)]
 
 
 def _build_gtp_replica_fold(pg_collection, model_chunks) -> Dict[str, Tuple[int, int]]:
@@ -1225,9 +1287,7 @@ class LayerWiseDistributedOptimizer(ChainedOptimizer):
                                 if param in bucket.params:
                                     bucket_list.append(param)
                     else:
-                        # dp_cp_size == 1: single rank owns all params, no
-                        # all-gather needed but data structures must be initialized.
-                        bucket_params_list = [list(bucket.params_list)]
+                        bucket_params_list = _unsharded_bucket_params_list(bucket, self.dp_cp)
                     bucket.set_layerwise_params_list(bucket_params_list)
             # Do the same for expert parallel bucket groups.
             for group in model_chunk.expert_parallel_bucket_groups:
@@ -1243,9 +1303,7 @@ class LayerWiseDistributedOptimizer(ChainedOptimizer):
                                 if param in bucket.params:
                                     bucket_list.append(param)
                     else:
-                        # expt_dp_size == 1: single rank owns all params, no
-                        # all-gather needed but data structures must be initialized.
-                        bucket_params_list = [list(bucket.params_list)]
+                        bucket_params_list = _unsharded_bucket_params_list(bucket, self.expt_dp)
                     bucket.set_layerwise_params_list(bucket_params_list)
 
     @torch.no_grad()
@@ -1448,9 +1506,12 @@ class LayerWiseDistributedOptimizer(ChainedOptimizer):
     def sharded_state_dict(
         self, model_sharded_state_dict: ShardedStateDict, is_loading: bool = False, **kwargs
     ):
-        """
-        Sharded state dict for torch_dist format checkpointing.
-        For fixed DP usage only, set replica_id to 0 for all ShardedTensor.
+        """Sharded state dict for torch_dist format checkpointing.
+
+        Each LayerWise parameter is owned by a single rank of its data-parallel group (dp_cp
+        for dense, expt_dp for expert parameters), so the DP component of every replica_id is
+        cleared to mark the owner as the main replica. The saved optimizer state therefore does
+        not depend on the data-parallel size and can be loaded with a different one.
         """
         sharded_state_dict = super().sharded_state_dict(
             model_sharded_state_dict, is_loading, **kwargs
@@ -1459,7 +1520,7 @@ class LayerWiseDistributedOptimizer(ChainedOptimizer):
         # (E)GTP_remat-replicated -> (gtp_rank, gtp_remat_size), consumed by _fold_replica_id.
         gtp_fold = _build_gtp_replica_fold(self.pg_collection, self.model_chunks)
 
-        # for fixed DP usage only
+        # Only the owner rank holds a parameter's state: drop the DP coordinate.
         for sh_base in nested_values(sharded_state_dict):
             if hasattr(sh_base, 'replica_id'):
                 assert (
@@ -1478,7 +1539,11 @@ class LayerWiseDistributedOptimizer(ChainedOptimizer):
         else:
             wrapped_sharded_state_dict = sharded_state_dict
 
-        # Adjust dict rank 0 output correct global metadata into common_dict
+        # Rank 0 writes the common state, which must hold the metadata of the owner ranks.
+        # Loading takes the metadata from the checkpoint, so it needs no gather.
+        if not is_loading:
+            _sync_checkpoint_metadata(wrapped_sharded_state_dict, self.grad_stats_parallel_group)
+
         for sd in wrapped_sharded_state_dict.values():
             # wrap empty containers into LocalNonpersistentObject so it won't be saved/loaded
             # params is already wrapped, we only need to handle fp32_from_fp16_params and state
@@ -1494,15 +1559,4 @@ class LayerWiseDistributedOptimizer(ChainedOptimizer):
             # state is a single dict and will be empty if optimizer is fully empty
             if not sd['optimizer']['state']:
                 sd['optimizer']['state'] = LocalNonpersistentObject(sd['optimizer']['state'])
-            # group keys(e.g. 'step') might be missing or not updated
-            for i, group in enumerate(sd['optimizer']['param_groups']):
-                # keep local param tensor so we only gather metadata
-                local_params = group.pop('params')
-                # save whether this group is empty, so we can use non-empty rank for metadata
-                group['params'] = bool(local_params.unwrap())
-                all_rank_groups = _all_gather_param_group_metadata(group, self.pg_collection)
-                # find first non-empty group if it exists
-                nonempty_rank_group = next((g for g in all_rank_groups if g['params']), group)
-                nonempty_rank_group['params'] = local_params
-                sd['optimizer']['param_groups'][i] = nonempty_rank_group
         return sharded_state_dict
