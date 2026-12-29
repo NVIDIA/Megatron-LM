@@ -206,7 +206,7 @@ class _EngramTableMapping(MegatronParamMapping[checkpoint_io.EngramRowSource]):
         self.allow_hf_name_mismatch = True
         self._index, self._layer_tables, self._num_tables = index, layer_tables, num_tables
 
-    def resolve(self, captures: tuple[str, ...]) -> "_EngramTableMapping":
+    def resolve(self, captures: tuple[str, ...], *, from_hf: bool = False) -> "_EngramTableMapping":
         """Return this mapping: its names hold no wildcard, and a copy would collect alone."""
         return self
 

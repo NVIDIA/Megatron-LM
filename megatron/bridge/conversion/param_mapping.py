@@ -606,7 +606,7 @@ class MegatronParamMapping(ABC, Generic[WeightType]):
 
         return resolved_megatron_param, resolved_hf_param
 
-    def resolve(self, captures: Tuple[str, ...]) -> "MegatronParamMapping":
+    def resolve(self, captures: Tuple[str, ...], *, from_hf: bool = False) -> "MegatronParamMapping":
         """Create a new mapping with resolved wildcards.
 
         This default implementation works for mappings with a
@@ -614,6 +614,10 @@ class MegatronParamMapping(ABC, Generic[WeightType]):
 
         Args:
             captures (Tuple[str, ...]): Captured wildcard values.
+            from_hf (bool): Whether the captures were matched against the HF
+                pattern during a reverse (hf_to_megatron) lookup. Overrides
+                any wildcard-count heuristic for mappings whose Megatron and
+                HF patterns have the same number of wildcards.
 
         Returns:
             MegatronParamMapping: A new mapping instance with resolved names.
@@ -2147,7 +2151,7 @@ class AutoMapping(MegatronParamMapping[torch.Tensor]):
             result[key] = permuted_tensor
         return result
 
-    def resolve(self, captures: Tuple[str, ...]) -> "MegatronParamMapping":
+    def resolve(self, captures: Tuple[str, ...], *, from_hf: bool = False) -> "MegatronParamMapping":
         """Create a new mapping with resolved wildcards, preserving permute_dims."""
         resolved_megatron_param, resolved_hf_param = self._resolve_names(captures)
         resolved = type(self)(resolved_megatron_param, resolved_hf_param, self.permute_dims)
@@ -2435,7 +2439,7 @@ class QKVMapping(MegatronParamMapping[Dict[str, torch.Tensor]]):
 
         return quant_result
 
-    def resolve(self, captures: Tuple[str, ...]) -> "MegatronParamMapping":
+    def resolve(self, captures: Tuple[str, ...], *, from_hf: bool = False) -> "MegatronParamMapping":
         """Return a new *resolved* QKVMapping instance."""
         resolved_megatron_param, resolved_hf_param = self._resolve_names(captures)
 
@@ -2512,7 +2516,7 @@ class QKVGMapping(MegatronParamMapping[Dict[str, torch.Tensor]]):
             self.hf_param["g"]: g,
         }
 
-    def resolve(self, captures: Tuple[str, ...]) -> "MegatronParamMapping":
+    def resolve(self, captures: Tuple[str, ...], *, from_hf: bool = False) -> "MegatronParamMapping":
         resolved_megatron_param, resolved_hf_param = self._resolve_names(captures)
         return type(self)(
             resolved_megatron_param,
@@ -2591,7 +2595,7 @@ class KVMapping(MegatronParamMapping[Dict[str, torch.Tensor]]):
 
         return {self.hf_param["k"]: k, self.hf_param["v"]: v}
 
-    def resolve(self, captures: Tuple[str, ...]) -> "MegatronParamMapping":
+    def resolve(self, captures: Tuple[str, ...], *, from_hf: bool = False) -> "MegatronParamMapping":
         resolved_megatron_param, resolved_hf_param = self._resolve_names(captures)
         return type(self)(resolved_megatron_param, resolved_hf_param["k"], resolved_hf_param["v"])
 
@@ -2921,7 +2925,7 @@ class GDNLinearMapping(MegatronParamMapping[Dict[str, torch.Tensor]]):
 
         return {self.hf_param["qkvz"]: qkvz, self.hf_param["ba"]: ba}
 
-    def resolve(self, captures: Tuple[str, ...]) -> "MegatronParamMapping":
+    def resolve(self, captures: Tuple[str, ...], *, from_hf: bool = False) -> "MegatronParamMapping":
         """Return a new *resolved* GDNLinearMapping instance."""
         resolved_megatron_param, resolved_hf_param = self._resolve_names(captures)
 
@@ -3018,7 +3022,7 @@ class GDNLinearMappingSeparate(MegatronParamMapping[Dict[str, torch.Tensor]]):
     # --------------------------------------------------------------------- #
     # Pattern resolution
     # --------------------------------------------------------------------- #
-    def resolve(self, captures: Tuple[str, ...]) -> "MegatronParamMapping":
+    def resolve(self, captures: Tuple[str, ...], *, from_hf: bool = False) -> "MegatronParamMapping":
         resolved_megatron_param, resolved_hf_param = self._resolve_names(captures)
         return type(self)(
             resolved_megatron_param,
@@ -3156,7 +3160,7 @@ class ConcatenatedQKVMapping(MegatronParamMapping[Dict[str, torch.Tensor]]):
 
         return {str(self.hf_param): torch.cat((q, k, v), dim=0)}
 
-    def resolve(self, captures: Tuple[str, ...]) -> "MegatronParamMapping":
+    def resolve(self, captures: Tuple[str, ...], *, from_hf: bool = False) -> "MegatronParamMapping":
         """Return a new *resolved* QKVMapping instance."""
         resolved_megatron_param, resolved_hf_param = self._resolve_names(captures)
 
@@ -3458,7 +3462,7 @@ class GatedMLPMapping(MegatronParamMapping[Dict[str, torch.Tensor]]):
 
         return quant_result
 
-    def resolve(self, captures: Tuple[str, ...]) -> "MegatronParamMapping":
+    def resolve(self, captures: Tuple[str, ...], *, from_hf: bool = False) -> "MegatronParamMapping":
         """Return a new *resolved* GatedMLPMapping instance."""
         resolved_megatron_param, resolved_hf_param = self._resolve_names(captures)
 
@@ -3639,7 +3643,7 @@ class FusedExpertMapping(AutoMapping):
         # is already TP-sharded and would fail for TP > 1.
         return super().hf_to_megatron(expert_weight, megatron_module)
 
-    def resolve(self, captures: Tuple[str, ...]) -> "MegatronParamMapping":
+    def resolve(self, captures: Tuple[str, ...], *, from_hf: bool = False) -> "MegatronParamMapping":
         resolved_megatron_param, resolved_hf_param = self._resolve_names(captures)
         return type(self)(
             resolved_megatron_param, resolved_hf_param, self.permute_dims, self.transpose_on_export
@@ -3780,7 +3784,7 @@ class FusedGatedExpertMapping(AutoMapping):
             fused[base_name] = torch.cat([tensor, up_tensor], dim=concat_dim)
         return fused
 
-    def resolve(self, captures: Tuple[str, ...]) -> "MegatronParamMapping":
+    def resolve(self, captures: Tuple[str, ...], *, from_hf: bool = False) -> "MegatronParamMapping":
         resolved_megatron_param, resolved_hf_param = self._resolve_names(captures)
         return type(self)(
             resolved_megatron_param, resolved_hf_param, self.permute_dims, self.transpose_on_export
@@ -4563,7 +4567,7 @@ class HCAlphaMapping(MegatronParamMapping):
         # the index-0 key, so skip the strict hf_keys presence check.
         self.allow_hf_name_mismatch = index != 0
 
-    def resolve(self, captures):
+    def resolve(self, captures, *, from_hf: bool = False):
         resolved_mg, resolved_hf = self._resolve_names(captures)
         return HCAlphaMapping(resolved_mg, resolved_hf, self._index)
 
@@ -4602,7 +4606,7 @@ class InitOnlyMapping(MegatronParamMapping[torch.Tensor]):
         super().__init__(megatron_param=megatron_param, hf_param=megatron_param + ".__init_only__")
         self.allow_hf_name_mismatch = True
 
-    def resolve(self, captures):
+    def resolve(self, captures, *, from_hf: bool = False):
         resolved_mg, _ = self._resolve_names(captures)
         return InitOnlyMapping(resolved_mg)
 

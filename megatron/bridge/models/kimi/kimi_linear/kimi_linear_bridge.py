@@ -53,7 +53,7 @@ class _ReshapedColumnParallelMapping(ColumnParallelMapping):
         super().__init__(megatron_param, hf_param)
         self._hf_shape = hf_shape
 
-    def resolve(self, captures):
+    def resolve(self, captures, *, from_hf: bool = False):
         resolved_mg, resolved_hf = self._resolve_names(captures)
         return _ReshapedColumnParallelMapping(resolved_mg, resolved_hf, self._hf_shape)
 

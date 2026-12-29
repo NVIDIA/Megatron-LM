@@ -359,11 +359,13 @@ class _HFNameSuffixMapping:
         # Delegate everything else (e.g., broadcast/gather helpers, megatron_param, etc.)
         return getattr(self._base_mapping, name)
 
-    def resolve(self, captures: Tuple[str, ...]) -> "_HFNameSuffixMapping":
+    def resolve(self, captures: Tuple[str, ...], *, from_hf: bool = False) -> "_HFNameSuffixMapping":
         # Preserve wildcard resolution behavior if the base mapping supports it.
         if hasattr(self._base_mapping, "resolve"):
             return _HFNameSuffixMapping(
-                self._base_mapping.resolve(captures), self._suffix, self.scale_block_size
+                self._base_mapping.resolve(captures, from_hf=from_hf),
+                self._suffix,
+                self.scale_block_size,
             )
         return _HFNameSuffixMapping(self._base_mapping, self._suffix, self.scale_block_size)
 

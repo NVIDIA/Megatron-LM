@@ -229,7 +229,7 @@ class _ColumnParallelConcatMapping(MegatronParamMapping[dict]):
         self._hf_order = hf_params
         self._tp_mapping = ColumnParallelMapping(megatron_param, megatron_param)
 
-    def resolve(self, captures):
+    def resolve(self, captures, *, from_hf: bool = False):
         resolved_mg, resolved_hf = self._resolve_names(captures)
         return _ColumnParallelConcatMapping(resolved_mg, list(resolved_hf.values()))
 
@@ -332,7 +332,7 @@ class _EhProjSplitMapping(MegatronParamMapping[torch.Tensor]):
         self._index = index
         self.allow_hf_name_mismatch = True
 
-    def resolve(self, captures):
+    def resolve(self, captures, *, from_hf: bool = False):
         resolved_mg, resolved_hf = self._resolve_names(captures)
         return _EhProjSplitMapping(resolved_mg, resolved_hf, self._index)
 

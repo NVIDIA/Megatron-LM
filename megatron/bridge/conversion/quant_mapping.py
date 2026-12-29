@@ -68,7 +68,7 @@ class AmaxFanoutMapping(AmaxMapping):
         weight = next(iter(base.values()))
         return {t: weight for t in self.hf_targets}
 
-    def resolve(self, captures: tuple[str, ...]):
+    def resolve(self, captures: tuple[str, ...], *, from_hf: bool = False):
         """Resolve wildcards for both megatron_param and all HF targets."""
         resolved_megatron_param = self.megatron_param
         capture_index = 0
@@ -131,8 +131,8 @@ class _DerivedAmaxMapping(AmaxMapping):
         """The source mapping owns wildcard validation and resolution."""
         return
 
-    def resolve(self, captures: tuple[str, ...]) -> MegatronParamMapping:
-        resolved_source = self.source_mapping.resolve(captures)
+    def resolve(self, captures: tuple[str, ...], *, from_hf: bool = False) -> MegatronParamMapping:
+        resolved_source = self.source_mapping.resolve(captures, from_hf=from_hf)
         resolved_mappings = convert_to_amax_map([resolved_source], self.mapped_name)
         if len(resolved_mappings) != 1 or isinstance(resolved_mappings[0], _DerivedAmaxMapping):
             raise ValueError(
@@ -257,7 +257,7 @@ class MoeAmaxFanoutMapping(AmaxMapping):
                 result[pattern] = weight
         return result
 
-    def resolve(self, captures: tuple[str, ...]) -> "MoeAmaxFanoutMapping":
+    def resolve(self, captures: tuple[str, ...], *, from_hf: bool = False) -> "MoeAmaxFanoutMapping":
         """Resolve layer wildcards while preserving the HF expert wildcard."""
         megatron_wildcards = self._count_wildcard_groups(self.megatron_param)
         resolved_megatron_param = self._resolve_pattern(

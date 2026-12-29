@@ -118,7 +118,7 @@ class MuseGlimmerQKVGMapping(MegatronParamMapping[dict[str, torch.Tensor]]):
             hf_param["gate"]: gate.reshape(-1, config.hidden_size),
         }
 
-    def resolve(self, captures: tuple[str, ...]) -> "MuseGlimmerQKVGMapping":
+    def resolve(self, captures: tuple[str, ...], *, from_hf: bool = False) -> "MuseGlimmerQKVGMapping":
         megatron_param, hf_param = self._resolve_names(captures)
         return type(self)(
             megatron_param, q=hf_param["q"], k=hf_param["k"], v=hf_param["v"], gate=hf_param["gate"]
