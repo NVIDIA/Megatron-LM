@@ -405,7 +405,7 @@ def test_kda_gdn_recompute_replays_custom_recipe():
         def run(module, config, hidden_states):
             # KDA's enclosing layer supplies the forward quantization context.
             with get_quantization_context(config):
-                output, _ = module(hidden_states, None)
+                output, _ = module(hidden_states)
             output.float().sum().backward()
             grads = {
                 name: parameter.grad.detach().clone()
