@@ -8,7 +8,7 @@ import pytest
 import torch
 import torch.nn.functional as F
 
-from megatron.core.tensor_parallel.vocab_parallel_lookup import HAVE_TRITON, vocab_parallel_lookup
+from megatron.core.ops.embedding.vocab_parallel_lookup import HAVE_TRITON, vocab_parallel_lookup
 from tests.unit_tests.determinism.kernels.harness import assert_replays_bit_exact, seeded
 
 pytestmark = pytest.mark.skipif(

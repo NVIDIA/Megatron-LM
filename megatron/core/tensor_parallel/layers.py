@@ -17,6 +17,10 @@ from typing_extensions import override
 from megatron.core.inference.utils import InferenceMode
 from megatron.core.model_parallel_config import ModelParallelConfig
 from megatron.core.ops.collectives.ordered_reduce import use_ordered_tp_reduce
+from megatron.core.ops.embedding.vocab_parallel_lookup import (
+    HAVE_TRITON as HAVE_VOCAB_PARALLEL_LOOKUP,
+)
+from megatron.core.ops.embedding.vocab_parallel_lookup import vocab_parallel_lookup
 from megatron.core.parallel_state import (
     get_expert_gtp_weight_remat_rank,
     get_global_memory_buffer,
@@ -47,8 +51,6 @@ from .mappings import (
 )
 from .random import get_cuda_rng_tracker, get_expert_parallel_rng_tracker_name
 from .utils import VocabUtility
-from .vocab_parallel_lookup import HAVE_TRITON as HAVE_VOCAB_PARALLEL_LOOKUP
-from .vocab_parallel_lookup import vocab_parallel_lookup
 
 _grad_accum_fusion_available = True
 try:

@@ -1103,7 +1103,7 @@ KERNELS: Tuple[KernelEntry, ...] = (
     ),
     KernelEntry(
         name="vocab_parallel_lookup",
-        sources=("megatron/core/tensor_parallel/vocab_parallel_lookup.py",),
+        sources=("megatron/core/ops/embedding/vocab_parallel_lookup.py",),
         tests=(K + "test_vocab_parallel_lookup.py",),
         kind="triton",
         training_path=False,
