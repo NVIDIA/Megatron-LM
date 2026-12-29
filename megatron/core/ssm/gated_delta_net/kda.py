@@ -56,6 +56,20 @@ except ImportError:
     fused_streamed_pre_kda = None
 
 
+def bucket_cu_seqlens_pow2(cu_seqlens: torch.Tensor) -> torch.Tensor:
+    """Pad `cu_seqlens` with trailing zero-length sentinel docs `[T, T, ...]` to next power-of-2 N.
+
+    Empty `[T, T]` spans perform zero work and emit zero gradients (`0.000e+00` bit-exact parity
+    on both cuDNN FROST and fused Triton KDA kernels), collapsing unbounded per-document-count
+    JIT compilations on real packed-THD corpora down to O(log2 T) cached shapes.
+    """
+    n = int(cu_seqlens.shape[0]) - 1
+    if n <= 1 or (n & (n - 1)) == 0:
+        return cu_seqlens
+    target_n = 1 << n.bit_length()
+    return torch.cat([cu_seqlens, cu_seqlens[-1:].expand(target_n - n)], dim=0)
+
+
 @dataclass
 class KimiDeltaAttentionSubmodules(GatedDeltaNetSubmodules):
     """Submodules used by Kimi Delta Attention."""
@@ -876,7 +890,15 @@ class KimiDeltaAttention(_GDNBase):
             use_gate_in_kernel=self.use_gate_in_kernel,
             safe_gate=getattr(self.config, "kda_safe_gate", False),
             lower_bound=getattr(self.config, "kda_lower_bound", None),
-            cu_seqlens=cu_seqlens_q,
+            cu_seqlens=(
+                bucket_cu_seqlens_pow2(cu_seqlens_q)
+                if (
+                    cu_seqlens_q is not None
+                    and cp_size_chunkwise == 1
+                    and getattr(self.config, "kda_bucket_cu_seqlens_pow2", False)
+                )
+                else cu_seqlens_q
+            ),
             cp_context=chunkwise_cp_context,
         )
         nvtx_range_pop(suffix="gated_delta_rule")
