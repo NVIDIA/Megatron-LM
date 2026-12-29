@@ -110,7 +110,9 @@ class DistributedDataParallel(_BaseDataParallel):
 
     @staticmethod
     def _validate_config(
-        config: TransformerConfig, ddp_config: DistributedDataParallelConfig
+        config: TransformerConfig,
+        ddp_config: DistributedDataParallelConfig,
+        full_param_layout: Optional[FullParamLayout] = None,
     ) -> None:
         """Validate resolved buffer policy and model settings before wrapper setup."""
         if not is_torch_min_version("2.6.0"):
@@ -136,6 +138,17 @@ class DistributedDataParallel(_BaseDataParallel):
                 or config.external_cuda_graph
             ):
                 raise ValueError("Owner-sharded dense gradients do not support CUDA graphs")
+            if not ddp_config.use_distributed_optimizer and full_param_layout is None:
+                raise ValueError(
+                    "Owner-sharded dense gradients require a distributed optimizer "
+                    "or an explicit full_param_layout"
+                )
+            # The combined 1F1B schedule calls the unwrapped model's plan directly,
+            # bypassing the microbatch boundary in DistributedDataParallel.forward.
+            if config.overlap_moe_expert_parallel_comm:
+                raise ValueError(
+                    "Owner-sharded dense gradients do not support overlap_moe_expert_parallel_comm"
+                )
             if (
                 ddp_config.num_distributed_optimizer_instances != 1
                 or ddp_config.overlap_param_gather
@@ -189,7 +202,7 @@ class DistributedDataParallel(_BaseDataParallel):
         full_param_layout: Optional[FullParamLayout] = None,
     ):
         ddp_config.finalize()
-        self._validate_config(config, ddp_config)
+        self._validate_config(config, ddp_config, full_param_layout)
         super().__init__(config=config, module=module)
         if has_config_logger_enabled(config):
             log_config_to_disk(config, locals(), prefix=type(self).__name__)

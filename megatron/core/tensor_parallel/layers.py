@@ -773,14 +773,18 @@ class LinearWithGradAccumulationAndAsyncCommunication(torch.autograd.Function):
         output_dtype,
     ):
         """Forward."""
-        if (
-            gradient_accumulation_fusion
-            and not hasattr(weight, "_dense_owner_grad")
-            and hasattr(weight, "main_grad")
-        ):
-            main_grad = weight.main_grad
-        else:
-            main_grad = None
+        # Checkpoint hooks may unpack a plain Tensor without the owner's Python
+        # attributes. Keep the parameter, but resolve its transient buffer in backward.
+        ctx.owner_weight = (
+            weight
+            if gradient_accumulation_fusion and hasattr(weight, "_dense_owner_grad")
+            else None
+        )
+        main_grad = (
+            getattr(weight, "main_grad", None)
+            if gradient_accumulation_fusion and ctx.owner_weight is None
+            else None
+        )
         ctx.save_for_backward(input, weight)
 
         if gtp_remat_size > 1:
@@ -843,7 +847,7 @@ class LinearWithGradAccumulationAndAsyncCommunication(torch.autograd.Function):
         handle = None
         tp_group = ctx.tp_group
 
-        if ctx.gradient_accumulation_fusion and not hasattr(weight, "_dense_owner_grad"):
+        if ctx.gradient_accumulation_fusion and ctx.owner_weight is None:
             weight.main_grad = main_grad
 
         wgrad_compute = True
@@ -900,6 +904,10 @@ class LinearWithGradAccumulationAndAsyncCommunication(torch.autograd.Function):
             # reduce scatter is scheduled before the weight gradient computation
 
         if ctx.gradient_accumulation_fusion:
+            # dgrad used the saved tensor. Both the wgrad destination and the DDP
+            # accumulation flag belong to the original owner parameter.
+            if ctx.owner_weight is not None:
+                weight = ctx.owner_weight
             if wgrad_compute:
                 # In case of Megatron-FSDP, need to create main grad buffers in-place
                 if hasattr(weight, "__fsdp_param__"):
