@@ -281,15 +281,15 @@ def _get_mtp_loss_scale(config, device: torch.device) -> torch.Tensor:
     return _compute_loss_scale(config, device)
 
 
-def _set_mtp_loss_scale(config, device: torch.device, num_microbatches: int) -> None:
+def _set_mtp_loss_scale(config, device: torch.device, num_microbatches: int) -> torch.Tensor:
     """Publish the MTP loss scale so MTP backward (deferred or early) matches the main loss."""
     from megatron.core.transformer.multi_token_prediction import MTPLossAutoScaler
 
     loss_scale = _get_mtp_loss_scale(config, device)
-    if config.calculate_per_token_loss:
-        MTPLossAutoScaler.set_loss_scale(loss_scale)
-    else:
-        MTPLossAutoScaler.set_loss_scale(loss_scale / num_microbatches)
+    if not config.calculate_per_token_loss:
+        loss_scale = loss_scale / num_microbatches
+    MTPLossAutoScaler.set_loss_scale(loss_scale)
+    return loss_scale
 
 
 def _get_experimental_attention_variant_loss_scale_func(config):
@@ -328,7 +328,9 @@ def set_auxiliary_loss_scales(
     # Set the loss scale for the auxiliary loss of the MoE layer.
     # Since we use a trick to do backward on the auxiliary loss, we need to set the scale
     # explicitly.
-    if getattr(config, 'num_moe_experts', None) is not None or getattr(config, '_hybrid_has_moe_layers', False):
+    if getattr(config, 'num_moe_experts', None) is not None or getattr(
+        config, '_hybrid_has_moe_layers', False
+    ):
         device = device_fn()
         loss_scale = _get_moe_loss_scale(config, device)
         # Set the loss scale
@@ -536,6 +538,7 @@ def forward_step(
     set_input_tensor = get_attr_wrapped_model(model, "set_input_tensor")
     set_input_tensor(input_tensor)
 
+    tv_scale_scope = contextlib.nullcontext()
     # With mtp_loss_early_backward the MTP heads run their backward inside the forward pass,
     # so the MTP loss scale must already be current before the model is called. The scale is
     # refreshed again after the forward (below) for the deferred path.
@@ -544,15 +547,19 @@ def forward_step(
         and getattr(config, 'mtp_loss_early_backward', False)
         and torch.cuda.is_available()
     ):
-        _set_mtp_loss_scale(
+        mtp_scale = _set_mtp_loss_scale(
             config, torch.device('cuda', torch.cuda.current_device()), num_microbatches
         )
+        if getattr(config, "mtp_tv_full_graph_early_backward", False):
+            from megatron.core.transformer.multi_token_prediction import graph_tv_scale_scope
+
+            tv_scale_scope = graph_tv_scale_scope(mtp_scale)
 
     if config.enable_autocast:
         context_manager = torch.autocast("cuda", dtype=config.autocast_dtype)
     else:
         context_manager = contextlib.nullcontext()
-    with context_manager:
+    with context_manager, tv_scale_scope:
         if checkpoint_activations_microbatch is None:
             output_tensor, loss_func = forward_step_func(data_iterator, model)
         else:
@@ -815,6 +822,14 @@ def forward_backward_no_pipelining(
     if no_sync_func is None:
         no_sync_func = contextlib.nullcontext
 
+    visits = None
+    if not forward_only and getattr(config, "gtp_visit_prefetch", False):
+        from megatron.core.tensor_parallel.gtp_visits import active_schedule
+
+        visits = active_schedule()
+        if visits is None:
+            raise RuntimeError("Visit prefetch requires a scheduled training update")
+
     model_type = get_model_type(model)
 
     forward_data_store = []
@@ -841,6 +856,8 @@ def forward_backward_no_pipelining(
     else:
         with no_sync_func():
             for i in range(num_microbatches - 1):
+                if visits is not None:
+                    visits.begin_microbatch()
                 output_tensor, num_tokens = forward_step(
                     forward_step_func,
                     data_iterator,
@@ -857,6 +874,8 @@ def forward_backward_no_pipelining(
                 total_num_tokens += num_tokens
                 if not forward_only:
                     backward_step(input_tensor, output_tensor, output_tensor_grad, config)
+                    if visits is not None:
+                        visits.end_microbatch()
                     # Release the autograd graph head before the next forward_step.
                     # Without this, the previous microbatch's output_tensor stays
                     # live until the next iteration rebinds the variable, deferring
@@ -866,6 +885,8 @@ def forward_backward_no_pipelining(
                     del output_tensor
         # Run computation for last microbatch out of context handler (want to
         # synchronize gradients).
+        if visits is not None:
+            visits.begin_microbatch()
         output_tensor, num_tokens = forward_step(
             forward_step_func,
             data_iterator,
@@ -886,6 +907,8 @@ def forward_backward_no_pipelining(
 
         if not forward_only:
             backward_step(input_tensor, output_tensor, output_tensor_grad, config)
+            if visits is not None:
+                visits.end_microbatch()
             del output_tensor
 
     if config.finalize_model_grads_func is not None and not forward_only:
@@ -968,7 +991,7 @@ def get_pp_rank_microbatches(
     *,
     batch_p2p_comm: bool = False,
 ):
-    """Return total visits, whether to receive the first gradient in cooldown, warmup and steady visits.
+    """Return visit counts and whether cooldown receives the first gradient.
 
     A batched P2P rank whose last forward lands exactly at the ordinary 1F1B
     boundary receives its first gradient in that same NCCL group. Although it
@@ -2148,6 +2171,12 @@ def forward_backward_pipelining_with_interleaving(
             if recv_next:
                 output_tensor_grads[next_backward_model_chunk_id].append(output_tensor_grad)
 
+    # With retained outputs the next forward retires the preceding send.
+    # The final send has no successor. Join it before cooldown can release
+    # the corresponding output during backward.
+    if send_next_wait_handle is not None:
+        send_next_wait_handle.wait()
+        send_next_wait_handle = None
     deallocate_output_tensor(output_tensor, config.deallocate_pipeline_outputs)
     nvtx_range_pop(suffix="steady")
 

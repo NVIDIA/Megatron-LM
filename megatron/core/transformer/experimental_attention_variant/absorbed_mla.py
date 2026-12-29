@@ -55,6 +55,7 @@ from megatron.core.transformer.enums import AttnMaskType
 from megatron.core.transformer.experimental_attention_variant.head_batched_matmul import (
     head_batched_matmul,
 )
+from megatron.core.transformer.loop.live_recompute import requested as live_recompute_requested
 from megatron.core.transformer.mla_qk_norm_config import QKNormConfigResolver
 from megatron.core.transformer.spec_utils import ModuleSpec, build_module, get_module
 from megatron.core.transformer.transformer_config import MLATransformerConfig
@@ -561,19 +562,22 @@ class AbsorbedMLASelfAttention(Attention):
                 self.config.num_attention_heads, (self.config.qk_head_dim, self.config.v_head_dim)
             )
 
+        latent_eps = self.config.attention_latent_norm_epsilon
+        if getattr(self.config, "glm54_release_accuracy", False):
+            latent_eps = 1e-5
         if self.config.q_lora_rank is not None:
             self.q_layernorm = build_module(
                 layer_classes["q_layernorm"],
                 hidden_size=self.config.q_lora_rank,
                 config=self.config,
-                eps=self.config.attention_latent_norm_epsilon,
+                eps=latent_eps,
             )
 
         self.kv_layernorm = build_module(
             layer_classes["kv_layernorm"],
             hidden_size=self.config.kv_lora_rank,
             config=self.config,
-            eps=self.config.attention_latent_norm_epsilon,
+            eps=latent_eps,
         )
 
     def get_query_key_value_tensors(
@@ -767,7 +771,28 @@ class AbsorbedMLASelfAttention(Attention):
             q = q.view(*q.size()[:-1], self.num_attention_heads_per_partition, self.q_head_dim)
             k_up_weight, _ = self._get_kv_up_weights()
 
-            if not self.use_rope:
+            if getattr(self.config, "loop_direct_query_rope", False):
+                # Keep this inside the same selective checkpoint. The K weight
+                # is the original strided view of the combined K/V parameter.
+                if not (
+                    thd_packed_seq
+                    and use_fused_rope
+                    and cu_seqlens_q is not None
+                    and packed_seq_params.cp_partition_mode == "zigzag"
+                ):
+                    raise ValueError("Direct query RoPE requires fused packed zigzag MLA")
+                from . import direct_query_rope
+
+                q_absorbed = direct_query_rope.fused_mla_project_query_rope(
+                    q,
+                    k_up_weight,
+                    rotary_pos_cos,
+                    rotary_pos_sin,
+                    cu_seqlens_q,
+                    effective_cp_group.rank(),
+                    effective_cp_group.size(),
+                )
+            elif not self.use_rope:
                 q_absorbed = head_batched_matmul(q, k_up_weight)
                 assert q_absorbed.size(-1) == self.config.kv_lora_rank
             elif use_fused_rope:
@@ -882,7 +907,13 @@ class AbsorbedMLASelfAttention(Attention):
 
             return q_absorbed, kv_compressed
 
-        if self.recompute_up_proj:
+        use_up_proj_ckpt = self.recompute_up_proj or live_recompute_requested("mla_up_proj")
+        if use_up_proj_ckpt:
+            from megatron.core.transformer.forward_replay import routing_tape_active
+
+            if routing_tape_active():
+                use_up_proj_ckpt = False
+        if use_up_proj_ckpt:
             # Quantized replay is safe here for the same reason as in MLASelfAttention:
             # CheckpointWithoutOutput records the forward recipe/amax state and replays
             # under the recorded fp8_autocast, and the only quantized op inside
@@ -1162,6 +1193,16 @@ class AbsorbedMLASelfAttention(Attention):
                 "Repeated-MTP latent_kv sharing does not support selective core_attn recompute."
             )
 
+        if getattr(self.config, "glm54_release_accuracy", False):
+            if key_value_states is not None or self.linear_gate is not None:
+                raise ValueError("GLM-5.4 release MLA requires ungated self-attention")
+            return (
+                self.core_attention.forward_release(
+                    self, hidden_states, attention_mask, packed_seq_params, position_ids
+                ),
+                None,
+            )
+
         # Set the right cp group for dynamic-cp. Downstream RoPE and CSA core
         # attention use self.pg_collection.cp, which must point at this
         # microbatch's dynamic CP group. Restored before returning.
@@ -1297,8 +1338,7 @@ class AbsorbedMLASelfAttention(Attention):
             self.config.v_head_dim * self.num_attention_heads_per_partition
         )
 
-        if self.recompute_up_proj:
-            assert self.qkv_up_checkpoint is not None
+        if self.qkv_up_checkpoint is not None:
             self.qkv_up_checkpoint.discard_output_and_register_recompute(core_attn_out)
             self.qkv_up_checkpoint = None
 

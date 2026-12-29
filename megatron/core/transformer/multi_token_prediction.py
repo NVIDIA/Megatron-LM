@@ -1017,7 +1017,9 @@ def mtp_on_this_rank(
         layout = _config.pipeline_model_parallel_layout
         mtp_num_layers = _config.mtp_num_layers
         shifted_heads = uses_split_mtp_heads(_config)
-        include_loss_stage = include_loss_stage or bool(getattr(_config, "loop_ring_mtp_split_depth", 0))
+        include_loss_stage = include_loss_stage or bool(
+            getattr(_config, "loop_ring_mtp_split_depth", 0)
+        )
     if layout is None and mtp_num_layers is None:
         # No MTP layers anywhere, so the pipeline rank is not needed.
         return False
@@ -1052,7 +1054,9 @@ def mtp_on_this_rank(
             if pp_size is None:
                 pp_size = parallel_state.get_pipeline_model_parallel_world_size()
             mtp_stage = pp_size - (2 if shifted_heads else 1)
-            mtp_on_this_rank = pp_rank == mtp_stage or (include_loss_stage and pp_rank == pp_size - 1)
+            mtp_on_this_rank = pp_rank == mtp_stage or (
+                include_loss_stage and pp_rank == pp_size - 1
+            )
             if mtp_on_this_rank and not ignore_virtual and vp_size not in (None, 1):
                 assert (
                     vp_stage is not None
@@ -1137,14 +1141,14 @@ def get_mtp_num_layers_to_build(
         if vp_size not in (None, 1):
             assert vp_stage is not None, "vp_stage must be passed if virtual pipeline is enabled"
         is_last_vp_stage = vp_size in (None, 1) or vp_stage == vp_size - 1
-        mtp_stage = config.pipeline_model_parallel_size - (
-            2 if uses_split_mtp_heads(config) else 1
-        )
+        mtp_stage = config.pipeline_model_parallel_size - (2 if uses_split_mtp_heads(config) else 1)
         split_depth = getattr(config, "loop_ring_mtp_split_depth", 0)
         if split_depth and is_last_vp_stage and pp_rank == config.pipeline_model_parallel_size - 1:
             return config.mtp_num_layers - split_depth
         num_layers_to_build = (
-            (split_depth or config.mtp_num_layers) if pp_rank == mtp_stage and is_last_vp_stage else 0
+            (split_depth or config.mtp_num_layers)
+            if pp_rank == mtp_stage and is_last_vp_stage
+            else 0
         ) or 0
     return num_layers_to_build
 
@@ -1203,12 +1207,85 @@ class _OffloadedTVTeacher:
         self.device = logits.device
 
     def offload(self):
+        """Move the shared teacher logits to CPU after the last forward uses them."""
         self.logits = self.logits.cpu()
 
     def get(self) -> Tensor:
+        """Bring the teacher logits back once for all draft replays."""
         if self.logits.device != self.device:
             self.logits = self.logits.to(self.device)
         return self.logits
+
+
+_GRAPH_TV_SCALE: ContextVar[Optional[Tensor]] = ContextVar("graph_tv_scale", default=None)
+
+
+@contextmanager
+def graph_tv_scale_scope(scale: Tensor):
+    """Bind the scheduler's device scale only for the current microbatch forward."""
+    if scale.dtype != torch.float32 or scale.numel() != 1 or scale.requires_grad:
+        raise ValueError("Graph TV requires a detached scalar FP32 loss scale.")
+    token = _GRAPH_TV_SCALE.set(scale)
+    try:
+        yield
+    finally:
+        _GRAPH_TV_SCALE.reset(token)
+
+
+class _GraphTVGradInjector(torch.autograd.Function):
+    """Connect each draft to its own rows in a single microbatch-local gradient buffer."""
+
+    @staticmethod
+    def forward(ctx, main, packed_grads, *drafts):
+        """Keep the precomputed draft gradients alive until the main backward."""
+        if len(drafts) != packed_grads.size(0) or packed_grads.requires_grad:
+            raise RuntimeError("Invalid graph TV gradient buffer.")
+        # The gradient allocation has a consumer in the captured outer backward.
+        # Saving it here keeps the storage live through that use in the graph pool.
+        ctx.save_for_backward(packed_grads)
+        return main
+
+    @staticmethod
+    def backward(ctx, main_grad):
+        """Pass through the main gradient and return one gradient per draft."""
+        (packed_grads,) = ctx.saved_tensors
+        return main_grad, None, *packed_grads.unbind(0)
+
+
+def _inject_tv_chunk_gradients(
+    draft_distance: Callable,
+    depth_args: list,
+    rows: slice,
+    chain_mask: Tensor,
+    scale: float,
+    normalizer: Tensor,
+    per_token: bool,
+    acceptance_out: Tensor,
+    prefix_out: Tensor,
+    *,
+    upstream_scale: Optional[Tensor] = None,
+) -> tuple[Tensor, ...]:
+    """Differentiate one token slice jointly across depths, stopping at the draft inputs."""
+    inputs = []
+    distances = []
+    for hidden, target, indices, valid, halo in depth_args:
+        leaf = hidden[rows].detach().requires_grad_(True)
+        inputs.append(leaf)
+        distances.append(draft_distance(leaf, target, indices[rows], valid[rows], halo))
+
+    # Later depths contribute to the gradient of every earlier acceptance.
+    acceptance = 1.0 - torch.stack(distances)
+    loss, prefixes = mtp_e2e_prefix_objective(acceptance)
+    acceptance_out[:, rows].copy_(acceptance.detach())
+    prefix_out[:, rows].copy_(prefixes.detach())
+    term = scale * (loss * chain_mask[rows])
+    term = term * normalizer if per_token else term / normalizer
+    # The schedule publishes the same FP32 scale as MTPLossAutoScaler before
+    # forward. Scaling a stored BF16 dHidden afterwards changes rounding.
+    if upstream_scale is None:
+        upstream_scale = MTPLossAutoScaler.main_loss_backward_scale
+    upstream = torch.ones_like(term) * upstream_scale
+    return torch.autograd.grad(term, inputs, grad_outputs=upstream)
 
 
 def _process_mtp_e2e_tv_loss(
@@ -1238,6 +1315,19 @@ def _process_mtp_e2e_tv_loss(
     """
     hidden_states = hidden_states_list[0]
     logits_are_vocab_sharded = _mtp_logits_are_vocab_sharded(output_layer, runtime_gather_output)
+    early = (
+        is_training
+        and torch.is_grad_enabled()
+        and getattr(config, "mtp_loss_early_backward", False)
+    )
+    graph_tv = early and getattr(config, "mtp_tv_full_graph_early_backward", False)
+    graph_scale = None
+    if graph_tv:
+        graph_scale = _GRAPH_TV_SCALE.get()
+        if graph_scale is None or graph_scale.device != output_weight.device:
+            raise RuntimeError("Graph TV needs the current microbatch's device loss scale.")
+    if early and (not config.mtp_detach_heads or output_weight.requires_grad):
+        raise ValueError("Early TV backward requires detached output weights and MTP inputs.")
 
     # Project the frozen backbone once, then align each target distribution by
     # rolling logits. Re-projecting one shifted hidden tensor per MTP depth would
@@ -1268,6 +1358,8 @@ def _process_mtp_e2e_tv_loss(
             max_offset=max_offset,
         )
     use_prepared_roll_rows = tv_roll_context is not None
+    if early and not use_prepared_roll_rows:
+        raise ValueError("Early TV backward needs prepared target rows for all draft depths.")
 
     # The legacy path keeps vocabulary before sequence because roll_tensor
     # operates on the final dimension. The addressed path leaves target logits
@@ -1297,8 +1389,9 @@ def _process_mtp_e2e_tv_loss(
     original_num_tokens = original_loss_mask.sum() if config.calculate_per_token_loss else None
     chain_valid = torch.ones_like(loss_mask, dtype=torch.bool)
     tv_distances = []
-    recompute_draft = is_training and torch.is_grad_enabled() and getattr(
-        config, "mtp_recompute_tv_heads", False
+    depth_args = []
+    recompute_draft = (
+        is_training and torch.is_grad_enabled() and getattr(config, "mtp_recompute_tv_heads", False)
     )
     teacher = None
     if recompute_draft and getattr(config, "mtp_offload_tv_teacher", False):
@@ -1320,9 +1413,11 @@ def _process_mtp_e2e_tv_loss(
             def select_rows(tensor):
                 # Sequence-parallel projections gather this slice from each TP
                 # rank in rank-major order. Keep batch and vocabulary intact.
-                return tensor.unflatten(0, (shards, local_length)).narrow(
-                    1, start, width
-                ).flatten(0, 1)
+                return (
+                    tensor.unflatten(0, (shards, local_length))
+                    .narrow(1, start, width)
+                    .flatten(0, 1)
+                )
 
             if row_indices is None:
                 target = select_rows(target)
@@ -1441,19 +1536,68 @@ def _process_mtp_e2e_tv_loss(
                 None,
                 None,
             )
-        tv_distances.append(compare_depth(*args))
+        if early:
+            depth_args.append(args)
+        else:
+            tv_distances.append(compare_depth(*args))
 
     if teacher is not None:
         # All original draft forwards have consumed the same GPU tensor. The
         # checkpoints retain this holder and restore its logits once on replay.
         teacher.offload()
-    tv_distances_tensor = torch.stack(tv_distances, dim=0)
-    per_step_acceptance = 1.0 - tv_distances_tensor
-    e2e_tv_loss, prefix_losses = mtp_e2e_prefix_objective(per_step_acceptance)
-
-    chain_mask = chain_valid.transpose(0, 1).to(e2e_tv_loss.dtype)
+    main_output = hidden_states if main_hidden_states is None else main_hidden_states
+    chain_mask = chain_valid.transpose(0, 1).float()
     num_tokens = chain_mask.sum()
-    masked_e2e_tv_loss = e2e_tv_loss * chain_mask
+    assert config.mtp_loss_scaling_factor is not None
+    masked_e2e_tv_loss = None
+    if early:
+        # Local TP1 rows already match the teacher address order. Reuse the
+        # single CP halo and normalize by counts for the entire microbatch.
+        drafts = hidden_states_list[1:]
+        length = drafts[0].size(0)
+        if len(drafts) != num_depths or any(h.shape[:2] != chain_mask.shape for h in drafts):
+            raise ValueError("Early TV backward needs one local draft row per mask position.")
+        chunk_size = config.mtp_tv_head_chunk_size
+        normalizer = num_tokens.clamp(min=1)
+        if config.calculate_per_token_loss:
+            assert original_num_tokens is not None
+            normalizer = original_num_tokens / normalizer
+        per_step_acceptance = chain_mask.new_empty((num_depths, *chain_mask.shape))
+        prefix_losses = torch.empty_like(per_step_acceptance)
+        if graph_tv:
+            # Capture both the chunk writers and all draft consumers in this iteration.
+            # Never reuse a module-global buffer across microbatches or graph instances.
+            if any(h.shape != drafts[0].shape or h.dtype != drafts[0].dtype for h in drafts):
+                raise ValueError("Graph TV draft shapes and dtypes must match.")
+            buffers = drafts[0].new_empty((num_depths, *drafts[0].shape))
+        else:
+            buffers = [torch.empty_like(h) for h in drafts]
+        for start in range(0, length, chunk_size):
+            rows = slice(start, start + chunk_size)
+            gradients = _inject_tv_chunk_gradients(
+                draft_distance,
+                depth_args,
+                rows,
+                chain_mask,
+                config.mtp_loss_scaling_factor,
+                normalizer,
+                config.calculate_per_token_loss,
+                per_step_acceptance,
+                prefix_losses,
+                upstream_scale=graph_scale,
+            )
+            for depth, grad in enumerate(gradients):
+                buffers[depth][rows].copy_(grad)
+            del grad, gradients
+        if graph_tv:
+            main_output = _GraphTVGradInjector.apply(main_output, buffers, *drafts)
+        else:
+            for draft, buffer in zip(drafts, buffers):
+                main_output = _MTPHeadGradInjector.apply(main_output, draft, buffer)
+    else:
+        per_step_acceptance = 1.0 - torch.stack(tv_distances, dim=0)
+        e2e_tv_loss, prefix_losses = mtp_e2e_prefix_objective(per_step_acceptance)
+        masked_e2e_tv_loss = e2e_tv_loss * chain_mask
 
     if is_training:
         collect_acceptance = MTPLossLoggingHelper.should_collect_acceptance()
@@ -1474,7 +1618,10 @@ def _process_mtp_e2e_tv_loss(
                 calculate_per_token_loss=config.calculate_per_token_loss,
             )
 
-    assert config.mtp_loss_scaling_factor is not None
+    if early:
+        # The injected gradients already contain the full loss scale.
+        return main_output
+    assert masked_e2e_tv_loss is not None
     if config.calculate_per_token_loss:
         assert original_num_tokens is not None
         normalized_loss = (
@@ -1486,7 +1633,6 @@ def _process_mtp_e2e_tv_loss(
         normalized_loss = (
             config.mtp_loss_scaling_factor * masked_e2e_tv_loss / num_tokens.clamp(min=1)
         )
-    main_output = hidden_states if main_hidden_states is None else main_hidden_states
     return MTPLossAutoScaler.apply(main_output, normalized_loss)
 
 
@@ -2070,7 +2216,8 @@ class MultiTokenPredictionLayer(MegatronModule):
                 MoELayerConfig,
             ):
                 raise ValueError(
-                    "Hybrid repeated MTP sharing requires a /DE depth (one DSA and one MoE sublayer)."
+                    "Hybrid repeated MTP sharing requires a "
+                    "/DE depth (one DSA and one MoE sublayer)."
                 )
         if self.is_hybrid_mtp and not self.mtp_layer_config_list:
             raise ValueError("Hybrid MTP layer config list must be non-empty")
@@ -2223,17 +2370,22 @@ class MultiTokenPredictionLayer(MegatronModule):
                     shortcut_config.moe_shortcut_connection = False
                     shortcut_config.moe_shortcut_parallel = False
                     shortcut_config.moe_shortcut_post_norm = False
-            if (
-                self.config.mtp_repeated_layer_shared_components
-                and stack_config.recompute_granularity == "full"
-            ):
+            _loop_groups = getattr(stack_config, "loop_ring_recompute_group_sizes", None)
+            _mtp_outer_full = stack_config.recompute_granularity == "full" or (
+                stack_config.recompute_granularity == "selective"
+                and _loop_groups is not None
+                and any(g > 0 for g in _loop_groups)
+            )
+            if self.config.mtp_repeated_layer_shared_components and _mtp_outer_full:
                 # One checkpoint encloses the entire /DE depth. Its latent-KV output is an
                 # explicit autograd edge into all six consuming depths. Nested checkpoints
                 # inside the stack would hide this edge from the source DSA backward.
                 stack_config = copy(stack_config)
                 stack_config.recompute_granularity = None
+                stack_config.recompute_modules = None
                 for layer_config in layer_config_list:
                     layer_config.recompute_granularity = None
+                    layer_config.recompute_modules = None
             self.mtp_model_layer = HybridStack(
                 config=stack_config,
                 submodules=hybrid_submodules,
@@ -2316,8 +2468,16 @@ class MultiTokenPredictionLayer(MegatronModule):
         return nullcontext()
 
     def _align_embedding_inputs(
-        self, input_ids, position_ids, embedding, packed_seq_params, padding_mask,
-        sequence_roll_context, roll_depth, mtp_input_mask, _inputs_pre_aligned,
+        self,
+        input_ids,
+        position_ids,
+        embedding,
+        packed_seq_params,
+        padding_mask,
+        sequence_roll_context,
+        roll_depth,
+        mtp_input_mask,
+        _inputs_pre_aligned,
         return_rolled_padding_mask,
     ):
         """Align token fields for one depth, including prefix depths on another stage."""
@@ -2393,10 +2553,20 @@ class MultiTokenPredictionLayer(MegatronModule):
             # The block selects pre-aligned rows only without a conditioning mask, and
             # it scatters the aligned padding mask to the SP-local layout itself.
             assert mtp_input_mask is None, "Pre-aligned MTP inputs carry no conditioning mask."
-            if return_rolled_padding_mask and padding_mask is not None and padding_mask.shape != input_ids.shape:
-                rolled_padding_mask = gather_from_sequence_parallel_region(
-                    padding_mask.transpose(0, 1).contiguous(), tensor_parallel_output_grad=False, group=self.tp_group
-                ).transpose(0, 1).contiguous()
+            if (
+                return_rolled_padding_mask
+                and padding_mask is not None
+                and padding_mask.shape != input_ids.shape
+            ):
+                rolled_padding_mask = (
+                    gather_from_sequence_parallel_region(
+                        padding_mask.transpose(0, 1).contiguous(),
+                        tensor_parallel_output_grad=False,
+                        group=self.tp_group,
+                    )
+                    .transpose(0, 1)
+                    .contiguous()
+                )
         return input_ids, position_ids, padding_mask, mtp_input_mask, rolled_padding_mask
 
     def _get_embeddings(
@@ -2435,8 +2605,16 @@ class MultiTokenPredictionLayer(MegatronModule):
         """
         input_ids, position_ids, padding_mask, mtp_input_mask, rolled_padding_mask = (
             MultiTokenPredictionLayer._align_embedding_inputs(
-                self, input_ids, position_ids, embedding, packed_seq_params, padding_mask,
-                sequence_roll_context, roll_depth, mtp_input_mask, _inputs_pre_aligned,
+                self,
+                input_ids,
+                position_ids,
+                embedding,
+                packed_seq_params,
+                padding_mask,
+                sequence_roll_context,
+                roll_depth,
+                mtp_input_mask,
+                _inputs_pre_aligned,
                 return_rolled_padding_mask,
             )
         )
@@ -2954,10 +3132,20 @@ class MultiTokenPredictionLayer(MegatronModule):
                 distribute_saved_activations=self.config.distribute_saved_activations,
             )
 
-        if self.config.recompute_method == 'uniform' or (
-            self.is_hybrid_mtp
-            and self.config.recompute_method == 'block'
-            and self.config.recompute_num_layers > 0
+        _loop_groups_ckpt = getattr(self.config, "loop_ring_recompute_group_sizes", None)
+        if (
+            self.config.recompute_method == 'uniform'
+            or (
+                self.is_hybrid_mtp
+                and self.config.recompute_method == 'block'
+                and self.config.recompute_num_layers > 0
+            )
+            or (
+                self.is_hybrid_mtp
+                and self.config.recompute_granularity == 'selective'
+                and _loop_groups_ckpt is not None
+                and any(g > 0 for g in _loop_groups_ckpt)
+            )
         ):
             # A repeated /DE exports its source KV across one complete depth checkpoint.
             assert (
@@ -3092,8 +3280,14 @@ class MultiTokenPredictionLayer(MegatronModule):
         # Legacy GPT MTP owns one outer checkpoint around its projection and Transformer
         # layer. An ordinary hybrid MTP delegates full recompute to its nested HybridStack.
         # A sharing /DE depth checkpoints the enclosing depth to export source KV to consumers.
+        _loop_groups_fwd = getattr(self.config, "loop_ring_recompute_group_sizes", None)
+        _mtp_outer_recomp_enabled = self.config.recompute_granularity == 'full' or (
+            self.config.recompute_granularity == 'selective'
+            and _loop_groups_fwd is not None
+            and any(g > 0 for g in _loop_groups_fwd)
+        )
         use_outer_recompute = (
-            self.config.recompute_granularity == 'full'
+            _mtp_outer_recomp_enabled
             and self.training
             and (not self.is_hybrid_mtp or self.config.mtp_repeated_layer_shared_components)
         )
@@ -3717,13 +3911,20 @@ class MultiTokenPredictionBlock(MegatronModule):
 
         split_depth = getattr(self.config, "loop_ring_mtp_split_depth", 0)
         depth_start = split_depth if prefix_packet is not None else 0
-        depth_end = split_depth if split_depth and prefix_packet is None else self.config.mtp_num_layers
+        depth_end = (
+            split_depth if split_depth and prefix_packet is None else self.config.mtp_num_layers
+        )
+        prefix_key = None
+        received_kv = None
         if prefix_packet is not None:
             from megatron.core.transformer.loop.ring_mtp import unpack_mtp_prefix
 
             hidden_states_list, received_kv = unpack_mtp_prefix(
-                prefix_packet, depth_start, self.config.hidden_size,
-                self.config.kv_lora_rank + self.config.qk_pos_emb_head_dim, cp_group,
+                prefix_packet,
+                depth_start,
+                self.config.hidden_size,
+                self.config.kv_lora_rank + self.config.qk_pos_emb_head_dim,
+                cp_group,
             )
             hidden_states = hidden_states_list[-1]
 
@@ -3795,12 +3996,15 @@ class MultiTokenPredictionBlock(MegatronModule):
                 packed_seq_params, attention_mask, self.config, fresh=True
             )
         if split_depth:
-            shared_attention = self.layers[0].mtp_model_layer.layers[0].self_attention.core_attention
+            shared_attention = (
+                self.layers[0].mtp_model_layer.layers[0].self_attention.core_attention
+            )
             if depth_start:
                 from megatron.core.transformer.loop.ring_selector_p2p import (
                     current_ring_selector_link,
                 )
 
+                assert received_kv is not None
                 indices, lengths = current_ring_selector_link().consume()
                 with bind_sharing_carrier():
                     shared_attention.seed_remote_mtp_sharing(
@@ -3854,11 +4058,19 @@ class MultiTokenPredictionBlock(MegatronModule):
 
             if iteration < depth_start:
                 if aligned_rows is None and decoder_input is None:
-                    input_ids, position_ids, padding_mask, mtp_input_mask, _ = (
-                        self.layers[0]._align_embedding_inputs(
-                            input_ids, position_ids, embedding, packed_seq_params, padding_mask,
-                            sequence_roll_context, iteration, mtp_input_mask, False, False,
-                        )
+                    input_ids, position_ids, padding_mask, mtp_input_mask, _ = self.layers[
+                        0
+                    ]._align_embedding_inputs(
+                        input_ids,
+                        position_ids,
+                        embedding,
+                        packed_seq_params,
+                        padding_mask,
+                        sequence_roll_context,
+                        iteration,
+                        mtp_input_mask,
+                        False,
+                        False,
                     )
                 continue
 
@@ -3978,6 +4190,7 @@ class MultiTokenPredictionBlock(MegatronModule):
         if split_depth and not depth_start:
             from megatron.core.transformer.loop.ring_mtp import pack_mtp_prefix
 
+            assert prefix_key is not None
             return pack_mtp_prefix(hidden_states_list, prefix_key, cp_group)
 
         # concat the hidden states of all mtp layers

@@ -373,6 +373,7 @@ class LoopRingRoundView(nn.Module):
         )
 
     def set_input_tensor(self, input_tensor):
+        """Delegate the incoming pipeline activation to the selected physical chunk."""
         if self.online_exit is not None and input_tensor[0] is not None:
             value = self.online_exit.receive(self.calls, self.lap, input_tensor[0])
             input_tensor = [value]
@@ -393,7 +394,8 @@ class LoopRingRoundView(nn.Module):
             kwargs["fp32_output"] = roles.post_process and self.view_index == self.views - 1
         selector_context = (
             self.selector_communicator.for_microbatch(self.view_index, microbatch)
-            if self.selector_communicator is not None else contextlib.nullcontext()
+            if self.selector_communicator is not None
+            else contextlib.nullcontext()
         )
         with selector_context, loop_ring_call(decoder, roles):
             output = self.module(*args, **kwargs)
@@ -797,7 +799,12 @@ class LoopRingSchedule:
         every rank asks at the same step)."""
         layout = _ring_view_layout(states[0].decoder.config, pp_group.rank())
         cache = self._model_work.setdefault(states[0].model, {})
-        key = (int(sequence), int(batch), depth, getattr(states[0].decoder, "ring_issued_sequence", None))
+        key = (
+            int(sequence),
+            int(batch),
+            depth,
+            getattr(states[0].decoder, "ring_issued_sequence", None),
+        )
         if key not in cache:
             local = [0.0, 0.0, 0.0]
             for index, state in enumerate(states):
@@ -979,7 +986,11 @@ class LoopRingSchedule:
             from megatron.core.transformer.loop.ring_selector_p2p import RingSelectorCommunicator
 
             selector_communicator = RingSelectorCommunicator(
-                pp_group, ring_config, num_microbatches, core=states[1].decoder, coda=states[-1].decoder
+                pp_group,
+                ring_config,
+                num_microbatches,
+                core=states[1].decoder,
+                coda=states[-1].decoder,
             )
             communicator = selector_communicator
         elif uses_split_mtp_heads(ring_config):
@@ -987,7 +998,9 @@ class LoopRingSchedule:
 
             communicator = ShiftedHeadsCommunicator(pp_group, ring_config, num_microbatches)
         else:
-            communicator_type = RingOnlineCommunicator if online_exit is not None else P2PCommunicator
+            communicator_type = (
+                RingOnlineCommunicator if online_exit is not None else P2PCommunicator
+            )
             communicator = communicator_type(pp_group=pp_group, config=ring_config)
 
         # No cache survives an abandoned schedule invocation. Checkpoint replays capture
@@ -1032,21 +1045,31 @@ class LoopRingSchedule:
             for view in round_views
         ]
 
-        output = forward_backward_pipelining_with_interleaving(
-            forward_step_func=forward_step_func,
-            data_iterator=view_iterators,
-            model=round_views,
-            num_microbatches=num_microbatches,
-            seq_length=seq_length,
-            micro_batch_size=micro_batch_size,
-            decoder_seq_length=decoder_seq_length,
-            forward_only=forward_only,
-            collect_non_loss_data=collect_non_loss_data,
-            first_val_step=first_val_step,
-            p2p_communicator=communicator,
-            pg_collection=pg_collection,
-            force_all_reduce=force_all_reduce,
-        )
+        from megatron.core.transformer.loop.guards import checkpointed_gtp_ring
+
+        gather_scope = contextlib.nullcontext()
+        if checkpointed_gtp_ring(model_config):
+            from megatron.core.tensor_parallel.generalized_tensor_parallelism import (
+                checkpointed_ring_gathers,
+            )
+
+            gather_scope = checkpointed_ring_gathers()
+        with gather_scope:
+            output = forward_backward_pipelining_with_interleaving(
+                forward_step_func=forward_step_func,
+                data_iterator=view_iterators,
+                model=round_views,
+                num_microbatches=num_microbatches,
+                seq_length=seq_length,
+                micro_batch_size=micro_batch_size,
+                decoder_seq_length=decoder_seq_length,
+                forward_only=forward_only,
+                collect_non_loss_data=collect_non_loss_data,
+                first_val_step=first_val_step,
+                p2p_communicator=communicator,
+                pg_collection=pg_collection,
+                force_all_reduce=force_all_reduce,
+            )
 
         if selector_communicator is not None:
             selector_communicator.finish()
@@ -1090,6 +1113,8 @@ class LoopRingSchedule:
         # eager warmup has already reduced their counts over all ranks for this model
         # and geometry. Reading a NCCL result on the host inside capture is illegal.
         full_graph = getattr(model_config, "cuda_graph_impl", "none") == "full_iteration"
+        records = None
+        signature = None
         if full_graph:
             records = self._eager_fixed_records.setdefault(states[0].model, {})
             signature = (num_microbatches, views, forward_only, tuple(model_work))

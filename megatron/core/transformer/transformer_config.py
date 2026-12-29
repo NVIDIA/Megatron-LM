@@ -207,6 +207,34 @@ class TransformerConfig(ModelParallelConfig):
     loop_compact_packed_window: bool = False
     """Exchange the local causal window of a recurrent DSA pass across packed zigzag CP ranks."""
 
+    gtp_visit_prefetch: bool = False
+    """Use the observed dense GTP weight sequence in a fixed PP1 training schedule.
+    Verify discovery across ranks before issuing lookahead gathers."""
+
+    loop_gtp_recompute_prefetch: bool = False
+    """Prefetch MoK FC1 and FC2 weights in the replay order of each GLM checkpoint."""
+
+    glm54_release_gate: bool = False
+    """Use the released two independent RMS-normalized scalar gates with biases.
+    Historical checkpoints with learned norm weights keep their original parameterization.
+    """
+
+    glm54_release_accuracy: bool = False
+    """Use the BF16 GLM-5.4 text reference math, including the release gates.
+    No sparse scorer quantization, forced routing, auxiliary draft heads or fused attention.
+    """
+
+    loop_sparse_mask_optimization: bool = False
+    """Use the sparse empty-row gradient path when its ownership contract is satisfied."""
+
+    loop_direct_query_rope: bool = False
+    """Write the absorbed BF16 query and its rotary channels directly to the final layout."""
+
+    loop_rebuild_r2_kv: bool = False
+    """For live packed CP attention on the second GLM visit, retain the first visit's
+    local KV shard and the compact window. Gather the prefix again before cuDNN backward.
+    All eligible CP peers participate regardless of the activation offload fraction."""
+
     loop_rsbf_offload_sparse_kv: bool = False
     """Keep native DSA first-pass KV and its consumer adjoint in pinned CPU memory between
     uses during two-round RSBF training. Top-k indices remain on the device."""
@@ -283,7 +311,8 @@ class TransformerConfig(ModelParallelConfig):
 
     loop_contiguous_recompute_blocks: Optional[List[int]] = None
     """Leading decoder blocks checkpointed on each physical contiguous stage.
-    With full/uniform and no explicit counts all blocks are checkpointed. MTP uses its own policy."""
+    With full/uniform and no explicit counts all blocks are checkpointed. MTP
+    uses its own policy."""
 
     loop_ring_separate_edges: bool = False
     """Build three physical chunks per PP rank (prelude, tied core, coda) and run the native
@@ -316,10 +345,33 @@ class TransformerConfig(ModelParallelConfig):
     without. With loop_ring_separate_edges the four codes on each stage describe prelude,
     core pass 1, core pass 2 and coda. Edge checkpointing also requires loop_recompute_edges."""
 
+    loop_dp_live_tail_blocks: Optional[List[int]] = None
+    """Retain the last N complete decoder blocks of Prelude, R1, R2 and Coda in
+    the standard two-pass GLM loop. Keep the original uniform replay stride on
+    each earlier prefix. Omit for the fully checkpointed baseline."""
+
     loop_ring_recompute_group_sizes: Optional[List[int]] = None
-    """Full uniform recomputation on a fixed standard or separate-edge GLM loop: maximum local sublayers per
+    """Full uniform recomputation on a fixed standard or separate-edge GLM
+    loop: maximum local sublayers per
     checkpoint on each visit, in prelude, core pass(es), coda order, shared by all PP stages.
     None uses recompute_num_layers on every visit. The MTP head keeps its own policy."""
+
+    loop_ring_live_tail_blocks: Optional[str] = None
+    """Keep N complete DSA and FFN pairs live at the end of each checkpointed visit.
+    Use one slash-separated row per physical rank. Each row lists nonnegative counts
+    for Prelude, R1, R2 and Coda, e.g. 0,0,2,1/0,0,1,0/0,0,1,0/0,0,2,0.
+    Residual gates, draft depths and output heads keep their independent policies."""
+
+    loop_ring_live_coda_prefix: bool = False
+    """Interpret the Coda column of loop_ring_live_tail_blocks as a live prefix."""
+
+    loop_ring_live_recompute_modules: Optional[List[str]] = None
+    """Checkpoint LayerNorm and the MLA up projection only in live ring ranges.
+    Unset keeps the original full-checkpoint policy and leaves retained blocks untouched."""
+
+    loop_kv_rebuild_mode: Literal["none", "sync", "prefetch"] = "none"
+    """Recover packed latent KV from local shards for live attention backward.
+    The prefetch mode pipelines the next CP gather within each local live range."""
 
     loop_ring_trim_cache_before_first_grad_sync: bool = False
     """Release unused CUDA allocator blocks once before this loop model first finalizes its
@@ -518,7 +570,12 @@ class TransformerConfig(ModelParallelConfig):
     fwd(head_k) -> bwd(head_k) for every head: the head's logits/softmax are freed before the
     next head starts, the output-layer weight gradient is accumulated immediately, and only the
     [seq, batch, hidden] gradient of the head input is kept and injected into the main backward.
-    No recomputation is involved; total FLOPs are unchanged."""
+    No recomputation is involved. With e2e_tv, handle all depths together for
+    each sequence chunk, then inject only the detached draft input gradients."""
+
+    mtp_tv_full_graph_early_backward: bool = False
+    """Capture joint E2E-TV draft gradients with their consumers in a full-iteration graph.
+    Requires mtp_loss_early_backward, a fixed packed schedule and detached TP1 draft heads."""
 
     mtp_hybrid_override_pattern: Optional[str] = None
     """DEPRECATED: Use unified hybrid_layer_pattern instead.
@@ -863,6 +920,12 @@ class TransformerConfig(ModelParallelConfig):
     nor for a frozen indexer whose projections are quantized with ``fp8_recipe`` 'delayed' or
     'custom' or ``fp4_recipe`` 'custom'. Has no effect without full or ``core_attn``
     recompute."""
+
+    dsa_checkpoint_indexer_policy: Literal["default", "delay", "target"] = "default"
+    """Choose how non-reentrant GLM checkpoints handle the trained sparse selector loss.
+    'delay' computes the selector gradients once in backward. 'target' additionally
+    retains the normalized teacher probabilities for replay. 'default' keeps the
+    original forward-computed gradients. All modes keep the same top-k support."""
 
     dsa_indexer_offload_checkpoint_topk_scores: bool = False
     """Store selected FP32 indexer scores on pageable CPU memory between an eager
@@ -2811,7 +2874,7 @@ class TransformerConfig(ModelParallelConfig):
     offload_modules: Optional[list[str]] = field(default_factory=list)
     """The submodules to offload its input.
     choices: "attn_norm", "qkv_linear", "core_attn", "attn_proj",
-             "mlp_norm", "expert_fc1", "moe_act", "fused_group_mlp", "gdp_qkv",
+             "mlp_norm", "expert_fc1", "moe_act", "fused_group_mlp", "fused_moe_op", "gdp_qkv",
              "shortcut_post_norm".
     "attn_norm": offload the input of the normalization in the attention part.
     "qkv_linear": offload the input of the qkv linear part.
@@ -3288,6 +3351,59 @@ class TransformerConfig(ModelParallelConfig):
                 "enable_attention_residuals is not yet supported with: " + "; ".join(unsupported)
             )
 
+    def _validate_glm_dsa_recompute(self, standard_glm: bool) -> None:
+        """Validate experimental replay policies before any CP collective."""
+        if self.loop_gtp_recompute_prefetch:
+            if not (
+                standard_glm
+                and self.loop_schedule == "standard"
+                and self.pipeline_model_parallel_size == 1
+                and self.loop_iterations == 2
+                and not self.loop_sample_depth
+                and not self.loop_bptt_iterations
+                and self.loop_exit_criterion == "fixed"
+                and self.recompute_granularity == "selective"
+                and self.loop_ring_recompute_group_sizes
+                and len(self.loop_ring_recompute_group_sizes) == 4
+                and self.loop_ring_recompute_group_sizes[2] == 0
+                and all(self.loop_ring_recompute_group_sizes[i] > 0 for i in (0, 1, 3))
+                and self.expert_gtp_weight_remat_size > 1
+                and self.moe_megakernel_backend == "mok"
+                and not self.enable_cuda_graph
+                and not self.external_cuda_graph
+            ):
+                raise ValueError(
+                    "Loop GTP replay prefetch requires fixed two-visit PP1 GLM, live R2, "
+                    "checkpointed edges and R1, eager MoK and expert weight sharding."
+                )
+        policy = self.dsa_checkpoint_indexer_policy
+        if policy not in ("default", "delay", "target"):
+            raise ValueError("dsa_checkpoint_indexer_policy must be default, delay or target")
+        if not standard_glm or self.dsa_kernel_backend != "cudnn":
+            raise ValueError("DSA replay policies require the fixed standard cuDNN GLM loop")
+        if self.cuda_graph_impl != "none":
+            raise ValueError("DSA replay policies require eager execution")
+        if policy != "default" and not (
+            self.dsa_indexer_reuse_checkpoint_topk
+            and self.dsa_indexer_use_sparse_loss
+            and (self.dsa_indexer_loss_coeff or 0) > 0
+        ):
+            raise ValueError(
+                "dsa_checkpoint_indexer_policy requires checkpoint top-k reuse "
+                "and a trained sparse indexer"
+            )
+        if self.loop_rebuild_r2_kv and not (
+            self.loop_iterations == 2
+            and self.loop_reuse_sparse_kv
+            and self.loop_shard_packed_sparse_kv
+            and self.loop_compact_packed_window
+            and (self.context_parallel_size > 1 or self.dynamic_context_parallel)
+        ):
+            raise ValueError(
+                "loop_rebuild_r2_kv requires two visits, active CP, sharded packed "
+                "sparse KV reuse and a compact packed window"
+            )
+
     def _validate_hybrid_loop_roles(self) -> None:
         """Validate loop_prelude_sublayers / loop_coda_sublayers of a hybrid loop config.
 
@@ -3336,33 +3452,88 @@ class TransformerConfig(ModelParallelConfig):
             self.loop_prelude_sublayers is not None or self.loop_coda_sublayers is not None
         )
         native_dsa_loop = hybrid_loop_roles and self.experimental_attention_variant == "dsa"
+        if self.glm54_release_gate or self.glm54_release_accuracy:
+            if not (
+                native_dsa_loop
+                and self.loop_architecture == "huginn"
+                and self.loop_iterations == 2
+                and self.loop_carrier == "gated_residual"
+                and self.loop_exit_criterion == "fixed"
+                and not self.loop_sample_depth
+                and not self.loop_untie_core
+                and self.multi_latent_attention
+            ):
+                raise ValueError("Release gates require a fixed, tied two-pass GLM DSA loop")
+        if self.glm54_release_accuracy:
+            from megatron.core.transformer.glm54_validation import validate_accuracy
+
+            validate_accuracy(self)
         standard_glm = False
         if native_dsa_loop:
             from megatron.core.transformer.loop.guards import fixed_glm_standard
 
             standard_glm = fixed_glm_standard(self)
-            if standard_glm and self.cuda_graph_impl == "full_iteration" and self.cuda_graph_warmup_steps < 1:
+            if (
+                standard_glm
+                and self.cuda_graph_impl == "full_iteration"
+                and self.cuda_graph_warmup_steps < 1
+            ):
                 raise ValueError("Fixed GLM full-iteration capture requires an eager warmup step")
 
+        if self.loop_sparse_mask_optimization or self.loop_direct_query_rope:
+            from megatron.core.transformer.loop.guards import fixed_packed_kernel_ring
+
+            packed_standard = (
+                standard_glm
+                and self.loop_schedule == "standard"
+                and self.pipeline_model_parallel_size == 1
+            )
+            if not (
+                (packed_standard or (native_dsa_loop and fixed_packed_kernel_ring(self)))
+                and self.tensor_model_parallel_size == 1
+                and self.multi_latent_attention
+                and self.dsa_kernel_backend == "cudnn"
+                and self.dsa_indexer_kpool == 1
+                and self.loop_iterations == 2
+                and self.loop_reuse_sparse_kv
+                and self.loop_exit_criterion == "fixed"
+                and not self.loop_recompute
+                and not self.loop_sample_depth
+            ):
+                raise ValueError(
+                    "The opt-in packed attention kernels require a fixed two-visit TP1 GLM "
+                    "loop with cuDNN MLA, shared sparse KV and KPool1, using standard PP1 "
+                    "or the live split-head PP4 ring with retained outputs and packed zigzag CP."
+                )
         contiguous = self.loop_schedule == "contiguous"
         if contiguous:
             from megatron.core.transformer.loop.contiguous_layout import validate_contiguous_config
 
             validate_contiguous_config(self)
-        elif (self.loop_contiguous_coda_prefix_blocks or self.loop_contiguous_recompute_blocks is not None
-              or self.loop_contiguous_checkpoint_stride != 8):
+        elif (
+            self.loop_contiguous_coda_prefix_blocks
+            or self.loop_contiguous_recompute_blocks is not None
+            or self.loop_contiguous_checkpoint_stride != 8
+        ):
             raise ValueError("Contiguous layout options require loop_schedule='contiguous'")
 
         stratified = self.loop_exit_criterion == "stratified"
         online = self.loop_exit_criterion == "online"
         if online:
-            if not (native_dsa_loop and self.loop_iterations == 3 and self.loop_min_rounds == 1
-                    and self.loop_carrier == "gated_residual"
-                    and self.loop_schedule in ("standard", "rsbf", "ring")
-                    and (self.loop_schedule != "ring" or self.loop_ring_separate_edges)):
+            if not (
+                native_dsa_loop
+                and self.loop_iterations == 3
+                and self.loop_min_rounds == 1
+                and self.loop_carrier == "gated_residual"
+                and self.loop_schedule in ("standard", "rsbf", "ring")
+                and (self.loop_schedule != "ring" or self.loop_ring_separate_edges)
+            ):
                 raise ValueError("online exit requires a native gated DSA loop with three rounds")
-            if (self.loop_exit_thresholds is None or len(self.loop_exit_thresholds) != 2
-                    or not all(math.isfinite(value) for value in self.loop_exit_thresholds)):
+            if (
+                self.loop_exit_thresholds is None
+                or len(self.loop_exit_thresholds) != 2
+                or not all(math.isfinite(value) for value in self.loop_exit_thresholds)
+            ):
                 raise ValueError("online exit needs two finite loop_exit_thresholds for R1 and R2")
             if self.loop_schedule == "rsbf" and self.loop_rsbf_fill != "refill":
                 raise ValueError("online DSA RSBF requires the refill scheduling policy")
@@ -3372,14 +3543,20 @@ class TransformerConfig(ModelParallelConfig):
                 ):
                     raise ValueError("standard online DSA MoE on PP1 requires owner-only MoK")
                 if "global_aux_loss" in self.moe_router_load_balancing_type:
-                    raise ValueError("online DSA on PP1 cannot synchronize a cross-replica global_aux_loss")
+                    raise ValueError(
+                        "online DSA on PP1 cannot synchronize a cross-replica global_aux_loss"
+                    )
             if self.loop_depth_probs is not None or self.loop_sample_depth:
                 raise ValueError("online exit uses the round output and forbids sampled depths")
         elif self.loop_exit_thresholds is not None:
             raise ValueError("loop_exit_thresholds require online exit")
         if self.loop_rsbf_fill == "refill":
-            if not (online and self.loop_schedule == "rsbf" and self.loop_rsbf_waves == 1
-                    and self.loop_rsbf_refill_window >= 1):
+            if not (
+                online
+                and self.loop_schedule == "rsbf"
+                and self.loop_rsbf_waves == 1
+                and self.loop_rsbf_refill_window >= 1
+            ):
                 raise ValueError("RSBF refill requires online exit, one wave and a positive window")
         elif self.loop_rsbf_refill_window != 2:
             raise ValueError("loop_rsbf_refill_window requires refill scheduling")
@@ -3391,13 +3568,18 @@ class TransformerConfig(ModelParallelConfig):
             ):
                 raise ValueError("stratified exit requires RSBF or a native DSA separate-edge ring")
             if self.loop_depth_probs is not None:
-                raise ValueError("stratified exit uses loop_depth_counts instead of loop_depth_probs")
+                raise ValueError(
+                    "stratified exit uses loop_depth_counts instead of loop_depth_probs"
+                )
             validate_stratified_depth(self)
         elif self.loop_depth_counts is not None or self.loop_depth_group_size != 1:
             raise ValueError("loop_depth_counts and loop_depth_group_size require stratified exit")
         if self.loop_rsbf_offload_sparse_kv and not (
-            native_dsa_loop and self.loop_schedule == "rsbf" and self.loop_reuse_sparse_kv
-            and self.loop_iterations == 2 and self.loop_exit_criterion == "fixed"
+            native_dsa_loop
+            and self.loop_schedule == "rsbf"
+            and self.loop_reuse_sparse_kv
+            and self.loop_iterations == 2
+            and self.loop_exit_criterion == "fixed"
         ):
             raise ValueError(
                 "loop_rsbf_offload_sparse_kv requires native two-pass DSA RSBF sparse KV reuse"
@@ -3409,7 +3591,8 @@ class TransformerConfig(ModelParallelConfig):
             and not self.mtp_hsm
             and self.mtp_use_repeated_layer
             and 0 < self.loop_ring_mtp_split_depth < (self.mtp_num_layers or 0)
-            and {"latent_kv", "sparse_attention_index"} <= set(self.mtp_repeated_layer_shared_components or ())
+            and {"latent_kv", "sparse_attention_index"}
+            <= set(self.mtp_repeated_layer_shared_components or ())
             and self.tensor_model_parallel_size == 1
         ):
             raise ValueError(
@@ -3417,7 +3600,9 @@ class TransformerConfig(ModelParallelConfig):
                 "suffix of one repeated MTP block, and latent_kv/sparse_attention_index sharing"
             )
         if self.loop_ring_split_heads and self.loop_ring_shifted_heads:
-            raise ValueError("loop_ring_split_heads and loop_ring_shifted_heads are mutually exclusive")
+            raise ValueError(
+                "loop_ring_split_heads and loop_ring_shifted_heads are mutually exclusive"
+            )
         if (self.loop_ring_split_heads or self.loop_ring_shifted_heads) and not (
             native_dsa_loop
             and self.loop_schedule == "ring"
@@ -3427,8 +3612,11 @@ class TransformerConfig(ModelParallelConfig):
             and self.pipeline_model_parallel_size >= 3
             and (self.mtp_num_layers or 0) > 0
         ):
+            which_heads = (
+                "loop_ring_split_heads" if self.loop_ring_split_heads else "loop_ring_shifted_heads"
+            )
             raise ValueError(
-                f"{'loop_ring_split_heads' if self.loop_ring_split_heads else 'loop_ring_shifted_heads'} "
+                f"{which_heads} "
                 "requires a fixed two-pass GLM DSA ring with "
                 "separate edges, distinct input/MTP/loss ranks, and at least one MTP depth"
             )
@@ -3454,18 +3642,24 @@ class TransformerConfig(ModelParallelConfig):
             ):
                 raise ValueError(
                     "A native DSA hybrid loop requires MLA, one to three tied rounds, full BPTT, "
-                    "TP1 without sequence parallelism or mHC, and standard/RSBF PP1 or separate edge ring PP."
+                    "TP1 without sequence parallelism or mHC, and "
+                    "standard/RSBF PP1 or separate edge ring PP."
                 )
             if self.context_parallel_size > 1 and (
                 self.attention_cp_layout != "zigzag"
                 or self.linear_cp_layout not in (None, "zigzag")
                 or self.cp_partition_mode != "zigzag"
-                or (self.dynamic_context_parallel and not (
-                    (separate_ring or standard_glm or contiguous) and self.loop_exit_criterion == "fixed"
-                ))
+                or (
+                    self.dynamic_context_parallel
+                    and not (
+                        (separate_ring or standard_glm or contiguous)
+                        and self.loop_exit_criterion == "fixed"
+                    )
+                )
             ):
                 raise ValueError(
-                    "Native DSA loop CP requires uniform zigzag shards in each group. Dynamic CP requires a "
+                    "Native DSA loop CP requires uniform zigzag "
+                    "shards in each group. Dynamic CP requires a "
                     "fixed-depth GLM loop."
                 )
             if self.loop_reuse_indexer and not self.loop_reuse_sparse_kv:
@@ -3496,7 +3690,10 @@ class TransformerConfig(ModelParallelConfig):
                 hybrid_loop_roles
                 and (self.experimental_attention_variant == "dsv4_hybrid" or native_dsa_loop)
                 and self.loop_architecture == "huginn"
-                and (self.loop_exit_criterion == "fixed" or (native_dsa_loop and (stratified or online)))
+                and (
+                    self.loop_exit_criterion == "fixed"
+                    or (native_dsa_loop and (stratified or online))
+                )
                 and not self.loop_sample_depth
                 and (self.loop_iterations >= 2 or (native_dsa_loop and self.loop_iterations == 1))
                 and self.loop_carrier in ("injection", "residual", "gated_residual")
@@ -3588,9 +3785,16 @@ class TransformerConfig(ModelParallelConfig):
                     "and a positive indexer loss coefficient"
                 )
             if self.cuda_graph_impl != "none":
-                raise ValueError("DSA checkpoint score CPU transfers require cuda_graph_impl='none'")
-        if self.loop_checkpoint_input_memory == "pageable" and not self.loop_offload_checkpoint_inputs:
-            raise ValueError("pageable loop checkpoint inputs require loop_offload_checkpoint_inputs")
+                raise ValueError(
+                    "DSA checkpoint score CPU transfers require cuda_graph_impl='none'"
+                )
+        if (
+            self.loop_checkpoint_input_memory == "pageable"
+            and not self.loop_offload_checkpoint_inputs
+        ):
+            raise ValueError(
+                "pageable loop checkpoint inputs require loop_offload_checkpoint_inputs"
+            )
         if self.loop_offload_checkpoint_inputs:
             from megatron.core.transformer.loop.guards import fixed_glm_loop
 
@@ -3619,7 +3823,10 @@ class TransformerConfig(ModelParallelConfig):
             rsbf_only = [
                 name
                 for name, is_set in (
-                    ("loop_exit_criterion", self.loop_exit_criterion not in ("fixed", "stratified", "online")),
+                    (
+                        "loop_exit_criterion",
+                        self.loop_exit_criterion not in ("fixed", "stratified", "online"),
+                    ),
                     ("loop_depth_probs", self.loop_depth_probs is not None),
                     ("loop_min_rounds", self.loop_min_rounds != 1),
                     ("loop_rsbf_waves", self.loop_rsbf_waves != 1),
@@ -3640,26 +3847,45 @@ class TransformerConfig(ModelParallelConfig):
             ]
             if rsbf_only:
                 raise ValueError(f"{', '.join(rsbf_only)} require loop_schedule='rsbf'")
-        if self.loop_recompute_ring_gates and not (standard_glm or contiguous) and not (
-            self.loop_schedule == "ring"
-            and self.loop_ring_separate_edges
-            and self.loop_carrier == "gated_residual"
-            and self.experimental_attention_variant == "dsa"
+        if (
+            self.loop_recompute_ring_gates
+            and not (standard_glm or contiguous)
+            and not (
+                self.loop_schedule == "ring"
+                and self.loop_ring_separate_edges
+                and self.loop_carrier == "gated_residual"
+                and self.experimental_attention_variant == "dsa"
+            )
         ):
-            raise ValueError("loop_recompute_ring_gates requires a fixed standard or separate-edge gated GLM DSA loop")
-        if self.loop_ring_trim_cache_before_first_grad_sync and not (standard_glm or self.loop_schedule == "ring"):
             raise ValueError(
-                "loop_ring_trim_cache_before_first_grad_sync requires a ring or fixed standard GLM loop"
+                "loop_recompute_ring_gates requires a fixed "
+                "standard or separate-edge gated GLM DSA loop"
+            )
+        if self.loop_ring_trim_cache_before_first_grad_sync and not (
+            standard_glm or self.loop_schedule == "ring"
+        ):
+            raise ValueError(
+                "loop_ring_trim_cache_before_first_grad_sync "
+                "requires a ring or fixed standard GLM loop"
             )
         if self.loop_ring_recompute_group_sizes is not None:
+            full_uniform = (
+                self.recompute_granularity == "full" and self.recompute_method == "uniform"
+            )
+            selective_standard = standard_glm and self.recompute_granularity == "selective"
             if not (
-                (standard_glm or (self.loop_schedule == "ring" and self.loop_ring_separate_edges))
-                and self.recompute_granularity == "full"
-                and self.recompute_method == "uniform"
+                (
+                    (
+                        standard_glm
+                        or (self.loop_schedule == "ring" and self.loop_ring_separate_edges)
+                    )
+                    and full_uniform
+                )
+                or selective_standard
             ):
                 raise ValueError(
-                    "loop_ring_recompute_group_sizes requires a fixed standard GLM loop or a "
-                    "separate-edge GLM ring with full uniform recomputation"
+                    "loop_ring_recompute_group_sizes requires full uniform recomputation or "
+                    "selective recomputation on a fixed standard GLM loop"
                 )
             sizes = self.loop_ring_recompute_group_sizes
             if (
@@ -3669,8 +3895,15 @@ class TransformerConfig(ModelParallelConfig):
             ):
                 raise ValueError(
                     "loop_ring_recompute_group_sizes requires one non-negative integer per visit "
-                    f"(0 disables recompute on that visit; prelude, {self.loop_iterations} core passes, coda)"
+                    "(0 disables recompute on that visit; prelude, "
+                    f"{self.loop_iterations} core passes, coda)"
                 )
+        if (
+            self.loop_ring_live_tail_blocks is not None
+            or self.loop_ring_live_coda_prefix
+            or self.loop_ring_live_recompute_modules is not None
+        ) and self.loop_schedule != "ring":
+            raise ValueError("Per-visit live blocks require loop_schedule='ring'")
         if self.loop_schedule == "ring":
             # Imported lazily: the guards module imports model code.
             from megatron.core.transformer.loop.guards import validate_loop_ring_config
@@ -3703,6 +3936,47 @@ class TransformerConfig(ModelParallelConfig):
             raise ValueError("mtp_tv_head_chunk_size must be non-negative.")
         if self.mtp_tv_head_chunk_size and self.mtp_loss_type != "e2e_tv":
             raise ValueError("mtp_tv_head_chunk_size requires mtp_loss_type='e2e_tv'.")
+        if self.mtp_tv_full_graph_early_backward:
+            if not (
+                self.mtp_loss_type == "e2e_tv"
+                and self.mtp_loss_early_backward
+                and self.mtp_detach_heads
+                and (self.mtp_num_layers or 0) > 0
+            ):
+                raise ValueError("Graph TV requires early backward and detached E2E-TV drafts.")
+            if not (
+                self.cuda_graph_impl == "full_iteration"
+                and self.cuda_graph_static_dynamic_cp
+                and self.cuda_graph_warmup_steps > 0
+                and self.dynamic_context_parallel
+                and self.sequence_packing_scheduler == "default_dynamic_cp"
+                and self.calculate_per_token_loss
+            ):
+                raise ValueError("Graph TV requires warmup and certified static dynamic CP.")
+            if (
+                self.pipeline_model_parallel_size != 1
+                or self.loop_schedule != "standard"
+                or self.loop_recompute
+                or self.loop_recompute_edges
+                or any(self.loop_ring_recompute_group_sizes or ())
+                or self.recompute_granularity == "full"
+            ):
+                raise ValueError("Graph TV requires standard PP1 without outer block replay.")
+        if self.mtp_loss_type == "e2e_tv" and self.mtp_loss_early_backward:
+            if self.mtp_recompute_tv_heads or self.mtp_offload_tv_teacher:
+                raise ValueError("Early TV backward cannot replay heads or offload the teacher.")
+            if self.mtp_tv_head_chunk_size <= 0:
+                raise ValueError("Early TV backward requires a positive mtp_tv_head_chunk_size.")
+            if self.tensor_model_parallel_size != 1 or self.sequence_parallel:
+                raise ValueError("Early TV backward requires TP1 without sequence parallelism.")
+            if (
+                (self.cuda_graph_impl != "none" and not self.mtp_tv_full_graph_early_backward)
+                or self.enable_cuda_graph
+                or self.external_cuda_graph
+            ):
+                raise ValueError("Early TV backward requires eager execution or explicit graph TV.")
+            if self.attention_cp_layout == "contiguous":
+                raise ValueError("Early TV backward requires addressed target rows.")
         if self.mtp_loss_type == "e2e_tv":
             if not self.mtp_detach_heads:
                 warnings.warn(
@@ -4302,6 +4576,12 @@ class TransformerConfig(ModelParallelConfig):
                 "dsa_cudnn_topk_scratch_gib must be a positive number of GiB, "
                 f"got {self.dsa_cudnn_topk_scratch_gib!r}."
             )
+        if (
+            self.loop_gtp_recompute_prefetch
+            or self.loop_rebuild_r2_kv
+            or self.dsa_checkpoint_indexer_policy != "default"
+        ):
+            self._validate_glm_dsa_recompute(standard_glm)
         if self.dsa_indexer_scorer_backend not in (None, "torch", "cudnn", "deepgemm"):
             raise ValueError(
                 "dsa_indexer_scorer_backend must be unset, 'torch', 'cudnn' or 'deepgemm', "
@@ -5438,9 +5718,34 @@ class TransformerConfig(ModelParallelConfig):
             self.moe_router_load_balancing_type = "quantile_balancing"
             self.moe_aux_loss_coeff = self.moe_aux_loss_coeff[0]
 
-        if self.moe_megakernel_backend not in (None, "mok"):
+        from megatron.core.transformer.moe.epco_contract import validate_epco
+
+        validate_epco(self)
+        if self.gtp_visit_prefetch:
+            from megatron.core.transformer.loop.guards import fixed_glm_standard
+
+            if not (
+                fixed_glm_standard(self)
+                and self.gtp_weight_remat_size > 1
+                and self.tensor_model_parallel_size == self.expert_gtp_weight_remat_size == 1
+                and not self.overlap_moe_expert_parallel_comm
+                and not self.loop_gtp_recompute_prefetch
+                and self.cuda_graph_impl in ("none", "full_iteration")
+                and (self.cuda_graph_impl == "none" or self.cuda_graph_warmup_steps >= 2)
+            ):
+                raise ValueError(
+                    "Visit prefetch requires fixed PP1 GLM, dense GTP, EGTP1, and "
+                    "eager execution or full graphs with two or more warmup iterations"
+                )
+        if self.loop_dp_live_tail_blocks is not None or (
+            self.loop_schedule != "ring" and self.loop_kv_rebuild_mode != "none"
+        ):
+            from megatron.core.transformer.loop.guards import validate_dp_live_config
+
+            validate_dp_live_config(self)
+        if self.moe_megakernel_backend not in (None, "mok", "te"):
             raise ValueError(
-                "moe_megakernel_backend must be None or 'mok', got "
+                "moe_megakernel_backend must be None, 'te' or 'mok', got "
                 f"{self.moe_megakernel_backend!r}"
             )
         if self.moe_mok_checkpoint_forward_context and self.moe_megakernel_backend != "mok":
@@ -6113,6 +6418,7 @@ class TransformerConfig(ModelParallelConfig):
                 "attn_proj",
                 "expert_fc1",
                 "fused_group_mlp",
+                "fused_moe_op",
                 "moe_act",
                 "attn_norm",
                 "mlp_norm",
@@ -6206,9 +6512,12 @@ class TransformerConfig(ModelParallelConfig):
                 "moe_paged_stash requires moe_expert_rank_capacity_factor to be set; "
                 "there is no need to use paged stashing without it."
             )
-            moe_offload_conflict = {"expert_fc1", "moe_act", "fused_group_mlp"} & set(
-                self.offload_modules
-            )
+            moe_offload_conflict = {
+                "expert_fc1",
+                "moe_act",
+                "fused_group_mlp",
+                "fused_moe_op",
+            } & set(self.offload_modules)
             if moe_offload_conflict:
                 raise ValueError(
                     "When moe_paged_stash is enabled, offload_modules must not include "
@@ -7092,7 +7401,7 @@ class TransformerConfig(ModelParallelConfig):
                 stacklevel=2,
             )
 
-        delayed_expert_modules = {"expert_fc1", "moe_act", "fused_group_mlp"} & set(
+        delayed_expert_modules = {"expert_fc1", "moe_act", "fused_group_mlp", "fused_moe_op"} & set(
             self.offload_modules or []
         )
         delayed_partial_expert_offload = (
@@ -7572,7 +7881,12 @@ class TransformerConfig(ModelParallelConfig):
             if self.fine_grained_activation_offloading:
                 offload_modules = set(self.offload_modules or [])
                 if self.cuda_graph_impl == "local":
-                    local_supported_offload_modules = {"expert_fc1", "moe_act", "fused_group_mlp"}
+                    local_supported_offload_modules = {
+                        "expert_fc1",
+                        "moe_act",
+                        "fused_group_mlp",
+                        "fused_moe_op",
+                    }
                     unsupported_offload_modules = offload_modules - local_supported_offload_modules
                     assert not unsupported_offload_modules, (
                         "fine-grained activation offloading with cuda_graph_impl='local' "
@@ -7587,7 +7901,8 @@ class TransformerConfig(ModelParallelConfig):
                 local_partial_moe_offload = (
                     self.cuda_graph_impl == "local"
                     and bool(offload_modules)
-                    and offload_modules <= {"expert_fc1", "moe_act", "fused_group_mlp"}
+                    and offload_modules
+                    <= {"expert_fc1", "moe_act", "fused_group_mlp", "fused_moe_op"}
                     and CudaGraphModule.moe not in self.cuda_graph_modules
                 )
                 assert (

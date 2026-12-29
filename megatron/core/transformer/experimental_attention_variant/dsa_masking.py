@@ -13,7 +13,53 @@ from megatron.core.packed_seq_params import PackedSeqParams
 from megatron.core.transformer.enums import AttnMaskType
 from megatron.core.transformer.experimental_attention_variant import dsa_layout
 
+try:
+    import triton
+    import triton.language as tl
+except ImportError:
+    triton = None
+
+
+if triton is not None:
+
+    @triton.jit
+    def _clear_empty_attention_rows_kernel(
+        X, LENGTHS, WIDTH: tl.constexpr, PARTS: tl.constexpr, BLOCK: tl.constexpr
+    ):
+        """One scalar predicate per CTA. Valid rows touch no activation data."""
+        pid = tl.program_id(0)
+        row, part = pid // PARTS, pid % PARTS
+        if tl.load(LENGTHS + row) <= 0:
+            for start in tl.static_range(0, WIDTH, PARTS * BLOCK):
+                col = start + part * BLOCK + tl.arange(0, BLOCK)
+                tl.store(X + row.to(tl.int64) * WIDTH + col, 0, mask=col < WIDTH)
+
+
+def clear_empty_attention_rows_(tensor: torch.Tensor, lengths: torch.Tensor) -> None:
+    """Clear empty rows of a private dO or dQ without reading uninitialized values."""
+    if lengths.ndim != 1 or lengths.numel() != tensor.size(0) or tensor.ndim != 3:
+        raise ValueError("Expected one attention length per row of a 3-D gradient.")
+    if tensor.device != lengths.device:
+        raise ValueError("Attention lengths and gradients must share a device.")
+    if (
+        triton is not None
+        and tensor.is_cuda
+        and tensor.dtype == torch.bfloat16
+        and tensor.is_contiguous()
+        and lengths.is_contiguous()
+        and lengths.dtype == torch.int32
+        and tensor.shape[1:] in ((64, 512), (64, 576))
+        and tensor.size(0) > 0
+    ):
+        _clear_empty_attention_rows_kernel[(tensor.size(0) * 4,)](
+            tensor, lengths, tensor.size(1) * tensor.size(2), 4, 1024, num_warps=4
+        )
+        return
+    tensor.masked_fill_((lengths <= 0)[:, None, None], 0)
+
+
 __all__ = [
+    "clear_empty_attention_rows_",
     "apply_sparse_validity_to_index_mask",
     "apply_starts_ends_mask_to_scores",
     "build_causal_mask_from_positions",

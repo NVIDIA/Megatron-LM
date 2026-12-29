@@ -1,3 +1,4 @@
+# Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # Copyright (c) 2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 
 """Emerging optimizer registry.
@@ -157,7 +158,9 @@ def _is_nonlinear_or_embedding(param):
 
 def _is_muon_excluded(param):
     """True for parameters that should use the scalar optimizer instead of Muon."""
-    if getattr(param, "muon_matrix_shape", None) is not None:
+    if getattr(param, "muon_matrix_shape", None) is not None or getattr(
+        param, "muon_grouped_experts", False
+    ):
         return not getattr(param, "use_muon", True) or getattr(
             param, "is_embedding_or_output_parameter", False
         )
@@ -929,6 +932,24 @@ class TensorParallelMuon(OrthogonalizedOptimizer):
         partition_dim = None if self.tp_mode == "blockwise" else getattr(p, "partition_dim", None)
         if partition_dim == -1:
             partition_dim = None
+
+        if getattr(p, "muon_grouped_experts", False):
+            # Keep TE's single [E, N, K] owner and momentum. Orthogonalize each
+            # [N, K] exactly like the discrete expert, including its norm and scale.
+            # A batched NS can change BF16 rounding and increase peak scratch.
+            if (
+                p.ndim != 3
+                or p.shape != grad.shape
+                or grad.dtype != torch.float32
+                or not getattr(p, "expert_tp", False)
+                or getattr(p, "is_gtp_weight_remat", False)
+                or get_pg_size(tp_group) != 1
+            ):
+                raise ValueError("Grouped Muon requires unsharded FP32 expert matrices")
+            result = torch.empty_like(grad)
+            for destination, matrix in zip(result.unbind(0), grad.unbind(0)):
+                destination.copy_(self.scaled_orthogonalize_fn(matrix, tp_group, partition_dim))
+            return result
 
         matrix_shape = getattr(p, "muon_matrix_shape", None)
         if matrix_shape is not None:

@@ -35,6 +35,7 @@ from megatron.core.transformer.moe.megakernel.parameter_bridge import (
 from megatron.core.transformer.moe.megakernel.parameter_bridge import (
     main_grad_buffer as _main_grad_buffer,
 )
+from megatron.core.transformer.mok_replay import materialize_mok_replay
 
 if TYPE_CHECKING:
     from megatron.core.transformer.transformer_config import TransformerConfig
@@ -272,9 +273,26 @@ class MoKMegakernel(MegakernelBackend):
 
     @torch.no_grad()
     def egtp_materialize_forward(self):
-        """All-gather EGTP-sharded routed FC1/FC2 weights for forward and build MoK views."""
-        fc1_full = self.routed_fc1_parameters[0].materialize_group_for_forward()
-        fc2_full = self.routed_fc2_parameters[0].materialize_group_for_forward()
+        """All-gather EGTP-sharded routed FC1/FC2 weights for forward and build MoK views.
+
+        Phase 1 consumes both FC1 and FC2 before Phase 2 enqueues next-layer prefetches, so an
+        on-demand FC2 miss (e.g. recompute block head) never stalls behind FC1's next prefetch.
+        """
+        fc1_leader = self.routed_fc1_parameters[0]
+        fc2_leader = self.routed_fc2_parameters[0]
+        replay_weights = materialize_mok_replay(fc1_leader, fc2_leader)
+        if replay_weights is not None:
+            fc1_full, fc2_full = replay_weights
+        elif hasattr(fc1_leader, "consume_group_for_forward") and hasattr(
+            fc2_leader, "consume_group_for_forward"
+        ):
+            fc1_full = fc1_leader.consume_group_for_forward()
+            fc2_full = fc2_leader.consume_group_for_forward()
+            fc1_leader.prefetch_next_group_for_forward()
+            fc2_leader.prefetch_next_group_for_forward()
+        else:
+            fc1_full = fc1_leader.materialize_group_for_forward()
+            fc2_full = fc2_leader.materialize_group_for_forward()
         fc1_view = _egtp_split_weight_view(
             fc1_full,
             None,
@@ -297,16 +315,39 @@ class MoKMegakernel(MegakernelBackend):
 
     @torch.no_grad()
     def egtp_materialize_backward(self):
-        """Re-materialize EGTP-sharded routed FC1/FC2 weights for backward and build MoK views."""
+        """Re-materialize EGTP-sharded routed FC1/FC2 weights for backward and build MoK views.
+
+        Phase 1 consumes FC1 col, FC2 col, and (under MXFP8) FC1 row from their dedicated
+        async-prefetched slots before Phase 2 enqueues all three prev_w prefetches on ag_stream.
+        This eliminates the ~3.4 ms per-layer serial stall and prevents clobbering the
+        recompute-forward prefetch buffer.
+        """
         fc1_leader = self.routed_fc1_parameters[0]
         fc2_leader = self.routed_fc2_parameters[0]
-        fc1_col = fc1_leader.materialize_group_for_backward(nvtx_label="mok.fc1.bwd")
-        fc2_col = fc2_leader.materialize_group_for_backward(nvtx_label="mok.fc2.bwd")
-        fc1_row = None
-        if self.use_mxfp8_weights:
-            fc1_row, _ = fc1_leader._all_gather_weight(
-                async_op=False, fwd=True, recompute=True, nvtx_label="mok.fc1.bwd.row"
+        if (
+            hasattr(fc1_leader, "consume_group_for_backward")
+            and hasattr(fc2_leader, "consume_group_for_backward")
+            and hasattr(fc1_leader, "consume_group_bwd_row")
+        ):
+            fc1_col = fc1_leader.consume_group_for_backward(nvtx_label="mok.fc1.bwd")
+            fc2_col = fc2_leader.consume_group_for_backward(nvtx_label="mok.fc2.bwd")
+            fc1_row = (
+                fc1_leader.consume_group_bwd_row(nvtx_label="mok.fc1.bwd.row")
+                if self.use_mxfp8_weights
+                else None
             )
+            fc1_leader.prefetch_prev_group_for_backward(nvtx_label="mok.fc1.bwd")
+            fc2_leader.prefetch_prev_group_for_backward(nvtx_label="mok.fc2.bwd")
+            if self.use_mxfp8_weights:
+                fc1_leader.prefetch_prev_group_bwd_row(nvtx_label="mok.fc1.bwd.row")
+        else:
+            fc1_col = fc1_leader.materialize_group_for_backward(nvtx_label="mok.fc1.bwd")
+            fc2_col = fc2_leader.materialize_group_for_backward(nvtx_label="mok.fc2.bwd")
+            fc1_row = None
+            if self.use_mxfp8_weights:
+                fc1_row, _ = fc1_leader._all_gather_weight(
+                    async_op=False, fwd=True, recompute=True, nvtx_label="mok.fc1.bwd.row"
+                )
         fc1_view = _egtp_split_weight_view(
             fc1_row,
             fc1_col,

@@ -27,6 +27,14 @@ class DistributedDataParallelConfig:
     overlap_grad_reduce: bool = False
     """If true, overlap grad all-reduce / reduce-scatter with backward compute."""
 
+    expert_only_grad_reduce_overlap: bool = False
+    """With overlap_grad_reduce, bucket only routed expert gradients. Dense reductions
+    retain their synchronous unbucketed layout, including GTP shards and replicas."""
+
+    expert_large_param_gather: bool = False
+    """Gather all compact expert weights in each buffer together after the optimizer,
+    independently of the smaller expert gradient buckets. Uses the same grad storage."""
+
     overlap_param_gather: bool = False
     """If true, overlap param all-gather with forward compute."""
 
@@ -55,6 +63,11 @@ class DistributedDataParallelConfig:
     num_distributed_optimizer_instances: int = 1
     """Sets the factor by which the DP domain is sharded to have the partial DistOpt
        enabled. Defaults to 1, which means DistOpt is across entire DP domain.
+    """
+
+    gtp_shard_replicated_optimizer: bool = False
+    """Distribute optimizer state of GTP-replicated dense parameters across DP x CP x GTP.
+    GTP weight shards and expert parameters retain their original ownership domains.
     """
 
     use_layer_wise_param_layout: bool = False
@@ -436,6 +449,32 @@ class DistributedDataParallelConfig:
         is checked by the training container and at DDP wrapper construction.
         Unresolved defaults are checked without requiring canonicalization first.
         """
+        if self.expert_large_param_gather and not self.expert_only_grad_reduce_overlap:
+            raise ValueError("Large expert gathers require expert-only gradient overlap")
+        if self.expert_only_grad_reduce_overlap:
+            if not self.overlap_grad_reduce or self.overlap_param_gather:
+                raise ValueError(
+                    "Expert-only gradient overlap requires overlap_grad_reduce "
+                    "and synchronous parameter gathering"
+                )
+            if (
+                self.use_megatron_fsdp
+                or self.use_layer_wise_param_layout
+                or self.num_distributed_optimizer_instances != 1
+                or not self.grad_reduce_in_fp32
+                or self.average_in_collective
+                or self.reduce_scatter_with_fp32_accumulation
+                or self.gtp_remat_reduce_scatter_with_fp32_accumulation
+                or self.grad_buffer_offload
+            ):
+                raise ValueError(
+                    "Expert-only gradient overlap requires single-instance compact "
+                    "LayerWise DDP with resident FP32 SUM gradients"
+                )
+            if self.expert_large_param_gather and not self.reuse_grad_buf_for_mxfp8_param_ag:
+                raise ValueError("Large expert gathers require the LayerWise grad-buffer arena")
+            if self.bucket_size is not None and self.bucket_size <= 0:
+                raise ValueError("Expert gradient bucket size must be positive")
         for name in (
             "data_parallel_sharding_strategy",
             "expert_data_parallel_sharding_strategy",

@@ -1,3 +1,4 @@
+# Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # Copyright (c) 2024, NVIDIA CORPORATION. All rights reserved.
 import copy
 import logging
@@ -58,6 +59,7 @@ from megatron.core.transformer.fsdp_dtensor_checkpoint import get_global_unique_
 
 from ..distributed.fsdp.mcore_fsdp_adapter import FullyShardedDataParallelV2
 from ..distributed.param_and_grad_buffer import _ParamAndGradBuffer
+from ..fp8_utils import get_grouped_quantized_members, is_grouped_mxfp8tensor
 from ..transformer.module import MegatronModule
 from ..utils import get_model_config, get_pg_rank, get_pg_size, is_te_min_version, log_single_rank
 from .distrib_optimizer import DistributedOptimizer
@@ -826,6 +828,124 @@ def check_config_overrides_consistency(
     return True
 
 
+def _get_dense_optimizers(config, model_chunks, param_groups, per_model_buffers, **kwargs):
+    """Build independent DistOpt children for dense GTP shards and full replicas.
+
+    Partition before DistOpt takes the local byte ranges. A rank with no real elements
+    in its range must still participate in parameter gathering and gradient statistics.
+    """
+    enabled = getattr(config, "gtp_shard_replicated_optimizer", False)
+    if any(
+        getattr(getattr(chunk, "ddp_config", None), "gtp_shard_replicated_optimizer", False)
+        != enabled
+        for chunk in model_chunks
+    ):
+        raise ValueError("Optimizer and DDP must agree on GTP replica sharding")
+    if not enabled or not any(group["params"] for group in param_groups):
+        return [
+            _get_megatron_optimizer_based_on_param_groups(
+                config=config,
+                model_chunks=model_chunks,
+                param_groups=param_groups,
+                per_model_buffers=per_model_buffers,
+                **kwargs,
+            )
+        ]
+    if not config.use_distributed_optimizer:
+        raise ValueError("Dense GTP replica ownership requires DistributedOptimizer")
+
+    def full(param):
+        return getattr(param, "gtp_replicated_optimizer_sharded", False)
+
+    children = []
+    for replicated in (False, True):
+        # Keep dictionary metadata and order intact even when one domain has
+        # only a subset of a parameter group. Do not mutate the sibling child.
+        groups = [
+            dict(group, params=[p for p in group["params"] if full(p) == replicated])
+            for group in param_groups
+        ]
+        buffers = {
+            i: [b for b in chunk_buffers if full(b.params[0]) == replicated]
+            for i, chunk_buffers in per_model_buffers.items()
+        }
+        if not any(group["params"] for group in groups):
+            continue
+        owned = {p for chunk in buffers.values() for buf in chunk for p in buf.params}
+        if any(p not in owned for group in groups for p in group["params"]):
+            raise ValueError("Adam parameter missing from its dense GTP optimizer domain")
+        options = kwargs.copy()
+        if replicated:
+            pg = model_chunks[0].dp_cp_gtp_remat
+            # The GTP rank is inside this ownership domain. Use one stable group
+            # identifier shared by all its ranks in the DistOpt checkpoint keys.
+            options.update(
+                data_parallel_group=pg,
+                data_parallel_group_gloo=None,
+                data_parallel_group_idx=torch.distributed.get_global_rank(pg, 0),
+            )
+        children.append(
+            _get_megatron_optimizer_based_on_param_groups(
+                config=config,
+                model_chunks=model_chunks,
+                param_groups=groups,
+                per_model_buffers=buffers,
+                **options,
+            )
+        )
+    return children
+
+
+def _validate_grouped_muon_expert(param, model_config):
+    """Validate the TE expert layout once before sharding and CUDA graph capture."""
+    if (
+        model_config.moe_megakernel_backend != "te"
+        or not model_config.moe_single_grouped_weight
+        or model_config.expert_gtp_weight_remat_size != 1
+        or model_config.expert_tensor_parallel_size != 1
+        or getattr(param, "is_gtp_weight_remat", False)
+        or getattr(param, "allreduce", True)
+        or not getattr(param, "muon_grouped_experts", False)
+        or not getattr(param, "is_managed_by_layer_wise_optimizer", False)
+        or not is_managed_by_layer_wise_optimizer(param)
+        or getattr(param, "muon_matrix_shape", None) is not None
+        or param.ndim != 3
+        or param.shape[0] != model_config.num_moe_experts // model_config.expert_model_parallel_size
+        or param.dtype != torch.bfloat16
+        or not is_grouped_mxfp8tensor(param)
+        or not param.all_same_shape()
+    ):
+        raise ValueError("Grouped LayerWise Muon requires complete TE MXFP8 expert matrices")
+    grad = getattr(param, "main_grad", None)
+    if (
+        grad is None
+        or grad.dtype != torch.float32
+        or grad.shape != param.shape
+        or not grad.is_contiguous()
+        or grad.device != param.device
+        or (
+            getattr(param, "main_grad_copy_in_grad_buffer", None) is not None
+            and param.main_grad_copy_in_grad_buffer.dtype != torch.float32
+        )
+    ):
+        raise ValueError("Grouped Muon requires FP32 expert accumulation and reduction")
+    # The native TE grouped initializer retains the original BF16 values. Falling
+    # back to dequantizing a primary MXFP8 weight would change the initial master.
+    initializer = getattr(param, "get_high_precision_init_val", lambda: None)()
+    if initializer is None or initializer.shape != param.shape or initializer.dtype != param.dtype:
+        raise ValueError("Grouped Muon requires the original BF16 expert initialization")
+    members = get_grouped_quantized_members(param, create_if_missing=True)
+    if len(members) != param.shape[0] or any(
+        member.shape != param.shape[1:]
+        or member._rowwise_data is None
+        or member._columnwise_data is None
+        or member._rowwise_scale_inv is None
+        or member._columnwise_scale_inv is None
+        for member in members
+    ):
+        raise ValueError("Grouped Muon requires rowwise and columnwise MXFP8 member views")
+
+
 def _get_megatron_emerging_optimizer(
     config: OptimizerConfig,
     model_chunks: List[MegatronModule],
@@ -892,7 +1012,25 @@ def _get_megatron_emerging_optimizer(
         for name, param in model_chunk.named_parameters():
             if not param.requires_grad or getattr(param, "loop_core_replica", False):
                 continue
-            if 'experts' in name and 'shared' not in name:
+            if getattr(param, "muon_grouped_experts", False) or (
+                use_layer_wise
+                and not getattr(param, "allreduce", True)
+                and param.ndim == 3
+                and is_grouped_mxfp8tensor(param)
+            ):
+                model_config = get_model_config(model_chunk)
+                if not use_layer_wise:
+                    raise ValueError("Grouped TE experts require the LayerWise Muon optimizer")
+                config.validate_model(
+                    moe_single_grouped_weight=True,
+                    virtual_pipeline_model_parallel_size=(
+                        model_config.virtual_pipeline_model_parallel_size
+                    ),
+                    moe_megakernel_backend=model_config.moe_megakernel_backend,
+                )
+                _validate_grouped_muon_expert(param, model_config)
+                param.expert_tp = True
+            elif 'experts' in name and 'shared' not in name:
                 param.expert_tp = True
             qkv_layout = getattr(param, 'qkv_layout', None)
             if qkv_layout is not None and qkv_layout.is_mla and not config.muon_split_mla_qkv:
@@ -1098,7 +1236,7 @@ def _get_megatron_emerging_optimizer(
                         "the legacy LayerWise ping-pong path for MoE models."
                     )
                 fallback_config.use_distributed_optimizer = True
-                result = _get_megatron_optimizer_based_on_param_groups(
+                fallback_children = _get_dense_optimizers(
                     config=fallback_config,
                     model_chunks=model_chunks,
                     param_groups=groups,
@@ -1115,9 +1253,10 @@ def _get_megatron_emerging_optimizer(
                 # TODO(deyuf): ChainedOptimizer currently asserts all sub-optimizers
                 # share the same config. Reset to the top-level config so the
                 # assertion holds when DistOpt+LayerWise are chained.
-                if hasattr(result, 'config'):
-                    result.config = config
-                results.append(result)
+                for result in fallback_children:
+                    if hasattr(result, 'config'):
+                        result.config = config
+                    results.append(result)
             else:
                 # Legacy ping-pong layer-wise path (use_layer_wise=True) or the
                 # non-layer-wise standard chain: keep ``use_distributed_optimizer``
@@ -1406,8 +1545,8 @@ def get_megatron_optimizer(
                 param_group_id += 1
 
         # Pass Gloo process groups into optimizer only if needed.
-        optimizers.append(
-            _get_megatron_optimizer_based_on_param_groups(
+        optimizers.extend(
+            _get_dense_optimizers(
                 config=config,
                 model_chunks=dense_model_chunks,
                 param_groups=param_groups,

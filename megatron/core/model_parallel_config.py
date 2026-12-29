@@ -873,7 +873,15 @@ class ModelParallelConfig:
                 )
 
         if self.gtp_remat_num_sequence_shards > 1 and self.sequence_packing_scheduler is not None:
-            raise ValueError("GTP sequence sharding does not support sequence_packing_scheduler")
+            if not (
+                self.tensor_model_parallel_size == 1
+                and self.dynamic_context_parallel
+                and self.sequence_packing_scheduler == "default_dynamic_cp"
+                and self.context_parallel_size % self.gtp_remat_num_sequence_shards == 0
+            ):
+                raise ValueError(
+                    "Packed GTP sequence shards require TP1 and complete dynamic CP groups"
+                )
 
         if self.sequence_packing_scheduler is not None:
             supported_schedulers = ['dp_balanced', 'default_dynamic_cp']

@@ -149,6 +149,12 @@ class Router(ABC, MegatronModule):
             router_dtype = torch.float32
         elif self.config.moe_router_dtype == 'fp64':
             router_dtype = torch.float64
+        if getattr(self.config, "glm54_release_accuracy", False):
+            from .glm54_router import gate_logits
+
+            if self.bias is not None or router_dtype != torch.float32:
+                raise ValueError("Release routing uses an unbiased FP32 projection")
+            return gate_logits(input, self.weight)
         logits = router_gating_linear(input, self.weight, self.bias, router_dtype)
         return logits
 
@@ -1205,27 +1211,42 @@ class TopKRouter(Router):
                 if dense_output and fused
                 else None
             )
-            probs, routing_map = topk_routing_with_score_function(
-                logits,
-                self.topk,
-                use_pre_softmax=self.config.moe_router_pre_softmax,
-                num_groups=self.config.moe_router_num_groups,
-                group_topk=self.config.moe_router_group_topk,
-                scaling_factor=self.config.moe_router_topk_scaling_factor,
-                score_function=self.score_function,
-                expert_bias=self.expert_bias,
-                fused=fused,
-                router_replay=self.router_replay,
-                qb_histogram=self.qb_histogram if accumulate_qb_histogram else None,
-                qb_bin_bounds=self.qb_bin_bounds if accumulate_qb_histogram else None,
-                topk_indices=topk_indices,
-                dense_output=dense_output and not fused,
-                qb_valid_mask=qb_valid_mask,
-                # Global-batch QB supplies its histogram only on grad-enabled training
-                # passes, so every pass must use the reference router to stay bitwise
-                # identical across activation-checkpoint recompute, evaluation and inference.
-                allow_batch_invariant_sigmoid_topk=not self.use_quantile_balancing,
-            )
+            if getattr(self.config, "glm54_release_accuracy", False):
+                from .glm54_router import route
+                from .moe_utils import _topk_routing_output
+
+                if self.router_replay is not None or self.use_quantile_balancing or fused:
+                    raise ValueError(
+                        "Release routing cannot use replay, quantiles or fused ranking"
+                    )
+                weights, chosen = route(
+                    logits, self.expert_bias, self.topk, self.config.moe_router_topk_scaling_factor
+                )
+                probs, routing_map = _topk_routing_output(logits, weights, chosen, dense_output)
+                if dense_output:
+                    routing_map = routing_map.to(dtype=topk_indices_dtype)
+            else:
+                probs, routing_map = topk_routing_with_score_function(
+                    logits,
+                    self.topk,
+                    use_pre_softmax=self.config.moe_router_pre_softmax,
+                    num_groups=self.config.moe_router_num_groups,
+                    group_topk=self.config.moe_router_group_topk,
+                    scaling_factor=self.config.moe_router_topk_scaling_factor,
+                    score_function=self.score_function,
+                    expert_bias=self.expert_bias,
+                    fused=fused,
+                    router_replay=self.router_replay,
+                    qb_histogram=self.qb_histogram if accumulate_qb_histogram else None,
+                    qb_bin_bounds=self.qb_bin_bounds if accumulate_qb_histogram else None,
+                    topk_indices=topk_indices,
+                    dense_output=dense_output and not fused,
+                    qb_valid_mask=qb_valid_mask,
+                    # Global-batch QB supplies its histogram only on grad-enabled training
+                    # passes, so every pass must use the reference router to stay bitwise
+                    # identical across activation-checkpoint recompute, evaluation and inference.
+                    allow_batch_invariant_sigmoid_topk=not self.use_quantile_balancing,
+                )
             if (
                 self.config.moe_virtual_expert_load_balance
                 and self.config.moe_megakernel_backend is None

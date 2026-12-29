@@ -1,5 +1,6 @@
 # Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 
+import heapq
 import logging
 import math
 import re
@@ -19,7 +20,7 @@ from megatron.core.utils import get_model_config, get_pg_rank, get_pg_size, log_
 from ..fp8_utils import (
     _stage_param_to_bf16,
     copy_back_gathered_bf16_into_fp8_param,
-    is_float8tensor,
+    is_layerwise_fp8_param,
     post_all_gather_processing,
 )
 from .clip_grads import count_zeros_fp32, get_grad_norm_fp32
@@ -46,7 +47,7 @@ logger = logging.getLogger(__name__)
 def is_managed_by_layer_wise_optimizer(param: torch.nn.Parameter) -> bool:
     """Whether a parameter is managed by :class:`LayerWiseDistributedOptimizer`.
 
-    Returns True for the 2D matrix-like weight parameters that Muon orthogonalizes
+    Returns True for matrices and TE expert matrix groups that Muon orthogonalizes
     via Newton-Schulz, and False for parameters routed to Muon's scalar fallback:
     explicit ``use_muon=False`` exclusions, embeddings, and non-matrix parameters.
 
@@ -54,7 +55,11 @@ def is_managed_by_layer_wise_optimizer(param: torch.nn.Parameter) -> bool:
     """
     if not getattr(param, 'use_muon', True):
         return False
-    if param.dim() != 2 and getattr(param, "muon_matrix_shape", None) is None:
+    if (
+        param.dim() != 2
+        and getattr(param, "muon_matrix_shape", None) is None
+        and not getattr(param, "muon_grouped_experts", False)
+    ):
         return False
     if getattr(param, 'is_embedding_or_output_parameter', False):
         return False
@@ -105,12 +110,12 @@ def tag_params_for_buffer_routing(model_chunks) -> None:
             param.is_managed_by_layer_wise_optimizer = is_managed_by_layer_wise_optimizer(param)
 
 
-def _all_gather_param_group_metadata(param_group, pg_collection):
+def _all_gather_param_group_metadata(param_group, pg_collection, dense_group=None):
     """Gather optimizer-group metadata within the group that owns the parameters."""
     process_group = (
         pg_collection.expt_dp
         if param_group.get('is_expert_parallel', False)
-        else pg_collection.dp_cp
+        else dense_group if dense_group is not None else pg_collection.dp_cp
     )
     assert process_group is not None, "LayerWise optimizer checkpoint group is not initialized"
     all_rank_groups = [None for _ in range(get_pg_size(process_group))]
@@ -151,7 +156,9 @@ def _build_gtp_replica_fold(pg_collection, model_chunks) -> Dict[str, Tuple[int,
 
     for model_chunk in model_chunks:
         for name, p in model_chunk.named_parameters():
-            if is_gtp_param(p):
+            # A dense replica with one owner across the full domain already has a single
+            # optimizer writer. Folding its GTP rank would suppress nonzero-rank owners.
+            if is_gtp_param(p) or getattr(p, "gtp_replicated_optimizer_sharded", False):
                 continue
             grp = egtp_remat_group if getattr(p, 'is_expert_parallel', False) else gtp_remat_group
             if grp is None or grp.size() <= 1:
@@ -585,9 +592,21 @@ class LayerWiseDistributedOptimizer(ChainedOptimizer):
             params,
             ddp_config.grad_reduce_in_fp32,
             merge_layerwise_fp8_grads=not getattr(ddp_config, 'use_layer_wise_param_layout', True),
+            gtp_shard_replicated_optimizer=getattr(
+                ddp_config, 'gtp_shard_replicated_optimizer', False
+            ),
         )
         layouts = {}
         for buffer_key, (group_params, param_indices) in buffer_groups.items():
+            # DDP must receive the original dense offsets and DistOpt padding.
+            # Merely changing the communication hooks would still fragment the
+            # synchronous parameter gathers into small per-gradient buckets.
+            group_bucket_size = bucket_size
+            if (
+                getattr(ddp_config, "expert_only_grad_reduce_overlap", False)
+                and not buffer_key.is_expert_parallel
+            ):
+                group_bucket_size = None
             if buffer_key.is_expert_parallel:
                 dp_world_size = (
                     expert_data_parallel_world_size
@@ -604,7 +623,7 @@ class LayerWiseDistributedOptimizer(ChainedOptimizer):
                 # Decouple path (incl. FP8 param-gather): compact no-padding layout (DDP treats this
                 # buffer as non-DistOpt). Attach param_indices so DDP's consistency check passes.
                 per_buffer_layout = _compute_default_per_buffer_param_layout(
-                    group_params, bucket_size
+                    group_params, group_bucket_size
                 )
                 per_buffer_layout.param_indices = param_indices
                 layouts[buffer_key] = per_buffer_layout
@@ -616,7 +635,7 @@ class LayerWiseDistributedOptimizer(ChainedOptimizer):
             else:
                 compute_per_buffer_layout = DistributedOptimizer._compute_per_buffer_param_layout
             layouts[buffer_key] = compute_per_buffer_layout(
-                group_params, bucket_size, dp_world_size, ddp_config, param_indices
+                group_params, group_bucket_size, dp_world_size, ddp_config, param_indices
             )
         return FullParamLayout(layouts=layouts)
 
@@ -672,6 +691,23 @@ class LayerWiseDistributedOptimizer(ChainedOptimizer):
             "num_distributed_optimizer_instances > 1."
         )
 
+        self.replicated_dp = None
+        self.replicated_params_list = None
+        if getattr(config, "gtp_shard_replicated_optimizer", False):
+            if not self.decouple_ddp_layout or config.muon_tp_mode == "layer_sharded":
+                raise ValueError("GTP replica ownership requires compact non-layer-sharded Muon")
+            if self.ddp_config is not None and not self.ddp_config.gtp_shard_replicated_optimizer:
+                raise ValueError("DDP and Muon must agree on GTP replica ownership")
+            self.replicated_dp = getattr(pg_collection, "dp_cp_gtp_remat", None)
+            gtp = getattr(pg_collection, "gtp_remat", None)
+            if (
+                gtp is None
+                or gtp.size() <= 1
+                or self.replicated_dp is None
+                or self.replicated_dp.size() != self.dp_cp.size() * gtp.size()
+            ):
+                raise ValueError("Expected the full dense replica group (dp_cp x gtp_remat)")
+
         full_param_layouts = None
         if model_chunks is not None and not self.decouple_ddp_layout:
             full_param_layouts = [
@@ -704,12 +740,16 @@ class LayerWiseDistributedOptimizer(ChainedOptimizer):
         # (e.g. expt_dp == 1 experts, which are absent from these lists) still need the copy-back.
         self.use_fp8_param_sync = False
         if self.decouple_ddp_layout:
-            for params_list in (self.dp_cp_params_list, self.expt_dp_params_list):
+            for params_list in (
+                self.dp_cp_params_list,
+                self.expt_dp_params_list,
+                self.replicated_params_list,
+            ):
                 if not params_list:
                     continue
                 for per_rank in params_list:
                     for p in per_rank:
-                        if is_float8tensor(p):
+                        if is_layerwise_fp8_param(p):
                             self.use_fp8_param_sync = True
                             p._layer_wise_fp8_gathered = True
 
@@ -862,7 +902,11 @@ class LayerWiseDistributedOptimizer(ChainedOptimizer):
             # already cleared during master creation; TE's clear is a no-op then). Scoped to
             # LayerWise-managed params only: sibling DistOpt params must keep their init val
             # until their own optimizer's master creation consumes it.
-            for params_list in (self.dp_cp_params_list, self.expt_dp_params_list):
+            for params_list in (
+                self.dp_cp_params_list,
+                self.expt_dp_params_list,
+                self.replicated_params_list,
+            ):
                 if not params_list:
                     continue
                 for per_rank_params in params_list:
@@ -1024,7 +1068,7 @@ class LayerWiseDistributedOptimizer(ChainedOptimizer):
         """
         # Simplify when dp_cp group size is 1.
         dp_cp_size = get_pg_size(self.dp_cp)
-        if dp_cp_size == 1:
+        if dp_cp_size == 1 and self.replicated_dp is None:
             self.dp_cp_params_list = None
             self.expt_dp_params_list = None
             return
@@ -1178,6 +1222,37 @@ class LayerWiseDistributedOptimizer(ChainedOptimizer):
             param_list.sort(key=lambda x: x[0].numel())
         param_groups_this_rank = [[] for g in param_groups]
 
+        # Dense GTP replicas have a separate pool of whole-matrix owners. Schedule
+        # largest first and use the DDP identity above to break equal-size ties.
+        # Sharded matrices must still visit the same GTP collectives on every peer.
+        replica_owners = {}
+        if self.replicated_dp is not None:
+            owners = self.replicated_dp.size()
+            loads = [(0, r) for r in range(owners)]
+            self.replicated_params_list = [[] for _ in range(owners)]
+            for p, index in reversed(param_list):
+                if param_groups[index].get("is_expert_parallel", False):
+                    continue
+                if getattr(p, "is_gtp_weight_remat", False):
+                    continue
+                if self.ddp_config is not None and not getattr(
+                    p, "gtp_replicated_optimizer_sharded", False
+                ):
+                    raise RuntimeError("Replicated Muon weight is missing its full-domain bucket")
+                p.gtp_replicated_optimizer_sharded = True
+                load, owner = loads[0]
+                heapq.heapreplace(loads, (load + p.numel(), owner))
+                replica_owners[p] = owner
+                self.replicated_params_list[owner].append(p)
+            local = self.replicated_dp.rank()
+            logger.debug(
+                "GTP optimizer rank=%d replicated_numel=%d owned_numel=%d owners=%d",
+                torch.distributed.get_rank(),
+                sum(load for load, _ in loads),
+                sum(p.numel() for p in self.replicated_params_list[local]),
+                owners,
+            )
+
         # Assign params to rank in ping-pong style loop.
         for p, group_index in param_list:
             if param_groups[group_index].get("is_expert_parallel", False):
@@ -1185,6 +1260,11 @@ class LayerWiseDistributedOptimizer(ChainedOptimizer):
                     param_groups_this_rank[group_index].append(p)
                 self.expt_dp_params_list[expt_dp_loop[expt_dp_idx]].append(p)
                 expt_dp_idx = (expt_dp_idx + 1) % len(expt_dp_loop)
+            elif p in replica_owners:
+                if replica_owners[p] == self.replicated_dp.rank():
+                    param_groups_this_rank[group_index].append(p)
+                # Preserve legacy owner selection for GTP weight shards.
+                dp_cp_idx = (dp_cp_idx + 1) % len(dp_cp_loop)
             else:
                 if dp_cp_loop[dp_cp_idx] == get_pg_rank(self.dp_cp):
                     param_groups_this_rank[group_index].append(p)
@@ -1219,21 +1299,26 @@ class LayerWiseDistributedOptimizer(ChainedOptimizer):
                 for bucket in group.buckets:
                     if not _bucket_is_managed_by_layer_wise_optimizer(bucket):
                         continue
-                    if self.dp_cp_params_list is not None:
-                        bucket_params_list = [[] for _ in range(get_pg_size(self.dp_cp))]
-                        for bucket_list, full_params_list in zip(
-                            bucket_params_list, self.dp_cp_params_list
-                        ):
-                            for param in full_params_list:
-                                if param in bucket.params:
-                                    bucket_list.append(param)
+                    owners = self.dp_cp_params_list
+                    if getattr(bucket.params_list[0], "gtp_replicated_optimizer_sharded", False):
+                        owners = self.replicated_params_list
+                        if owners is None:
+                            raise RuntimeError("Missing full-domain Muon optimizer owners")
+                    if owners is not None:
+                        bucket_params_list = [
+                            [p for p in owned if p in bucket.params] for owned in owners
+                        ]
+                        if sum(map(len, bucket_params_list)) != len(bucket.params):
+                            raise RuntimeError("Incomplete or mixed-domain LayerWise bucket")
                     else:
                         # dp_cp_size == 1: single rank owns all params, no
                         # all-gather needed but data structures must be initialized.
                         bucket_params_list = [list(bucket.params_list)]
                     bucket.set_layerwise_params_list(bucket_params_list)
             # Do the same for expert parallel bucket groups.
-            for group in model_chunk.expert_parallel_bucket_groups:
+            for group in getattr(
+                model_chunk, "expert_param_gather_groups", model_chunk.expert_parallel_bucket_groups
+            ):
                 for bucket in group.buckets:
                     if not _bucket_is_managed_by_layer_wise_optimizer(bucket):
                         continue
@@ -1249,6 +1334,12 @@ class LayerWiseDistributedOptimizer(ChainedOptimizer):
                         # expt_dp_size == 1: single rank owns all params, no
                         # all-gather needed but data structures must be initialized.
                         bucket_params_list = [list(bucket.params_list)]
+                    if getattr(group.ddp_config, "expert_only_grad_reduce_overlap", False):
+                        owners = [p for owned in bucket_params_list for p in owned]
+                        if len(owners) != len(bucket.params) or set(owners) != bucket.params:
+                            raise RuntimeError(
+                                "Every expert gather weight requires exactly one owner"
+                            )
                     bucket.set_layerwise_params_list(bucket_params_list)
 
     @torch.no_grad()
@@ -1319,15 +1410,15 @@ class LayerWiseDistributedOptimizer(ChainedOptimizer):
 
             # Rebuild fp8 columnwise/transpose after the gather (mirrors the overlap / DistOpt
             # paths; blockwise/Float8 build it, mxfp8 is a noop). Else it'd be deferred to forward.
-            fp8_params = [p for params in params_list for p in params if is_float8tensor(p)]
+            fp8_params = [p for params in params_list for p in params if is_layerwise_fp8_param(p)]
             if fp8_params:
                 post_all_gather_processing(fp8_params)
 
         # helper function to flatten local params, all-gather,
         # unflatten and copy to model params
         def _allgather_helper(params_list, group):
-            device = params_list[0][0].device
-            dtype = params_list[0][0].dtype
+            sample = next(params[0] for params in params_list if params)
+            device, dtype = sample.device, sample.dtype
             rank = get_pg_rank(group)
             dp_size = get_pg_size(group)
             # Flatten this rank's params.
@@ -1372,11 +1463,11 @@ class LayerWiseDistributedOptimizer(ChainedOptimizer):
             # flatten is invalid. For a pure-bf16 model (no fp32 Muon params) the native group is
             # empty and this collapses to the original single-helper dispatch.
             staged = [
-                [p for p in owned if is_float8tensor(p) or p.dtype != torch.float32]
+                [p for p in owned if is_layerwise_fp8_param(p) or p.dtype != torch.float32]
                 for owned in params_list
             ]
             native = [
-                [p for p in owned if not is_float8tensor(p) and p.dtype == torch.float32]
+                [p for p in owned if not is_layerwise_fp8_param(p) and p.dtype == torch.float32]
                 for owned in params_list
             ]
             if any(owned for owned in staged):
@@ -1387,6 +1478,8 @@ class LayerWiseDistributedOptimizer(ChainedOptimizer):
             if any(owned for owned in native):
                 _allgather_helper(native, group)
 
+        if self.replicated_params_list:
+            _dispatch(self.replicated_params_list, self.replicated_dp)
         if self.dp_cp_params_list:
             _dispatch(self.dp_cp_params_list, self.dp_cp)
         if self.expt_dp_params_list:
@@ -1396,6 +1489,10 @@ class LayerWiseDistributedOptimizer(ChainedOptimizer):
     def broadcast_params(self):
         """All rank broadcast updated local params."""
         # Broadcast linear layer weights to all other ranks. Kept as reference test.
+        for i, params in enumerate(self.replicated_params_list or []):
+            src_global_rank = torch.distributed.get_global_rank(self.replicated_dp, i)
+            for p in params:
+                torch.distributed.broadcast(p, src_global_rank, self.replicated_dp)
         if self.dp_cp_params_list is None:
             return
         for i, params in enumerate(self.dp_cp_params_list):
@@ -1529,9 +1626,10 @@ class LayerWiseDistributedOptimizer(ChainedOptimizer):
         )
         pin = force_sync and requires_pre_forward_sync is not None and requires_pre_forward_sync()
         for model_chunk in self.model_chunks:
-            for bucket_group in (
-                model_chunk.bucket_groups + model_chunk.expert_parallel_bucket_groups
-            ):
+            expert_groups = getattr(
+                model_chunk, "expert_param_gather_groups", model_chunk.expert_parallel_bucket_groups
+            )
+            for bucket_group in model_chunk.bucket_groups + expert_groups:
                 if bucket_group.buckets and _bucket_is_managed_by_layer_wise_optimizer(
                     bucket_group.buckets[0]
                 ):
@@ -1540,7 +1638,9 @@ class LayerWiseDistributedOptimizer(ChainedOptimizer):
                             bucket_group, force_sync=force_sync, host_masters_ready=True
                         )
                     else:
-                        model_chunk._start_bucket_group_param_sync(bucket_group, force_sync=force_sync)
+                        model_chunk._start_bucket_group_param_sync(
+                            bucket_group, force_sync=force_sync
+                        )
                     if pin:
                         bucket_group.param_gather_pinned_before_master_offload = True
 
@@ -1644,7 +1744,9 @@ class LayerWiseDistributedOptimizer(ChainedOptimizer):
                 local_params = group.pop('params')
                 # save whether this group is empty, so we can use non-empty rank for metadata
                 group['params'] = bool(local_params.unwrap())
-                all_rank_groups = _all_gather_param_group_metadata(group, self.pg_collection)
+                all_rank_groups = _all_gather_param_group_metadata(
+                    group, self.pg_collection, self.replicated_dp
+                )
                 # find first non-empty group if it exists
                 nonempty_rank_group = next((g for g in all_rank_groups if g['params']), group)
                 nonempty_rank_group['params'] = local_params

@@ -1,3 +1,4 @@
+# Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # Copyright (c) 2025 NVIDIA CORPORATION.  All rights reserved.
 
 import enum
@@ -1013,10 +1014,11 @@ def wrap_data_iterator(
         pg_collection: Caller-owned process groups; must define dp_cp, dp, tp, and pp.
     """
 
-    has_gtp = getattr(config, 'gtp_weight_remat_size', 1) > 1
-    if has_gtp and config.gtp_remat_num_sequence_shards != 1:
-        raise ValueError("Sequence packing does not support GTP sequence sharding")
-    # GTP_remat peers consume distinct samples, so packing must span them like the rest of DP.
+    # A dense weight group can span CP lanes, independent replicas or both.
+    # Pack over the expanded groups, counting only actual replicas as samples.
+    sharded = getattr(config, "gtp_remat_num_sequence_shards", 1) > 1
+    if sharded and (pg_collection.dp_cp_gtp_remat is None or pg_collection.dp_gtp_remat is None):
+        raise ValueError("Missing expanded DP and DP-with-CP groups for packed GTP")
     dp_cp_group = pg_collection.dp_cp_gtp_remat or pg_collection.dp_cp
     dp_group = pg_collection.dp_gtp_remat or pg_collection.dp
     tp_group = pg_collection.tp
@@ -1030,7 +1032,9 @@ def wrap_data_iterator(
 
     dev = torch.cuda.current_device()
     dp_size = dp_group.size()
-    cp_size = dp_cp_group.size() // dp_size
+    cp_size, remainder = divmod(dp_cp_group.size(), dp_size)
+    if remainder or (sharded and cp_size != config.context_parallel_size):
+        raise ValueError("Inconsistent DP/CP group sizes for sequence packing")
 
     # Convert string to enum
     scheduler_type = config.sequence_packing_scheduler
@@ -1197,8 +1201,12 @@ def get_batch_on_this_rank_for_sequence_packing(
                 raise ValueError("Static packed hybrid batches require one physical CP layout")
             tokens, labels, loss_mask, attention_mask, positions, packed, padding_mask = values
             batch = dict(
-                tokens=tokens, labels=labels, loss_mask=loss_mask,
-                attention_mask=attention_mask, position_ids=positions, padding_mask=padding_mask,
+                tokens=tokens,
+                labels=labels,
+                loss_mask=loss_mask,
+                attention_mask=attention_mask,
+                position_ids=positions,
+                padding_mask=padding_mask,
                 cu_seqlens=packed.cu_seqlens_q.unsqueeze(0),
                 cu_seqlens_padded=packed.cu_seqlens_q_padded.unsqueeze(0),
             )
@@ -1449,7 +1457,9 @@ def get_batch_on_this_rank_for_sequence_packing(
     if return_context_parallel_batch:
         if config is None:
             raise ValueError("config is required when returning ContextParallelBatch")
-        runtime_cp_group = dynamic_cp_group_func(group_size=local_cp_size) if dynamic_cp else cp_group
+        runtime_cp_group = (
+            dynamic_cp_group_func(group_size=local_cp_size) if dynamic_cp else cp_group
+        )
         batch['dynamic_cp_group'] = runtime_cp_group if dynamic_cp else None
         # The CP batch sharders expect (1, num_seqs + 1) cu_seqlens, as returned by
         # flatten_batch_for_packed_sequences; the per-document sharder reads row 0.

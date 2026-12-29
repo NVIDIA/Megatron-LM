@@ -18,6 +18,7 @@ from megatron.core.transformer.experimental_attention_variant.dsa import (
 from megatron.core.transformer.forward_replay import in_forward_replay, routing_tape_active
 from megatron.core.transformer.loop.flops import native_dsa_forward_work
 from megatron.core.transformer.loop.glm_ring_stack import GLMRingStack
+from megatron.core.transformer.loop.live_recompute import dp_ranges
 
 _INDEX_SHARE = ContextVar("glm_loop_dsa_index_share", default=None)
 
@@ -78,6 +79,39 @@ class GLMDSALoopStack(GLMRingStack):
                 raise ValueError(
                     "GLM loop requires alternating DSA and dense or expert FFN sublayers"
                 )
+        if self.loop_ring is not None and "layernorm" in (
+            getattr(config, "loop_ring_live_recompute_modules", None) or ()
+        ):
+            self._prepare_live_norms()
+
+    def _prepare_live_norms(self):
+        """Prepare quantized consumers only on physical layers with retained visits.
+
+        TE must save a reference to the original norm output for a discarded-output
+        checkpoint. The actual norm checkpoint is selected independently on each lap.
+        """
+        laps = {"prelude": (0,), "core": (1, 2), "coda": (3,)}[self.loop_ring.role]
+        indices = {
+            i
+            for lap in laps
+            for start, end, replay in self._ring_decoder_ranges(lap, True)
+            if not replay
+            for i in range(start, end)
+        }
+        for i in sorted(indices):
+            layer = self.layers[i]
+            attention = self.layer_type_list[i] == Symbols.DS_ATTENTION
+            if attention and not layer.mhc_checkpoint_input_layernorm:
+                raise ValueError("Live DSA requires a materialized input norm")
+            if not attention and not (
+                layer.is_moe_layer and layer.mhc_checkpoint_pre_mlp_layernorm
+            ):
+                raise ValueError("Live FFN requires a materialized pre-MoE norm")
+            if layer.config.fp8 or layer.config.fp4:
+                if attention:
+                    layer.self_attention.set_for_recompute_input_layernorm()
+                else:
+                    layer.mlp.set_for_recompute_pre_mlp_layernorm()
 
     @contextmanager
     def layer_prewarm_context(self, chunk_carriers):
@@ -89,7 +123,8 @@ class GLMDSALoopStack(GLMRingStack):
         try:
             if (
                 getattr(self.config, "loop_ring_mtp_split_depth", 0)
-                and self.loop_ring is not None and self.loop_ring.role in ("core", "coda")
+                and self.loop_ring is not None
+                and self.loop_ring.role in ("core", "coda")
             ):
                 from megatron.core.transformer.loop.ring_selector_p2p import prewarm_selector_link
 
@@ -142,14 +177,29 @@ class GLMDSALoopStack(GLMRingStack):
         # All native attention layers use one KV entry per token.
         return None
 
-    def _ring_lap_work(self, lap, checkpoint, sequence, batch):
-        """Split the selector from the ordinary F/B and the small gate/head terms."""
-        terms = super()._ring_lap_work(lap, checkpoint, sequence, batch)
-        body, _, replay = next(terms)
-        tokens = sequence * batch
-        reuse_first = 1 < lap <= self.config.loop_iterations and self._cross_loop_attention_layers
-        yield from self._dsa_body_terms(body, 0, len(self.layers), tokens, sequence, replay, reuse_first)
-        yield from terms
+    def _ring_body_work(self, body, start, end, tokens, sequence, replay, sparse_pass):
+        """Split retained Q work out of the body without changing useful FLOPs."""
+        reuse_first = sparse_pass is not None and not sparse_pass.is_source
+        if not replay and "mla_up_proj" in (
+            getattr(self.config, "loop_ring_live_recompute_modules", None) or ()
+        ):
+            # The absorbed Q checkpoint contains Q up and K-weight absorption.
+            # native_dsa_forward_work excludes pointwise RoPE and norm kernels.
+            for i in range(start, end):
+                symbol, c, _ = self._loop_flop_rows[i]
+                if symbol == Symbols.DS_ATTENTION:
+                    q = (
+                        2
+                        * tokens
+                        * c.num_attention_heads
+                        * (
+                            c.q_lora_rank * (c.qk_head_dim + c.qk_pos_emb_head_dim)
+                            + c.qk_head_dim * c.kv_lora_rank
+                        )
+                    )
+                    body -= q
+                    yield q, 2, True
+        yield from self._dsa_body_terms(body, start, end, tokens, sequence, replay, reuse_first)
 
     def _dsa_body_terms(self, body, start, end, tokens, sequence, replay, reuse_first):
         selectors = list(self._selector_terms(start, end, tokens, sequence, replay, reuse_first))
@@ -184,20 +234,64 @@ class GLMDSALoopStack(GLMRingStack):
                 yield select, 2 if train else 0, compute_replay
 
     def _record_range(
-        self, start, end, tokens, squared_lengths, sequence, *, backward=True,
-        recompute=False, extra=0, arbitrary_mask=False, cross_loop_pass=None,
+        self,
+        start,
+        end,
+        tokens,
+        squared_lengths,
+        sequence,
+        *,
+        backward=True,
+        recompute=False,
+        extra=0,
+        arbitrary_mask=False,
+        cross_loop_pass=None,
     ):
-        body = self.range_forward_flops(
-            start, end, tokens, squared_lengths, sequence,
-            arbitrary_mask=arbitrary_mask, cross_loop_pass=cross_loop_pass,
-        )
         reuse = cross_loop_pass is not None and not cross_loop_pass.is_source
-        for value, factor, replay in self._dsa_body_terms(
-            body, start, end, tokens, sequence, recompute, reuse
-        ):
-            self._add_work(value, backward=backward, backward_factor=factor, recompute=replay)
+        retained = getattr(self.config, "loop_dp_live_tail_blocks", None) is not None
+        if retained:
+            lap = (
+                cross_loop_pass.step + 1
+                if cross_loop_pass is not None
+                else (0 if start == 0 else 3)
+            )
+            ranges = dp_ranges(self.config, lap, start, end)
+        else:
+            ranges = ((start, end, recompute),)
+        for first, last, whole in ranges:
+            body = self.range_forward_flops(
+                first,
+                last,
+                tokens,
+                squared_lengths,
+                sequence,
+                arbitrary_mask=arbitrary_mask,
+                cross_loop_pass=cross_loop_pass,
+            )
+            if retained and not whole:
+                # Count just the query up projection and K-weight absorption.
+                # As in native_dsa_forward_work, pointwise norms and RoPE are omitted.
+                for i in range(first, last, 2):
+                    _, c, _ = self._loop_flop_rows[i]
+                    q = (
+                        2
+                        * tokens
+                        * c.num_attention_heads
+                        * (
+                            c.q_lora_rank * (c.qk_head_dim + c.qk_pos_emb_head_dim)
+                            + c.qk_head_dim * c.kv_lora_rank
+                        )
+                    )
+                    body -= q
+                    self._add_work(q, backward=backward, recompute=True)
+            for value, factor, replay in self._dsa_body_terms(
+                body, first, last, tokens, sequence, whole, reuse
+            ):
+                self._add_work(value, backward=backward, backward_factor=factor, recompute=replay)
         # Under full/uniform the residual gate lives outside the sublayer groups.
-        separate = self.config.recompute_granularity == "full" or self.config.loop_recompute_ring_gates
+        separate = (
+            self.config.recompute_granularity == "full" or self.config.loop_recompute_ring_gates
+        )
         gate_replay = self.config.loop_recompute_ring_gates if separate else recompute
         self._add_work(extra, backward=backward, recompute=gate_replay)
 

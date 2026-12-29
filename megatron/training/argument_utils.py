@@ -545,7 +545,10 @@ def core_transformer_config_from_args(args, config_class=None):
     # carries): core modules that size buffers per sample (NCCL EP) read it from the config.
     kw_args['max_seq_length_per_sample'] = args.seq_length
     kw_args['persist_layer_norm'] = not args.no_persist_layer_norm
-    kw_args['deallocate_pipeline_outputs'] = not _mfsdp_v2_disables_pipeline_output_dealloc(args)
+    kw_args['deallocate_pipeline_outputs'] = not (
+        _mfsdp_v2_disables_pipeline_output_dealloc(args)
+        or getattr(args, 'no_deallocate_pipeline_outputs', False)
+    )
     kw_args['pipeline_dtype'] = args.params_dtype
     kw_args['batch_p2p_comm'] = not args.overlap_p2p_comm
     kw_args['num_moe_experts'] = args.num_experts
@@ -697,10 +700,9 @@ def _default_config_from_args(
         return kwargs
 
 
-def resolve_tokenizer_vocab_size(
-    cfg: PretrainConfigContainer | InferenceConfigContainer) -> None:
+def resolve_tokenizer_vocab_size(cfg: PretrainConfigContainer | InferenceConfigContainer) -> None:
     """Bind tokenizer-derived vocabulary after runtime tokenizer construction.
-        
+
     Final padded_vocab_size value is resolved by tokenizer initialization,
         and updated on cfg.tokenizer. including any CLI/checkpoint override.
         None is valid only when the model does not require a tokenizer-derived size.
@@ -941,10 +943,10 @@ def profiling_config_from_args(args: Namespace) -> ProfilingConfig:
 def model_config_from_args(
     args: Namespace,
     *,
-    model_config_cls: type[
-        ModelConfig | BertModelConfig | T5ModelConfig | LLaVAModelConfig | MimoBuildConfig
-    ]
-    | None = None,
+    model_config_cls: (
+        type[ModelConfig | BertModelConfig | T5ModelConfig | LLaVAModelConfig | MimoBuildConfig]
+        | None
+    ) = None,
 ) -> ModelConfig | BertModelConfig | T5ModelConfig | LLaVAModelConfig | MimoBuildConfig:
     """Build a model-family config at the CLI boundary.
 
@@ -1049,7 +1051,14 @@ def project_checkpoint_policy(
     """
     missing = object()
     aliased_fields = frozenset(
-        ("save_optim", "save_rng", "load_optim", "load_rng", "fully_parallel_save", "fully_parallel_load")
+        (
+            "save_optim",
+            "save_rng",
+            "load_optim",
+            "load_rng",
+            "fully_parallel_save",
+            "fully_parallel_load",
+        )
     )
     unknown = set(overrides) - {item.name for item in fields(CheckpointConfig)}
     if unknown:
@@ -1167,7 +1176,8 @@ def _container_written_fields_from_args(args: Namespace) -> dict[str, Any]:
         # Dataset alignment covers all independent sample owners, including GTP peers.
         "data_parallel_size": get_batch_parallel_size(args),
         "context_parallel_size": args.context_parallel_size,
-        "sequence_parallel_size": args.tensor_model_parallel_size * int(bool(args.sequence_parallel)),
+        "sequence_parallel_size": args.tensor_model_parallel_size
+        * int(bool(args.sequence_parallel)),
         "dynamic_context_parallel": args.dynamic_context_parallel,
         "full_validation": args.full_validation,
         "multiple_validation_sets": args.multiple_validation_sets,
@@ -1302,9 +1312,12 @@ def get_megatron_ddp_config(
         kwargs["num_buckets"] = args.ddp_num_buckets
         kwargs["bucket_size"] = args.ddp_bucket_size
         kwargs["pad_buckets_for_high_nccl_busbw"] = args.ddp_pad_buckets_for_high_nccl_busbw
-        kwargs["reduce_scatter_with_fp32_accumulation"] = args.ddp_reduce_scatter_with_fp32_accumulation
-        kwargs["param_name_patterns_for_fp32_local_accumulation"] = \
-            tuple(args.ddp_param_name_patterns_for_fp32_local_accumulation)
+        kwargs["reduce_scatter_with_fp32_accumulation"] = (
+            args.ddp_reduce_scatter_with_fp32_accumulation
+        )
+        kwargs["param_name_patterns_for_fp32_local_accumulation"] = tuple(
+            args.ddp_param_name_patterns_for_fp32_local_accumulation
+        )
         kwargs["average_in_collective"] = args.ddp_average_in_collective
         # Megatron-FSDP arguments.
         kwargs["megatron_fsdp_main_params_dtype"] = args.megatron_fsdp_main_params_dtype
@@ -1362,7 +1375,9 @@ def pretrain_cfg_container_from_args(
         rerunsm_kwargs["rerun_mode"] = "report_determinism_stats"
 
     optim_cfg = _default_config_from_args(OptimizerConfig, args)
-    ddp_config = get_megatron_ddp_config(args, use_torch_fsdp2=getattr(args, "use_torch_fsdp2", False))
+    ddp_config = get_megatron_ddp_config(
+        args, use_torch_fsdp2=getattr(args, "use_torch_fsdp2", False)
+    )
 
     training = _default_config_from_args(TrainingConfig, args)
     if not getattr(args, "vision_pretraining", False):

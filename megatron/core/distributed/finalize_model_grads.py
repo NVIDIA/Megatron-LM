@@ -1,3 +1,4 @@
+# Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # Copyright (c) 2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 
 import logging
@@ -860,6 +861,10 @@ def _allreduce_replicated_grads_over_gtp_remat_group(
         for name, param in get_attr_wrapped_model(model_chunk, 'named_parameters')():
             if not param.requires_grad or getattr(param, 'is_gtp_weight_remat', False):
                 continue  # GTP-sharded params: their gtp_remat axis is handled by the RS-mean.
+            if getattr(param, 'gtp_replicated_optimizer_sharded', False):
+                # Its DDP bucket already reduced over DP x CP x GTP in one collective.
+                # Adam may own only a slice of this gradient after reduce-scatter.
+                continue
             grad_attr = _get_main_grad_attr(param)
             grad = getattr(param, grad_attr, None)
             if grad is None:

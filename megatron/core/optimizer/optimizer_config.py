@@ -393,6 +393,11 @@ class OptimizerConfig:
     arguments layer sets this flag and resets ``use_distributed_optimizer`` to False so
     that the standard distributed-optimizer path is not triggered."""
 
+    gtp_shard_replicated_optimizer: bool = False
+    """Distribute optimizer state of GTP-replicated dense parameters across DP x CP x GTP.
+    GTP weight shards and expert parameters retain their original ownership domains.
+    """
+
     use_layer_wise_param_layout: bool = False
     """Layer-wise (Muon) optimizer only. When True, LayerWise-managed buffers use
     the shard-aligned padded LayerWise param layout. When False (default), the compact decoupled
@@ -832,18 +837,40 @@ class OptimizerConfig:
             )
 
     def validate_model(
-        self, *, moe_single_grouped_weight: bool, virtual_pipeline_model_parallel_size: int | None
+        self,
+        *,
+        moe_single_grouped_weight: bool,
+        virtual_pipeline_model_parallel_size: int | None,
+        moe_megakernel_backend: str | None = None,
     ) -> None:
         """Check model-dependent constraints at the native or legacy model boundary."""
         will_be_layer_wise = self.use_layer_wise_distributed_optimizer or (
             self.optimizer not in ('sgd', 'adam')
             and (self.use_distributed_optimizer or self.optimizer == 'dist_muon')
         )
-        assert not (will_be_layer_wise and moe_single_grouped_weight), (
-            "The LayerWise distributed optimizer does not support --moe-single-grouped-weight: "
-            "Muon semantics for a single grouped [E, N, K] expert weight are not defined. "
-            "Disable --moe-single-grouped-weight or use Adam/DistributedOptimizer."
-        )
+        if will_be_layer_wise and moe_single_grouped_weight:
+            # A grouped TE parameter has one owner and E independent Muon matrices.
+            # The optimizer factory also checks the actual parameter and its gradient.
+            assert (
+                moe_megakernel_backend == "te"
+                and self.optimizer in ("muon", "dist_muon")
+                and self.muon_tp_mode == "duplicated"
+                and self.bf16
+                and self.fp8_recipe == "mxfp8"
+                and self.reuse_grad_buf_for_mxfp8_param_ag
+                and self.main_grads_dtype in (torch.float32, "fp32")
+                and self.main_params_dtype in (torch.float32, "fp32")
+                and not self.use_layer_wise_param_layout
+                and not self.overlap_param_gather
+                and not self.use_precision_aware_optimizer
+                and not self.optimizer_cpu_offload
+                and not self.chunked_optimizer_state_offload
+                and not self.optimizer_cuda_graph
+            ), (
+                "LayerWise --moe-single-grouped-weight requires the TE backend, compact "
+                "duplicated Muon, BF16 with MXFP8 grad-buffer reuse, FP32 masters and "
+                "gradients, synchronous parameter gather and an eager GPU optimizer."
+            )
 
         if self.overlap_param_gather_with_optimizer_step:
             assert virtual_pipeline_model_parallel_size is not None, (

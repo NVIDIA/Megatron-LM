@@ -129,6 +129,7 @@ from megatron.core.transformer.loop.guards import (
     validate_loop_row_depths,
     validate_loop_stack_construction,
 )
+from megatron.core.transformer.loop.live_recompute import dp_ranges, live_range
 from megatron.core.transformer.loop.online_exit import online_exit_decision
 from megatron.core.transformer.loop.reporting import loop_range, stream_mean_rms
 from megatron.core.transformer.loop.ring_pp import (
@@ -146,6 +147,7 @@ from megatron.core.transformer.loop_transformer_block import (
     loop_round_checkpoint,
     token_depth_distribution,
 )
+from megatron.core.transformer.mok_replay import MoKReplayPlan
 
 
 class LoopStreamRMSNorm(nn.Module):
@@ -172,28 +174,120 @@ class LoopStreamRMSNorm(nn.Module):
 
 
 class LoopResidualGate(nn.Module):
-    """Write a core pass's candidate back to its input with one learned scalar per token.
+    """One scalar per token, evaluated on the input to the entire Core pass.
 
-    GLM-5.4's diagram uses sigmoid(linear(RMSNorm(pass input))). For a DSv4 mHC
-    proxy, read the mean of its streams and broadcast the token's gate to every stream.
+    The release uses parameter-free RMS normalization and a biased scalar
+    projection. Historical training recipes keep their scale and bias-free
+    projection. Both use the same pass-local module in PP1 and on the last
+    physical Core owner in a ring.
     """
 
-    def __init__(self, config, streams, device):
+    def __init__(self, config, streams=1, device=None):
         super().__init__()
         self.streams = streams
+        self.glm54_release_gate = getattr(config, "glm54_release_gate", False) or getattr(
+            config, "glm54_release_accuracy", False
+        )
         h, dtype = config.hidden_size, config.params_dtype
-        self.norm = LoopRMSNorm(h, config.layernorm_epsilon, dtype, device)
-        self.proj = nn.Linear(h, 1, bias=False, device=device, dtype=dtype)
-        config.init_method(self.proj.weight)
+        if self.glm54_release_gate:
+            if streams != 1 or config.loop_iterations != 2:
+                raise ValueError("GLM-5.4 release gates require two cycles and one residual stream")
+            self.proj = nn.Linear(h, 1, bias=True, device=device, dtype=dtype)
+            # GlmLoopPreTrainedModel initializes bias to -log(cycles - 1).
+            nn.init.zeros_(self.proj.weight)
+            nn.init.zeros_(self.proj.bias)
+        else:
+            self.norm = LoopRMSNorm(h, config.layernorm_epsilon, dtype, device)
+            self.proj = nn.Linear(h, 1, bias=False, device=device, dtype=dtype)
+            config.init_method(self.proj.weight)
 
-    def forward(self, previous, candidate):
-        """The gate reads the incoming state, before this pass's shared core."""
+    def beta(self, previous):
+        """Return the coefficient in the projection dtype for the release path."""
+        if self.glm54_release_gate:
+            # Let PyTorch choose eps, including its opmath dtype policy.
+            normalized = nn.functional.rms_norm(previous, (previous.shape[-1],))
+            return torch.sigmoid(self.proj(normalized))
         gate_input = previous
         if self.streams > 1:
             gate_input = previous.unflatten(-1, (self.streams, -1)).mean(dim=-2)
         normalized = self.norm(gate_input).to(self.proj.weight.dtype)
-        beta = self.proj(normalized).sigmoid().to(previous.dtype)
+        return self.proj(normalized).sigmoid().to(previous.dtype)
+
+    def forward(self, previous, candidate, *, beta=None):
+        """Interpolate between pass input and candidate using a scalar gate."""
+        if beta is None:
+            beta = self.beta(previous)
+        elif not self.glm54_release_gate:
+            raise ValueError("Only GLM-5.4 release gates accept a precomputed coefficient")
+        if self.glm54_release_gate:
+            # Keep the reference subtraction, multiplication and addition as
+            # separate operations. BF16 rounding differs from torch.lerp.
+            previous = previous.to(candidate.device)
+            return previous + beta.to(candidate.device) * (candidate - previous)
         return torch.lerp(previous, candidate, beta)
+
+    @staticmethod
+    def release_key_map(keys, cycle, prefix="decoder."):
+        """Map the two gate tensors in a release index or HF state dict to MCore names."""
+        if type(cycle) is not int or cycle not in (0, 1):
+            raise ValueError("GLM-5.4 release gate cycle must be 0 or 1")
+        roots = [f"loop_region_gate_1_{cycle}"] + [
+            f"{base}loop_damp_gates.{cycle}"
+            for base in ("model.language_model.", "model.", "language_model.", "")
+        ]
+        names = set(keys)
+        sources = [r for r in roots if f"{r}.weight" in names or f"{r}.bias" in names]
+        if len(sources) != 1:
+            raise ValueError(
+                f"Expected exactly one gate namespace for cycle {cycle}, found {sources}"
+            )
+        mapping = {
+            f"{sources[0]}.{name}": f"{prefix}loop_gates.{cycle}.proj.{name}"
+            for name in ("weight", "bias")
+        }
+        missing = mapping.keys() - names
+        if missing:
+            raise KeyError(f"Incomplete GLM-5.4 gate: {sorted(missing)}")
+        return mapping
+
+    def load_release_weights(self, mapping, cycle):
+        """Copy one full gate from a tensor mapping or an open safetensors handle."""
+        if not self.glm54_release_gate:
+            raise ValueError("Release loading needs glm54_release_gate or glm54_release_accuracy")
+        names = self.release_key_map(mapping.keys(), cycle)
+        read = getattr(mapping, "get_tensor", None) or mapping.__getitem__
+        local = {}
+        for source in names:
+            name = source.rsplit(".", 1)[1]
+            tensor = read(source)
+            expected = getattr(self.proj, name)
+            if not isinstance(tensor, torch.Tensor) or tensor.shape != expected.shape:
+                raise ValueError(f"{source} must have shape {tuple(expected.shape)}")
+            if tensor.is_meta or expected.is_meta or not tensor.is_floating_point():
+                raise ValueError(f"{source} needs materialized floating-point tensors")
+            local[name] = tensor
+        return self.proj.load_state_dict(local, strict=True)
+
+    def load_release_index(self, index_path, cycle):
+        """Read just this gate, allowing its weight and bias to be in different shards."""
+        import json
+        from pathlib import Path
+
+        from safetensors import safe_open
+
+        index = Path(index_path).resolve()
+        weight_map = json.loads(index.read_text())["weight_map"]
+        keys = self.release_key_map(weight_map, cycle)
+        tensors = {}
+        for shard in {weight_map[key] for key in keys}:
+            path = (index.parent / shard).resolve()
+            if not path.is_relative_to(index.parent):
+                raise ValueError(f"Gate shard outside checkpoint directory: {shard}")
+            with safe_open(str(path), framework="pt", device="cpu") as handle:
+                for key in keys:
+                    if weight_map[key] == shard:
+                        tensors[key] = handle.get_tensor(key)
+        return self.load_release_weights(tensors, cycle)
 
 
 def _metric_scalar(value, device):
@@ -204,7 +298,10 @@ def _metric_scalar(value, device):
 
 
 def _local_glm_full_recompute(config):
-    return getattr(config, "recompute_granularity", None) == "full" and fixed_glm_standard(config)
+    return fixed_glm_standard(config) and (
+        getattr(config, "recompute_granularity", None) == "full"
+        or getattr(config, "loop_ring_recompute_group_sizes", None) is not None
+    )
 
 
 def _local_glm_visit_stride(config, lap):
@@ -305,9 +402,11 @@ class LoopHybridStack(HybridStack):
             stage = self.contiguous_stage
             if (pp_layer_offset, len(self.layers)) != (stage.offset, stage.size):
                 raise ValueError("Constructed local GLM layers do not match the contiguous stage")
-            self.loop_roles = LoopRoles(config.loop_prelude_sublayers,
+            self.loop_roles = LoopRoles(
+                config.loop_prelude_sublayers,
                 config.num_layers - config.loop_prelude_sublayers - config.loop_coda_sublayers,
-                config.loop_coda_sublayers)
+                config.loop_coda_sublayers,
+            )
         elif ring:
             self.loop_roles, self.loop_ring = resolve_hybrid_loop_ring_roles(
                 config,
@@ -352,9 +451,11 @@ class LoopHybridStack(HybridStack):
         hidden = config.hidden_size
         if config.loop_schedule == "contiguous":
             ordinal = self.contiguous_stage.core_pass
-            self.loop_gates = nn.ModuleDict({} if ordinal is None else {
-                str(ordinal): LoopResidualGate(config, self.loop_num_streams, loop_device)
-            })
+            self.loop_gates = nn.ModuleDict(
+                {}
+                if ordinal is None
+                else {str(ordinal): LoopResidualGate(config, self.loop_num_streams, loop_device)}
+            )
         elif config.loop_carrier == "gated_residual":
             # Only the last physical rank of the shared core mixes the two full-pass outputs.
             # Its two gates are distinct and keep the same checkpoint names as the PP1 model.
@@ -526,7 +627,8 @@ class LoopHybridStack(HybridStack):
         bitwise.
 
         Raises ``ValueError`` on an untied core (``loop_untie_core``: a fixed-depth baseline),
-        on a ring chunk, on a stack wrapped by Megatron-FSDP (``guards.FSDP_ROW_DEPTHS``: data-parallel ranks
+        on a ring chunk, on a stack wrapped by Megatron-FSDP
+        (``guards.FSDP_ROW_DEPTHS``: data-parallel ranks
         would issue different parameter gathers) and on a stack holding module-GTP shards
         (``guards.GTP_ROW_DEPTHS``: their per-use grad-ready count would change per step).
         """
@@ -623,8 +725,7 @@ class LoopHybridStack(HybridStack):
             )
             for phase, value in zip(("forward", "backward", "recompute"), self._work):
                 self.loop_metrics[f"loop {phase} flops per token"] = (
-                    _metric_scalar(value, hidden_states.device)
-                    / tokens
+                    _metric_scalar(value, hidden_states.device) / tokens
                 )
             # Carrier diagnostics (enable_carrier_diagnostics): merged, never rebound. Every
             # round 1..loop_iterations has its metric (the loss-dict reduction needs one key set
@@ -687,7 +788,8 @@ class LoopHybridStack(HybridStack):
           ``e`` goes to the injection store; then the round body on ``(zeros, e)``;
         * a later round on the round-start chunk: the round body on ``(received state, e)``;
         * any other chunk: the round body on the received state;
-        * round R on the round-end chunk: after the round body the coda (block-checkpointed with edge recompute),
+        * round R on the round-end chunk: after the round body the coda
+          (block-checkpointed with edge recompute),
           then the loop metrics (``_ring_head_metrics``).
 
         The round body is the Huginn round ``loop_norm(core(adapter([state, e])))`` cut to this
@@ -949,7 +1051,9 @@ class LoopHybridStack(HybridStack):
         # from a Python scalar can copy via pageable host memory during capture.
         self.loop_metrics = {
             "loop depth": torch.full((), float(depth), dtype=torch.float32, device=device),
-            "loop active token layers": torch.full((), rows * core, dtype=torch.float32, device=device),
+            "loop active token layers": torch.full(
+                (), rows * core, dtype=torch.float32, device=device
+            ),
             "loop backward token layers": torch.full(
                 (), rows * core if grad else 0.0, dtype=torch.float32, device=device
             ),
@@ -1166,6 +1270,28 @@ class LoopHybridStack(HybridStack):
                 ), f"sublayer {index} replayed a grouped CUDA graph inside the hybrid loop"
         return x
 
+    def _run_dp_visit(self, x, lap, start, end, ctx, label, scope=None):
+        """Run one PP1 GLM visit, preserving the step's selector and sparse KV carriers.
+
+        The two core laps share layers, not retention decisions. A checkpoint
+        re-enters its original pass when replayed. A retained tail uses native
+        LayerNorm and Q-only checkpoints, with ordinary autograd across the cut.
+        Both scopes finish before the separately checkpointed residual gate.
+        """
+        stride = _local_glm_visit_stride(self.config, lap)
+        for first, last, replay in dp_ranges(self.config, lap, start, end):
+            if replay:
+                x = self._checkpointed_blocks(
+                    x, None, first, last, ctx, label, cross_loop_pass=scope, block_stride=stride
+                )
+            else:
+                with (
+                    scope.activate() if scope is not None else nullcontext(),
+                    live_range(self.config, expected_visits=(last - first) // 2),
+                ):
+                    x = self._run_range(x, first, last, ctx, label)
+        return x
+
     def _run_edge(self, x, start, end, ctx, label, *, retain_sublayers=0):
         """The prelude or the coda (sublayers ``[start, end)``): block checkpoints with
         ``loop_recompute_edges`` in grad mode (``_checkpointed_blocks``), else ``_run_range``.
@@ -1180,14 +1306,17 @@ class LoopHybridStack(HybridStack):
                 stride = None
                 if full:
                     lap = 0 if start == 0 else self.config.loop_iterations + 1
+                    if getattr(self.config, "loop_dp_live_tail_blocks", None) is not None:
+                        if retain_sublayers:
+                            raise ValueError("Conflicting policies for a retained GLM edge")
+                        return self._run_dp_visit(x, lap, start, end, ctx, label)
                     stride = _local_glm_visit_stride(self.config, lap)
                     if stride == 0:
                         return self._run_range(x, start, end, ctx, label)
                 split = end - retain_sublayers
                 if start < split:
                     x = self._checkpointed_blocks(
-                        x, None, start, split, ctx, label,
-                        block_stride=stride,
+                        x, None, start, split, ctx, label, block_stride=stride
                     )
                 if retain_sublayers:
                     x = self._run_range(x, split, end, ctx, label)
@@ -1267,10 +1396,15 @@ class LoopHybridStack(HybridStack):
                 adapter=adapter,
                 tail=tail,
                 name=f"{label}/block={k}",
+                mok_plan=(
+                    MoKReplayPlan()
+                    if getattr(self.config, "loop_gtp_recompute_prefetch", False)
+                    else None
+                ),
             ):
                 with (
                     cross_loop_pass.activate() if cross_loop_pass is not None else nullcontext()
-                ), loop_range(name):
+                ), loop_range(name), (mok_plan.visit() if mok_plan is not None else nullcontext()):
                     if null_owner:
                         return self._run_null_experts(h, first, last)
                     if adapter:
@@ -1426,7 +1560,9 @@ class LoopHybridStack(HybridStack):
 
     def _ring_global_sequence(self, local_sequence):
         """Issued document extent for fixed-shape work counters, including packed subgroups."""
-        return getattr(self, "ring_issued_sequence", local_sequence * self.config.context_parallel_size)
+        return getattr(
+            self, "ring_issued_sequence", local_sequence * self.config.context_parallel_size
+        )
 
     def head_work_terms(self, tokens, squared_lengths, sequence, mtp_depth_range=None):
         """``(forward work, backward factor)`` of the output layer and the MTP depths, in the
@@ -1604,6 +1740,7 @@ class LoopHybridStack(HybridStack):
                                 state, None, core_start, core_end, ctx, round_label, null_owner=True
                             )
                         else:
+
                             def null_round(h, start=core_start, end=core_end):
                                 return self._run_null_experts(h, start, end)
 
@@ -1665,6 +1802,12 @@ class LoopHybridStack(HybridStack):
                     adapted = (
                         self._adapt(previous, injection, step) if injection_carrier else previous
                     )
+                    # Match the release's branch order for the unrolled Core. A
+                    # separately checkpointed gate still owns its RMS and projection.
+                    gate = self.loop_gates[step] if gated and not separate_gate else None
+                    beta = (
+                        gate.beta(previous) if getattr(gate, "glm54_release_gate", False) else None
+                    )
                     output = self._run_range(
                         adapted, core_start, core_end, round_ctx, f"{label}/loop={step + 1}"
                     )
@@ -1672,8 +1815,10 @@ class LoopHybridStack(HybridStack):
                         self._note_state_rms(
                             f"loop state rms r{step + 1}", output, round_ctx.padding_mask
                         )
-                    if gated and not separate_gate:
-                        return self.loop_gates[step](previous, output)
+                    if gate is not None:
+                        if beta is not None:
+                            return gate(previous, output, beta=beta)
+                        return gate(previous, output)
                     return self._loop_norm(step)(output) if injection_carrier else output
 
             context = torch.no_grad() if step < first_grad else nullcontext()
@@ -1685,23 +1830,42 @@ class LoopHybridStack(HybridStack):
             with context, binned:
                 if (
                     (full and visit_stride > 0)
-                    or (not full and self.config.loop_recompute and self.config.loop_recompute_block_stride)
+                    or (
+                        not full
+                        and self.config.loop_recompute
+                        and self.config.loop_recompute_block_stride
+                    )
                 ) and torch.is_grad_enabled():
                     # Block checkpoints: the round body cut into blocks of the stride.
                     round_label = f"{label}/loop={step + 1}"
                     with loop_range(round_label):
-                        updated = self._checkpointed_blocks(
-                            state,
-                            embedding,
-                            core_start,
-                            core_end,
-                            round_ctx,
-                            round_label,
-                            step,
-                            cross_loop_pass=pass_scope,
-                            round_end=not separate_gate,
-                            block_stride=visit_stride if full else None,
-                        )
+                        if getattr(self.config, "loop_dp_live_tail_blocks", None) is not None:
+                            if not (separate_gate and gated and pass_scope is not None):
+                                raise RuntimeError(
+                                    "DP retention requires a separate GLM gate and KV pass"
+                                )
+                            updated = self._run_dp_visit(
+                                state,
+                                step + 1,
+                                core_start,
+                                core_end,
+                                round_ctx,
+                                round_label,
+                                pass_scope,
+                            )
+                        else:
+                            updated = self._checkpointed_blocks(
+                                state,
+                                embedding,
+                                core_start,
+                                core_end,
+                                round_ctx,
+                                round_label,
+                                step,
+                                cross_loop_pass=pass_scope,
+                                round_end=not separate_gate,
+                                block_stride=visit_stride if full else None,
+                            )
                 elif not full and self.config.loop_recompute and torch.is_grad_enabled():
                     # A residual round returns its last sublayer's output; an injection round
                     # ends in the loop norm, after its last layer.
@@ -1710,7 +1874,9 @@ class LoopHybridStack(HybridStack):
                         state,
                         embedding,
                         label=f"{label}/loop={step + 1}",
-                        round_ends_in_layer=online or separate_gate or not (injection_carrier or gated),
+                        round_ends_in_layer=online
+                        or separate_gate
+                        or not (injection_carrier or gated),
                     )
                 else:
                     updated = recurrence(state, embedding)
@@ -1730,9 +1896,12 @@ class LoopHybridStack(HybridStack):
                 realized = step + 1
                 if realized < depth:
                     stop, score = online_exit_decision(
-                        self.config, state, realized,
+                        self.config,
+                        state,
+                        realized,
                         valid=None if ctx.padding_mask is None else ~ctx.padding_mask,
-                        cp_group=self.pg_collection.cp, return_score=True,
+                        cp_group=self.pg_collection.cp,
+                        return_score=True,
                     )
                     scores.append(score[0])
                     # Copy the home flag and the EP maximum together after the collective.

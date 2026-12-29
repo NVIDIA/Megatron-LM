@@ -6206,13 +6206,19 @@ def training_log(
         if dsa_metric_pg_collection is not None:
             pp_group = dsa_metric_pg_collection.pp
             dp_group = (
-                dsa_metric_pg_collection.dp
+                (
+                    getattr(dsa_metric_pg_collection, "dp_gtp_remat", None)
+                    or dsa_metric_pg_collection.dp
+                )
                 if dsa_transformer_cfg.dynamic_context_parallel
                 else metric_data_parallel_group(dsa_metric_pg_collection)
             )
         if dsa_transformer_cfg.dynamic_context_parallel:
             if dsa_metric_pg_collection is not None:
-                dynamic_cp_parent_group = dsa_metric_pg_collection.dp_cp
+                dynamic_cp_parent_group = (
+                    getattr(dsa_metric_pg_collection, "dp_cp_gtp_remat", None)
+                    or dsa_metric_pg_collection.dp_cp
+                )
             else:
                 # Legacy training entry points without a process-group collection.
                 dynamic_cp_parent_group = mpu.get_data_parallel_group(with_context_parallel=True)
@@ -6909,6 +6915,8 @@ def post_training_step_callbacks(
             if prof.execution_trace_observer is not None:
                 prof.execution_trace_observer.unregister_callback()
         else:
+            # Complete work on graph and communication streams before stopping capture.
+            torch.cuda.synchronize()
             torch.cuda.check_error(torch.cuda.cudart().cudaProfilerStop())
             if nsys_nvtx_context is not None:
                 nsys_nvtx_context.__exit__(None, None, None)
@@ -7141,6 +7149,37 @@ def loop_metric_layer_numbers(args, hybrid_layer_pattern=None) -> Optional[list[
     prelude, coda = args.loop_prelude_sublayers, args.loop_coda_sublayers
     segment = (len(main) - prelude - coda) // args.loop_iterations
     return list(range(1, prelude + segment + 1)) + list(range(len(main) - coda + 1, len(main) + 1))
+
+
+def _with_gtp_visit_prefetch(schedule, agreement_group):
+    """Discover the serial schedule once, then replay it in eager mode or at graph capture."""
+    from megatron.core.tensor_parallel.gtp_visits import VisitSchedule
+
+    visits = VisitSchedule()
+
+    @functools.wraps(schedule)
+    def run(*args, **kwargs):
+        if kwargs.get("forward_only", False):
+            return schedule(*args, **kwargs)
+        capturing = torch.cuda.is_current_stream_capturing()
+        with visits.update(kwargs["num_microbatches"], capture=capturing):
+            result = schedule(*args, **kwargs)
+        if not visits.certified:
+            # All ranks must certify the ordered calls before speculative communication.
+            # The discovery update does only demand gathers. Never vote inside a graph.
+            local = torch.tensor(
+                list(bytes.fromhex(visits.signature)),
+                dtype=torch.uint8,
+                device=torch.cuda.current_device(),
+            )
+            signatures = local.new_empty(local.numel() * agreement_group.size())
+            torch.distributed.all_gather_into_tensor(signatures, local, group=agreement_group)
+            if not torch.all(signatures.view(-1, local.numel()) == local).item():
+                raise RuntimeError("Dense GTP weight access sequences differ across ranks")
+            visits.certify(visits.signature)
+        return result
+
+    return run
 
 
 def get_loop_rsbf_forward_backward_func(config, args):
@@ -7532,6 +7571,10 @@ def train(
     loop_ring_schedule = get_loop_ring_forward_backward_func(config, args)
     if loop_ring_schedule is not None:
         forward_backward_func = loop_ring_schedule
+    if getattr(cfg.model.transformer, "gtp_visit_prefetch", False):
+        forward_backward_func = _with_gtp_visit_prefetch(
+            forward_backward_func, torch.distributed.group.WORLD
+        )
     if cfg.model.transformer.cuda_graph_impl == "full_iteration":
         thd_batch_preparation_fn = None
         if args.sequence_packing_scheduler is not None:

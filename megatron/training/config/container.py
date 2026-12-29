@@ -495,6 +495,7 @@ class PretrainConfigContainer(ConfigContainerBase):
         )
         optimizer.validate_model(
             moe_single_grouped_weight=transformer.moe_single_grouped_weight,
+            moe_megakernel_backend=transformer.moe_megakernel_backend,
             virtual_pipeline_model_parallel_size=transformer.virtual_pipeline_model_parallel_size,
         )
         self.scheduler.validate_run(

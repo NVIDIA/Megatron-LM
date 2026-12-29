@@ -808,6 +808,9 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
             params,
             ddp_config.grad_reduce_in_fp32,
             merge_layerwise_fp8_grads=not getattr(ddp_config, 'use_layer_wise_param_layout', True),
+            gtp_shard_replicated_optimizer=getattr(
+                ddp_config, 'gtp_shard_replicated_optimizer', False
+            ),
         )
         layouts = {}
         for buffer_key, (group_params, param_indices) in buffer_groups.items():
@@ -919,6 +922,15 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
         self.buffers = list(itertools.chain(*per_model_buffers.values()))
         self.per_model_buffers = per_model_buffers
         self.data_parallel_group = data_parallel_group
+        if getattr(config, 'gtp_shard_replicated_optimizer', False):
+            if any(buf.data_parallel_group is not data_parallel_group for buf in self.buffers):
+                raise ValueError("Each distributed optimizer must own exactly one DDP domain")
+            log_single_rank(
+                logger,
+                logging.INFO,
+                f"GTP DistOpt group size={data_parallel_group.size()}, "
+                f"buffer elements={sum(buf.numel for buf in self.buffers)}",
+            )
         self.data_parallel_group_gloo = data_parallel_group_gloo
         self.data_parallel_group_idx = data_parallel_group_idx
 
@@ -3760,11 +3772,18 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
         # module load here would create a cycle.
         from .layer_wise_optimizer import _bucket_is_managed_by_layer_wise_optimizer
 
+        own = None
+        if getattr(self.config, 'gtp_shard_replicated_optimizer', False):
+            # Sibling Adam optimizers use different communicators. Only publish a
+            # bucket after its own optimizer has finished staging the updated shards.
+            own = {id(b) for buffer in self.buffers for b in buffer.buckets}
         for model_chunk in self.model_chunks:
             for bucket_group in (
                 model_chunk.bucket_groups + model_chunk.expert_parallel_bucket_groups
             ):
                 if not bucket_group.buckets:
+                    continue
+                if own is not None and id(bucket_group.buckets[0]) not in own:
                     continue
                 if _bucket_is_managed_by_layer_wise_optimizer(
                     bucket_group.buckets[0], default_for_untagged=False

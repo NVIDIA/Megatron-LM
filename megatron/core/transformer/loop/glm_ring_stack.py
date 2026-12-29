@@ -10,6 +10,7 @@ from megatron.core.transformer.forward_replay import forward_statistics_round
 from megatron.core.transformer.loop import flops
 from megatron.core.transformer.loop.guards import uses_split_mtp_heads, validate_hybrid_loop_inputs
 from megatron.core.transformer.loop.hybrid_stack import LoopHybridStack
+from megatron.core.transformer.loop.live_recompute import live_range
 from megatron.core.transformer.loop.ring_pp import (
     LoopRingCall,
     RingCrossLoopPass,
@@ -42,6 +43,25 @@ class GLMRingStack(LoopHybridStack):
             return checkpoint or getattr(self.config, "loop_ring_recompute_plan", None) is None
         return checkpoint and (core or self.config.loop_recompute_edges)
 
+    def _ring_decoder_ranges(self, lap, recompute):
+        """Disjoint local sublayer ranges shared by training and FLOP accounting."""
+        end = len(self.layers)
+        tails = self.loop_ring.live_tail_blocks
+        live = 2 * tails[lap] if tails else 0
+        if not recompute or live == end:
+            yield 0, end, False
+        elif not live:
+            yield 0, end, True
+        elif self.loop_ring.role == "coda" and self.config.loop_ring_live_coda_prefix:
+            yield 0, live, False
+            yield live, end, True
+        else:
+            yield 0, end - live, True
+            yield end - live, end, False
+
+    def _ring_body_work(self, body, start, end, tokens, sequence, replay, sparse_pass):
+        yield body, 2, replay
+
     def _ring_lap_work(self, lap, checkpoint, sequence, batch):
         """Yield (forward FLOPs, backward factor, recomputed) for this physical call."""
         tokens = sequence * batch
@@ -50,18 +70,11 @@ class GLMRingStack(LoopHybridStack):
             RingCrossLoopPass(lap - 1, {}) if core and self._cross_loop_attention_layers else None
         )
         recompute = self._lap_uses_checkpoint(checkpoint, core)
-        yield (
-            self.range_forward_flops(
-                0,
-                len(self.layers),
-                tokens,
-                tokens * sequence,
-                sequence,
-                cross_loop_pass=sparse_pass,
-            ),
-            2,
-            recompute,
-        )
+        for start, end, replay in self._ring_decoder_ranges(lap, recompute):
+            body = self.range_forward_flops(
+                start, end, tokens, tokens * sequence, sequence, cross_loop_pass=sparse_pass
+            )
+            yield from self._ring_body_work(body, start, end, tokens, sequence, replay, sparse_pass)
         if core and self.loop_ring.round_end:
             yield (
                 self.round_extra_forward_flops(tokens),
@@ -85,13 +98,23 @@ class GLMRingStack(LoopHybridStack):
         split = getattr(self.config, "loop_ring_mtp_split_depth", 0)
         depths = None
         if split:
-            depths = range(split, self.config.mtp_num_layers) if self.loop_ring.round_end else range(split)
-        terms = tuple(flops.head_schedule_work(self, tokens, tokens * sequence, sequence, mtp_depth_range=depths))
+            depths = (
+                range(split, self.config.mtp_num_layers)
+                if self.loop_ring.round_end
+                else range(split)
+            )
+        terms = tuple(
+            flops.head_schedule_work(
+                self, tokens, tokens * sequence, sequence, mtp_depth_range=depths
+            )
+        )
         projections = {0, len(terms) - 1}
         if self.config.mtp_loss_type == "e2e_tv":
             projections.add(1)
         for i, term in enumerate(terms):
-            if (i in projections and self.loop_ring.round_end) or (i not in projections and (split or not self.loop_ring.round_end)):
+            if (i in projections and self.loop_ring.round_end) or (
+                i not in projections and (split or not self.loop_ring.round_end)
+            ):
                 yield term
 
     def ring_microbatch_work(self, sequence, batch, codes, *, depth=None):
@@ -128,10 +151,9 @@ class GLMRingStack(LoopHybridStack):
             raise ValueError(f"GLM lap {lap} cannot run the physical {chunk.role} chunk")
         valid_mtp_role = not call.mtp_process or call.post_process
         if uses_split_mtp_heads(self.config):
-            owns_mtp = (
-                role == "coda"
-                and (self.pg_collection.pp.rank() == self.config.pipeline_model_parallel_size - 2
-                     or (getattr(self.config, "loop_ring_mtp_split_depth", 0) and chunk.round_end))
+            owns_mtp = role == "coda" and (
+                self.pg_collection.pp.rank() == self.config.pipeline_model_parallel_size - 2
+                or (getattr(self.config, "loop_ring_mtp_split_depth", 0) and chunk.round_end)
             )
             valid_mtp_role = call.mtp_process == owns_mtp
         if (
@@ -154,7 +176,8 @@ class GLMRingStack(LoopHybridStack):
             expected = self.config.max_seqlen_per_dp_cp_rank
             if hidden_states.shape[:2] != (expected, 1):
                 raise ValueError(
-                    f"Packed ring input has shape {tuple(hidden_states.shape[:2])}, expected ({expected}, 1)"
+                    "Packed ring input has shape "
+                    f"{tuple(hidden_states.shape[:2])}, expected ({expected}, 1)"
                 )
         self.loop_losses, self.loop_metrics, self.loop_metric_populations = {}, {}, {}
         ctx.grouped_tail_to_skip = None
@@ -242,20 +265,49 @@ class GLMRingStack(LoopHybridStack):
             # send. Keep backward's received leaf intact on a pass-through stage.
             return make_viewless_tensor(state.view_as(state), state.requires_grad, keep_graph=True)
         full = getattr(self.config, "recompute_granularity", None) == "full"
-        if recompute and torch.is_grad_enabled() and (full or self.config.loop_recompute_block_stride):
+        if (
+            recompute
+            and torch.is_grad_enabled()
+            and (full or self.config.loop_recompute_block_stride)
+        ):
             if full:
                 sizes = getattr(self.config, "loop_ring_recompute_group_sizes", None)
                 # Bind the stride while the visit is active. Backward can run
                 # after another lap or microbatch has used this physical chunk.
                 stride = (
-                    self.config.recompute_num_layers if sizes is None else sizes[self.call_roles.lap]
+                    self.config.recompute_num_layers
+                    if sizes is None
+                    else sizes[self.call_roles.lap]
                 )
             else:
                 stride = self.config.loop_recompute_block_stride
-            return self._checkpointed_blocks(
-                state, None, 0, len(self.layers), ctx, label, cross_loop_pass=scope,
-                block_stride=stride,
-            )
+            # A live range and adjacent checkpoints use the same microbatch's
+            # selector holder and sparse KV bank. The outer visit owns their lifetime.
+            for start, end, replay in self._ring_decoder_ranges(self.call_roles.lap, recompute):
+                if replay:
+                    state = self._checkpointed_blocks(
+                        state,
+                        None,
+                        start,
+                        end,
+                        ctx,
+                        label,
+                        cross_loop_pass=scope,
+                        block_stride=stride,
+                    )
+                else:
+                    # Select by this lap's retained sublayers, never by the physical
+                    # layer alone. Leave the scope before the gate, MTP or any replay.
+                    with (
+                        scope.activate() if scope is not None else nullcontext(),
+                        (
+                            live_range(self.config, expected_visits=(end - start) // 2)
+                            if self.training
+                            else nullcontext()
+                        ),
+                    ):
+                        state = self._run_range(state, start, end, ctx, label)
+            return state
 
         def run(x):
             with scope.activate() if scope is not None else nullcontext():

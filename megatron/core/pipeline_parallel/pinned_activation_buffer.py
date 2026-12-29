@@ -40,10 +40,10 @@ def _free_host(address: int, device: int) -> None:
 class PinnedActivationBuffer:
     """Pack saved activations into one fixed, reusable pinned buffer.
 
-    Allocations append within the buffer. Once all backups have been reloaded,
-    the next allocation reuses the buffer after waiting for its H2D readers.
-    Interleaved chunks share one budget; storage is not reclaimed until all
-    outstanding backups are consumed. No individual-tensor free list is needed.
+    Within one eager epoch or one graph capture, a returned aligned slot may
+    be reused before the last outstanding backup is consumed. A reader event
+    orders its last H2D before the next D2H. Use only exact-size slots. At
+    full drain, wait for all reader streams and repack from the epoch start.
 
     Captured addresses remain reserved for this object's lifetime: replay does
     not execute Python allocation/release bookkeeping. Each capture owns a
@@ -77,7 +77,15 @@ class PinnedActivationBuffer:
         self.graph_reserved_bytes = 0
         self._capture_id: int | None = None
         self._capture_start = 0
-        self._live: dict[int, int] = {}
+        # Keep the allocated tensor identity alive until the actual release.
+        # Each record holds the original byte interval and its capture owner.
+        self._live: dict[int, tuple[torch.Tensor, int, int, int, int | None]] = {}
+        self._slot_owner: int | None = None
+        self._free_slots: dict[int, list[tuple[int, torch.cuda.Event]]] = {}
+        self.recycled_allocations = 0
+        self.recycled_bytes = 0
+        self.reader_waits = 0
+        self.high_water_bytes = 0
         self._reader_streams: dict[int, torch.cuda.Stream] = {}
         self._pending_events: list[torch.cuda.Event] = []
         self._captured_events: list[torch.cuda.Event] = []
@@ -114,6 +122,17 @@ class PinnedActivationBuffer:
         )
         return torch.frombuffer(memory, dtype=torch.uint8)
 
+    @staticmethod
+    def _capture_for_stream(stream: torch.cuda.Stream) -> int | None:
+        """Return a capture ID without synchronizing or probing completion."""
+        if not torch.cuda.is_current_stream_capturing():
+            return None
+        runtime = _cuda_runtime()
+        error, _, capture_id, *_ = runtime.cudaStreamGetCaptureInfo(stream.cuda_stream)
+        if error != runtime.cudaError_t.cudaSuccess:
+            raise RuntimeError(f"Cannot identify pinned buffer capture: {error}")
+        return capture_id
+
     def allocate(
         self, shape: tuple, dtype: torch.dtype, *, stream: torch.cuda.Stream | None = None
     ) -> torch.Tensor:
@@ -124,19 +143,21 @@ class PinnedActivationBuffer:
         """
         if stream is None:
             stream = torch.cuda.current_stream(torch.cuda.current_device())
-        capturing = torch.cuda.is_current_stream_capturing()
+        capture_id = self._capture_for_stream(stream)
+        capturing = capture_id is not None
         epoch_start = self.graph_reserved_bytes
         if capturing:
-            cuda_runtime = _cuda_runtime()
-            error, _, capture_id, *_ = cuda_runtime.cudaStreamGetCaptureInfo(stream.cuda_stream)
-            if error != cuda_runtime.cudaError_t.cudaSuccess:
-                raise RuntimeError(f"Cannot identify pinned buffer capture: {error}")
             if capture_id != self._capture_id:
                 self._capture_id = capture_id
                 self._capture_start = max(epoch_start, self._offset if self._live else 0)
             epoch_start = self._capture_start
-        if not self._live:
+        if self._slot_owner != capture_id or not self._live:
+            # A second graph or an eager writer cannot borrow a slot owned
+            # by another capture, even when the request size is identical.
+            self._free_slots.clear()
+            self._slot_owner = capture_id
             self._writers_waited.clear()
+        if not self._live:
             self._offset = epoch_start
         else:
             self._offset = max(self._offset, epoch_start)
@@ -148,10 +169,13 @@ class PinnedActivationBuffer:
             for event in self._pending_events:
                 stream.wait_event(event)
             self._writers_waited.add(stream.cuda_stream)
+        if any(dim < 0 for dim in shape):
+            raise ValueError("Pinned activation buffer dimensions must be nonnegative")
         itemsize = dtype.itemsize
         nbytes = math.prod(shape) * itemsize
         aligned = ((nbytes + self.ALIGNMENT - 1) & -self.ALIGNMENT) or self.ALIGNMENT
-        if self.capacity_bytes - self._offset < aligned:
+        slots = self._free_slots.get(aligned)
+        if not slots and self.capacity_bytes - self._offset < aligned:
             raise RuntimeError(
                 "Pinned activation buffer budget exceeded: "
                 f"request={aligned} bytes, capacity={self.capacity_bytes} bytes, "
@@ -160,7 +184,9 @@ class PinnedActivationBuffer:
                 f"unused_tail={self.capacity_bytes - self._offset} bytes. "
                 "Increase fine_grained_offloading_buffer_size_gib or reduce offloaded activations."
             )
-        start = self._offset
+        start = slots[-1][0] if slots else self._offset
+        if start < epoch_start or start + aligned > self.capacity_bytes:
+            raise RuntimeError("Pinned activation slot escaped its owning epoch")
         typed_storage = self._typed_storage.get(dtype)
         if typed_storage is None:
             typed_storage = self._storage.view(dtype)
@@ -169,30 +195,55 @@ class PinnedActivationBuffer:
         for axis in range(len(shape) - 2, -1, -1):
             strides[axis] = strides[axis + 1] * max(shape[axis + 1], 1)
         tensor = typed_storage.as_strided(shape, strides, start // itemsize)
-        self._offset += aligned
+        if slots:
+            # The caller enqueues its D2H copy only after allocate returns.
+            # During capture this internal event becomes a graph dependency.
+            stream.wait_event(slots[-1][1])
+            slots.pop()
+            self.reader_waits += 1
+            self.recycled_allocations += 1
+            self.recycled_bytes += aligned
+        else:
+            self._offset += aligned
+            self.high_water_bytes = max(self.high_water_bytes, self._offset)
         if capturing:
             self.graph_reserved_bytes = max(self.graph_reserved_bytes, self._offset)
-        self._live[id(tensor)] = nbytes
+        self._live[id(tensor)] = (tensor, nbytes, start, aligned, capture_id)
         self.live_bytes += nbytes
         self.peak_live_bytes = max(self.peak_live_bytes, self.live_bytes)
         return tensor
 
     def release(self, tensor: torch.Tensor, *, stream: torch.cuda.Stream | None = None) -> None:
         """Retire a backup after its final H2D read is enqueued on the active stream."""
-        if torch.cuda.is_current_stream_capturing():
-            # Even a backup allocated eagerly can be read by a captured graph.
-            # Capture retires its logical use, not the graph's address ownership.
-            end = (
-                tensor.storage_offset() * tensor.element_size()
-                + tensor.numel() * tensor.element_size()
-            )
-            end = (end + self.ALIGNMENT - 1) & -self.ALIGNMENT
-            self.graph_reserved_bytes = max(self.graph_reserved_bytes, end)
-        self.live_bytes -= self._live.pop(id(tensor))
+        record = self._live.get(id(tensor))
+        if record is None or record[0] is not tensor:
+            raise ValueError("Foreign or already released pinned activation")
+        _, nbytes, start, aligned, owner = record
         if stream is None:
             stream = torch.cuda.current_stream(torch.cuda.current_device())
+        capture_id = self._capture_for_stream(stream)
+        if capture_id is not None:
+            # Even an eager backup can be read by a graph. From this point
+            # its address belongs to the reserved prefix, including zero-sized
+            # tensors whose slot still occupies one alignment unit.
+            self.graph_reserved_bytes = max(self.graph_reserved_bytes, start + aligned)
+            if capture_id != self._slot_owner:
+                self._free_slots.clear()
         self._reader_streams[stream.cuda_stream] = stream
+        if (
+            len(self._live) > 1
+            and owner == capture_id == self._slot_owner
+            and (owner is not None or start >= self.graph_reserved_bytes)
+        ):
+            # Every read of the previous occupant is ordered before this
+            # event. Sealing a slot must precede publishing it to writers.
+            done = torch.cuda.Event()
+            done.record(stream)
+            self._free_slots.setdefault(aligned, []).append((start, done))
+        self.live_bytes -= nbytes
+        del self._live[id(tensor)]
         if not self._live:
+            self._free_slots.clear()
             # Events protect reuse across streams and across iterations. External
             # events also remain observable after a captured graph is replayed.
             self._pending_events = []

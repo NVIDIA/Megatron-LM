@@ -171,6 +171,13 @@ def is_grouped_mxfp8tensor(tensor: torch.Tensor) -> bool:
     return recipe is not None and hasattr(recipe, "mxfp8") and recipe.mxfp8()
 
 
+def is_layerwise_fp8_param(param: torch.Tensor) -> bool:
+    """LayerWise BF16 transport covers standard FP8 and TE grouped expert MXFP8."""
+    return is_float8tensor(param) or (
+        getattr(param, "muon_grouped_experts", False) and is_grouped_mxfp8tensor(param)
+    )
+
+
 def get_grouped_quantized_members(
     tensor: torch.Tensor, *, create_if_missing: bool = False
 ) -> List[torch.Tensor]:
@@ -332,6 +339,14 @@ def copy_back_gathered_bf16_into_fp8_param(model_p: torch.Tensor, src_bf16: torc
     mxfp8 columnwise can't be derived from rowwise, so force columnwise before copy_ (TE rebuilds
     both directions from the bf16); blockwise/Float8 columnwise is a lossless transpose.
     """
+    if getattr(model_p, "muon_grouped_experts", False):
+        # GroupedTensor.copy_ reconstructs member views, which is unsafe in graph
+        # capture. Both GEMM orientations must be cast from the same BF16 value.
+        if not is_grouped_mxfp8tensor(model_p) or src_bf16.dtype != torch.bfloat16:
+            raise ValueError("Grouped Muon copy requires a BF16 source and MXFP8 destination")
+        model_p.quantizer.set_usage(rowwise=True, columnwise=True)
+        copy_tensor_to_quantized_param(model_p, src_bf16)
+        return
     if is_mxfp8tensor(model_p):
         quantizer = model_p.data._get_quantizer()
         quantizer.set_usage(rowwise=True, columnwise=True)

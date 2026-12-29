@@ -48,6 +48,7 @@ from megatron.core.transformer.experimental_attention_variant.dsa_logging import
     DSAIndexerLossLoggingHelper,
 )
 from megatron.core.transformer.experimental_attention_variant.dsa_loop_kv import (
+    PackedR2KV,
     compact_loop_source_topk,
     gather_packed_window_kv,
     gather_zigzag_window_kv,
@@ -58,6 +59,7 @@ from megatron.core.transformer.experimental_attention_variant.dsa_loop_kv import
 from megatron.core.transformer.experimental_attention_variant.head_batched_matmul import (
     head_batched_matmul,
 )
+from megatron.core.transformer.forward_replay import in_forward_replay, routing_tape_active
 from megatron.core.transformer.loop.cross_loop_kv import current_cross_loop_pass
 from megatron.core.transformer.module import MegatronModule, mark_keep_in_fp32
 from megatron.core.transformer.spec_utils import ModuleSpec, build_module
@@ -284,6 +286,8 @@ def _run_sparse_attention(
     topk_length: Optional[torch.Tensor] = None,
     all_topk_rows_nonempty: bool = False,
     return_lse: bool = False,
+    r2_kv: Optional[PackedR2KV] = None,
+    kv_rebuild=None,
 ) -> Union[torch.Tensor, Tuple[torch.Tensor, torch.Tensor]]:
     """Run sparse attention for absorbed and non-absorbed MLA paths.
 
@@ -294,6 +298,13 @@ def _run_sparse_attention(
     path returns it: when no fused backend runs the call, ``return_lse=True`` raises instead
     of falling back to the PyTorch path, which computes no LSE.
     """
+    if kv_rebuild is not None and not (
+        absorbed_mla
+        and r2_kv is None
+        and config.dsa_kernel_backend == "cudnn"
+        and dsa_kernels.use_fused_dsa_kernels(config)
+    ):
+        raise RuntimeError("Packed KV rebuilding requires a single fused cuDNN attention path.")
     if return_lse and not (absorbed_mla and dsa_kernels.use_fused_dsa_kernels(config)):
         raise RuntimeError(
             "return_lse=True needs the fused absorbed-MLA sparse attention (absorbed MLA and "
@@ -316,6 +327,20 @@ def _run_sparse_attention(
             )
         output = None
         lse = None
+        project_inside = (
+            getattr(config, "loop_sparse_mask_optimization", False)
+            and current_cross_loop_pass() is not None
+            and not all_topk_rows_nonempty
+            and config.dsa_kernel_backend == "cudnn"
+            and torch.is_grad_enabled()
+            and (query.requires_grad or key.requires_grad)
+            and query.is_cuda
+            and query.dtype == key.dtype == up_v_weight.dtype == torch.bfloat16
+            and query.shape[1:] == (1, 64, 576)
+            and up_v_weight.shape == (64, 256, 512)
+            and latent_v_channels == 512
+            and not torch.is_autocast_enabled()
+        )
         if dsa_kernels.use_fused_dsa_kernels(config):
             output = dsa_kernels.run_fused_absorbed_sparse_attention(
                 config,
@@ -328,7 +353,12 @@ def _run_sparse_attention(
                 all_topk_rows_nonempty=all_topk_rows_nonempty,
                 # Passed only when requested, so the default call is unchanged.
                 **({"return_lse": True} if return_lse else {}),
+                **({"r2_kv": r2_kv} if r2_kv is not None else {}),
+                **({"kv_rebuild": kv_rebuild} if kv_rebuild is not None else {}),
+                **({"loop_v_weight": up_v_weight} if project_inside else {}),
             )
+            if kv_rebuild is not None and output is None:
+                raise RuntimeError("Fused backend declined a live KV reconstruction visit")
             if return_lse:
                 if output is None:
                     raise RuntimeError(
@@ -340,6 +370,7 @@ def _run_sparse_attention(
         # Fused backends may decline unsupported shapes or layouts by returning
         # None, so keep the absorbed PyTorch path as the authoritative fallback.
         if output is None:
+            project_inside = False
             output = _unfused_absorbed_dsa_fn(
                 query,
                 key,
@@ -352,7 +383,8 @@ def _run_sparse_attention(
                 key_positions=key_positions,
             )
         assert output is not None
-        output = head_batched_matmul(output, up_v_weight.transpose(1, 2))
+        if not project_inside:
+            output = head_batched_matmul(output, up_v_weight.transpose(1, 2))
         output = output.view(output.size(0), output.size(1), -1)
         if return_lse:
             return output, lse
@@ -511,9 +543,11 @@ class _DeferredCpKvGather:
         """Queue the all-gathers on NCCL; a no-op once launched."""
         if self._handles is None:
             self._handles = tuple(
-                None
-                if local is None
-                else async_gather_from_sequence_parallel_region(local, group=self._cp_group)
+                (
+                    None
+                    if local is None
+                    else async_gather_from_sequence_parallel_region(local, group=self._cp_group)
+                )
                 for local in self._inputs
             )
 
@@ -3358,9 +3392,17 @@ class DSAIndexer(MegatronModule):
             if self.config.dsa_indexer_k_norm_epsilon is not None
             else self.config.layernorm_epsilon
         )
+        release = getattr(self.config, "glm54_release_accuracy", False)
+        if release:
+            k_norm_eps = 1e-6
+            k_norm_config.params_dtype = torch.float32
         self.k_norm = build_module(
             submodules.k_norm, config=k_norm_config, hidden_size=self.index_head_dim, eps=k_norm_eps
         )
+        if release:
+            self.k_norm.float()
+            for param in self.k_norm.parameters():
+                mark_keep_in_fp32(param)
 
         weights_proj_init_context = (
             get_fp8_disabled_context(self.config, is_init=True)
@@ -3602,6 +3644,32 @@ class DSAIndexer(MegatronModule):
         """
         cp_group = resolve_cp_group(self.pg_collection.cp, packed_seq_params)
         packed_seq = packed_seq_params is not None and packed_seq_params.qkv_format == "thd"
+        if getattr(self.config, "glm54_release_accuracy", False):
+            from . import glm54_release as release
+
+            if self.index_kpool != 1 or get_pg_size(cp_group) != 1:
+                raise ValueError("Release index selection requires KPool1 and CP1")
+            ensure_params_ready(self.parameters())
+            xb, qb = x.transpose(0, 1), qr.transpose(0, 1)
+            positions, _ = release.text_geometry(xb, packed_seq_params)
+            cos, sin = release.text_rope(
+                positions, self.qk_pos_emb_head_dim, self.config.rotary_base, x.dtype
+            )
+            values = release.indexer_inputs(
+                xb,
+                qb,
+                self.linear_wq_b.weight,
+                self.linear_wk.weight,
+                self.k_norm.weight,
+                self.k_norm.bias,
+                self.linear_weights_proj.weight,
+                cos,
+                sin,
+                num_heads=self.index_n_heads,
+                rope_dim=self.qk_pos_emb_head_dim,
+            )
+            result = tuple(v.transpose(0, 1) for v in values)
+            return (*result, None) if return_kpool_gate_score else result
 
         # =========================================
         # Prepare RoPE params
@@ -3780,6 +3848,18 @@ class DSAIndexer(MegatronModule):
             "DSAIndexer.forward_with_scores always scores in BF16",
         )
         q, k, weights = self.forward_before_topk(x, qr, packed_seq_params)
+
+        if getattr(self.config, "glm54_release_accuracy", False):
+            from . import glm54_release as release
+
+            _, additive = release.text_geometry(
+                x.transpose(0, 1), packed_seq_params, attention_mask=mask
+            )
+            scores = release.indexer_scores(
+                q.transpose(0, 1), k.transpose(0, 1), weights.transpose(0, 1), additive[:, 0]
+            )
+            selected = scores.detach().topk(min(self.index_topk, k.size(0)), dim=-1).indices.int()
+            return scores if return_index_scores else None, selected
 
         if self.index_kpool > 1 and self._kpool_gate_score is not None:
             # Select pools, then expand them to token indices.
@@ -4031,6 +4111,9 @@ class _DSAIndexSharingPayload:
     topk_rows_nonempty_by_layer: dict[int, bool] = field(default_factory=dict)
     frozen_topk_key_len_by_layer: dict[int, int] = field(default_factory=dict)
     checkpoint_owner_by_layer: dict[int, object] = field(default_factory=dict)
+    checkpoint_losses: dict[tuple[object, int], dsa_kernels.CheckpointIndexerLoss] = field(
+        default_factory=dict
+    )
 
 
 @dataclass
@@ -4061,6 +4144,7 @@ _INDEX_SHARING_HOLDER_ATTRS = {
     "topk_rows_nonempty_by_layer": "_dsa_index_share_topk_rows_nonempty_holder",
     "frozen_topk_key_len_by_layer": "_dsa_index_share_frozen_topk_key_len_holder",
     "checkpoint_owner_by_layer": "_dsa_index_share_checkpoint_owner_holder",
+    "checkpoint_losses": "_dsa_index_share_checkpoint_loss_holder",
 }
 
 
@@ -4090,6 +4174,7 @@ class _DSACheckpointCall:
     phase: CheckpointPhase = CheckpointPhase.NONE
     replayed_layers: set = field(default_factory=set)
     owner: object = None
+    nonreentrant: bool = False
 
 
 _CURRENT_DSA_CHECKPOINT_CALL: ContextVar[Optional[_DSACheckpointCall]] = ContextVar(
@@ -4142,7 +4227,7 @@ def dsa_checkpoint_phase_wrapper(function):
 def dsa_nonreentrant_checkpoint_scope(owner, *, replay):
     """Attach an explicit owner to one GLM block's gradient-enabled forward and replay."""
     phase = CheckpointPhase.REPLAY if replay else CheckpointPhase.FIRST_FORWARD
-    call = _DSACheckpointCall(phase, owner=owner)
+    call = _DSACheckpointCall(phase, owner=owner, nonreentrant=True)
     token = _CURRENT_DSA_CHECKPOINT_CALL.set(call)
     try:
         yield
@@ -4406,6 +4491,86 @@ class DSAttention(MegatronModule):
             )
         self.softmax_scale = softmax_scale
         self.cp_comm_type = dsa_layout.normalize_cp_comm_type(cp_comm_type)
+
+    def forward_release(self, mla, hidden_states, attention_mask, packed, position_ids):
+        """Opt-in text reference using real MCore parameters and the loop's KV lifetime."""
+        from . import glm54_release as release
+
+        cfg = self.config
+        if (
+            not getattr(cfg, "glm54_release_accuracy", False)
+            or (self.indexer is not None and self.indexer.index_kpool != 1)
+            or self.mtp_cross_depth_share
+            or get_pg_size(resolve_cp_group(self.pg_collection.cp, packed)) != 1
+            or cfg.tensor_model_parallel_size != 1
+            or cfg.pipeline_model_parallel_size != 1
+        ):
+            raise ValueError("The GLM-5.4 text reference requires TP1 CP1 PP1 and KPool1")
+        if hidden_states.ndim not in (2, 3) or hidden_states.dtype != torch.bfloat16:
+            raise ValueError("The GLM-5.4 text reference expects BF16 hidden states")
+        x = hidden_states.unsqueeze(1) if hidden_states.ndim == 2 else hidden_states
+        x = x.transpose(0, 1).contiguous()
+        positions, mask = release.text_geometry(
+            x,
+            packed,
+            position_ids,
+            attention_mask,
+            dsa_masking.indexer_loss_padding_mask_in_scope(),
+        )
+        cos, sin = release.text_rope(positions, cfg.qk_pos_emb_head_dim, cfg.rotary_base, x.dtype)
+        visit = current_cross_loop_pass() if cfg.loop_reuse_sparse_kv else None
+        prefix = selected = None
+        holder = None
+        if visit is not None and not visit.is_source:
+            prefix = (visit.read(self, "release_latent"), visit.read(self, "release_rotary"))
+            selected = visit.read(self, "release_topk")
+        elif self.index_share:
+            holder = self._get_index_share_topk_holder(packed, attention_mask)
+            if self.skip_topk:
+                selected = holder[self.source_layer]
+
+        ensure_params_ready(mla.parameters())
+        coefficient = (
+            (cfg.dsa_indexer_loss_coeff or 0.0)
+            if self.training and torch.is_grad_enabled()
+            else 0.0
+        )
+        if coefficient and not cfg.dsa_indexer_use_sparse_loss:
+            raise ValueError("GLM-5.4 reference indexer training requires sparse KL")
+        result = release.release_attention(
+            x,
+            release.mcore_weights(mla),
+            cos,
+            sin,
+            attention_mask=mask,
+            topk_indices=selected,
+            prefix=prefix,
+            num_heads=cfg.num_attention_heads,
+            index_heads=cfg.dsa_indexer_n_heads,
+            topk=self.index_topk,
+            window=cfg.loop_sparse_kv_window_size,
+            indexer_loss_coeff=coefficient,
+            calculate_per_token_loss=cfg.calculate_per_token_loss,
+        )
+        if holder is not None and not self.skip_topk:
+            holder[self.layer_number] = result["topk"]
+        if visit is not None and visit.is_source:
+            latent, rotated = result["kv"]
+            visit.publish(self, "release_latent", latent)
+            visit.publish(self, "release_rotary", rotated)
+            visit.publish(self, "release_topk", result["topk"])
+
+        out = result["output"].transpose(0, 1).contiguous()
+        loss = result["kl"]
+        if loss is not None:
+            DSAIndexerLossLoggingHelper.save_loss_to_tracker(
+                loss=loss,
+                raw_loss=loss / coefficient,
+                layer_number=self.layer_number,
+                num_layers=max(self.layer_number, cfg.num_layers + (cfg.mtp_num_layers or 0)),
+            )
+            out = DSAIndexerLossAutoScaler.apply(out, loss)
+        return out.squeeze(1) if hidden_states.ndim == 2 else out
 
     def _get_index_share_carrier(
         self, packed_seq_params: Optional[PackedSeqParams], attention_mask: Optional[torch.Tensor]
@@ -5087,9 +5252,7 @@ class DSAttention(MegatronModule):
 
     def seed_remote_mtp_sharing(self, key, indices, lengths, packed_seq_params, attention_mask):
         """Bind a graph-connected pipeline KV and the matching asynchronous indices."""
-        self.set_mtp_checkpoint_tensors(
-            (key, indices, lengths), packed_seq_params, attention_mask
-        )
+        self.set_mtp_checkpoint_tensors((key, indices, lengths), packed_seq_params, attention_mask)
         payload = self._get_mtp_sharing_payload(packed_seq_params, attention_mask, create=False)
         # The remote producer's host-side row certificate does not travel on the wire.
         payload.topk_rows_nonempty_by_layer[self.layer_number] = False
@@ -5233,7 +5396,8 @@ class DSAttention(MegatronModule):
             or key.size(0) != sq
         ):
             raise ValueError(
-                "Cross-loop DSA requires causal SBHD or packed THD absorbed MLA with TP1 and allgather CP"
+                "Cross-loop DSA requires causal SBHD or packed "
+                "THD absorbed MLA with TP1 and allgather CP"
             )
         sequence_parallel_tp = self.config.sequence_parallel and tp_size > 1
         sequence_parallel_tp_row_start = 0
@@ -5470,6 +5634,80 @@ class DSAttention(MegatronModule):
             and host_cu_q[-1] == sq * cp_size
         ):
             packed_window_offsets = tuple(host_cu_q)
+        # Keep the original differentiable gather and row permutation. The descriptor
+        # owns only a detached local shard, never the finished gather or its views.
+        from megatron.core.transformer.loop.live_recompute import is_live
+
+        kv_rebuild = None
+        rebuild_kv = (
+            getattr(self.config, "loop_kv_rebuild_mode", "none") != "none"
+            and is_live()
+            and self.training
+            and torch.is_grad_enabled()
+        )
+        if rebuild_kv:
+            from megatron.core.transformer.experimental_attention_variant.dsa_kv_prefetch import (
+                make_kv_rebuild,
+            )
+
+            if not (
+                absorbed_mla
+                and value is None
+                and b == 1
+                and tp_size == 1
+                and (query.requires_grad or key.requires_grad)
+                and packed_thd
+                and cp_size > 1
+                and cp_size == self.config.context_parallel_size
+                and self.cp_comm_type == "allgather"
+                and attn_mask_type == AttnMaskType.causal
+                and getattr(packed_seq_params, "cp_partition_mode", "zigzag") == "zigzag"
+                and (
+                    getattr(packed_seq_params, "_full_cuda_graph_cp_metadata_prebuilt", False)
+                    or (
+                        getattr(self.config, "cuda_graph_impl", "none") == "none"
+                        and not (query.is_cuda and torch.cuda.is_current_stream_capturing())
+                    )
+                )
+                and sq == self.config.max_seqlen_per_dp_cp_rank
+                and not self.mtp_latent_kv_share
+                and not reuse_latent_kv
+                and key.size(0) == sq
+                and host_cu_q is not None
+                and host_cu_kv is not None
+                and tuple(host_cu_q) == tuple(host_cu_kv)
+                and len(host_cu_q) >= 2
+                and host_cu_q[0] == 0
+                and host_cu_q[-1] == sq * cp_size
+                and all(a <= z and z % (2 * cp_size) == 0 for a, z in zip(host_cu_q, host_cu_q[1:]))
+                and kv_reorder_idx is not None
+                and kv_reorder_idx.numel() == sq * cp_size
+                and self.config.dsa_kernel_backend == "cudnn"
+                and getattr(self.config, "dsa_indexer_kpool", 1) == 1
+                and not getattr(self.config, "loop_rebuild_r2_kv", False)
+                and not routing_tape_active()
+                and not in_forward_replay()
+                and current_dsa_checkpoint_phase() is CheckpointPhase.NONE
+            ):
+                raise RuntimeError("Expected live packed zigzag DSA with certified CP metadata.")
+            if loop_pass is not None and not (
+                shard_source_kv
+                and (
+                    loop_pass.is_source
+                    or (loop_pass.step == 1 and packed_window_offsets is not None)
+                )
+            ):
+                raise RuntimeError(
+                    "Packed Loop KV rebuilding needs the R1 shard and compact R2 window."
+                )
+            if loop_pass is None or loop_pass.is_source:
+                kv_rebuild = make_kv_rebuild(
+                    key,
+                    None,
+                    kv_reorder_idx,
+                    cp_group,
+                    label="trunk" if loop_pass is None else "r1",
+                )
         if cp_size > 1 and not compact_window and packed_window_offsets is None:
             assert (
                 self.cp_comm_type == "allgather"
@@ -5534,7 +5772,10 @@ class DSAttention(MegatronModule):
                     layout_cache,
                     ("sbhd_kv_reorder", local_len, cp_size, query.device),
                     lambda: dsa_layout.build_zigzag_allgather_cp_key_reorder(
-                        sq=local_len, cp_size=cp_size, device=query.device, return_inverse_key_reorder=True
+                        sq=local_len,
+                        cp_size=cp_size,
+                        device=query.device,
+                        return_inverse_key_reorder=True,
                     ),
                 )
 
@@ -5661,12 +5902,15 @@ class DSAttention(MegatronModule):
                 canonical_rows = varlen_ends - 1
                 document = torch.searchsorted(padded_cu[1:], canonical_rows, right=True)
                 real_lengths = real_cu[1:] - real_cu[:-1]
-                query_valid_rows = (canonical_rows - varlen_starts < real_lengths[document])[None, :]
+                query_valid_rows = (canonical_rows - varlen_starts < real_lengths[document])[
+                    None, :
+                ]
         if loop_pass is not None and not loop_pass.is_source:
             # The saved bank stays in global order. Current-window indices address
             # either the compact local+halo bank or the complete gathered bank.
             finish_cp_kv_gather()
-            prefix_key = loop_pass.read(self, "dsa_latent")
+            source_key = loop_pass.read(self, "dsa_latent")
+            prefix_key = source_key
             if shard_source_kv:
                 prefix_key = _permute_rows(
                     gather_from_sequence_parallel_region(prefix_key, group=cp_group),
@@ -5683,8 +5927,12 @@ class DSAttention(MegatronModule):
                 bank_positions, window_ends = self._memoized(
                     layout_cache,
                     (
-                        "packed_window_positions", packed_window_offsets, cp_size, cp_rank,
-                        window, query.device,
+                        "packed_window_positions",
+                        packed_window_offsets,
+                        cp_size,
+                        cp_rank,
+                        window,
+                        query.device,
                     ),
                     lambda: packed_window_positions(
                         packed_window_offsets, cp_size, cp_rank, window, query.device
@@ -5712,6 +5960,26 @@ class DSAttention(MegatronModule):
                 valid_rows=query_valid_rows,
                 bank_size=skv,
             )
+            # FGA decides which groups to copy after this call and may vary by rank.
+            # Use the same live visits on every CP peer, even for all-padding rows.
+            r2_kv = None
+            if rebuild_kv:
+                # Retain only the existing local first-pass value and the actual
+                # compact bank, including complete short docs where required.
+                kv_rebuild = make_kv_rebuild(source_key, key, kv_reorder_idx, cp_group, label="r2")
+            elif (
+                getattr(self.config, "loop_rebuild_r2_kv", False)
+                and loop_pass.step == 1
+                and shard_source_kv
+                and packed_window_offsets is not None
+                and self.config.dsa_kernel_backend == "cudnn"
+                and self.training
+                and torch.is_grad_enabled()
+                and not routing_tape_active()
+                and not in_forward_replay()
+                and current_dsa_checkpoint_phase() is CheckpointPhase.NONE
+            ):
+                r2_kv = PackedR2KV(source_key, key, kv_reorder_idx, cp_group)
             return _run_sparse_attention(
                 absorbed_mla=True,
                 query=query,
@@ -5727,6 +5995,8 @@ class DSAttention(MegatronModule):
                 varlen_ends=varlen_ends,
                 key_positions=bank_positions,
                 all_topk_rows_nonempty=not packed_thd,
+                r2_kv=r2_kv,
+                **({"kv_rebuild": kv_rebuild} if kv_rebuild is not None else {}),
             )
         if kpool_trainable:
             # Layouts the trainable KPool path does not cover. The config cannot see them:
@@ -6010,6 +6280,8 @@ class DSAttention(MegatronModule):
             # The token-level loss selects tokens, not pools; KPool layers take the
             # KPoolSparseIndexerLoss branch below and must never reach this one.
             assert not _is_kpool, "KPool layers must not reach the token-level indexer loss."
+            if rebuild_kv:
+                raise RuntimeError("Reference indexer loss would keep the full gathered KV alive")
             key_for_loss = key.detach()
             if absorbed_mla and key_for_loss.size(2) == 1 and query.size(2) > 1:
                 key_for_loss = key_for_loss.expand(-1, -1, query.size(2), -1)
@@ -6078,6 +6350,7 @@ class DSAttention(MegatronModule):
                 local_packed_cp_query_start=local_packed_cp_query_start,
                 local_packed_cp_query_len=local_packed_cp_query_len,
                 pg_collection=runtime_pg_collection,
+                **({"kv_rebuild": kv_rebuild} if kv_rebuild is not None else {}),
             )
         if fused_output is not None:
             output, indexer_loss = fused_output
@@ -6583,8 +6856,35 @@ class DSAttention(MegatronModule):
                 link.publish(topk_indices, topk_length, skv=skv, fused=use_fused_kernels)
         # Every publication writes the certificate, False included, so a stale True can
         # never describe newer indices.
+        checkpoint_loss = None
         if publish_ordinary_topk:
             assert index_payload is not None and topk_indices is not None
+            policy = getattr(self.config, "dsa_checkpoint_indexer_policy", "default")
+            # The carrier scopes the pass and microbatch. Each checkpoint must replay
+            # with its original saved-tensor layout, even if it has to reselect top-k.
+            if (
+                deferred_loss_topk_scores is not None
+                and checkpoint_call is not None
+                and checkpoint_call.nonreentrant
+                and checkpoint_owner is not None
+                and self.layer_number <= self.config.num_layers
+                and policy in ("delay", "target")
+                and self.config.dsa_kernel_backend == "cudnn"
+            ):
+                loss_key = (checkpoint_owner, own_key)
+                if checkpoint_phase is CheckpointPhase.FIRST_FORWARD:
+                    if loss_key in index_payload.checkpoint_losses:
+                        raise RuntimeError("DSA checkpoint selected twice at the same layer")
+                    checkpoint_loss = dsa_kernels.CheckpointIndexerLoss(
+                        retain_target=policy == "target"
+                    )
+                    index_payload.checkpoint_losses[loss_key] = checkpoint_loss
+                elif replay_checkpoint_topk:
+                    checkpoint_loss = index_payload.checkpoint_losses.pop(loss_key, None)
+                    if checkpoint_loss is not None and topk_scores is None:
+                        # The top-k owner or scores did not match. The new support needs
+                        # a fresh teacher, while the derivative work still belongs to backward.
+                        checkpoint_loss.target = None
             index_payload.topk_by_layer[own_key] = topk_indices
             index_payload.topk_rows_nonempty_by_layer[own_key] = all_topk_rows_nonempty
             if topk_length is None:
@@ -6627,15 +6927,31 @@ class DSAttention(MegatronModule):
                 # These are the inputs to build_dsattention_forward_mask's packed branch
                 # and the packed real-token mask. Include CP ownership and document bounds.
                 packed_layout = (
-                    packed_seq_params, packed_seq_params.cu_seqlens_q,
-                    packed_seq_params.cu_seqlens_q_padded, packed_seq_params.cu_seqlens_kv,
+                    packed_seq_params,
+                    packed_seq_params.cu_seqlens_q,
+                    packed_seq_params.cu_seqlens_q_padded,
+                    packed_seq_params.cu_seqlens_kv,
                     packed_seq_params.cu_seqlens_kv_padded,
-                    getattr(packed_seq_params, "real_token_mask_q", None), packed_query_positions,
-                    attention_mask, cp_group, self.cp_comm_type, cp_size, cp_rank, b, sq, skv,
+                    getattr(packed_seq_params, "real_token_mask_q", None),
+                    packed_query_positions,
+                    attention_mask,
+                    cp_group,
+                    self.cp_comm_type,
+                    cp_size,
+                    cp_rank,
+                    b,
+                    sq,
+                    skv,
                 )
+            # Keep the original R1 selector tensors for attention and its trained
+            # indexer. Only the separately published R2 support filters padded rows.
             shared_indices, shared_lengths = compact_loop_source_topk(
-                loop_pass, topk_indices, topk_length, causal_ends=varlen_ends,
-                causal_starts=varlen_starts if packed_thd else None, valid_rows=query_valid_rows,
+                loop_pass,
+                topk_indices,
+                topk_length,
+                causal_ends=varlen_ends,
+                causal_starts=varlen_starts if packed_thd else None,
+                valid_rows=query_valid_rows,
                 packed_layout=packed_layout,
             )
             loop_pass.publish(
@@ -6658,6 +6974,7 @@ class DSAttention(MegatronModule):
             varlen_ends=varlen_ends,
             key_positions=key_positions,
             all_topk_rows_nonempty=all_topk_rows_nonempty,
+            **({"kv_rebuild": kv_rebuild} if kv_rebuild is not None else {}),
             # The cuDNN KPool teacher and a deferred sparse indexer loss read the attention's
             # own LSE; asked for only then, so every other call is unchanged. The output is the
             # same either way.
@@ -6686,6 +7003,7 @@ class DSAttention(MegatronModule):
                 query_valid_rows=query_valid_rows,
                 calculate_per_token_loss=self.config.calculate_per_token_loss,
                 lse=attention_lse,
+                **({"checkpoint_loss": checkpoint_loss} if checkpoint_loss is not None else {}),
             )
             del attention_lse, deferred_loss_topk_scores
             if indexer_loss is None:

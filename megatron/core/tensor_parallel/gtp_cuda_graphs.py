@@ -42,6 +42,7 @@ def preserve_gtp_prefetch_state(params: Iterable[torch.nn.Parameter]):
             param,
             getattr(param, "_already_ag_drained", False),
             getattr(param, "_recompute_already_drained", False),
+            getattr(param, "_bwd_row_already_drained", False),
         )
         for param in params
         if getattr(param, "is_gtp_weight_remat", False)
@@ -52,14 +53,21 @@ def preserve_gtp_prefetch_state(params: Iterable[torch.nn.Parameter]):
         completed = True
     finally:
         leaked_params = []
-        for param, already_drained, recompute_already_drained in prefetch_state:
+        for (
+            param,
+            already_drained,
+            recompute_already_drained,
+            bwd_row_already_drained,
+        ) in prefetch_state:
             if (
                 getattr(param, "_prefetch_handle", None) is not None
                 or getattr(param, "_recompute_prefetch_handle", None) is not None
+                or getattr(param, "_bwd_row_prefetch_handle", None) is not None
             ):
                 leaked_params.append(getattr(param, "_debug_name", "") or f"id={id(param):#x}")
             param._already_ag_drained = already_drained
             param._recompute_already_drained = recompute_already_drained
+            param._bwd_row_already_drained = bwd_row_already_drained
 
         # Do not replace an exception from the warmup body with a cleanup failure. On successful
         # warmup, however, a live Work handle would make the restored host handoff state invalid.

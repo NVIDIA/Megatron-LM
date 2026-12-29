@@ -726,10 +726,19 @@ if __name__ == "__main__":
         store=store,
         get_embedding_ranks=get_embedding_ranks,
     )
-    if (
-        full_config.model.transformer.cuda_graph_impl == "full_iteration"
-        and torch.distributed.is_initialized()
+    transformer = full_config.model.transformer
+    if torch.distributed.is_initialized() and (
+        transformer.cuda_graph_impl == "full_iteration" or transformer.glm54_release_gate
     ):
+        if transformer.glm54_release_gate:
+            torch.cuda.synchronize()
+            torch.distributed.barrier()
+        if transformer.moe_megakernel_backend == "te":
+            from megatron.core.transformer.moe.megakernel.te_fused_moe_op.backend import (
+                finalize_epco,
+            )
+
+            finalize_epco()
         # pretrain has released the captured graphs on every rank. Close the
         # remaining NCCL groups in PyTorch's collective order while all ranks
         # are alive, before the interpreter starts destroying their references.

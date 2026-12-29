@@ -1,5 +1,6 @@
 # Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 
+import dataclasses
 import logging
 import math
 import weakref
@@ -23,6 +24,7 @@ except ImportError:
 from .data_parallel_base import _BaseDataParallel
 from .distributed_data_parallel_config import DistributedDataParallelConfig
 from .param_and_grad_buffer import (
+    _ParamAndGradBucket,
     _ParamAndGradBucketGroup,
     _ParamAndGradBuffer,
     group_params_for_buffers,
@@ -30,6 +32,42 @@ from .param_and_grad_buffer import (
 )
 
 logger = logging.getLogger(__name__)
+
+
+def _full_expert_param_group(buffer: _ParamAndGradBuffer) -> _ParamAndGradBucketGroup:
+    """A parameter-only view over a compact expert buffer, with no extra GPU storage."""
+    if (
+        buffer.ddp_config.use_distributed_optimizer
+        or buffer.param_data is not None
+        or buffer.extra_main_grads
+        or buffer.grad_dtype != torch.float32
+    ):
+        raise ValueError("Large expert gathers require compact FP32 LayerWise gradient storage")
+    # Build the same order as an unbucketed _ParamAndGradBuffer. The bucket
+    # index changes, but the model's parameter offsets and owner map must not.
+    params = [p for bucket in buffer.buckets for p in bucket.params_list]
+    cursor = 0
+    for param in params:
+        start, end, _ = buffer.param_index_map[param]
+        if start != cursor or end - start != param.numel():
+            raise RuntimeError("Expert gather views must cover consecutive whole parameters")
+        cursor = end
+    if cursor != buffer.grad_data.numel() or len(params) != len(buffer.params):
+        raise RuntimeError("Incomplete full-buffer expert gather view")
+    bucket = _ParamAndGradBucket(
+        params=params,
+        param_data=None,
+        grad_data=buffer.grad_data,
+        offset=0,
+        numel_unpadded=cursor,
+        gradient_scaling_factor=buffer.gradient_scaling_factor,
+        bucket_id=0,
+        param_index_map=buffer.param_index_map,
+        params_with_extra_main_grads=[],
+    )
+    return _ParamAndGradBucketGroup(
+        [bucket], buffer.ddp_config, buffer.data_parallel_group, buffer.data_parallel_world_size
+    )
 
 
 class _BucketParamReadyCallback:
@@ -199,6 +237,30 @@ class DistributedDataParallel(_BaseDataParallel):
         self.gtp_remat_group = process_group_dict.get('gtp_remat_group')
         self.expt_gtp_remat_group = process_group_dict.get('expt_gtp_remat_group')
 
+        # For non-sharded dense weights, every GTP peer holds a full replica. A single
+        # DDP reduction over the combined group also permits a single optimizer owner.
+        shard_replicas = getattr(ddp_config, 'gtp_shard_replicated_optimizer', False)
+        self.dp_cp_gtp_remat = None
+        if shard_replicas:
+            if not ddp_config.use_distributed_optimizer:
+                raise ValueError("GTP replica sharding requires a distributed optimizer")
+            if ddp_config.num_distributed_optimizer_instances != 1:
+                raise ValueError("GTP replica sharding requires one distributed optimizer instance")
+            if pg_collection is None:
+                from .. import parallel_state
+
+                self.dp_cp_gtp_remat = parallel_state.get_data_parallel_group(
+                    with_context_parallel=True, with_gtp_remat=True
+                )
+            else:
+                self.dp_cp_gtp_remat = getattr(pg_collection, 'dp_cp_gtp_remat', None)
+            if (
+                self.dp_cp_gtp_remat is None
+                or self.dp_cp_gtp_remat.size()
+                != self.dp_cp_group.size() * config.gtp_weight_remat_size
+            ):
+                raise ValueError("Expected dp_cp_gtp_remat to include every dense GTP replica")
+
         # Set inter_dist_opt_group if multiple optimizer instances
         if self.ddp_config.num_distributed_optimizer_instances > 1:
             self.inter_dist_opt_group = process_group_dict['inter_dist_opt_group']
@@ -215,6 +277,33 @@ class DistributedDataParallel(_BaseDataParallel):
             pp_rank = self.pp_group.rank()
         if disable_bucketing or pp_rank > 0:
             self.bucket_size = None
+
+        expert_only = self.ddp_config.expert_only_grad_reduce_overlap
+        dense_config = self.ddp_config
+        if expert_only:
+            if (
+                self.bucket_size is None
+                or config.pipeline_model_parallel_size != 1
+                or config.tensor_model_parallel_size != 1
+                or config.expert_gtp_weight_remat_size != 1
+                or self.intra_expt_dp_group.size() != 4
+                or not self.ddp_config.use_distributed_optimizer
+                or full_param_layout is None
+            ):
+                raise ValueError(
+                    "Expert-only overlap requires PP1 TP1, unsharded routed experts, "
+                    "expert DP4 and a precomputed compact LayerWise layout"
+                )
+            # Leave the wrapper's overlap flag enabled so the scheduler applies
+            # no_sync to every microbatch except the last. Only expert buffers
+            # keep that flag for gradient readiness and collective dispatch.
+            dense_config = dataclasses.replace(
+                self.ddp_config,
+                overlap_grad_reduce=False,
+                expert_only_grad_reduce_overlap=False,
+                expert_large_param_gather=False,
+                bucket_size=None,
+            )
 
         self.param_to_bucket_group = {}
 
@@ -243,7 +332,14 @@ class DistributedDataParallel(_BaseDataParallel):
             merge_layerwise_fp8_grads=not getattr(
                 self.ddp_config, 'use_layer_wise_param_layout', True
             ),
+            gtp_shard_replicated_optimizer=shard_replicas,
         )
+        if expert_only:
+            expert_keys = [key for key in buffer_groups if key.is_expert_parallel]
+            if not expert_keys or not all(
+                key.is_managed_by_layer_wise_optimizer for key in expert_keys
+            ):
+                raise ValueError("Expert-only overlap requires LayerWise routed expert matrices")
 
         # Auto-compute layouts when using distributed optimizer but no layout was provided.
         # This maintains backward compatibility for callers that create DDP directly
@@ -283,6 +379,27 @@ class DistributedDataParallel(_BaseDataParallel):
                     param_indices == layout.param_indices
                 ), f"param_indices for {buffer_key} do not match between grouping and layout"
 
+        if shard_replicas:
+            # The model builder precomputes layouts before DDP has the full process group.
+            # Rebuild only replica DistOpt buckets using the actual reduction group size.
+            from ..optimizer.distrib_optimizer import DistributedOptimizer
+
+            for key, (params, indices) in buffer_groups.items():
+                if not key.gtp_replicated_optimizer_sharded:
+                    continue
+                if key.is_managed_by_layer_wise_optimizer:
+                    if self.ddp_config.use_layer_wise_param_layout:
+                        raise ValueError("GTP replica sharding requires compact LayerWise buffers")
+                    continue
+                full_param_layout.layouts[key] = (
+                    DistributedOptimizer._compute_per_buffer_param_layout(
+                        params,
+                        None if expert_only else self.bucket_size,
+                        self.dp_cp_gtp_remat.size(),
+                        dense_config,
+                        indices,
+                    )
+                )
         self.full_param_layout = full_param_layout
 
         # GTP_remat needs average_in_collective=False: the per-bucket collective runs over the
@@ -352,8 +469,29 @@ class DistributedDataParallel(_BaseDataParallel):
             gtp_remat=self.gtp_remat_group,
             expt_gtp_remat=self.expt_gtp_remat_group,
         )
+        replica_pgs = None
+        if shard_replicas:
+            replica_pgs = ProcessGroupCollection(
+                tp=self.tp_group,
+                dp_cp=self.dp_cp_gtp_remat,
+                gtp_remat=self.gtp_remat_group,
+                expt_gtp_remat=self.expt_gtp_remat_group,
+            )
         for buffer_key, (params, param_indices) in buffer_groups.items():
-            if buffer_key.is_expert_parallel:
+            if buffer_key.gtp_replicated_optimizer_sharded:
+                data_parallel_group = self.dp_cp_gtp_remat
+                scaling_factor = (
+                    1.0 if config.calculate_per_token_loss else 1.0 / data_parallel_group.size()
+                )
+                log_single_rank(
+                    logger,
+                    logging.INFO,
+                    f"GTP dense replica buffer: {len(params)} params, "
+                    f"{sum(p.numel() for p in params)} elements, "
+                    f"LayerWise={buffer_key.is_managed_by_layer_wise_optimizer}, "
+                    f"group size={data_parallel_group.size()}",
+                )
+            elif buffer_key.is_expert_parallel:
                 data_parallel_group = self.intra_expt_dp_group
                 scaling_factor = expert_gradient_scaling_factor
             else:
@@ -361,7 +499,11 @@ class DistributedDataParallel(_BaseDataParallel):
                 scaling_factor = gradient_scaling_factor
 
             if not config.calculate_per_token_loss:
-                target_gradient_scaling_factor = 1.0 / self.dp_cp_group.size()
+                target_gradient_scaling_factor = 1.0 / (
+                    data_parallel_group.size()
+                    if buffer_key.gtp_replicated_optimizer_sharded
+                    else self.dp_cp_group.size()
+                )
                 if self.ddp_config.average_in_collective:
                     if self.ddp_config.num_distributed_optimizer_instances == 1:
                         # Collective is averaging gradients in collective with data_parallel_group.
@@ -391,19 +533,25 @@ class DistributedDataParallel(_BaseDataParallel):
             param_layout = (
                 full_param_layout.layouts.get(buffer_key) if full_param_layout is not None else None
             )
+            for param in params:
+                if buffer_key.gtp_replicated_optimizer_sharded:
+                    param.gtp_replicated_optimizer_sharded = True
+                elif getattr(param, 'gtp_replicated_optimizer_sharded', False):
+                    del param.gtp_replicated_optimizer_sharded
             params_with_names = [(p, param_to_name[p]) for p in params]
+            buffer_config = self.ddp_config if buffer_key.is_expert_parallel else dense_config
             buffer = _ParamAndGradBuffer(
-                self.ddp_config,
+                buffer_config,
                 buffer_key.param_dtype,
                 buffer_key.grad_dtype,
                 params_with_names,
                 data_parallel_group,
-                self.bucket_size,
+                self.bucket_size if buffer_config is self.ddp_config else None,
                 param_to_name,
                 scaling_factor,
                 param_indices,
                 self.ddp_config.nccl_ub,
-                pg_collection,
+                replica_pgs if buffer_key.gtp_replicated_optimizer_sharded else pg_collection,
                 param_layout=param_layout,
             )
             if buffer_key.is_expert_parallel:
@@ -434,6 +582,13 @@ class DistributedDataParallel(_BaseDataParallel):
                 self.ddp_config.reduce_scatter_with_fp32_accumulation
             ),
         )
+        # Only the optimizer's synchronous gathers use the alternate view.
+        # Readiness, no_sync, finish_grad_sync and reset retain the small buckets.
+        self.expert_param_gather_groups = self.expert_parallel_bucket_groups
+        if self.ddp_config.expert_large_param_gather:
+            self.expert_param_gather_groups = [
+                _full_expert_param_group(buffer) for buffer in self.expert_parallel_buffers
+            ]
 
         if self.ddp_config.num_distributed_optimizer_instances > 1:
             assert (
@@ -645,11 +800,36 @@ class DistributedDataParallel(_BaseDataParallel):
             if param in self.param_to_bucket_group:
                 assert param.requires_grad
                 cudagraph_wgrad_ready_event = getattr(param, '_cudagraph_wgrad_ready_event', None)
-                if self.ddp_config.overlap_grad_reduce and cudagraph_wgrad_ready_event is None:
+                group = self.param_to_bucket_group[param]
+                overlap = self.ddp_config.overlap_grad_reduce
+                if getattr(self.ddp_config, "expert_only_grad_reduce_overlap", False):
+                    overlap = group.ddp_config.overlap_grad_reduce
+                if overlap and cudagraph_wgrad_ready_event is None:
                     # GTP_remat keeps its real wgrad in main_grad (via finalize); param.grad here is
                     # throwaway (None or a dummy), so skip this assert and rely on
                     # grad_added_to_main_grad below.
-                    if not getattr(param, 'is_gtp_weight_remat', False):
+                    if getattr(param, "muon_grouped_experts", False):
+                        # TE FusedMoE writes directly into the FP32 grouped main_grad.
+                        # Each weight reaches AccumulateGrad once per autograd task
+                        # after all its Loop / MTP visits and returns no placeholder.
+                        # Consume TE's completion bit here so a later microbatch cannot
+                        # register readiness using a stale bit from an earlier one.
+                        if (
+                            self.config.moe_megakernel_backend != "te"
+                            or not self.ddp_config.grad_reduce_in_fp32
+                            or getattr(param, "allreduce", True)
+                            or not getattr(param, "is_managed_by_layer_wise_optimizer", False)
+                            or param.grad is not None
+                            or not param.grad_added_to_main_grad
+                            or getattr(param, "overwrite_main_grad", False)
+                            or getattr(param, "zero_out_wgrad", False)
+                            or param.ndim != 3
+                            or param.main_grad.dtype != torch.float32
+                            or param.main_grad.shape != param.shape
+                        ):
+                            raise RuntimeError("TE grouped expert gradient is not ready")
+                        param.grad_added_to_main_grad = False
+                    elif not getattr(param, 'is_gtp_weight_remat', False):
                         assert (
                             param.grad is not None
                         ), 'param.grad being None is not safe when overlap_grad_reduce is True'
@@ -659,10 +839,8 @@ class DistributedDataParallel(_BaseDataParallel):
                     param.main_grad.add_(param.grad.data)
                 param.grad = None
 
-                if self.ddp_config.overlap_grad_reduce:
-                    self.param_to_bucket_group[param].register_grad_ready(
-                        param, self.force_all_reduce
-                    )
+                if overlap:
+                    group.register_grad_ready(param, self.force_all_reduce)
 
         return hook
 
@@ -680,7 +858,11 @@ class DistributedDataParallel(_BaseDataParallel):
                 bucket_group.is_last_microbatch = True
 
     def _start_bucket_group_param_sync(
-        self, bucket_group: '_ParamAndGradBucketGroup', force_sync: bool, *, host_masters_ready: bool = False
+        self,
+        bucket_group: '_ParamAndGradBucketGroup',
+        force_sync: bool,
+        *,
+        host_masters_ready: bool = False,
     ) -> None:
         """Dispatch one bucket group's param all-gather + run the FP8 / MXFP8 / FP4
         post-all-gather work the synchronous path needs.
@@ -719,7 +901,7 @@ class DistributedDataParallel(_BaseDataParallel):
             if self.overlap_param_gather_with_optimizer_step and not force_dispatch:
                 return
 
-        for bucket_group in self.bucket_groups + self.expert_parallel_bucket_groups:
+        for bucket_group in self.bucket_groups + self.expert_param_gather_groups:
             # LayerWise buckets force-synced right before their fp32 masters were offloaded
             # (LayerWiseDistributedOptimizer.start_param_sync_for_bucket_group_subset under
             # chunked optimizer-state offload) stay pinned until the next dispatch-state reset:
@@ -747,7 +929,7 @@ class DistributedDataParallel(_BaseDataParallel):
                 offloaded to CPU) keep their state.
         """
         if bucket_groups is None:
-            bucket_groups = self.bucket_groups + self.expert_parallel_bucket_groups
+            bucket_groups = self.bucket_groups + self.expert_param_gather_groups
         for bucket_group in bucket_groups:
             # A non-None handle means the previous all-gather is still in flight. Resetting only
             # the dispatch flag would create the invalid state

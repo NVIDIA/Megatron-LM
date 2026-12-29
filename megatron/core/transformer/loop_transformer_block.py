@@ -83,13 +83,25 @@ def recompute_context(name):
 
 @contextmanager
 def _taped_forward(name, tape):
-    with torch.profiler.record_function(name), record_routing(tape):
+    from megatron.core.pipeline_parallel.fine_grained_activation_offload import (
+        suppress_fine_grained_offload,
+    )
+
+    with (
+        torch.profiler.record_function(name),
+        record_routing(tape),
+        suppress_fine_grained_offload(),
+    ):
         yield
 
 
 @contextmanager
 def _taped_recompute(name, tape):
-    with recompute_context(name), replay_routing(tape):
+    from megatron.core.pipeline_parallel.fine_grained_activation_offload import (
+        suppress_fine_grained_offload,
+    )
+
+    with recompute_context(name), replay_routing(tape), suppress_fine_grained_offload():
         yield
 
 

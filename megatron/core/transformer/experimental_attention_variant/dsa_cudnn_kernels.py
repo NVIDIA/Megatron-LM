@@ -30,6 +30,7 @@ from megatron.core.transformer.experimental_attention_variant.dsa_fused_safety i
     FUSED_INDEXER_MAX_SAFE_ROWS,
     warn_fused_indexer_row_limit_once,
 )
+from megatron.core.transformer.experimental_attention_variant.dsa_loop_kv import PackedR2KV
 from megatron.core.transformer.experimental_attention_variant.dsa_scoring_plan import (
     IndexerScoringDecision,
     IndexerScoringPlan,
@@ -40,6 +41,9 @@ from megatron.core.transformer.experimental_attention_variant.dsa_topk_zero_ties
     ZERO_TIE_SENTINEL,
     select_lowest_index_zero_ties,
 )
+from megatron.core.transformer.experimental_attention_variant.head_batched_matmul import (
+    _token_major_bmm,
+)
 from megatron.core.utils import (
     filter_kwargs_for_callable,
     get_pg_size,
@@ -49,6 +53,12 @@ from megatron.core.utils import (
 if TYPE_CHECKING:
     from megatron.core.packed_seq_params import PackedSeqParams
     from megatron.core.process_groups_config import ProcessGroupCollection
+    from megatron.core.transformer.experimental_attention_variant.dsa_kernels import (
+        CheckpointIndexerLoss,
+    )
+    from megatron.core.transformer.experimental_attention_variant.dsa_kv_prefetch import (
+        PackedKVRebuild,
+    )
     from megatron.core.transformer.transformer_config import TransformerConfig
 
 _flash_mla_sparse_fwd = None
@@ -318,7 +328,8 @@ class IndexerScorerOptions:
             for ``'mxfp8'``, :func:`_selected_scores_for_indexer_loss`) whichever ran.
         topk_scratch_bytes: Budget for a DeepGEMM BF16 score slab and, separately, a cuDNN
             top-k scratch allocation. DeepSelect reads the slab in place. The budget in bytes
-            comes from ``dsa_cudnn_topk_scratch_gib``; None uses ``_TOPK_WRAPPER_MAX_SCRATCH_BYTES``.
+            comes from ``dsa_cudnn_topk_scratch_gib``; None uses
+            ``_TOPK_WRAPPER_MAX_SCRATCH_BYTES``.
     """
 
     skip_masked_score_fill: bool = False
@@ -490,6 +501,7 @@ def run_fused_dsa_attention(
     local_packed_cp_query_start: int = 0,
     local_packed_cp_query_len: Optional[int] = None,
     pg_collection: Optional["ProcessGroupCollection"] = None,
+    kv_rebuild: Optional[PackedKVRebuild] = None,
 ) -> Optional[Tuple[Tensor, Tensor]]:
     """Optional full fused DSA hook for backends that fuse indexer and attention together.
 
@@ -591,6 +603,7 @@ def run_fused_dsa_attention(
         local_packed_cp_query_len=local_packed_cp_query_len,
         tp_group=getattr(pg_collection, "tp", None),
         scorer_options=_scorer_options_from_config(config),
+        **({"kv_rebuild": kv_rebuild} if kv_rebuild is not None else {}),
         **packed_thd_kwargs,
     )
 
@@ -2139,11 +2152,7 @@ def _deepgemm_packed_thd_logits(
 
 
 def _deepgemm_row_chunks(
-    n_rows: int,
-    num_heads: int,
-    *,
-    score_width: int = 0,
-    scratch_bytes: Optional[int] = None,
+    n_rows: int, num_heads: int, *, score_width: int = 0, scratch_bytes: Optional[int] = None
 ) -> list[tuple[int, int]]:
     """Partition independent queries by kernel limits and physical BF16 score bytes.
 
@@ -3248,8 +3257,7 @@ def _indexer_topk_bshd(
         ).mul_(sk)
         packed_max_seqlen_q = packed_max_seqlen_k = sk
         scoring_plan = IndexerScoringDecision(
-            IndexerScoringPlan.PACKED_THD_GENERAL,
-            "one SBHD sequence in canonical zigzag CP order",
+            IndexerScoringPlan.PACKED_THD_GENERAL, "one SBHD sequence in canonical zigzag CP order"
         )
     elif (
         packed_scorer
@@ -3267,7 +3275,8 @@ def _indexer_topk_bshd(
     ):
         scoring_plan = IndexerScoringDecision(
             IndexerScoringPlan.UNFUSED_BOUNDS,
-            "cuDNN indexer_forward_wrapper lacks q_causal_offsets required for causal query segments",
+            "cuDNN indexer_forward_wrapper lacks q_causal_offsets "
+            "required for causal query segments",
         )
     plan = scoring_plan.plan
     report_unfused_scoring_once(scoring_plan, "indexer scoring")
@@ -3906,7 +3915,9 @@ def run_kpool_pool_topk(
             deterministic=deterministic,
             options=options,
         )
-    runs = [] if packed_cu_seqlens is not None else _normalize_kpool_query_runs(query_runs, num_pools)
+    runs = (
+        [] if packed_cu_seqlens is not None else _normalize_kpool_query_runs(query_runs, num_pools)
+    )
     for run_start, run_end, run_position, key_start, key_count in runs:
         if run_end == run_start:
             continue
@@ -4236,6 +4247,7 @@ def run_sparse_indexer_loss_from_topk(
     config: Optional["TransformerConfig"] = None,
     deterministic: bool = False,
     lse: Optional[Tensor] = None,
+    checkpoint_loss: Optional[CheckpointIndexerLoss] = None,
 ) -> Optional[Tensor]:
     """Run the cuDNN sparse indexer loss for top-k selected by an earlier call.
 
@@ -4293,6 +4305,7 @@ def run_sparse_indexer_loss_from_topk(
             or torch.are_deterministic_algorithms_enabled()
         ),
         lse_flat,
+        *((checkpoint_loss,) if checkpoint_loss is not None and lse is not None else ()),
     )
 
 
@@ -4826,11 +4839,8 @@ def _kl_loss_from_dense_scores(
     return loss_coeff * loss
 
 
-def _compute_sparse_indexer_loss_and_grads(
+def _sparse_indexer_loss_inputs(
     *,
-    q_idx_bshd: Tensor,
-    k_idx_bsd: Tensor,
-    w_bsh: Tensor,
     topk_indices_cmp: Tensor,
     topk_length_cmp: Tensor,
     indexer_score_payload: Tensor,
@@ -4843,24 +4853,11 @@ def _compute_sparse_indexer_loss_and_grads(
     calculate_per_token_loss: bool,
     tp_group,
     deterministic: bool = False,
-) -> Tuple[Tensor, Tensor, Tensor, Tensor]:
-    """Compute sparse indexer KL loss and precomputed indexer gradients."""
+    checkpoint_loss: Optional[CheckpointIndexerLoss] = None,
+) -> Tuple[Tensor, Tensor, Tensor, Tensor, Tensor]:
+    """Compute KL and its ordered, masked operands without producing indexer gradients."""
     sq, b, num_heads, _d = query.shape
     skv = kv_full.shape[0]
-
-    q_attn_bshd = query.detach().permute(1, 0, 2, 3).contiguous()
-    k_attn_compressed_bsd = kv_full.detach().permute(1, 0, 2).contiguous()
-    lse_bsqh = lse.reshape(sq, b, num_heads).permute(1, 0, 2)
-    indexer_loss_coeff = loss_coeff * (b * sq) if calculate_per_token_loss else loss_coeff
-    unit_grad_loss = torch.ones((), device=query.device, dtype=torch.float32)
-    if query_valid_rows is not None and not calculate_per_token_loss:
-        valid_row_count = query_valid_rows.sum().to(dtype=torch.float32).clamp_min(1.0)
-        unit_grad_loss = unit_grad_loss * ((b * sq) / valid_row_count)
-
-    q_idx_bshd_for_bwd, w_bsh_for_bwd, actual_indexer_heads = _pad_indexer_heads_for_backward(
-        q_idx_bshd, w_bsh
-    )
-
     if deterministic or get_pg_size(tp_group) > 1:
         # cuDNN top-k does not guarantee an order within the selected set. Canonicalize
         # selected-key slots for deterministic reductions and before the positional
@@ -4875,31 +4872,68 @@ def _compute_sparse_indexer_loss_and_grads(
     predict_log_probs = dsa_masking.masked_log_softmax(
         indexer_score_payload, valid_positions, dim=-1
     )
-    predict = predict_log_probs.exp().masked_fill(~valid_positions, 0.0)
 
-    target = _compute_attn_target(
-        q_attn_bshd,
-        k_attn_compressed_bsd,
-        lse_bsqh,
-        topk_indices_cmp,
-        topk_length_cmp,
-        softmax_scale,
-        qhead_per_kv_head=num_heads,
-    )
-    target.masked_fill_(~valid_positions, 0.0)
-    # Attention heads are sharded across TP ranks. Match native DSA by
-    # combining each rank's attention target before final row normalization.
-    _all_reduce_tp_target(target, tp_group)
-    target = dsa_indexer_loss.normalize_indexer_target(target)
-    target.masked_fill_(~valid_positions, 0.0)
+    target = checkpoint_loss.target if checkpoint_loss is not None else None
+    if target is None:
+        q_attn_bshd = query.detach().permute(1, 0, 2, 3).contiguous()
+        k_attn_compressed_bsd = kv_full.detach().permute(1, 0, 2).contiguous()
+        lse_bsqh = lse.reshape(sq, b, num_heads).permute(1, 0, 2)
+        target = _compute_attn_target(
+            q_attn_bshd,
+            k_attn_compressed_bsd,
+            lse_bsqh,
+            topk_indices_cmp,
+            topk_length_cmp,
+            softmax_scale,
+            qhead_per_kv_head=num_heads,
+        )
+        target.masked_fill_(~valid_positions, 0.0)
+        # Attention heads are sharded across TP ranks. Match native DSA by
+        # combining each rank's attention target before final row normalization.
+        _all_reduce_tp_target(target, tp_group)
+        target = dsa_indexer_loss.normalize_indexer_target(target)
+        target.masked_fill_(~valid_positions, 0.0)
+        if checkpoint_loss is not None and checkpoint_loss.retain_target:
+            checkpoint_loss.target = target.detach()
     indexer_loss = _kl_loss_from_target_predict(
         target, predict_log_probs, loss_coeff, query_valid_rows, calculate_per_token_loss
     )
 
+    return indexer_loss, topk_indices_cmp, valid_positions, target, predict_log_probs
+
+
+def _sparse_indexer_grads(
+    q_idx_bshd: Tensor,
+    k_idx_bsd: Tensor,
+    w_bsh: Tensor,
+    topk_indices_cmp: Tensor,
+    valid_positions: Tensor,
+    target: Tensor,
+    predict_log_probs: Tensor,
+    query_valid_rows: Optional[Tensor],
+    skv: int,
+    loss_coeff: float,
+    calculate_per_token_loss: bool,
+    deterministic: bool,
+) -> Tuple[Tensor, Tensor, Tensor]:
+    """Compute the three unit-loss gradients before applying the autograd scale."""
+    b, sq = q_idx_bshd.shape[:2]
+    indexer_loss_coeff = loss_coeff * (b * sq) if calculate_per_token_loss else loss_coeff
+    unit_grad_loss = torch.ones((), device=q_idx_bshd.device, dtype=torch.float32)
+    if query_valid_rows is not None and not calculate_per_token_loss:
+        valid_row_count = query_valid_rows.sum().to(dtype=torch.float32).clamp_min(1.0)
+        unit_grad_loss = unit_grad_loss * ((b * sq) / valid_row_count)
+
+    q_idx_bshd_for_bwd, w_bsh_for_bwd, actual_indexer_heads = _pad_indexer_heads_for_backward(
+        q_idx_bshd, w_bsh
+    )
+
+    predict = predict_log_probs.exp().masked_fill(~valid_positions, 0.0)
+
     topk_indices_for_bwd = topk_indices_cmp
     if b > 1:
         batch_offsets = (
-            torch.arange(b, device=query.device, dtype=topk_indices_cmp.dtype)
+            torch.arange(b, device=q_idx_bshd.device, dtype=topk_indices_cmp.dtype)
             .view(b, 1, 1)
             .mul(skv)
         )
@@ -4936,12 +4970,57 @@ def _compute_sparse_indexer_loss_and_grads(
     precomputed_grad_q_indexer = grad_q_bshd.permute(1, 0, 2, 3).contiguous()
     precomputed_grad_k_indexer = grad_k_bsd.permute(1, 0, 2).contiguous()
     precomputed_grad_weights = grad_w_bsh.permute(1, 0, 2).contiguous()
-    return (
-        indexer_loss,
-        precomputed_grad_q_indexer,
-        precomputed_grad_k_indexer,
-        precomputed_grad_weights,
+    return precomputed_grad_q_indexer, precomputed_grad_k_indexer, precomputed_grad_weights
+
+
+def _compute_sparse_indexer_loss_and_grads(
+    *,
+    q_idx_bshd: Tensor,
+    k_idx_bsd: Tensor,
+    w_bsh: Tensor,
+    topk_indices_cmp: Tensor,
+    topk_length_cmp: Tensor,
+    indexer_score_payload: Tensor,
+    query: Tensor,
+    kv_full: Tensor,
+    lse: Tensor,
+    softmax_scale: float,
+    loss_coeff: float,
+    query_valid_rows: Optional[Tensor],
+    calculate_per_token_loss: bool,
+    tp_group,
+    deterministic: bool = False,
+) -> Tuple[Tensor, Tensor, Tensor, Tensor]:
+    """Compute sparse indexer KL loss and precomputed indexer gradients."""
+    loss, indices, valid, target, log_probs = _sparse_indexer_loss_inputs(
+        topk_indices_cmp=topk_indices_cmp,
+        topk_length_cmp=topk_length_cmp,
+        indexer_score_payload=indexer_score_payload,
+        query=query,
+        kv_full=kv_full,
+        lse=lse,
+        softmax_scale=softmax_scale,
+        loss_coeff=loss_coeff,
+        query_valid_rows=query_valid_rows,
+        calculate_per_token_loss=calculate_per_token_loss,
+        tp_group=tp_group,
+        deterministic=deterministic,
     )
+    grads = _sparse_indexer_grads(
+        q_idx_bshd,
+        k_idx_bsd,
+        w_bsh,
+        indices,
+        valid,
+        target,
+        log_probs,
+        query_valid_rows,
+        kv_full.shape[0],
+        loss_coeff,
+        calculate_per_token_loss,
+        deterministic,
+    )
+    return loss, *grads
 
 
 def _sparse_indexer_loss_and_grads_for_selected_topk(
@@ -5149,6 +5228,7 @@ def _run_sparse_attention_backward(
     all_topk_rows_nonempty: bool = False,
     deterministic: bool = False,
     deterministic_workspace: Optional[Tensor] = None,
+    private_value_grad: bool = False,
 ) -> Tuple[Tensor, Tensor]:
     """Run sparse attention backward with fixed-shape handling for empty top-k rows."""
     d_v = out_flat.shape[-1]
@@ -5180,6 +5260,7 @@ def _run_sparse_attention_backward(
 
     _ensure_dsa_namespace()
     empty_rows = None
+    original_lengths = topk_length
     if not all_topk_rows_nonempty:
         empty_rows = topk_length <= 0
         topk_length = topk_length.masked_fill(empty_rows, 1)
@@ -5190,6 +5271,11 @@ def _run_sparse_attention_backward(
             # copying the padded dO and LSE a second time.
             bwd_dO_flat.masked_fill_(empty_rows[:, None, None], 0)
             bwd_lse.masked_fill_(empty_rows[:, None], float("inf"))
+        elif private_value_grad:
+            # The V derivative just allocated this tensor. Never edit an upstream
+            # gradient owned by the caller, or the LSE shared with the indexer.
+            dsa_masking.clear_empty_attention_rows_(bwd_dO_flat, original_lengths)
+            bwd_lse = bwd_lse.masked_fill(empty_rows[:, None], float("inf"))
         else:
             # Without padding these alias grad_output and the saved forward LSE.
             bwd_dO_flat = bwd_dO_flat.masked_fill(empty_rows[:, None, None], 0)
@@ -5223,12 +5309,32 @@ def _run_sparse_attention_backward(
     if padded_num_heads != num_heads:
         grad_query_flat = grad_query_flat[:, :num_heads, :].contiguous()
     if empty_rows is not None:
-        grad_query_flat.masked_fill_(empty_rows[:, None, None], 0)
+        if private_value_grad and padded_num_heads == num_heads:
+            dsa_masking.clear_empty_attention_rows_(grad_query_flat, original_lengths)
+        else:
+            grad_query_flat.masked_fill_(empty_rows[:, None, None], 0)
     grad_kv_flat = attn_bwd["dkv"]
 
     grad_query = grad_query_flat.reshape(sq, b, num_heads, d)
     grad_kv_full = grad_kv_flat.reshape(skv, b, kv_flat.size(-1))
     return grad_query, grad_kv_full
+
+
+def _consume_packed_kv(ctx, q_flat: Tensor) -> Tensor:
+    """Rebuild values only. dKV must follow the original forward's gather adjoint."""
+    handle = ctx.kv_rebuild
+    ctx.kv_rebuild = None
+    with torch.no_grad():
+        flat = handle.rebuild_flat()
+    if (
+        flat.shape != (ctx.skv * ctx.b, ctx.d)
+        or flat.dtype != q_flat.dtype
+        or flat.device != q_flat.device
+        or not flat.is_contiguous()
+        or flat.requires_grad
+    ):
+        raise RuntimeError("Rebuilt packed KV does not match the original attention layout.")
+    return flat
 
 
 class FusedIndexerSparseAttnFunc(torch.autograd.Function):
@@ -5282,8 +5388,10 @@ class FusedIndexerSparseAttnFunc(torch.autograd.Function):
         tp_group,
         scorer_options: Optional[IndexerScorerOptions] = None,
         sbhd_cp_zigzag: bool = False,
+        kv_rebuild: Optional[PackedKVRebuild] = None,
     ) -> Tuple[Tensor, Tensor]:
         """Fused forward: indexer scoring, sparse attention, KL loss, and indexer backward."""
+        ctx.num_inputs = len(ctx.needs_input_grad)
         _ensure_dsa_namespace()
 
         sq, b, num_heads, d = query.shape
@@ -5424,9 +5532,12 @@ class FusedIndexerSparseAttnFunc(torch.autograd.Function):
             precomputed_grad_k_indexer = None
             precomputed_grad_weights = None
 
+        # kv_full is the original differentiable CP edge. The local bank
+        # replaces only the saved value needed by the sparse backward.
+        ctx.kv_rebuild = kv_rebuild
         ctx.save_for_backward(
             q_flat,
-            kv_flat,
+            kv_flat if kv_rebuild is None else None,
             attn_sink,
             global_idxs,
             out_flat,
@@ -5462,6 +5573,10 @@ class FusedIndexerSparseAttnFunc(torch.autograd.Function):
             precomputed_grad_k_indexer,
             precomputed_grad_weights,
         ) = ctx.saved_tensors
+        if ctx.kv_rebuild is not None:
+            if grad_output is None:
+                raise RuntimeError("Missing gradient for a live KV visit")
+            kv_flat = _consume_packed_kv(ctx, q_flat)
 
         sq, b, num_heads, d = ctx.sq, ctx.b, ctx.num_heads, ctx.d
         skv = ctx.skv
@@ -5493,44 +5608,10 @@ class FusedIndexerSparseAttnFunc(torch.autograd.Function):
             grad_k_indexer = None
             grad_weights = None
 
-        # Grads: query, kv_full, q_indexer, k_indexer, weights, indexer_topk,
-        #   softmax_scale, loss_coeff, sparse_loss, calculate_per_token_loss, d_v,
-        #   varlen_starts, varlen_ends, key_positions, query_valid_rows,
-        #   use_local_indexer_varlen, single_packed_thd_sequence,
-        #   local_packed_cp_rank, local_packed_cp_query_start,
-        #   local_packed_cp_query_len, packed_cu_seqlens_q, packed_cu_seqlens_k,
-        #   packed_max_seqlen_q, packed_max_seqlen_k, packed_cp_size, tp_group,
-        #   scorer_options, sbhd_cp_zigzag.
-        return (
-            grad_query,
-            grad_kv_full,
-            grad_q_indexer,
-            grad_k_indexer,
-            grad_weights,
+        # The five differentiable arguments precede the optional metadata and provider.
+        return (grad_query, grad_kv_full, grad_q_indexer, grad_k_indexer, grad_weights) + (
             None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,  # sbhd_cp_zigzag
-        )
+        ) * (ctx.num_inputs - 5)
 
 
 class FusedQKTopKWithSparseLossFunc(torch.autograd.Function):
@@ -5723,6 +5804,7 @@ class SparseIndexerLossFromTopKFunc(torch.autograd.Function):
         tp_group,
         deterministic: bool = False,
         lse: Optional[Tensor] = None,
+        checkpoint_loss: Optional[CheckpointIndexerLoss] = None,
     ) -> Tensor:
         """Compute the sparse indexer loss from stored top-k indices and scores.
 
@@ -5736,6 +5818,38 @@ class SparseIndexerLossFromTopKFunc(torch.autograd.Function):
             query_valid_rows, b=b, sq=sq, device=query.device
         )
         q_idx_bshd, k_idx_bsd, w_bsh = _sbhd_to_bshd_indexer_inputs(q_indexer, k_indexer, weights)
+        ctx.num_inputs = len(ctx.needs_input_grad)
+        ctx.delay_grads = checkpoint_loss is not None
+        if ctx.delay_grads:
+            assert lse is not None
+            loss, indices, valid, target, log_probs = _sparse_indexer_loss_inputs(
+                topk_indices_cmp=topk_indices,
+                topk_length_cmp=topk_length,
+                indexer_score_payload=topk_scores,
+                query=query,
+                kv_full=kv_full,
+                lse=lse,
+                softmax_scale=softmax_scale,
+                loss_coeff=loss_coeff,
+                query_valid_rows=query_valid_rows,
+                calculate_per_token_loss=calculate_per_token_loss,
+                tp_group=tp_group,
+                deterministic=deterministic,
+                checkpoint_loss=checkpoint_loss,
+            )
+            # Both checkpoint executions save the same tensors in the same order. Keep
+            # the attention inputs and the checkpoint carrier out of the autograd context.
+            ctx.save_for_backward(
+                q_idx_bshd, k_idx_bsd, w_bsh, indices, valid, target, log_probs, query_valid_rows
+            )
+            ctx.grad_options = (
+                kv_full.shape[0],
+                loss_coeff,
+                calculate_per_token_loss,
+                deterministic,
+            )
+            return loss
+
         (
             indexer_loss,
             precomputed_grad_q_indexer,
@@ -5765,29 +5879,22 @@ class SparseIndexerLossFromTopKFunc(torch.autograd.Function):
         ctx.save_for_backward(
             precomputed_grad_q_indexer, precomputed_grad_k_indexer, precomputed_grad_weights
         )
-        ctx.num_inputs = len(ctx.needs_input_grad)
         return indexer_loss
 
     @staticmethod
     def backward(ctx, grad_loss):
-        """Scale saved indexer-loss gradients for autograd."""
-        precomputed_grad_q_indexer, precomputed_grad_k_indexer, precomputed_grad_weights = (
-            ctx.saved_tensors
-        )
-        if grad_loss is not None:
-            grad_q_indexer = precomputed_grad_q_indexer * grad_loss
-            grad_k_indexer = precomputed_grad_k_indexer * grad_loss
-            grad_weights = precomputed_grad_weights * grad_loss
+        """Apply the upstream scale once to either delayed or precomputed gradients."""
+        if ctx.delay_grads:
+            q, k, w, indices, valid, target, log_probs, rows = ctx.saved_tensors
+            # cuDNN overwrites both scores. Prediction is rebuilt out of place, and
+            # the normalized teacher may still alias its checkpoint's retained target.
+            grads = _sparse_indexer_grads(
+                q, k, w, indices, valid, target.clone(), log_probs, rows, *ctx.grad_options
+            )
         else:
-            grad_q_indexer = None
-            grad_k_indexer = None
-            grad_weights = None
-
-        # Grads: q_indexer, k_indexer, weights, then None for query, kv_full,
-        #   topk_indices, topk_length, topk_scores, softmax_scale, loss_coeff,
-        #   calculate_per_token_loss, d_v, query_valid_rows, tp_group, deterministic, lse.
-        gradients = (grad_q_indexer, grad_k_indexer, grad_weights) + (None,) * 13
-        return gradients[: ctx.num_inputs]
+            grads = ctx.saved_tensors
+        scaled = tuple(g * grad_loss for g in grads) if grad_loss is not None else (None,) * 3
+        return scaled + (None,) * (ctx.num_inputs - 3)
 
 
 # ---------------------------------------------------------------------------------------
@@ -6143,8 +6250,13 @@ class FusedSparseAttentionFunc(torch.autograd.Function):
         all_topk_rows_nonempty: bool,
         deterministic: bool,
         return_lse: bool = False,
+        r2_kv: Optional[PackedR2KV] = None,
+        loop_v_weight: Optional[Tensor] = None,
+        kv_rebuild: Optional[PackedKVRebuild] = None,
     ) -> Union[Tensor, Tuple[Tensor, Tensor]]:
         """Run fused sparse attention for precomputed top-k metadata."""
+        if kv_rebuild is not None and r2_kv is not None:
+            raise RuntimeError("A KV visit cannot own two reconstruction paths")
         sq, b, num_heads, d = query.shape
         skv = kv_full.shape[0]
         out_flat, lse, q_flat, kv_flat, attn_sink, global_idxs, topk_length_flat = (
@@ -6157,7 +6269,18 @@ class FusedSparseAttentionFunc(torch.autograd.Function):
             # dO=0 and LSE=+inf, so this tile contributes no gradient across batches.
             global_idxs[:, 0].masked_fill_(topk_length_flat <= 0, 0)
 
-        ctx.save_for_backward(q_flat, kv_flat, attn_sink, global_idxs, out_flat, lse)
+        # kv_flat aliases the entire concatenation. Keep kv_full as the sole gradient
+        # edge but never hand that storage to saved-tensor hooks on a rebuilt visit.
+        ctx.r2_cp_group = None if r2_kv is None else r2_kv.cp_group
+        ctx.kv_rebuild = kv_rebuild
+        if kv_rebuild is not None:
+            saved_kv = ()
+        else:
+            saved_kv = (kv_flat,) if r2_kv is None else r2_kv.resident_tensors()
+        ctx.project_inside = loop_v_weight is not None
+        if ctx.project_inside:
+            saved_kv = (*saved_kv, loop_v_weight)
+        ctx.save_for_backward(q_flat, *saved_kv, attn_sink, global_idxs, out_flat, lse)
         ctx.softmax_scale = softmax_scale
         ctx.topk_length = topk_length_flat
         ctx.sq = sq
@@ -6167,10 +6290,18 @@ class FusedSparseAttentionFunc(torch.autograd.Function):
         ctx.skv = skv
         ctx.all_topk_rows_nonempty = all_topk_rows_nonempty
         ctx.deterministic = deterministic
-        # Direct ``apply`` callers may omit the trailing ``return_lse``.
+        # Direct ``apply`` callers may omit the optional trailing arguments.
         ctx.num_inputs = len(ctx.needs_input_grad)
 
-        output = out_flat.reshape(sq, b, num_heads, d_v)
+        if ctx.project_inside:
+            # Same token-major BMM as head_batched_matmul. Placing its backward
+            # here gives attention sole ownership of the latent dO allocation.
+            projected = _token_major_bmm(
+                out_flat, loop_v_weight.transpose(1, 2), loop_v_weight.size(1)
+            )
+            output = projected.view(sq, b, num_heads, loop_v_weight.size(1))
+        else:
+            output = out_flat.reshape(sq, b, num_heads, d_v)
         if not return_lse:
             return output
         # ``lse`` is ``(sq * b, num_heads)`` with flattened row ``s * b + b_idx``, as
@@ -6190,10 +6321,31 @@ class FusedSparseAttentionFunc(torch.autograd.Function):
         gradient (``None``) is ignored.
         """
         if grad_output is None:
+            if ctx.kv_rebuild is not None:
+                raise RuntimeError("Missing gradient for a live KV visit")
             # With ``return_lse=True`` gradients are not materialized, so an undefined output
             # gradient arrives as None: no gradient flows to Q or KV.
             return (None,) * ctx.num_inputs
-        q_flat, kv_flat, attn_sink, global_idxs, out_flat, lse = ctx.saved_tensors
+        q_flat, *saved_kv, attn_sink, global_idxs, out_flat, lse = ctx.saved_tensors
+        grad_v_weight = None
+        if ctx.project_inside:
+            weight = saved_kv.pop()
+            dy = grad_output.reshape(ctx.sq * ctx.b, ctx.num_heads, weight.size(1))
+            if dy.stride(-1) != 1:
+                dy = dy.contiguous()
+            # Match _HeadBatchedMatmul.backward exactly, including dW's reduction
+            # order. Only the fresh dO is sanitized. The incoming dy is untouched.
+            grad_output = _token_major_bmm(dy, weight, weight.size(2))
+            if ctx.needs_input_grad[10]:
+                grad_v_weight = torch.bmm(out_flat.permute(1, 2, 0), dy.transpose(0, 1)).transpose(
+                    1, 2
+                )
+        if ctx.kv_rebuild is not None:
+            kv_flat = _consume_packed_kv(ctx, q_flat)
+        elif ctx.r2_cp_group is None:
+            (kv_flat,) = saved_kv
+        else:
+            kv_flat = PackedR2KV(*saved_kv, ctx.r2_cp_group).rebuild_flat()
 
         sq, b, num_heads, d = ctx.sq, ctx.b, ctx.num_heads, ctx.d
         skv = ctx.skv
@@ -6214,12 +6366,16 @@ class FusedSparseAttentionFunc(torch.autograd.Function):
             grad_output=grad_output,
             all_topk_rows_nonempty=ctx.all_topk_rows_nonempty,
             deterministic=ctx.deterministic,
+            **({"private_value_grad": True} if ctx.project_inside else {}),
         )
 
-        # Grads: query, kv_full, then None for topk_indices, softmax_scale, d_v,
-        #   topk_length, all_topk_rows_nonempty, deterministic, return_lse.
-        gradients = (grad_query, grad_kv_full) + (None,) * 7
-        return gradients[: ctx.num_inputs]
+        if ctx.project_inside:
+            # V is argument 10 even when the optional provider follows it.
+            grads = [grad_query, grad_kv_full] + [None] * (ctx.num_inputs - 2)
+            grads[10] = grad_v_weight
+            return tuple(grads)
+        # The original concatenation and CP gathers distribute dKV exactly once.
+        return (grad_query, grad_kv_full) + (None,) * (ctx.num_inputs - 2)
 
 
 def _fused_absorbed_sparse_attention_decline_reason(
@@ -6272,6 +6428,9 @@ def run_fused_absorbed_sparse_attention(
     all_topk_rows_nonempty: bool = False,
     deterministic: bool = False,
     return_lse: bool = False,
+    r2_kv: Optional[PackedR2KV] = None,
+    loop_v_weight: Optional[Tensor] = None,
+    kv_rebuild: Optional[PackedKVRebuild] = None,
 ) -> Optional[Union[Tensor, Tuple[Tensor, Tensor]]]:
     """Run cuDNN/FlashMLA sparse attention using externally supplied top-k indices.
 
@@ -6284,6 +6443,10 @@ def run_fused_absorbed_sparse_attention(
         topk_length: optional ``[b, sq]`` count of leading slots to attend; without it the
             ids are compacted and ``-1`` slots dropped.
         return_lse: also return the attention log-sum-exp (see Returns).
+        r2_kv: optional local components to rebuild the combined key in backward.
+        kv_rebuild: single-use live-range descriptor for the original CP key.
+        loop_v_weight: optional Loop V projection. When supplied, return projected
+            channels instead of latent channels and mask the private dO in backward.
 
     Returns:
         None when this kernel does not support the shapes or layout (the caller falls back).
@@ -6312,6 +6475,11 @@ def run_fused_absorbed_sparse_attention(
         return None
 
     kv_full = key.squeeze(2).contiguous()
+    extra = (r2_kv,) if r2_kv is not None else ()
+    if loop_v_weight is not None:
+        extra = (r2_kv, loop_v_weight)
+    if kv_rebuild is not None:
+        extra = (r2_kv, loop_v_weight, kv_rebuild)
     return FusedSparseAttentionFunc.apply(
         query,
         kv_full,
@@ -6322,6 +6490,7 @@ def run_fused_absorbed_sparse_attention(
         all_topk_rows_nonempty,
         deterministic,
         return_lse,
+        *extra,
     )
 
 
@@ -6354,6 +6523,7 @@ def fused_indexer_sparse_attn(
     tp_group=None,
     scorer_options: Optional[IndexerScorerOptions] = None,
     sbhd_cp_zigzag: bool = False,
+    kv_rebuild: Optional[PackedKVRebuild] = None,
 ) -> Tuple[Tensor, Tensor]:
     """Fused DSv3.2 indexer, sparse attention, and optional indexer loss.
 
@@ -6405,6 +6575,7 @@ def fused_indexer_sparse_attn(
         tp_group,
         scorer_options,
         sbhd_cp_zigzag,
+        *((kv_rebuild,) if kv_rebuild is not None else ()),
     )
 
 

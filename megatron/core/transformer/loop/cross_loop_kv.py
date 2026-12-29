@@ -22,6 +22,7 @@ class CrossLoopPass:
     """One round of a microbatch. All its rounds share a store keyed by the physical module."""
 
     def __init__(self, step: int, saved: dict[tuple[nn.Module, str], Tensor]) -> None:
+        self.step = step
         self.is_source = step == 0
         self._source_support = None
         self._saved: dict[tuple[nn.Module, str], Tensor] | None = saved
@@ -36,6 +37,7 @@ class CrossLoopPass:
 
     @contextmanager
     def activate(self) -> Iterator[None]:
+        """Bind one execution of the shared core to its KV carrier."""
         token = _CURRENT_PASS.set(self)
         try:
             yield

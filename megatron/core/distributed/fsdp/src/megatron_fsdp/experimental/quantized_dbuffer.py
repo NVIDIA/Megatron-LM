@@ -1,4 +1,4 @@
-# Copyright (c) 2026, NVIDIA CORPORATION. All rights reserved.
+# Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
 # you may not use this file except in compliance with the License.
@@ -23,8 +23,13 @@ from torch.distributed import DeviceMesh
 from torch.distributed.tensor.placement_types import Placement
 
 try:
-    import transformer_engine_torch as tex
     from transformer_engine.pytorch.tensor.mxfp8_tensor import MXFP8Quantizer, MXFP8Tensor
+
+    # This package is also distributed independently of megatron.core.
+    try:
+        from transformer_engine.pytorch import DType as TEDType
+    except ImportError:
+        from transformer_engine_torch import DType as TEDType
 except ImportError as exc:
     # Keep "UnavailableError": .gitlab/scripts/check_imports.py imports this module
     # directly and uses that string to classify missing optional dependencies as graceful.
@@ -37,7 +42,7 @@ from .dbuffer import DBuffer
 from .layout import GlobalLayout, Shape
 from .placement import BlockAtomic, RowAtomic, ShardLayout
 
-_MXFP8_DTYPE = tex.DType.kFloat8E4M3
+_MXFP8_DTYPE = TEDType.kFloat8E4M3
 _MXFP8_BLOCK_SIZE = 32
 
 

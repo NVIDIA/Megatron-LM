@@ -41,6 +41,7 @@ from megatron.core.transformer.attention_residual import (
 from megatron.core.transformer.enums import CudaGraphModule, InferenceCudaGraphScope, LayerType
 from megatron.core.transformer.forward_replay import routing_tape_active
 from megatron.core.transformer.identity_op import IdentityFuncOp, IdentityOp
+from megatron.core.transformer.loop.live_recompute import requested as live_recompute_requested
 from megatron.core.transformer.mlp import MLP
 from megatron.core.transformer.module import GraphableMegatronModule, TwoStageAttentionLayer
 from megatron.core.transformer.moe.router_replay import ChunkedRouterReplay
@@ -1085,6 +1086,7 @@ class _TransformerLayer(GraphableMegatronModule, BaseTransformerLayer, TwoStageA
             # An inner no-output checkpoint would release the newly rebuilt norm
             # storage before the original attention backward can read it.
             (self.recompute_input_layernorm and not routing_tape_active())
+            or (self.mhc_checkpoint_input_layernorm and live_recompute_requested("layernorm"))
             or replay_input_layernorm
             or (mhc_recompute_manager is not None and self.mhc_checkpoint_input_layernorm)
         )
@@ -1364,6 +1366,7 @@ class _TransformerLayer(GraphableMegatronModule, BaseTransformerLayer, TwoStageA
             # In a non-reentrant loop block the outer replay owns this activation.
             # Releasing its storage here also invalidates MoK's saved input view.
             (self.recompute_pre_mlp_layernorm and not routing_tape_active())
+            or (self.mhc_checkpoint_pre_mlp_layernorm and live_recompute_requested("layernorm"))
             or replay_pre_mlp_layernorm
             or (mhc_recompute_manager is not None and self.mhc_checkpoint_pre_mlp_layernorm)
         )
@@ -1869,7 +1872,10 @@ class _TransformerLayer(GraphableMegatronModule, BaseTransformerLayer, TwoStageA
         recompute_context = (
             residual_stream_recompute_context if residual_connection is not None else None
         )
-        if self.recompute_pre_mlp_layernorm and self.pre_mlp_norm_checkpoint is not None:
+        if (
+            self.recompute_pre_mlp_layernorm
+            or (self.mhc_checkpoint_pre_mlp_layernorm and live_recompute_requested("layernorm"))
+        ) and self.pre_mlp_norm_checkpoint is not None:
             # discard the output of the pre-mlp layernorm and register the recompute
             # as a gradient hook of mlp_output_with_bias[0] (no checkpoint exists when the
             # AttnRes norm fusion bypassed the norm)

@@ -3,7 +3,7 @@
 import logging
 import math
 from collections import defaultdict, deque
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 from typing import Any, Dict, Optional, Tuple
 
 import torch
@@ -517,7 +517,7 @@ class OffloadTensorGroup:
         # Using memory pool is for the compatibility with cuda graph.
         # Variable MoE shapes bypass the shape/dtype cache. ChunkOffloadHandler
         # overrides this when the pool has fixed byte storage for cross-shape reuse.
-        if name in ("expert_fc1", "moe_act", "fused_group_mlp"):
+        if name in ("expert_fc1", "moe_act", "fused_group_mlp", "fused_moe_op"):
             self.use_cpu_pool = False
         else:
             self.use_cpu_pool = True
@@ -1261,17 +1261,29 @@ class ChunkOffloadHandler:
         group = self.offload_groups[group_id - 1]
         tensor = group.pop_tensor(tensor_tag)
         # Resolve intra-group deduplicated alias if bulk_reload_group did not run first.
-        if isinstance(tensor, tuple) and len(tensor) == 2 and tensor[0] == "alias":
+        if (
+            isinstance(tensor, tuple)
+            and len(tensor) >= 2
+            and tensor[0] in ("alias", "storage_alias")
+        ):
             first_tag = tensor[1]
             shared = getattr(group, "_shared_reloaded", None)
             if shared is not None and first_tag in shared:
-                tensor = shared[first_tag]
+                base = shared[first_tag]
             else:
-                target = group._tensors.get(first_tag)
-                if isinstance(target, tuple):
-                    target = self.reload(target)
-                    group.push_tensor(first_tag, target)
-                tensor = target
+                base = group._tensors.get(first_tag)
+                if isinstance(base, tuple):
+                    base = self.reload(base)
+                    group.push_tensor(first_tag, base)
+                    if shared is not None:
+                        shared[first_tag] = base
+            if tensor[0] == "storage_alias":
+                _, _, dt, shp, st, off = tensor
+                tensor = torch.empty(0, dtype=dt, device=base.device).set_(
+                    base.untyped_storage(), off, shp, st
+                )
+            else:
+                tensor = base
         # If tensor is offloaded (stored as tuple), reload it
         elif isinstance(tensor, tuple):
             tensor = self.reload(tensor)
@@ -1311,15 +1323,15 @@ class ChunkOffloadHandler:
             if self.is_warmup:
                 self._collect_offload_info(group_to_offload)
             dedup_first_tag = {}
+            dedup_full_storage = {}
             group_to_offload._alias_targets = set()
             group_to_offload._shared_reloaded = {}
             for tensor_tag, tensor_on_device in list(group_to_offload._tensors.items()):
                 if self.tensor_need_offloading_checker(tensor_on_device):
                     storage = tensor_on_device.untyped_storage()
+                    storage_key = (tensor_on_device.device, storage.data_ptr(), storage.nbytes())
                     dedup_key = (
-                        tensor_on_device.device,
-                        storage.data_ptr(),
-                        storage.nbytes(),
+                        *storage_key,
                         tensor_on_device.dtype,
                         tuple(tensor_on_device.shape),
                         tuple(tensor_on_device.stride()),
@@ -1330,6 +1342,24 @@ class ChunkOffloadHandler:
                         group_to_offload._alias_targets.add(first_tag)
                         group_to_offload.push_tensor(tensor_tag, ("alias", first_tag))
                         continue
+                    fs_first_tag = dedup_full_storage.get(storage_key)
+                    if fs_first_tag is not None:
+                        group_to_offload._alias_targets.add(fs_first_tag)
+                        group_to_offload.push_tensor(
+                            tensor_tag,
+                            (
+                                "storage_alias",
+                                fs_first_tag,
+                                tensor_on_device.dtype,
+                                tuple(tensor_on_device.shape),
+                                tuple(tensor_on_device.stride()),
+                                tensor_on_device.storage_offset(),
+                            ),
+                        )
+                        continue
+                    is_full_storage = self._get_offload_view_meta(
+                        tensor_on_device
+                    ) is not None or _covers_whole_storage(tensor_on_device)
                     state = self.offload(
                         tensor_on_device,
                         use_cpu_pool=group_to_offload.use_cpu_pool,
@@ -1344,6 +1374,8 @@ class ChunkOffloadHandler:
                         group_to_offload.hold_offload_source(tensor_on_device)
                     group_to_offload.push_tensor(tensor_tag, state)
                     dedup_first_tag[dedup_key] = tensor_tag
+                    if is_full_storage:
+                        dedup_full_storage[storage_key] = tensor_tag
             group_to_offload.record_offload_event(self.d2h_stream)
         if group_to_offload._unrecorded_sources and not (
             is_graph_capturing() or torch.cuda.is_current_stream_capturing()
@@ -1443,10 +1475,13 @@ class ChunkOffloadHandler:
         consumer_stream = torch.cuda.current_stream()
         aliases = []
         staged = []
+        storage_aliases = []
         for tensor_tag, state in list(group_to_reload._tensors.items()):
             if isinstance(state, tuple):
                 if len(state) == 2 and state[0] == "alias":
                     aliases.append((tensor_tag, state[1]))
+                elif len(state) == 6 and state[0] == "storage_alias":
+                    storage_aliases.append((tensor_tag, state))
                 else:
                     staged.append((tensor_tag, state, self._allocate_reload_buffer(state)))
         self.h2d_stream.wait_stream(consumer_stream)
@@ -1465,6 +1500,12 @@ class ChunkOffloadHandler:
                 reloaded[tensor_tag] = recovered_tensor
             for alias_tag, first_tag in aliases:
                 group_to_reload.push_tensor(alias_tag, reloaded[first_tag])
+            for alias_tag, (_, first_tag, dt, shp, st, off) in storage_aliases:
+                base = reloaded[first_tag]
+                view = torch.empty(0, dtype=dt, device=base.device).set_(
+                    base.untyped_storage(), off, shp, st
+                )
+                group_to_reload.push_tensor(alias_tag, view)
             group_to_reload.record_reload_event(self.h2d_stream)
         # The copies are complete before the consumer can see the reloaded tensors. Outside
         # capture, the consumer stream waits for them before the held sources are dropped;
@@ -1807,11 +1848,36 @@ def fine_grained_offloading_group_start(tensor, name=None):
     return FineGrainedOffloadingGroupStartFunction.apply(tensor, cur_forward_chunk, name)
 
 
+_SUPPRESS_FINE_GRAINED_OFFLOAD_DEPTH = 0
+
+
+def is_fine_grained_offload_suppressed() -> bool:
+    """Return True while executing inside an activation-checkpointed forward or replay."""
+    return _SUPPRESS_FINE_GRAINED_OFFLOAD_DEPTH > 0
+
+
+@contextmanager
+def suppress_fine_grained_offload():
+    """Suppress fine-grained activation offloading inside activation checkpoints.
+
+    Non-reentrant torch.utils.checkpoint installs its own saved_tensors_hooks to discard
+    forward activations; entering PipelineOffloadManager inside a checkpoint shadows that
+    hook, offloads tensors whose autograd backward will never run (permanently leaking
+    PinnedActivationBuffer slots), and forks unjoined d2h_stream work under CUDA graphs.
+    """
+    global _SUPPRESS_FINE_GRAINED_OFFLOAD_DEPTH
+    _SUPPRESS_FINE_GRAINED_OFFLOAD_DEPTH += 1
+    try:
+        yield
+    finally:
+        _SUPPRESS_FINE_GRAINED_OFFLOAD_DEPTH -= 1
+
+
 class FineGrainedActivationOffloadingInterface:
     """Interface for fine-grained activation offloading."""
 
     def __init__(self, offload: bool, tensor: torch.Tensor, name: str):
-        self.offload = offload
+        self.offload = bool(offload) and not is_fine_grained_offload_suppressed()
         self.tensor = tensor
         self.name = name
 

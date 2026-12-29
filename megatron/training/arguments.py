@@ -2496,6 +2496,15 @@ def validate_args(args, defaults={}):
             args.use_layer_wise_distributed_optimizer = True
             args.use_distributed_optimizer = False
     will_be_layer_wise = args.use_layer_wise_distributed_optimizer
+    if getattr(args, "gtp_shard_replicated_optimizer", False):
+        if args.gtp_weight_remat_size <= 1:
+            raise ValueError("--gtp-shard-replicated-optimizer requires dense GTP > 1")
+        if not (will_be_layer_wise or args.use_distributed_optimizer):
+            raise ValueError("--gtp-shard-replicated-optimizer requires a distributed optimizer")
+        if args.use_megatron_fsdp or args.use_torch_fsdp2:
+            raise ValueError("GTP replica optimizer sharding requires MCore DDP")
+        if will_be_layer_wise and (args.use_layer_wise_param_layout or args.muon_tp_mode == "layer_sharded"):
+            raise ValueError("GTP replica optimizer sharding requires compact non-layer-sharded Muon")
     if args.optimizer not in ('sgd', 'adam'):
         if (
             args.optimizer == 'muon'
@@ -3506,7 +3515,6 @@ def _add_network_size_args(parser):
         "variable_seq_lengths",
         "batch_p2p_comm",
         "batch_p2p_sync",
-        "deallocate_pipeline_outputs",
         "cpu_offloading",
         "cpu_offloading_activations",
         "cpu_offloading_weights",
@@ -3553,6 +3561,7 @@ def _add_network_size_args(parser):
         # incompatible defaults in dataclass
         "gradient_accumulation_fusion",
         "overlap_p2p_comm",
+        "deallocate_pipeline_outputs",
         "attention_softmax_in_fp32",
         "masked_softmax_fusion",
         "persist_layer_norm",
@@ -5014,10 +5023,26 @@ def _add_distributed_args(parser):
         dest='overlap_p2p_comm',
     )
     group.add_argument(
+        '--no-deallocate-pipeline-outputs',
+        action='store_true',
+        help='Keep pipeline outputs until backward. This increases activation memory and '
+        'allows asynchronous forward sends to finish without an immediate wait to free storage.',
+    )
+    group.add_argument(
         '--overlap-grad-reduce',
         action='store_true',
         default=False,
         help='If set, overlap DDP grad reduce.',
+    )
+    group.add_argument(
+        '--expert-only-grad-reduce-overlap',
+        action='store_true',
+        help='Limit overlapped DDP gradient reduction to routed expert weights.',
+    )
+    group.add_argument(
+        '--expert-large-param-gather',
+        action='store_true',
+        help='Gather updated expert weights independently of small gradient buckets.',
     )
     group.add_argument(
         '--ddp-num-buckets',
@@ -5309,6 +5334,12 @@ def _add_distributed_args(parser):
         default=None,
         help="Pad packed THD inputs to a CP-local multiple or 'max'. "
         "MXFP8 additionally aligns to 32 tokens after SP sharding.",
+    )
+    group.add_argument(
+        '--gtp-shard-replicated-optimizer',
+        action='store_true',
+        help='Shard optimizer state of replicated dense weights across DP x CP x GTP. '
+        'Keep GTP weight shards and expert weights in their native optimizer groups.',
     )
     group.add_argument(
         '--use-layer-wise-param-layout',

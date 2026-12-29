@@ -74,7 +74,9 @@ except:
 
 
 if HAVE_TE:
-    import transformer_engine_torch as tex
+    from megatron.core.extensions.te_compat import get_te_dtype
+
+    TEDType = get_te_dtype()
 
     try:
         from transformer_engine.pytorch.attention import (
@@ -114,7 +116,7 @@ if HAVE_TE:
     from megatron.core.post_training.modelopt.layers import Linear
 else:
     (
-        tex,
+        TEDType,
         TEColumnParallelLinear,
         TELayerNormColumnParallelLinear,
         TELinear,
@@ -142,8 +144,8 @@ class _QuantizeKVForFusedAttn(torch.autograd.Function):
     @staticmethod
     def forward(ctx, key, value):
         """Quantize the k anv v tensors"""
-        kq = MXFP8Quantizer(fp8_dtype=tex.DType.kFloat8E4M3, rowwise=True, columnwise=True)
-        vq = MXFP8Quantizer(fp8_dtype=tex.DType.kFloat8E4M3, rowwise=True, columnwise=True)
+        kq = MXFP8Quantizer(fp8_dtype=TEDType.kFloat8E4M3, rowwise=True, columnwise=True)
+        vq = MXFP8Quantizer(fp8_dtype=TEDType.kFloat8E4M3, rowwise=True, columnwise=True)
         k_mx, v_mx = mxfp8_quantize_only([(key.contiguous(), kq), (value.contiguous(), vq)], "sbhd")
         return k_mx, v_mx
 
@@ -159,7 +161,7 @@ class _QuantizeQueryForFusedAttn(torch.autograd.Function):
     @staticmethod
     def forward(ctx, query):
         """Quantize the query"""
-        quantizer = MXFP8Quantizer(fp8_dtype=tex.DType.kFloat8E4M3, rowwise=True, columnwise=True)
+        quantizer = MXFP8Quantizer(fp8_dtype=TEDType.kFloat8E4M3, rowwise=True, columnwise=True)
         return mxfp8_quantize_only([(query.contiguous(), quantizer)], "sbhd")[0]
 
     @staticmethod

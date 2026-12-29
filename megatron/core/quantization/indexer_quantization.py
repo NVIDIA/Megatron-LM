@@ -1,4 +1,4 @@
-# Copyright (c) 2026, NVIDIA CORPORATION. All rights reserved.
+# Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 
 """Quantization utilities for DSA indexer inputs.
 
@@ -23,12 +23,14 @@ import torch
 from torch import Tensor
 
 try:
-    import transformer_engine_torch as tex
     from transformer_engine.pytorch.tensor.mxfp8_tensor import MXFP8Quantizer
 
+    from megatron.core.extensions.te_compat import get_te_dtype
+
+    TEDType = get_te_dtype()
     HAVE_TE_MXFP8 = True
 except ImportError:
-    tex = None
+    TEDType = None
     MXFP8Quantizer = None
     HAVE_TE_MXFP8 = False
 
@@ -227,7 +229,7 @@ def create_indexer_mxfp8_quantization_buffers(x: Tensor) -> IndexerMXFP8Quantiza
         quantized_shape = (padded_rows, head_dim)
         padded_input = torch.zeros(quantized_shape, dtype=x.dtype, device=x.device)
 
-    quantizer = MXFP8Quantizer(fp8_dtype=tex.DType.kFloat8E4M3, rowwise=True, columnwise=False)
+    quantizer = MXFP8Quantizer(fp8_dtype=TEDType.kFloat8E4M3, rowwise=True, columnwise=False)
     # The Indexer has its own THD/GQA packing. TE must expose logical scales.
     quantizer.optimize_for_gemm = False
     quantized = quantizer.make_empty(quantized_shape, dtype=x.dtype, device=x.device)

@@ -263,6 +263,168 @@ def fixed_glm_ring(config: Any) -> bool:
     )
 
 
+def fixed_packed_kernel_ring(config: Any) -> bool:
+    """Scope the packed mask and direct Q/dQ kernels to the live split-head ring.
+
+    RingCrossLoopPass activates the ordinary per-visit context only in the two Core
+    visits. Its detached consumer leaf and producer hook still own the KV adjoint.
+    Dynamic CP chooses the actual document group at runtime. The fused RoPE and
+    cuDNN wrappers retain their per-call layout, dtype and ownership checks.
+    """
+    return (
+        fixed_glm_ring(config)
+        and is_hybrid_loop_config(config)
+        and config.loop_architecture == "huginn"
+        and config.pipeline_model_parallel_size == 4
+        and config.virtual_pipeline_model_parallel_size == 3
+        and config.gtp_weight_remat_size == config.expert_gtp_weight_remat_size == 1
+        and config.loop_ring_split_heads
+        and not config.loop_ring_shifted_heads
+        and 0 < config.loop_ring_mtp_split_depth < (config.mtp_num_layers or 0)
+        and config.mtp_use_repeated_layer
+        and not config.mtp_recompute_tv_heads
+        and not config.loop_recompute_edges
+        and not config.loop_recompute_ring_gates
+        and not config.loop_ring_recompute_group_sizes
+        and config.recompute_granularity == "selective"
+        and set(config.recompute_modules or ()) == {"layernorm"}
+        and config.dynamic_context_parallel
+        and config.context_parallel_size > 1
+        and config.attention_cp_layout == "zigzag"
+        and config.linear_cp_layout in (None, "zigzag")
+        and config.cp_partition_mode == "zigzag"
+        and config.apply_rope_fusion
+        and config.bf16
+        and config.num_attention_heads == 64
+        and getattr(config, "kv_lora_rank", None) == 512
+        and getattr(config, "qk_pos_emb_head_dim", None) == 64
+        and getattr(config, "v_head_dim", None) == 256
+        and config.dsa_indexer_precision == "mxfp8"
+        and config.dsa_indexer_use_sparse_loss
+        and (config.dsa_indexer_loss_coeff or 0) > 0
+        and config.cuda_graph_impl == "full_iteration"
+        and config.cuda_graph_static_dynamic_cp
+        and config.cuda_graph_warmup_steps > 0
+        and config.overlap_p2p_comm
+        and not config.overlap_p2p_comm_warmup_flush
+        and not config.batch_p2p_comm
+        and not config.deallocate_pipeline_outputs
+        and all(set(code) == {"n"} for code in resolve_loop_ring_recompute_plan(config))
+    )
+
+
+def checkpointed_gtp_ring(c: Any) -> bool:
+    """GTP on the four-view, fixed, checkpointed PP4 ring.
+
+    Only live MoE calls may enter activation offload. The two checkpoint
+    implementations suppress offloading in their original and replayed regions.
+    Keep every dense shard within the EP domain. Each GTP member owns a unique
+    CP lane, so expert weights remain unsharded on their existing EP ranks.
+    """
+    degree = getattr(c, "gtp_weight_remat_size", 1)
+    backend = getattr(c, "moe_megakernel_backend", None)
+    if degree not in (4, 8) or backend not in ("mok", "te") or not fixed_glm_ring(c):
+        return False
+    module = "moe_act" if backend == "mok" else "fused_moe_op"
+    return (
+        is_hybrid_loop_config(c)
+        and c.loop_architecture == "huginn"
+        and c.loop_iterations == 2
+        and not c.loop_bptt_iterations
+        and not c.loop_untie_core
+        and c.pipeline_model_parallel_size == 4
+        and c.virtual_pipeline_model_parallel_size == 3
+        and c.tensor_model_parallel_size == 1
+        and c.tensor_parallel_num_sequence_shards == degree
+        and c.expert_gtp_weight_remat_size == c.expert_tensor_parallel_size == 1
+        and c.expert_model_parallel_size == 64
+        and c.num_moe_experts == 256
+        and c.moe_router_topk == 8
+        and c.moe_mok_checkpoint_forward_context == (backend == "mok")
+        and c.context_parallel_size == 64
+        and c.dynamic_context_parallel
+        and c.max_seqlen_per_dp_cp_rank == 16384
+        and c.max_seq_length_per_sample == 1048576
+        and c.attention_cp_layout == c.cp_partition_mode == "zigzag"
+        and c.linear_cp_layout in (None, "zigzag")
+        and c.apply_rope_fusion
+        and c.glm54_release_gate
+        and c.bf16
+        and c.calculate_per_token_loss
+        and c.dsa_indexer_precision == "mxfp8"
+        and c.dsa_indexer_use_sparse_loss
+        and (c.dsa_indexer_loss_coeff or 0) > 0
+        and c.loop_ring_split_heads
+        and not c.loop_ring_shifted_heads
+        and c.loop_ring_mtp_split_depth == 5
+        and c.mtp_num_layers == 7
+        and c.mtp_use_repeated_layer
+        and not c.mtp_recompute_tv_heads
+        and c.loop_reuse_sparse_kv
+        and not c.loop_gtp_recompute_prefetch
+        and c.loop_recompute
+        and c.loop_recompute_edges
+        and c.loop_recompute_ring_gates
+        and tuple(c.loop_ring_recompute_group_sizes or ()) == (8, 4, 4, 4)
+        and c.recompute_granularity == "full"
+        and c.recompute_method == "uniform"
+        and all(code == "CCCC" for code in resolve_loop_ring_recompute_plan(c))
+        and c.loop_ring_live_coda_prefix
+        and bool(resolve_loop_ring_live_tail_blocks(c))
+        and not c.loop_sparse_mask_optimization
+        and not c.loop_direct_query_rope
+        and c.fine_grained_activation_offloading
+        and c.offload_modules == [module]
+        and c.activation_offload_fraction == 1
+        and c.fine_grained_offloading_buffer_size_gib > 0
+        and c.cuda_graph_impl == "full_iteration"
+        and c.cuda_graph_static_dynamic_cp
+        and c.cuda_graph_warmup_steps > 0
+        and c.overlap_p2p_comm
+        and not c.overlap_p2p_comm_warmup_flush
+        and not c.batch_p2p_comm
+        and not c.deallocate_pipeline_outputs
+    )
+
+
+def fixed_gtp_ring(config: Any) -> bool:
+    """Dense-only rematerialization with PP4 ring views.
+
+    Each physical VPP chunk has its own gather chain. The two core laps
+    execute whole forward/backward calls in the same per-chunk order. No
+    projection or block replay can share its forward gather tickets. A full
+    block replay uses its own verified scheduling scope below. Keep DDP
+    synchronization at the ring finalizer, after both visits.
+    """
+    if checkpointed_gtp_ring(config):
+        return True
+    degree = getattr(config, "gtp_weight_remat_size", 1)
+    return (
+        fixed_glm_ring(config)
+        and getattr(config, "loop_architecture", None) == "huginn"
+        and getattr(config, "loop_iterations", None) == 2
+        and getattr(config, "pipeline_model_parallel_size", None) == 4
+        and getattr(config, "virtual_pipeline_model_parallel_size", None) == 3
+        and getattr(config, "tensor_model_parallel_size", None) == 1
+        and getattr(config, "expert_gtp_weight_remat_size", 1) == 1
+        and degree > 1
+        and getattr(config, "tensor_parallel_num_sequence_shards", None) == degree
+        and getattr(config, "context_parallel_size", 1) % degree == 0
+        and getattr(config, "loop_ring_split_heads", False)
+        and not getattr(config, "loop_ring_shifted_heads", False)
+        and getattr(config, "loop_ring_mtp_split_depth", 0) > 0
+        and getattr(config, "loop_reuse_sparse_kv", False)
+        and not getattr(config, "loop_recompute", False)
+        and not getattr(config, "loop_recompute_edges", False)
+        and not getattr(config, "loop_recompute_ring_gates", False)
+        and not getattr(config, "loop_bptt_iterations", 0)
+        and not getattr(config, "mtp_recompute_tv_heads", False)
+        and getattr(config, "recompute_granularity", None) == "selective"
+        and set(getattr(config, "recompute_modules", ()) or ()) == {"layernorm"}
+        and all(set(code) == {"n"} for code in resolve_loop_ring_recompute_plan(config))
+    )
+
+
 def fixed_glm_standard(config: Any) -> bool:
     """A fixed native DSA decoder with both recurrent visits on the local replica."""
     return (
@@ -274,8 +436,12 @@ def fixed_glm_standard(config: Any) -> bool:
 
 
 def fixed_glm_loop(config: Any) -> bool:
-    return (fixed_glm_ring(config) or fixed_glm_standard(config)
-            or getattr(config, "loop_schedule", None) == "contiguous")
+    """Return whether this schedule runs a fixed-depth GLM decoder."""
+    return (
+        fixed_glm_ring(config)
+        or fixed_glm_standard(config)
+        or getattr(config, "loop_schedule", None) == "contiguous"
+    )
 
 
 def has_dsv4_attention(layer_symbols: Sequence[str]) -> bool:
@@ -406,7 +572,9 @@ def validate_hybrid_loop_config(config: "TransformerConfig") -> None:
             config.pipeline_model_parallel_size != 1
             or bool(config.virtual_pipeline_model_parallel_size)
         )
-        and not (is_ring_loop_config(config) or getattr(config, "loop_schedule", None) == "contiguous"),
+        and not (
+            is_ring_loop_config(config) or getattr(config, "loop_schedule", None) == "contiguous"
+        ),
         # Native GLM DSA gathers token latents and indexer keys over the CP group.
         # The other loop attention implementations still assume local sequence ownership.
         CONTEXT_PARALLELISM: (config.dynamic_context_parallel and not fixed_glm_loop(config))
@@ -450,7 +618,7 @@ def validate_hybrid_loop_config(config: "TransformerConfig") -> None:
         GTP_WEIGHT_REMAT: (
             config.gtp_weight_remat_size > 1 or config.expert_gtp_weight_remat_size > 1
         )
-        and not fixed_depth_loop(config),
+        and not (fixed_depth_loop(config) or fixed_gtp_ring(config)),
         # A second multi-stream residual scheme; the loop adapter is defined for mHC only.
         WIDE_RESIDUAL: config.wide_residual is not None,
         # DSGQACoreAttention takes no padding mask (padded / exited rows would train its
@@ -537,6 +705,102 @@ def _untied_segments_valid(symbols: Sequence[str], roles: LoopRoles, rounds: int
     )
 
 
+def validate_dp_live_config(c: Any) -> None:
+    """Check the scope before constructing a shared two-pass decoder."""
+    counts = c.loop_dp_live_tail_blocks
+    if (
+        not isinstance(counts, (list, tuple))
+        or len(counts) != 4
+        or any(type(n) is not int or n < 0 for n in counts)
+        or not any(counts)
+    ):
+        raise ValueError("Expected four nonnegative DP retention counts with a nonempty range")
+    if c.loop_kv_rebuild_mode not in ("none", "sync", "prefetch"):
+        raise ValueError("Unknown DP KV recovery mode")
+    if not (
+        fixed_glm_standard(c)
+        and c.loop_schedule == "standard"
+        and c.loop_iterations == 2
+        and c.loop_exit_criterion == "fixed"
+        and not c.loop_sample_depth
+        and not c.loop_bptt_iterations
+        and not c.loop_untie_core
+        and c.loop_recompute
+        and c.loop_recompute_edges
+        and c.loop_recompute_ring_gates
+        and not c.loop_offload_checkpoint_inputs
+        and not c.loop_gtp_recompute_prefetch
+        and (c.loop_recompute_block_stride or 0) > 0
+        and c.loop_recompute_block_stride % 2 == 0
+        and len(c.loop_ring_recompute_group_sizes or ()) == 4
+        and all(n > 0 and n % 2 == 0 for n in c.loop_ring_recompute_group_sizes)
+        and c.recompute_granularity == "selective"
+        and set(c.recompute_modules or ()) == {"layernorm", "mla_up_proj"}
+        and c.mtp_loss_type == "e2e_tv"
+        and c.mtp_loss_early_backward
+        and c.mtp_use_repeated_layer
+        and not c.mtp_recompute_tv_heads
+        and c.cuda_graph_impl == "none"
+        and c.tensor_model_parallel_size == 1
+        and c.pipeline_model_parallel_size == 1
+        and not c.enable_mhc_connections
+    ):
+        raise ValueError(
+            "DP retention requires eager two-pass PP1 with block replay, "
+            "selective LayerNorm/MLA and early TV"
+        )
+    if not (
+        c.glm54_release_gate
+        and c.multi_latent_attention
+        and c.bf16
+        and c.dsa_kernel_backend == "cudnn"
+        and c.dsa_indexer_kpool == 1
+        and c.dsa_indexer_use_sparse_loss
+        and c.dsa_checkpoint_indexer_policy == "target"
+        and c.loop_reuse_sparse_kv
+        and c.loop_shard_packed_sparse_kv
+        and c.loop_compact_packed_window
+        and c.loop_sparse_kv_window_size == 128
+        and not c.loop_rebuild_r2_kv
+        and c.dynamic_context_parallel
+        and c.context_parallel_size > 1
+        and c.cp_partition_mode == "zigzag"
+        and c.attention_cp_layout == "zigzag"
+        and c.gtp_weight_remat_size == c.tensor_parallel_num_sequence_shards > 0
+        and c.context_parallel_size % c.gtp_weight_remat_size == 0
+        and c.expert_gtp_weight_remat_size == 1
+        and c.moe_megakernel_backend == "te"
+        and c.fine_grained_activation_offloading
+        and c.offload_modules == ["fused_moe_op"]
+        and c.activation_offload_fraction == 1
+        and c.fine_grained_offloading_buffer_size_gib > 0
+        and c.delta_offload_bytes_across_pp_ranks == 0
+        and c.fine_grained_offloading_max_inflight_offloads is not None
+    ):
+        raise ValueError(
+            "DP retention requires packed CP, native absorbed DSA and "
+            "unsharded local TE experts with activation offload"
+        )
+
+
+def validate_dp_live_ranges(config: Any, roles: LoopRoles, symbols: Sequence[str]) -> None:
+    """Bind visit counts to the physical decoder, excluding the repeated draft."""
+    keep = getattr(config, "loop_dp_live_tail_blocks", None)
+    if keep is None:
+        return
+    validate_dp_live_config(config)
+    for n, start, length in zip(
+        keep,
+        (0, roles.core_start, roles.core_start, roles.core_end),
+        (roles.prelude, roles.core, roles.core, roles.coda),
+    ):
+        if length % 2 or 2 * n > length:
+            raise ValueError("DP retained blocks exceed the physical role span")
+        for i in range(start, start + length, 2):
+            if symbols[i] != Symbols.DS_ATTENTION or symbols[i + 1] not in _BLOCK_END:
+                raise ValueError("DP retention requires complete DSA and MLP pairs")
+
+
 def resolve_hybrid_loop_roles(
     config: "TransformerConfig",
     layer_symbols: Sequence[str],
@@ -604,6 +868,7 @@ def resolve_hybrid_loop_roles(
             violations.append(name)
 
     _raise_if_any(violations)
+    validate_dp_live_ranges(config, roles, symbols)
     return roles
 
 
@@ -763,7 +1028,8 @@ def validate_loop_fsdp_config(config: Any, ddp_config: Any) -> None:
     could run different numbers of rounds, i.e. different gather sequences, while the round
     count is agreed over TP x EP only; per-row depths are refused at runtime by
     ``validate_loop_row_depths``), MoR and the attention-residual carrier, HSDP without a fixed
-    depth, and checkpointing except a model-only load (Megatron-FSDP saves and loads ``fsdp_dtensor``,
+    depth, and checkpointing except a model-only load (Megatron-FSDP saves and
+    loads ``fsdp_dtensor``,
     untested with the loop; a ``--load`` with ``--finetune --no-load-optim`` loads a torch_dist
     checkpoint's weights into the built model before the Megatron-FSDP wrap, in training's
     ``_build_loop_megatron_fsdp_models``, which needs materialized weights: no
@@ -872,7 +1138,7 @@ def validate_loop_gtp_shards(config: Any, stack: Any) -> None:
     (``GTP_WEIGHT_REMAT``). Layers are GTP-wrapped by their process groups, so the shards can
     exist while the config's ``gtp_weight_remat_size`` / ``expert_gtp_weight_remat_size`` (read
     by ``validate_hybrid_loop_config``) are 1."""
-    if has_module_gtp_shards(stack) and not fixed_depth_loop(config):
+    if has_module_gtp_shards(stack) and not (fixed_depth_loop(config) or fixed_gtp_ring(config)):
         _raise_if_any([GTP_WEIGHT_REMAT])
 
 
@@ -910,7 +1176,13 @@ RSBF_CODA_RETAIN_RANGE = "loop_rsbf_coda_retain_sublayers outside the coda"
 RSBF_CODA_RETAIN_WITHOUT_EDGES = "loop_rsbf_coda_retain_sublayers needs loop_recompute_edges"
 RSBF_CODA_RECOMPUTE_WITHOUT_DSV4 = "coda mla_up_proj recompute without DSv4 attention"
 RSBF_UNTIED_CORE = "loop_untie_core (a non-loop baseline; eager only)"
-RSBF_CARRIER = "RSBF needs the injection carrier or known-depth native DSA gated_residual without a parameter store"
+SEPARATE_EDGE_CONFIG = (
+    "separate edge laps require native GLM gated-residual DSA and three physical chunks"
+)
+RSBF_CARRIER = (
+    "RSBF needs the injection carrier or known-depth native DSA gated_residual "
+    "without a parameter store"
+)
 
 # The CORE item forms: the whole round as one block (stage 3), the block-checkpoint item with
 # stride ``loop_rsbf_block_stride`` (block inputs stashed by the sweep) and the nested item
@@ -984,8 +1256,10 @@ def _lockstep_moe_options(config: Any) -> List[str]:
     # The executor checks equal per-depth home counts before dispatch or replay.
     home_lockstep_mok = (
         getattr(config, "moe_megakernel_backend", None) == "mok"
-        and (getattr(config, "loop_exit_criterion", None) in ("fixed", "stratified")
-             or getattr(config, "loop_rsbf_fill", "drain") == "refill")
+        and (
+            getattr(config, "loop_exit_criterion", None) in ("fixed", "stratified")
+            or getattr(config, "loop_rsbf_fill", "drain") == "refill"
+        )
         and not getattr(config, "loop_sample_depth", False)
     )
     options = {
@@ -1046,12 +1320,20 @@ def validate_rsbf_config(config: "TransformerConfig") -> None:
     )
     unsupported = {
         # The executor drives LoopHybridStack cells: a hybrid Huginn loop with role fields.
-        "refill requires one optimizer-wide wave": getattr(config, "loop_rsbf_fill", "drain") == "refill"
+        "refill requires one optimizer-wide wave": getattr(config, "loop_rsbf_fill", "drain")
+        == "refill"
         and config.loop_rsbf_waves != 1,
-        "refill with MoonEP replica planning": getattr(config, "loop_rsbf_fill", "drain") == "refill"
+        "refill with MoonEP replica planning": getattr(config, "loop_rsbf_fill", "drain")
+        == "refill"
         and bool(getattr(config, "moe_virtual_expert_load_balance", False)),
-        "refill with a sharded parameter store or Megatron-FSDP": getattr(config, "loop_rsbf_fill", "drain") == "refill"
-        and (getattr(config, "loop_param_store_shard_size", 1) > 1 or getattr(config, "use_megatron_fsdp", False)),
+        "refill with a sharded parameter store or Megatron-FSDP": getattr(
+            config, "loop_rsbf_fill", "drain"
+        )
+        == "refill"
+        and (
+            getattr(config, "loop_param_store_shard_size", 1) > 1
+            or getattr(config, "use_megatron_fsdp", False)
+        ),
         RSBF_WITHOUT_HYBRID_ROLES: not is_hybrid_loop_config(config),
         # MoR (token-level exit) stays on the eager path.
         RSBF_MOR: config.loop_architecture == "mor",
@@ -1061,8 +1343,10 @@ def validate_rsbf_config(config: "TransformerConfig") -> None:
         and not (
             config.loop_carrier == "gated_residual"
             and getattr(config, "experimental_attention_variant", None) == "dsa"
-            and (config.loop_exit_criterion in ("fixed", "stratified")
-                 or getattr(config, "loop_rsbf_fill", "drain") == "refill")
+            and (
+                config.loop_exit_criterion in ("fixed", "stratified")
+                or getattr(config, "loop_rsbf_fill", "drain") == "refill"
+            )
         ),
         # The cells run one tied core with one adapter.
         RSBF_UNTIED_CORE: bool(getattr(config, "loop_untie_core", False)),
@@ -1371,6 +1655,8 @@ class LoopRingChunk:
     round_end: bool
     # Separate laps partition each of the three decoder sections across all PP ranks.
     role: Optional[str] = None
+    # Full decoder blocks kept live in each logical visit on this rank.
+    live_tail_blocks: Tuple[int, ...] = ()
 
 
 def uses_split_mtp_heads(config: Any) -> bool:
@@ -1423,6 +1709,65 @@ def resolve_loop_ring_recompute_plan(config: Any) -> Tuple[str, ...]:
     return tuple(code * _ring_views(config) for _ in range(config.pipeline_model_parallel_size))
 
 
+def resolve_loop_ring_live_tail_blocks(config: Any) -> Tuple[Tuple[int, ...], ...]:
+    """Validate per-rank counts before checking them against the physical decoder."""
+    value = getattr(config, "loop_ring_live_tail_blocks", None)
+    if value is None:
+        if getattr(config, "loop_ring_live_coda_prefix", False):
+            raise ValueError("loop_ring_live_coda_prefix requires loop_ring_live_tail_blocks")
+        return ()
+    if not (
+        fixed_glm_ring(config)
+        and config.loop_iterations == 2
+        and not getattr(config, "loop_ring_shifted_heads", False)
+        and config.recompute_granularity == "full"
+        and config.recompute_method == "uniform"
+        and config.loop_recompute
+    ):
+        raise ValueError(
+            "Live blocks require a fixed two-pass GLM ring with full uniform checkpoints"
+        )
+    plan = resolve_loop_ring_recompute_plan(config)
+    rows = [row.split(",") for row in value.split("/")] if isinstance(value, str) else []
+    if len(rows) != len(plan) or any(
+        len(row) != 4 or any(not n.isascii() or not n.isdecimal() for n in row) for row in rows
+    ):
+        raise ValueError("loop_ring_live_tail_blocks needs four counts per slash-separated stage")
+    result = tuple(tuple(map(int, row)) for row in rows)
+    for p, row in enumerate(result):
+        if any(n and code != "C" for n, code in zip(row, plan[p])):
+            raise ValueError(f"Retained blocks requested for an already live visit on stage {p}")
+    return result
+
+
+def validate_live_recompute(c: Any) -> None:
+    """Keep replay of whole ranges, live submodules and shared MTP independent."""
+    modules = getattr(c, "loop_ring_live_recompute_modules", None)
+    mode = getattr(c, "loop_kv_rebuild_mode", "none")
+    if modules is None and mode == "none":
+        return
+    if mode not in ("none", "sync", "prefetch"):
+        raise ValueError("Unsupported live KV recovery mode")
+    if tuple(modules or ()) != ("layernorm", "mla_up_proj"):
+        raise ValueError("Live PP4 recovery requires layernorm and mla_up_proj")
+    if not (
+        checkpointed_gtp_ring(c)
+        and c.multi_latent_attention
+        and not c.enable_mhc_connections
+        and c.dsa_kernel_backend == "cudnn"
+        and c.dsa_indexer_kpool == 1
+        and c.loop_shard_packed_sparse_kv
+        and c.loop_compact_packed_window
+        and c.loop_sparse_kv_window_size == 128
+        and not c.loop_rebuild_r2_kv
+        and any(any(row) for row in resolve_loop_ring_live_tail_blocks(c))
+    ):
+        raise ValueError(
+            "Live recomputation requires a checkpointed GTP ring, packed "
+            "absorbed cuDNN DSA, local sparse KV and the compact R2 window"
+        )
+
+
 def validate_loop_ring_config(config: "TransformerConfig") -> None:
     """Reject configs the ring schedule (``loop_schedule='ring'``) cannot run.
 
@@ -1438,6 +1783,8 @@ def validate_loop_ring_config(config: "TransformerConfig") -> None:
     loop_schedule='rsbf'") and the loop parameter store by ``validate_param_store_config``. The
     ``'|'`` layout is ``validate_ring_layout``'s.
     """
+    from megatron.core.transformer.moe.epco_contract import dropless_epco_ring
+
     stages = config.pipeline_model_parallel_size
     separate_edges = getattr(config, "loop_ring_separate_edges", False)
     unsupported = {
@@ -1447,7 +1794,7 @@ def validate_loop_ring_config(config: "TransformerConfig") -> None:
         RING_MOR: config.loop_architecture == "mor",
         RING_CARRIER: not separate_edges
         and getattr(config, "loop_carrier", "injection") != "injection",
-        "separate edge laps require native GLM gated-residual DSA and three physical chunks": separate_edges
+        SEPARATE_EDGE_CONFIG: separate_edges
         and not (
             config.experimental_attention_variant == "dsa"
             and config.loop_carrier == "gated_residual"
@@ -1464,9 +1811,13 @@ def validate_loop_ring_config(config: "TransformerConfig") -> None:
         RING_TRUNCATED_BPTT: config.loop_bptt_iterations > 0,
         # Untested: TP collectives inside every round view.
         RING_TP: config.tensor_model_parallel_size > 1,
-        # Dropless routing: a static per-rank budget drops the tokens that overflow it.
-        RING_STATIC_BUDGET_MOE: getattr(config, "moe_expert_rank_capacity_factor", None)
-        is not None,
+        # Generic static dispatch budgets can drop valid routes. The TE
+        # adapter checks the bootstrap overflow policy and uses a fresh
+        # fixed receive buffer per invocation, with a hard error on overflow.
+        RING_STATIC_BUDGET_MOE: (
+            getattr(config, "moe_expert_rank_capacity_factor", None) is not None
+            and not dropless_epco_ring(config)
+        ),
         # The deferred output-layer wgrad is finished on the schedule's model chunks, which are
         # the parameterless round views.
         RING_DEFER_EMBEDDING_WGRAD: bool(config.defer_embedding_wgrad_compute),
@@ -1477,6 +1828,8 @@ def validate_loop_ring_config(config: "TransformerConfig") -> None:
         **{rule: True for rule in ring_recompute_plan_violations(config)},
     }
     refuse_ring(*[name for name, value in unsupported.items() if value])
+    resolve_loop_ring_live_tail_blocks(config)
+    validate_live_recompute(config)
 
 
 def _ring_chunk(
@@ -1562,7 +1915,23 @@ def _separate_ring_chunk(config, roles, offset, length, rank):
         start = rank == 0 if role == "prelude" else rank == stages - 1 and bool(length)
         end = rank == stages - 2 if role != "coda" else rank == stages - 1 and not length
         return LoopRingChunk(offset, local, start, end, role=role)
-    return LoopRingChunk(offset, local, rank == 0, rank == stages - 1, role=role)
+    tails = resolve_loop_ring_live_tail_blocks(config)
+    if tails:
+        for lap in {"prelude": (0,), "core": (1, 2), "coda": (3,)}[role]:
+            n = tails[rank][lap]
+            if n and (offset % 2 or length % 2 or 2 * n > length):
+                raise ValueError(
+                    f"Stage {rank} visit {lap} cannot retain {n} full blocks "
+                    f"in decoder sublayers [{offset}, {end})"
+                )
+    return LoopRingChunk(
+        offset,
+        local,
+        rank == 0,
+        rank == stages - 1,
+        role=role,
+        live_tail_blocks=tails[rank] if tails else (),
+    )
 
 
 def validate_ring_layout(
@@ -1640,14 +2009,19 @@ def validate_ring_layout(
         from megatron.core.transformer.loop.ring_selector_p2p import selector_edges
 
         stages = config.pipeline_model_parallel_size
-        for role, section in (("core", chunks[stages:2 * stages]), ("coda", chunks[2 * stages:])):
+        for role, section in (
+            ("core", chunks[stages : 2 * stages]),
+            ("coda", chunks[2 * stages :]),
+        ):
             previous = None
             for chunk in section:
                 incoming, previous_out = selector_edges(
                     config, chunk.offset, getattr(chunk.local, role), role
                 )
                 if incoming != previous:
-                    raise ValueError(f"A {role} selector must come from the adjacent pipeline stage")
+                    raise ValueError(
+                        f"A {role} selector must come from the adjacent pipeline stage"
+                    )
                 previous = previous_out
     refuse_ring(*dict.fromkeys(violations))
     return chunks

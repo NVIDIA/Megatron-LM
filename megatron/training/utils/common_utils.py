@@ -178,7 +178,16 @@ def calc_params_l2_norm(
                 if not is_gtp and egtp_rank != 0:
                     continue
             else:
-                if not is_gtp and gtp_rank != 0:
+                # A sharded master is unique over dp_cp x GTP. Count its local range
+                # on every owner. A forced model copy is still replicated, as is an
+                # FP32 model parameter updated in place and synchronized after step.
+                unique_master = (
+                    getattr(param, "gtp_replicated_optimizer_sharded", False)
+                    and getattr(param, "main_param_sharded", False)
+                    and cfg.model.transformer.bf16
+                    and not force_create_fp32_copy
+                )
+                if not is_gtp and not unique_master and gtp_rank != 0:
                     continue
 
             # Route to the correct bucket.
