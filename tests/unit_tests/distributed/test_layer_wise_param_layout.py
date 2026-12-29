@@ -62,17 +62,36 @@ class TestLayerwiseParameterRouting:
     def test_layer_wise_ownership_matches_muon_routing(self, shape, attrs):
         param = _make_param(shape, **attrs)
 
-        assert is_managed_by_layer_wise_optimizer(param) == (not _is_muon_excluded(param))
+        assert is_managed_by_layer_wise_optimizer(param, optimizer_name="muon") == (
+            not _is_muon_excluded(param)
+        )
 
     def test_tags_excluded_matrix_separately_from_muon_matrix(self):
         model = torch.nn.Module()
         model.muon_weight = _make_param((16, 8))
         model.scalar_weight = _make_param((16, 8), use_muon=False)
 
-        tag_params_for_buffer_routing([model])
+        tag_params_for_buffer_routing([model], optimizer_name="muon")
 
         assert model.muon_weight.is_managed_by_layer_wise_optimizer
         assert not model.scalar_weight.is_managed_by_layer_wise_optimizer
+
+    @pytest.mark.parametrize(
+        "optimizer_name", ["muon", "adaptive_muon", "lion", "soap", "dist_lion"]
+    )
+    def test_optimizer_specific_matrix_tags(self, optimizer_name):
+        """Muon exclusions must not exclude Lion/SOAP matrices from layer-wise buffers."""
+        model = torch.nn.Module()
+        model.matrix = _make_param((8, 8), use_muon=False)
+        model.non_matrix = _make_param((4, 4, 4))
+        model.output = _make_param((8, 8), is_embedding_or_output_parameter=True)
+        model.bias = _make_param((8,))
+        tag_params_for_buffer_routing([model], optimizer_name=optimizer_name)
+        is_muon = optimizer_name in ("muon", "adaptive_muon")
+        assert model.matrix.is_managed_by_layer_wise_optimizer is not is_muon
+        assert not model.non_matrix.is_managed_by_layer_wise_optimizer
+        assert not model.output.is_managed_by_layer_wise_optimizer
+        assert not model.bias.is_managed_by_layer_wise_optimizer
 
 
 @pytest.mark.parametrize(

@@ -280,6 +280,10 @@ def test_native_builder_uses_dist_and_ddp_configs(
     # --skip-train, and under the RL step --rl-skip-optimizer, build neither the optimizer nor
     # its wrapper; --no-load-optim is checkpoint policy only.
     run_config.validation.skip_train = skip_train
+    if skip_train:
+        run_config.optimizer.optimizer = "lion"
+        run_config.optimizer.use_layer_wise_distributed_optimizer = True
+        run_config.optimizer.layer_wise_param_layout = "compact"
     run_config.checkpoint.load_optim = False
     run_config.rl.perform_rl_step, run_config.rl.rl_rollout_only = rl_step, True
     run_config.rl.rl_skip_optimizer = rl_skip_optimizer
@@ -312,6 +316,10 @@ def test_native_builder_uses_dist_and_ddp_configs(
     # Forward both flags unchanged, including the pair rejected by the builder.
     assert kwargs["use_megatron_fsdp"] is megatron_fsdp
     assert kwargs["wrap_with_ddp"] is wrapped
+    if skip_train:
+        # MIMO wraps active modules even when the outer model skips DDP.
+        assert kwargs["optimizer_name"] == "lion"
+        assert kwargs["layer_wise_param_layout"] == "compact"
 
 
 @pytest.mark.parametrize("optimizer", [None, "optimizer"])

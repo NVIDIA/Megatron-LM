@@ -128,6 +128,7 @@ class MimoModelBuilder(ModelBuilder[MimoModel, MimoBuildConfig]):
         device: torch.device | str | None = None,
         checkpoint: Any | None = None,
         distillation: Any | None = None,
+        optimizer_name: str | None = None,
     ) -> list[MimoModel]:
         """Seed, build, prepare, and configure the active rank-local MIMO model."""
         if device is not None:
@@ -175,6 +176,7 @@ class MimoModelBuilder(ModelBuilder[MimoModel, MimoBuildConfig]):
             data_parallel_random_init=data_parallel_random_init,
             use_layer_wise_distributed_optimizer=use_layer_wise_distributed_optimizer,
             layer_wise_param_layout=layer_wise_param_layout,
+            optimizer_name=optimizer_name,
         )
         configure_grad_sync(args, mimo_model, topology)
         mimo_model.pg_collection = module_pg

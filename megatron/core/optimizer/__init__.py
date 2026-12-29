@@ -243,7 +243,7 @@ def get_mup_config_overrides(
     def is_muon_managed_matrix_parameter(param: torch.nn.Parameter, _: str) -> bool:
         if not is_muon_optimizer:
             return False
-        return is_managed_by_layer_wise_optimizer(param)
+        return is_managed_by_layer_wise_optimizer(param, optimizer_name=optimizer_type_lower)
 
     def should_scale_lr_with_mup(param: torch.nn.Parameter, param_name: str) -> bool:
         if decoupled_lr_enabled and getattr(param, 'is_embedding_or_output_parameter', False):
@@ -1171,8 +1171,9 @@ def _get_megatron_emerging_optimizer(
                 layer_wise_base_results.append((optimizer, init_state_fn))
                 continue
             if config.bf16:
+                grad_scaler = ConstantGradScaler(config.loss_scale) if config.loss_scale else None
                 optimizer = Float16OptimizerWithFloat16Params(
-                    optimizer, config, None, init_state_fn
+                    optimizer, config, grad_scaler, init_state_fn
                 )
             else:
                 optimizer = FP32Optimizer(optimizer, config, init_state_fn)
@@ -1212,6 +1213,9 @@ def _get_megatron_emerging_optimizer(
                         "pass use_gloo_process_groups=False."
                     )
                 fallback_config.use_distributed_optimizer = True
+                # FP32Optimizer always uses unit scale, including when a loss scale was supplied.
+                if not config.bf16:
+                    fallback_config.loss_scale = None
                 result = _get_megatron_optimizer_based_on_param_groups(
                     config=fallback_config,
                     model_chunks=model_chunks,
@@ -1248,6 +1252,11 @@ def _get_megatron_emerging_optimizer(
                 results.append(result)
 
     if use_layer_wise:
+        # An empty child would add a checkpoint slot with no state on MIMO ranks
+        # that do not write the common checkpoint. Keep the stub on fully frozen stages.
+        if results and not layer_wise_base_results:
+            return ChainedOptimizer(results)
+
         log_single_rank(
             logger, logging.INFO, f'Using LayerWiseDistributedOptimizer for {eopt_name}'
         )

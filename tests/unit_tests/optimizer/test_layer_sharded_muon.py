@@ -748,6 +748,7 @@ def _layer_wise_muon(ns_batch_size, nesterov):
         [_DenseAndExperts(n_experts=64).bfloat16().cuda()],  # >= 4 per shape per rank at DP 8
         TransformerConfig(num_attention_heads=1, num_layers=1),
         DistributedDataParallelConfig(),
+        optimizer_name="muon",
         use_layer_wise_distributed_optimizer=True,
         layer_wise_param_layout='compact',
     )[0]

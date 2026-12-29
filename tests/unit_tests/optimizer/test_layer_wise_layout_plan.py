@@ -110,7 +110,11 @@ def test_configure_ddp_for_layer_wise_optimizer(requested, expected):
     ddp_config = DistributedDataParallelConfig()
     kwargs = {} if requested is None else {"layer_wise_param_layout": requested}
     fn = configure_ddp_for_layer_wise_optimizer(
-        [model], ddp_config, use_layer_wise_distributed_optimizer=True, **kwargs
+        [model],
+        ddp_config,
+        optimizer_name="muon",
+        use_layer_wise_distributed_optimizer=True,
+        **kwargs,
     )
     assert fn.func == LayerWiseDistributedOptimizer.compute_full_param_layout
     assert fn.keywords == {"param_layout": expected}
@@ -124,9 +128,27 @@ def test_configure_ddp_for_layer_wise_optimizer(requested, expected):
         configure_ddp_for_layer_wise_optimizer(
             [model],
             ddp_config,
+            optimizer_name="muon",
             use_layer_wise_distributed_optimizer=True,
             layer_wise_param_layout="ragged",
         )
+
+
+def test_layer_wise_routing_requires_optimizer_selection():
+    model = _model()
+    ddp_config = DistributedDataParallelConfig()
+    with pytest.raises(ValueError, match="optimizer_name from OptimizerConfig.optimizer"):
+        configure_ddp_for_layer_wise_optimizer(
+            [model], ddp_config, use_layer_wise_distributed_optimizer=True
+        )
+    assert not ddp_config.use_distributed_optimizer
+    assert not hasattr(model.fc1, "is_managed_by_layer_wise_optimizer")
+    assert (
+        configure_ddp_for_layer_wise_optimizer(
+            [model], ddp_config, use_layer_wise_distributed_optimizer=False
+        )
+        is None
+    )
 
 
 def _full_layout(num_optimizer_shards):

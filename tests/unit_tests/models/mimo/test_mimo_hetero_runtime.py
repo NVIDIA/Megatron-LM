@@ -166,8 +166,11 @@ def test_supplied_ddp_config_wins_over_global_args(mocker):
         overlap_grad_reduce=True, overlap_param_gather=True, bucket_size=1234
     )
 
-    wrap_active_modules_with_ddp(args, mimo_model, topology, ddp_config=supplied_ddp_config)
+    wrap_active_modules_with_ddp(
+        args, mimo_model, topology, ddp_config=supplied_ddp_config, optimizer_name="lion"
+    )
 
+    assert prepare.call_args.kwargs["optimizer_name"] == "lion"
     role_ddp_config = prepare.call_args.kwargs["ddp_config"]
     assert role_ddp_config is not supplied_ddp_config
     assert role_ddp_config.overlap_grad_reduce
@@ -186,7 +189,7 @@ def test_freezing_language_model_keeps_language_projection_trainable(mocker):
         modality_submodules={},
     )
     topology = SimpleNamespace(module_pgs={MIMO_LANGUAGE_MODULE_KEY: mocker.Mock()})
-    mocker.patch(
+    prepare = mocker.patch(
         "examples.mimo.training.runtime.prepare_existing_model_chunks_for_distributed_training",
         return_value=[language_model],
     )
@@ -198,8 +201,10 @@ def test_freezing_language_model_keeps_language_projection_trainable(mocker):
         mimo_model,
         topology,
         DistributedDataParallelConfig(),
+        optimizer_name="soap",
     )
 
+    assert prepare.call_args.kwargs["optimizer_name"] == "soap"
     assert not language_model.weight.requires_grad
     assert not language_model.bias.requires_grad
     assert all(parameter.requires_grad for parameter in projection.parameters())
@@ -246,6 +251,7 @@ def test_builder_seeds_per_role_meta_builds_and_sets_contract(mocker):
         data_parallel_random_init=True,
         use_layer_wise_distributed_optimizer=True,
         layer_wise_param_layout="compact",
+        optimizer_name="lion",
         checkpoint=mocker.Mock(),
     ) == [model]
 
@@ -259,6 +265,7 @@ def test_builder_seeds_per_role_meta_builds_and_sets_contract(mocker):
         data_parallel_random_init=True,
         use_layer_wise_distributed_optimizer=True,
         layer_wise_param_layout="compact",
+        optimizer_name="lion",
     )
     grad_sync.assert_called_once_with(args, model, topology)
     # Load-bearing contract for Increments 2/4: own module PGC and role prefix on the model.
