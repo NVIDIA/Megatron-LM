@@ -128,6 +128,14 @@ class DistributedDataParallel(_BaseDataParallel):
         ):
             raise ValueError("Dense owner Reduce coalescing requires owner-sharded dense gradients")
         if ddp_config.shard_dense_gradients_to_optimizer_owners:
+            # The per-microbatch workspace is released after each reduction.
+            # A replay would keep writing to the captured gradient addresses.
+            if (
+                config.cuda_graph_impl != "none"
+                or config.enable_cuda_graph
+                or config.external_cuda_graph
+            ):
+                raise ValueError("Owner-sharded dense gradients do not support CUDA graphs")
             if (
                 ddp_config.num_distributed_optimizer_instances != 1
                 or ddp_config.overlap_param_gather
@@ -713,7 +721,8 @@ class DistributedDataParallel(_BaseDataParallel):
     @contextmanager
     def no_sync(self):
         """
-        Context manager that turns off gradient synchronization.
+        Defer ordinary DDP bucket synchronization. Owner-sharded dense gradients
+        still reduce per microbatch so their temporary buffers can be released.
         """
         for bucket_group in self.bucket_groups + self.expert_parallel_bucket_groups:
             bucket_group.is_last_microbatch = False

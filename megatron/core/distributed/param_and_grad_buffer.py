@@ -1330,6 +1330,14 @@ class _ParamAndGradBuffer:
             # If nccl_ub is False, the allocation context is nullcontext.
             mem_alloc_context = nullcontext
 
+        if (
+            owner_sharded_grads
+            and self.num_optimizer_shards is None
+            and _compact_param_gather_uses_grad_buffer(self.ddp_config)
+        ):
+            raise ValueError(
+                "Compact LayerWise parameter gather cannot reuse owner-sharded gradient storage"
+            )
         if owner_sharded_grads and (uses_shared_param_grad_buffer or grad_dtype != torch.float32):
             raise ValueError("Owner-sharded dense buffers require separate FP32 gradient storage")
 
