@@ -851,9 +851,12 @@ def _get_ltor_masks_and_position_ids(
     seq_length = data.numel()
 
     if create_attention_mask:
-        attention_mask = torch.tril(
-            torch.ones((seq_length, seq_length), device=data.device)
-        ).unsqueeze(0)
+        # True marks the positions that may not be attended to
+        attention_mask = (
+            torch.ones((seq_length, seq_length), dtype=torch.bool, device=data.device)
+            .triu(1)
+            .unsqueeze(0)
+        )
     else:
         attention_mask = None
 
@@ -864,32 +867,20 @@ def _get_ltor_masks_and_position_ids(
 
     # Position ids.
     position_ids = torch.arange(seq_length, dtype=torch.long, device=data.device)
-    # We need to clone as the ids will be modifed based on batch index.
-    if reset_position_ids:
-        position_ids = position_ids.clone()
 
-    if reset_position_ids or reset_attention_mask:
-        # Find indices where EOD token is.
-        eod_index = position_ids[data == eod_token]
-        # Detach indices from positions if going to modify positions.
+    if (reset_position_ids or reset_attention_mask) and eod_token is not None:
+        # For each position, the index at which its document starts, i.e. the one following the
+        # closest EOD token before it
+        document_starts = torch.zeros_like(position_ids)
+        document_starts[1:] = position_ids[1:] * (data[:-1] == eod_token)
+        document_starts = document_starts.cummax(dim=0).values
+
+        # Mask attention across documents.
+        if reset_attention_mask and attention_mask is not None:
+            attention_mask |= position_ids[None, :] < document_starts[:, None]
+        # Reset positions.
         if reset_position_ids:
-            eod_index = eod_index.clone()
-
-        # Loop through EOD indices:
-        prev_index = 0
-        for j in range(eod_index.numel()):
-            i = eod_index[j]
-            # Mask attention loss.
-            if reset_attention_mask and attention_mask is not None:
-                attention_mask[0, (i + 1) :, : (i + 1)] = 0
-            # Reset positions.
-            if reset_position_ids:
-                position_ids[(i + 1) :] -= i + 1 - prev_index
-                prev_index = i + 1
-
-    if attention_mask is not None:
-        # Convert attention mask to binary:
-        attention_mask = attention_mask < 0.5
+            position_ids = position_ids - document_starts
 
     return attention_mask, loss_mask, position_ids
 
