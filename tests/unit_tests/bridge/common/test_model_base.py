@@ -17,16 +17,21 @@
 import copy
 from collections.abc import Callable
 from dataclasses import dataclass, field
+from types import SimpleNamespace
 from typing import ClassVar
 
 import pytest
 import torch
 
+from megatron.bridge import AutoBridge
+from megatron.bridge.hf_pretrained.causal_lm import PreTrainedCausalLM
 from megatron.bridge.models.common.base import ModelConfig
 from megatron.bridge.models.common.hybrid.model_config import BridgeHybridModelConfig
 from megatron.bridge.models.common.transformer_config import TransformerConfig
 from megatron.bridge.models.qwen.qwen35.modeling.model_config import Qwen35HybridModelConfig
+from megatron.core.distributed import DistributedDataParallelConfig
 from megatron.training.config.instantiate_utils import InstantiationException
+from megatron.training.models import dist_utils
 from megatron.training.models.base import ModelBuilder, compose_hooks
 
 
@@ -168,3 +173,43 @@ def test_compose_hooks_preserves_order() -> None:
 
     assert compose_hooks([first, second])(3) == 8
     assert call_log == ["first", "second"]
+
+
+def test_get_model_loads_meta_weights_after_mfsdp_v2_materialization(monkeypatch):
+    config = BridgeHybridModelConfig(
+        transformer=TransformerConfig(
+            num_layers=1, hidden_size=8, num_attention_heads=1, init_model_with_meta_device=True
+        ),
+        hybrid_layer_pattern="*",
+        vocab_size=8,
+    )
+
+    def build_stages(*args):
+        stage = torch.nn.Linear(2, 2, bias=False)
+        stage.config = config.transformer
+        return [stage]
+
+    def materialize(stages, *args, use_megatron_fsdp, **kwargs):
+        assert use_megatron_fsdp and stages[0].weight.is_meta
+        return [stages[0].to_empty(device="cpu")]
+
+    def load_weights(source, stages):
+        assert not stages[0].weight.is_meta
+        stages[0].weight.detach().fill_(3)
+        return stages
+
+    monkeypatch.setattr(dist_utils, "build_virtual_pipeline_stages", build_stages)
+    monkeypatch.setattr(
+        dist_utils, "prepare_existing_model_chunks_for_distributed_training", materialize
+    )
+    importer = SimpleNamespace(load_weights_hf_to_megatron=load_weights)
+    monkeypatch.setattr(AutoBridge, "_model_bridge", property(lambda self: importer))
+    bridge = AutoBridge(PreTrainedCausalLM())
+    [model] = bridge.get_model(
+        config,
+        pg_collection=object(),
+        use_megatron_fsdp=True,
+        ddp_config=DistributedDataParallelConfig(megatron_fsdp_version=2),
+    )
+    torch.testing.assert_close(model.weight, torch.full((2, 2), 3.0))
+    assert not config.pre_wrap_hooks and not config.post_wrap_hooks
