@@ -425,10 +425,7 @@ class QuantizedDBuffer:
         return out
 
     def _try_coalesced_allgather(
-        self,
-        planes: tuple[DBuffer, ...],
-        out_planes: tuple[DBuffer, ...],
-        axes: tuple[int, ...],
+        self, planes: tuple[DBuffer, ...], out_planes: tuple[DBuffer, ...], axes: tuple[int, ...]
     ) -> bool:
         """Coalesce equal-size multi-plane NCCL all-gathers per axis when eligible."""
         if (
