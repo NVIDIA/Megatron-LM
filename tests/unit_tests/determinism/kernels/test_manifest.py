@@ -128,6 +128,16 @@ def test_ci_tool_requires_test_update_without_label():
     )
 
 
+def test_mok_replica_dispatch_requires_replay():
+    """Both replica adapters must trigger the MoK replay requirement."""
+    replay = "tests/unit_tests/determinism/kernels/test_moe_kernels.py"
+    for module in ("mok_virtual_experts.py", "megakernel/mok/virtual_layout.py"):
+        source = f"megatron/core/transformer/moe/{module}"
+        errors = coverage.check([source], manifest, labels=set(), repo_root=REPO_ROOT)
+        assert any("mok_runtime" in error and replay in error for error in errors)
+        assert not coverage.check([source, replay], manifest, labels=set(), repo_root=REPO_ROOT)
+
+
 def test_ci_tool_flags_unregistered_kernel_file(tmp_path):
     kernel = tmp_path / "megatron" / "core" / "new_kernel.py"
     kernel.parent.mkdir(parents=True)
