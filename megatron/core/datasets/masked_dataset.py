@@ -4,6 +4,7 @@ import logging
 import os
 import time
 from abc import abstractmethod
+from bisect import bisect_right
 from dataclasses import dataclass
 from typing import List, Optional, Tuple
 
@@ -305,6 +306,14 @@ class MaskedWordPieceDataset(MegatronDataset):
         if self.config.masking_use_longer_ngrams:
             nprobs = nprobs[::-1]
 
+        # The cumulative distribution over N for each possible number of N-grams. Drawing from it
+        # with one uniform sample gives the same N as numpy_random_state.choice(..., p=p), and
+        # consumes the same random state, without rebuilding and validating p for each candidate
+        ngram_cdfs = []
+        for n_ngrams in ngram_nvals:
+            cdf = (nprobs[:n_ngrams] / nprobs[:n_ngrams].sum(keepdims=True)).cumsum()
+            ngram_cdfs.append((cdf / cdf[-1]).tolist())
+
         # Create a nested list of depth 3
         #   layer 1: the candidate dimension
         #   layer 2: the N-gram dimension
@@ -337,8 +346,8 @@ class MaskedWordPieceDataset(MegatronDataset):
                 p = 0.2
                 n = min(numpy_random_state.geometric(p), self.config.masking_max_ngram)
             else:
-                p = nprobs[:n_ngrams] / nprobs[:n_ngrams].sum(keepdims=True)
-                n = numpy_random_state.choice(ngram_nvals[:n_ngrams], p=p)
+                uniform = numpy_random_state.random_sample()
+                n = bisect_right(ngram_cdfs[n_ngrams - 1], uniform) + 1
 
             while True:
                 ngram_indices = sum(candidate_ngrams[candidate_idx][n - 1], [])
