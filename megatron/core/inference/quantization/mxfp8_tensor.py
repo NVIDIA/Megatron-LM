@@ -14,6 +14,7 @@ except ImportError:
 
 from megatron.core.inference.quantization.mxfp8_quantize import (
     MXFP8_BLOCK_SIZE,
+    MXFP8_E8M0,
     MXFP8_SCALE_COL_BLOCK,
     MXFP8_SCALE_ROW_BLOCK,
 )
@@ -23,6 +24,7 @@ from megatron.core.inference.quantization.mxfp8_quantize import (
 from megatron.core.inference.quantization.mxfp8_quantize import (
     mxfp8_quantize_into as mcore_mxfp8_quantize_into,
 )
+from megatron.core.inference.quantization.mxfp8_quantize import require_e8m0_dtype
 
 
 def _ceil_div(a, b):
@@ -34,9 +36,10 @@ def ensure_mxfp8_scale_dtype(scale: torch.Tensor) -> torch.Tensor:
 
     FlashInfer exposes the same MXFP8 scale bytes as ``uint8``.
     """
+    e8m0 = require_e8m0_dtype()
     if scale.dtype == torch.uint8:
-        return scale.view(torch.float8_e8m0fnu)
-    if scale.dtype != torch.float8_e8m0fnu:
+        return scale.view(e8m0)
+    if scale.dtype != e8m0:
         raise TypeError(
             "MXFP8 scales must use torch.float8_e8m0fnu or its uint8 byte "
             f"representation, got {scale.dtype}."
@@ -45,10 +48,6 @@ def ensure_mxfp8_scale_dtype(scale: torch.Tensor) -> torch.Tensor:
 
 
 MXFP8Backend = Literal["flashinfer", "triton"]
-_MXFP8_SCALE_DTYPES: dict[MXFP8Backend, torch.dtype] = {
-    "flashinfer": torch.uint8,
-    "triton": torch.float8_e8m0fnu,
-}
 
 
 def validate_mxfp8_tensor(
@@ -73,8 +72,11 @@ def validate_mxfp8_tensor(
             f"{tensor_name} backend is {tensor.backend!r}; expected "
             f"{expected_backend!r} for the configured GEMM consumer."
         )
-    expected_scale_dtype = _MXFP8_SCALE_DTYPES.get(backend)
-    if expected_scale_dtype is None:
+    if backend == "triton":
+        expected_scale_dtype = require_e8m0_dtype()
+    elif backend == "flashinfer":
+        expected_scale_dtype = torch.uint8
+    else:
         raise ValueError(
             f"{tensor_name} has no valid MXFP8 backend; got {backend!r}. "
             "Construct it via MXFP8Tensor.from_bf16(..., backend=...) or pass "
@@ -197,7 +199,7 @@ class MXFP8Tensor:
             and self.data.dtype == torch.float8_e4m3fn
             and self.data.is_contiguous()
             and self.scale.ndim == 1
-            and self.scale.dtype in (torch.uint8, torch.float8_e8m0fnu)
+            and self.scale.dtype in (torch.uint8, MXFP8_E8M0)
             and self.scale.is_contiguous()
         ):
             mcore_mxfp8_quantize_into(value, self.data, self.scale)
@@ -239,7 +241,7 @@ class MXFP8Tensor:
         if backend == "flashinfer":
             assert HAVE_FLASHINFER, "FlashInfer not available"
             data, scale = flashinfer_mxfp8_quantize(x)
-            if scale.dtype == torch.float8_e8m0fnu:
+            if scale.dtype == MXFP8_E8M0:
                 scale = scale.view(torch.uint8)
             elif scale.dtype != torch.uint8:
                 raise TypeError(f"FlashInfer MXFP8 scales must be uint8 bytes, got {scale.dtype}.")
