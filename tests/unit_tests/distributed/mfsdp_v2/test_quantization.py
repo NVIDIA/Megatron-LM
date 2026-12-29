@@ -539,23 +539,18 @@ def test_mxfp8_forward_unshard_gathers_columnwise_only_when_requested(
 
     planes = []
 
-    # Registered after fully_shard(), so it runs after fc1's FSDP pre-hook has unsharded it.
-    def record_forward_planes(_module, _args):
-        planes.append(
-            (
-                (_is_rowwise_allocated(model.fc1), _is_columnwise_allocated(model.fc1)),
-                (_is_rowwise_allocated(model.fc2), _is_columnwise_allocated(model.fc2)),
-            )
-        )
+    # Registered after fully_shard(), so each runs after that unit's FSDP pre-hook unshards it.
+    def record_forward_planes(module, _args):
+        planes.append((_is_rowwise_allocated(module), _is_columnwise_allocated(module)))
 
     model.fc1.register_forward_pre_hook(record_forward_planes)
+    model.fc2.register_forward_pre_hook(record_forward_planes)
     x = torch.randn(32, 64, dtype=torch.bfloat16, device=device)
     with te.autocast(recipe=recipe):
         output = model(x)
     output.float().square().mean().backward()
 
-    # fc1 prefetched fc2 for its forward GEMMs, which need only rowwise planes.
-    assert planes == [((True, unshard_all_planes_in_forward), (True, False))]
+    assert planes == [(True, unshard_all_planes_in_forward), (True, False)]
     for module in (model.fc1, model.fc2):
         assert not _is_rowwise_allocated(module)
         assert not _is_columnwise_allocated(module)
