@@ -595,6 +595,11 @@ class ModelParallelConfig:
        custom built torch with torch.distributed.ring_exchange.
     """
 
+    use_gloo_p2p_shapes: bool = False
+    """Exchange variable sequence-length tensor shapes over a CPU Gloo twin of the pipeline
+       process group instead of CUDA tensors, avoiding per-microbatch GPU-CPU synchronizations.
+    """
+
     deallocate_pipeline_outputs: bool = False
     """If True, output data is deallocated after the tensor is sent to the next pipeline stage.
        Helps with saving memory, does nothing when pipeline parallel is not used.

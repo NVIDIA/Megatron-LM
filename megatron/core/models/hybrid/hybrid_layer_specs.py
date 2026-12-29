@@ -17,6 +17,7 @@ from megatron.core.models.gpt.moe_module_specs import (
     get_moe_module_spec,
 )
 from megatron.core.models.hybrid.hybrid_block import HybridStack, HybridStackSubmodules
+from megatron.core.models.hybrid.layers.memt_attention import MemTSelfAttention
 from megatron.core.ops.norm.backends import get_norm_module_spec
 from megatron.core.ssm.gated_delta_net import (
     GatedDeltaNet,
@@ -758,6 +759,31 @@ mamba_stack_spec = hybrid_stack_spec
 mamba_inference_stack_spec = hybrid_inference_stack_spec
 gdp_stack_spec = gated_delta_product_stack_spec
 gdp_inference_stack_spec = gated_delta_product_inference_stack_spec
+
+# Comptime-determined MemT-1.0-Pro hybrid stack spec: explicit pre-attention input_layernorm
+# supplies identical normalized hidden states to native QKV and MemTSelfAttention's memory branch.
+memt_hybrid_stack_spec = ModuleSpec(
+    module=HybridStack,
+    submodules=replace(
+        hybrid_stack_spec.submodules,
+        attention_layer=ModuleSpec(
+            module=TransformerLayer,
+            submodules=TransformerLayerSubmodules(
+                input_layernorm=TENorm,
+                self_attention=ModuleSpec(
+                    module=MemTSelfAttention,
+                    params={"attn_mask_type": AttnMaskType.causal},
+                    submodules=SelfAttentionSubmodules(
+                        linear_qkv=TEColumnParallelLinear,
+                        core_attention=TEDotProductAttention,
+                        linear_proj=TERowParallelLinear,
+                    ),
+                ),
+                self_attn_bda=get_bias_dropout_add,
+            ),
+        ),
+    ),
+)
 
 
 def hybrid_dsv4_stack_spec(config):
