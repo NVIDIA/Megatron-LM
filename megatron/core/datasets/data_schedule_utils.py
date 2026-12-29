@@ -983,10 +983,33 @@ def next_dynamic_cp_group_packing_aware(
         sample_ids_per_gpu = [list(selected_ids) for _ in range(total_gpus)]
         leftovers = next_leftovers
 
+    used_full_dpxcp_group = False
     while any(not micro_batch for micro_batch in micro_batches):
         if not fill_empty_gpus_once():
             fill_with_full_dpxcp_group()
+            used_full_dpxcp_group = True
             break
+
+    if not used_full_dpxcp_group and len(group_size) > 1:
+        # Dynamic CP process groups partition ranks into size-aligned blocks
+        # [0, size), [size, 2 * size), ... Placing larger power-of-two CP groups
+        # first guarantees every group starts at a rank divisible by its CP size.
+        ordered_group_ids = sorted(
+            group_size, key=lambda gid: (-group_size[gid], group_members[gid][0])
+        )
+        aligned_micro_batches: List[List[int]] = []
+        aligned_exec_times: List[float] = []
+        aligned_sample_ids_per_gpu: List[List[int]] = []
+        for gid in ordered_group_ids:
+            src_rank = group_members[gid][0]
+            size = group_size[gid]
+            for _ in range(size):
+                aligned_micro_batches.append(list(micro_batches[src_rank]))
+                aligned_exec_times.append(exec_times[src_rank])
+                aligned_sample_ids_per_gpu.append(list(sample_ids_per_gpu[src_rank]))
+        micro_batches = aligned_micro_batches
+        exec_times = aligned_exec_times
+        sample_ids_per_gpu = aligned_sample_ids_per_gpu
 
     return micro_batches, leftovers, exec_times, sample_ids_per_gpu
 
