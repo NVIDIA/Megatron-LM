@@ -979,6 +979,15 @@ KERNELS: Tuple[KernelEntry, ...] = (
         "Hybrid CPU/GPU Adam replay also covers overlapped parameter and gradient copies.",
     ),
     KernelEntry(
+        name="flat_bucket_adam",
+        sources=("megatron/core/optimizer/distrib_optimizer.py",),
+        tests=(K + "test_optimizer_kernels.py",),
+        kind="dispatch",
+        notes="use_flat_bucket_adam: DistributedOptimizer launches one TE multi_tensor_adam_flat "
+        "per bucket shard on the 16-bit grads. The step is replayed under side-stream "
+        "contention with and without gradient clipping.",
+    ),
+    KernelEntry(
         name="mfsdp_v2_grad_norm",
         sources=("megatron/core/optimizer/fully_sharded_optimizer.py",),
         tests=(K + "test_optimizer_kernels.py",),

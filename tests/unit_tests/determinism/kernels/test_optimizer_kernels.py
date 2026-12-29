@@ -252,6 +252,40 @@ def test_fused_adam_step_replays(monkeypatch, rmsnorm_weight_decay_mult):
             assert bytes_equal(a, b), f"Adam tensor {j} differs on replay {i}"
 
 
+@pytest.mark.parametrize("clip_grad", [1.0, 0.0])
+def test_flat_bucket_adam_step_replays(clip_grad):
+    """Replay params, main params and Adam moments of the flat-bucket Adam step."""
+    from tests.unit_tests.optimizer.test_flat_bucket_adam import HAVE_FLAT_ADAM, _build, _train
+
+    if not HAVE_FLAT_ADAM:
+        pytest.skip("Transformer Engine multi_tensor_adam_flat is required")
+    Utils.initialize_model_parallel()
+
+    def run():
+        seeded()
+        model, optimizer = _build(True, clip_grad, bucket_size=2000)
+        with RacingStreams():
+            _train(model, optimizer, steps=3, loss_scale=1000.0)
+        torch.cuda.synchronize()
+        out = [p.detach().clone() for p in model.parameters()]
+        for opt in getattr(optimizer, "chained_optimizers", [optimizer]):
+            for group in opt.optimizer.param_groups:
+                for main in group["params"]:
+                    out += [main.detach().clone()]
+                    out += [opt.optimizer.state[main][k].clone() for k in ("exp_avg", "exp_avg_sq")]
+        return out
+
+    try:
+        ref = run()
+        for i in range(1, 4):
+            got = run()
+            assert len(got) == len(ref)
+            for j, (a, b) in enumerate(zip(ref, got)):
+                assert bytes_equal(a, b), f"flat Adam tensor {j} differs on replay {i}"
+    finally:
+        Utils.destroy_model_parallel()
+
+
 @pytest.mark.parametrize("gradient_dtype", [torch.float32, torch.bfloat16])
 @pytest.mark.parametrize("rounding_mode", ["nearest", "stochastic"])
 @pytest.mark.single_rank

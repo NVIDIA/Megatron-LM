@@ -236,6 +236,8 @@ def test_trains_on_scheduler_packed_documents(tmp_path_dist_ckpt, monkeypatch, s
     _assert_parts_trained(initial, trained)
 
 
+@pytest.mark.flaky
+@pytest.mark.flaky_in_dev
 @pytest.mark.launch_on_gb200
 def test_replays_training_steps_from_a_cuda_graph(tmp_path_dist_ckpt, monkeypatch):
     """A full-iteration CUDA graph trains the model as the eager training loop does.

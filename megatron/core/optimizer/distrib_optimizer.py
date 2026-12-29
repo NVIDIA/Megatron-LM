@@ -7,7 +7,7 @@ import itertools
 import logging
 import re
 from collections import ChainMap, defaultdict
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from logging import getLogger
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
@@ -35,6 +35,11 @@ except ImportError:
         from torch.optim import Adam as Adam
 
         HAVE_APEX_OR_TE = False
+
+try:
+    from transformer_engine.pytorch.optimizers import multi_tensor_adam_flat
+except ImportError:
+    multi_tensor_adam_flat = None
 
 from megatron.core.optimizer.cpu_offloading import HybridDeviceOptimizer
 
@@ -71,11 +76,13 @@ from ..transformer.fsdp_dtensor_checkpoint import (
     handle_experts_in_state_dict,
     rename_pp_layer_keys,
 )
-from ..transformer.module import MegatronModule
+from ..transformer.module import MegatronModule, param_is_not_shared
 from . import rounding
 from .grad_scaler import MegatronGradScaler
 from .optimizer import (
     MixedPrecisionOptimizer,
+    _get_param_grad_norm_group,
+    _is_separate_grad_norm_group,
     _missing_param_group_message,
     _zero_grad_group_helper,
     copy_optimizer_param_metadata,
@@ -193,6 +200,27 @@ class Range:
         return self.end - self.start
 
 
+@dataclass
+class _FlatAdamBucket:
+    """This rank's shard of one bucket, as updated by the flat Adam kernel.
+
+    Element i of every tensor belongs to the same parameter element: ``grad`` and ``param`` are
+    views of this rank's shard of the bucket's grad and param buffers, and ``main_param``,
+    ``exp_avg`` and ``exp_avg_sq`` hold the FP32 main params and Adam moments of the shard. Each
+    optimizer main param and its moments are views into these buffers.
+    """
+
+    grad: torch.Tensor
+    param: torch.Tensor
+    main_param: torch.Tensor
+    exp_avg: torch.Tensor
+    exp_avg_sq: torch.Tensor
+    # Int64 [num_segments, 3] on the GPU: (start, end, optimizer param group index).
+    segments: torch.Tensor
+    # (optimizer main param, start, end) of every segment.
+    main_params: List[Tuple[torch.Tensor, int, int]]
+
+
 class DistributedOptimizer(MixedPrecisionOptimizer):
     """Optimizer that shards state across data-parallel ranks.
 
@@ -204,6 +232,9 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
         per_model_buffers (Dict): Buffers managing contiguous params/grads.
         data_parallel_group (ProcessGroup): Group for sharding and all-gathers.
     """
+
+    # Set by _init_flat_bucket_adam (OptimizerConfig.use_flat_bucket_adam).
+    _use_flat_bucket_adam = False
 
     # enumerates fully reshardable optimizer formats (as opposed to formats
     # which depend on the internal optimizer buffers structure)
@@ -868,6 +899,7 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
             and not config.optimizer_cuda_graph
             and not config.use_precision_aware_optimizer_no_fp8_or_ds_fp8
             and not config.optimizer_cpu_offload
+            and not config.use_flat_bucket_adam
         ):
             self._cudagraphed_grad_copy = FullIterationGradCopy()
 
@@ -950,6 +982,299 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
         else:
             self.optimizer.param_groups = [g["orig_group"] for g in self.opt_group_ranges]
             self.optimizer.load_state_dict(self.optimizer.state_dict())
+
+        if config.use_flat_bucket_adam:
+            self._init_flat_bucket_adam()
+
+    def _init_flat_bucket_adam(self):
+        """Lay out the main params and Adam moments of every bucket shard in flat buffers.
+
+        Each bucket shard gets FP32 main-param, exp_avg and exp_avg_sq buffers with the layout of
+        the shard in the grad and param buffers, and every optimizer main param (and its moments)
+        becomes a view into them. One multi_tensor_adam_flat launch per shard then reads the
+        16-bit grads in place, applies the clip coefficient and writes the 16-bit params into the
+        param buffer (see _step_with_flat_bucket_adam).
+        """
+        unsupported = {
+            "Transformer Engine multi_tensor_adam_flat is not available": (
+                multi_tensor_adam_flat is None
+            ),
+            "the inner optimizer is not Transformer Engine FusedAdam": not (
+                USING_TE_OPTIMIZER and isinstance(self.optimizer, Adam)
+            ),
+            "capturable FusedAdam": getattr(self.optimizer, "capturable", False),
+            "FusedAdam master weights": getattr(self.optimizer, "master_weights", False),
+            "loss scaling": self.grad_scaler is not None,
+            "Megatron-FSDP": self.ddp_config.use_megatron_fsdp,
+            "FP8 param gather": self.ddp_config.fp8_param_gather,
+            "FP4 param gather": getattr(self.ddp_config, "fp4_param_gather", False),
+            "FP32 model params": any(len(group) > 0 for group in self.model_fp32_groups),
+            "more than 32 param groups": len(self.optimizer.param_groups) > 32,
+            # Clipped by clip_grad_norm_separate_dsa_indexer, which bypasses
+            # _clip_grads_by_total_norm and needs two clip coefficients.
+            "separate DSA indexer clipping (dsa_indexer_clip_grad)": (
+                self.config.dsa_indexer_clip_grad is not None
+            ),
+            "stochastic main-param rounding": self.config.main_params_rounding == 'stochastic',
+        }
+        enabled = [name for name, value in unsupported.items() if value]
+        if enabled:
+            raise NotImplementedError(f"use_flat_bucket_adam: unsupported: {', '.join(enabled)}.")
+
+        main_param_group = {}
+        for group_index, group in enumerate(self.optimizer.param_groups):
+            for main_param in group["params"]:
+                main_param_group[main_param] = group_index
+                if _is_separate_grad_norm_group(_get_param_grad_norm_group(main_param)):
+                    raise NotImplementedError(
+                        "use_flat_bucket_adam does not support separate grad-norm groups."
+                    )
+
+        self._flat_adam_buckets: List[_FlatAdamBucket] = []
+        self._flat_adam_grads: Dict[torch.Tensor, torch.Tensor] = {}
+        for gbuf_index, gbuf_range_map in enumerate(self.gbuf_ranges):
+            buffer = self.buffers[gbuf_index]
+            dp_rank = buffer.data_parallel_group.rank()
+            dp_size = buffer.data_parallel_group.size()
+            for dtype, gbuf_range_map_for_all_buckets in gbuf_range_map.items():
+                for bucket_index, gbuf_range in enumerate(gbuf_range_map_for_all_buckets):
+                    bucket = buffer.buckets[bucket_index]
+                    if bucket.param_data is None:
+                        raise NotImplementedError(
+                            "use_flat_bucket_adam requires a param buffer per bucket."
+                        )
+                    shard_size = bucket.grad_data.numel() // dp_size
+                    shard_start = dp_rank * shard_size
+                    entries = []
+                    for model_param, param_range_map in gbuf_range["param_map"].items():
+                        world_range = param_range_map["gbuf_world_in_bucket"]
+                        start = world_range.start - shard_start
+                        end = world_range.end - shard_start
+                        assert 0 <= start < end <= shard_size
+                        group_index, group_order = self.model_param_group_index_map[model_param]
+                        main_param = self.optimizer.param_groups[group_index]["params"][group_order]
+                        assert main_param.numel() == end - start
+                        assert main_param_group[main_param] == group_index
+                        entries.append((start, end, group_index, main_param))
+                    if not entries:
+                        continue
+                    entries.sort(key=lambda entry: entry[0])
+                    device = bucket.grad_data.device
+                    grad = bucket.grad_data.view(-1)[shard_start : shard_start + shard_size]
+                    flat_bucket = _FlatAdamBucket(
+                        grad=grad,
+                        param=bucket.param_data.view(-1)[shard_start : shard_start + shard_size],
+                        main_param=torch.zeros(shard_size, dtype=torch.float32, device=device),
+                        exp_avg=torch.zeros(shard_size, dtype=torch.float32, device=device),
+                        exp_avg_sq=torch.zeros(shard_size, dtype=torch.float32, device=device),
+                        segments=torch.tensor(
+                            [entry[:3] for entry in entries], dtype=torch.int64, device=device
+                        ),
+                        main_params=[(entry[3], entry[0], entry[1]) for entry in entries],
+                    )
+                    self._flat_adam_buckets.append(flat_bucket)
+                    for start, end, _, main_param in entries:
+                        self._flat_adam_grads[main_param] = grad[start:end].view(main_param.shape)
+        self._use_flat_bucket_adam = True
+        self._flat_adam_grad_scale = None
+        self._flat_adam_clipped = False
+        self._bind_flat_bucket_adam_state()
+        log_single_rank(
+            logger,
+            logging.INFO,
+            f"use_flat_bucket_adam: {len(self._flat_adam_buckets)} bucket shards, "
+            f"{sum(b.main_param.numel() for b in self._flat_adam_buckets)} elements, "
+            f"{len(self._flat_adam_grads)} main params",
+        )
+
+    def _bind_flat_bucket_adam_state(self):
+        """Make every main param and its Adam moments views into the flat shard buffers.
+
+        Values held in other storage (initial main params, or state replaced by
+        ``load_state_dict``) are copied into the flat buffers first.
+        """
+        for flat_bucket in self._flat_adam_buckets:
+            for main_param, start, end in flat_bucket.main_params:
+                flat_view = flat_bucket.main_param[start:end].view(main_param.shape)
+                if main_param.data_ptr() != flat_view.data_ptr():
+                    flat_view.copy_(main_param.detach())
+                    main_param.data = flat_view
+                state = self.optimizer.state[main_param]
+                for key, flat_state in (
+                    ("exp_avg", flat_bucket.exp_avg),
+                    ("exp_avg_sq", flat_bucket.exp_avg_sq),
+                ):
+                    flat_view = flat_state[start:end].view(main_param.shape)
+                    value = state.get(key)
+                    if value is None:
+                        flat_view.zero_()
+                    elif value.data_ptr() != flat_view.data_ptr():
+                        flat_view.copy_(value.view(main_param.shape))
+                    state[key] = flat_view
+        self._flat_adam_state_dirty = False
+
+    @torch.no_grad()
+    def _step_with_flat_bucket_adam(self) -> bool:
+        """Adam update of every bucket shard with one flat Adam launch per shard.
+
+        Equivalent to FusedAdam.step() on the FP32 main params with the FP32-cast, clipped grads,
+        followed by the copy of the main params into the param buffer.
+        """
+        if self.config.clip_grad > 0.0 and self._flat_adam_buckets and not self._flat_adam_clipped:
+            # No FP32 main grads exist with this flag, so a clip that bypasses
+            # _clip_grads_by_total_norm (e.g. a direct clip_grad_by_total_norm_fp32 call on the
+            # main params) would silently leave the grads unclipped.
+            raise RuntimeError(
+                "use_flat_bucket_adam: clip_grad > 0, but the gradients were not clipped through "
+                "DistributedOptimizer._clip_grads_by_total_norm before the step."
+            )
+        self._flat_adam_clipped = False
+        if self._flat_adam_state_dirty:
+            self._bind_flat_bucket_adam_state()
+        # Advance the step counters exactly as FusedAdam.step() (also for empty groups).
+        for group in self.optimizer.param_groups:
+            if "step" in group:
+                group["step"] += 1
+            else:
+                group["step"] = 1
+        groups = self.optimizer.param_groups
+        hyperparams = dict(
+            lr=[group["lr"] for group in groups],
+            beta1=[group["betas"][0] for group in groups],
+            beta2=[group["betas"][1] for group in groups],
+            epsilon=[group["eps"] for group in groups],
+            weight_decay=[group["weight_decay"] for group in groups],
+            step=[group["step"] for group in groups],
+            bias_correction=[1 if group["bias_correction"] else 0 for group in groups],
+            mode=self.optimizer.adam_w_mode,
+        )
+        grad_scale, self._flat_adam_grad_scale = self._flat_adam_grad_scale, None
+        for flat_bucket in self._flat_adam_buckets:
+            multi_tensor_adam_flat(
+                flat_bucket.grad,
+                flat_bucket.param,
+                flat_bucket.main_param,
+                flat_bucket.exp_avg,
+                flat_bucket.exp_avg_sq,
+                flat_bucket.segments,
+                grad_scale,
+                **hyperparams,
+            )
+        # Transforms of the updated main params, as MixedPrecisionOptimizer.step_with_ready_grads
+        # runs them between the inner step and the main-to-model copy. _post_optimizer_step may
+        # issue collectives (embedding_min_norm all-reduces over the DP group), so every rank
+        # calls it, also one without bucket shards.
+        self._post_optimizer_step()
+        self._copy_embedding_min_norm_main_params_to_param_buffer()
+        return True
+
+    @torch.no_grad()
+    def _copy_embedding_min_norm_main_params_to_param_buffer(self):
+        """Re-stage the embedding shards that _post_optimizer_step may have rescaled.
+
+        The flat Adam kernel wrote the 16-bit params from the main params before
+        _post_optimizer_step (OptimizerConfig.embedding_min_norm) rescaled rows of the FP32
+        word-embedding shard. Copy that shard into the param buffer again, as
+        _copy_main_params_to_model_params does on the default path.
+        """
+        if self._param_norm_plan is None:
+            return
+        for entry in self._param_norm_plan.entries:
+            model_param = entry.constraint.parameter
+            if model_param not in self.model_param_gbuf_map:
+                continue
+            shard_main_param = model_param.main_param
+            if shard_main_param is None:
+                continue
+            world_range = self._get_model_param_range_map(model_param)["gbuf_world_in_bucket"]
+            assert world_range.size == shard_main_param.nelement()
+            gbuf_index, _, bucket_id = self.model_param_gbuf_map[model_param]
+            model_param_buffer = self.buffers[gbuf_index].buckets[bucket_id].param_data
+            model_param_buffer.view(-1)[world_range.start : world_range.end].copy_(
+                shard_main_param.view(-1)
+            )
+
+    def _filter_grads_for_norm(
+        self,
+        params: List[torch.nn.Parameter],
+        param_filter: Optional[Callable[[torch.nn.Parameter], bool]] = None,
+    ) -> List[torch.Tensor]:
+        if not self._use_flat_bucket_adam:
+            return super()._filter_grads_for_norm(params, param_filter)
+        # Same selection as the base class, but the grads are the 16-bit shards in the grad
+        # buffer (no FP32 copies exist). The squares are summed in FP32 by the same kernel
+        # over the same tensor list, so the norm is unchanged.
+        grads_for_norm = []
+        for param in params:
+            if param_filter is not None and not param_filter(param):
+                continue
+            grad = self._flat_adam_grads.get(param)
+            is_not_tp_duplicate = tensor_parallel.param_is_not_tensor_parallel_duplicate(
+                param,
+                tp_group=getattr(self, 'tp_group', None),
+                expert_tp_group=getattr(self, 'expert_tp_group', None),
+            )
+            is_not_gtp_duplicate = tensor_parallel.param_is_not_gtp_duplicate(
+                param,
+                gtp_group=getattr(self, 'gtp_group', None),
+                expert_gtp_group=getattr(self, 'expert_gtp_group', None),
+            )
+            if (
+                grad is not None
+                and param_is_not_shared(param)
+                and is_not_tp_duplicate
+                and is_not_gtp_duplicate
+            ):
+                grads_for_norm.append(grad)
+        return grads_for_norm
+
+    def _clip_grads_by_total_norm(self, params, max_norm, total_norm, use_decoupled_grad):
+        if not self._use_flat_bucket_adam:
+            return super()._clip_grads_by_total_norm(
+                params, max_norm, total_norm, use_decoupled_grad
+            )
+        # The flat Adam kernel multiplies the grads by the coefficient that
+        # clip_grad_by_total_norm_fp32 would apply with multi_tensor_scale(_tensor).
+        clip_coeff = max_norm / (total_norm + 1.0e-6)
+        if isinstance(clip_coeff, torch.Tensor):
+            clip_coeff.clamp_max_(1.0)
+            self._flat_adam_grad_scale = clip_coeff
+        elif clip_coeff < 1.0:
+            self._flat_adam_grad_scale = torch.tensor(
+                [clip_coeff], dtype=torch.float32, device=torch.cuda.current_device()
+            )
+        else:
+            self._flat_adam_grad_scale = None
+        self._flat_adam_clipped = True
+
+    @torch.no_grad()
+    def _move_flat_bucket_adam_state(self, device: torch.device):
+        """Move the flat main-param and moment buffers to ``device`` and rebind their views."""
+        if self._flat_adam_state_dirty:
+            # Moments loaded by load_state_dict still live outside the flat buffers.
+            self._bind_flat_bucket_adam_state()
+        for flat_bucket in self._flat_adam_buckets:
+            flat_bucket.main_param = flat_bucket.main_param.to(device)
+            flat_bucket.exp_avg = flat_bucket.exp_avg.to(device)
+            flat_bucket.exp_avg_sq = flat_bucket.exp_avg_sq.to(device)
+            for main_param, start, end in flat_bucket.main_params:
+                main_param.data = flat_bucket.main_param[start:end].view(main_param.shape)
+                state = self.optimizer.state[main_param]
+                state["exp_avg"] = flat_bucket.exp_avg[start:end].view(main_param.shape)
+                state["exp_avg_sq"] = flat_bucket.exp_avg_sq[start:end].view(main_param.shape)
+
+    def offload_to_cpu(self):
+        if not self._use_flat_bucket_adam:
+            return super().offload_to_cpu()
+        # The flat buffers own the storage of the main params and moments, so they are moved as
+        # a whole; moving the per-param views would leave the GPU buffers allocated.
+        self._move_flat_bucket_adam_state(torch.device("cpu"))
+        torch.cuda.empty_cache()
+
+    def restore_from_cpu(self):
+        if not self._use_flat_bucket_adam:
+            return super().restore_from_cpu()
+        self._move_flat_bucket_adam_state(torch.device("cuda", torch.cuda.current_device()))
 
     def _get_model_param_range_map(self, param: torch.nn.Parameter):
         """
@@ -1148,6 +1473,9 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
         - state_order : The index of a parameter within the shared parameter
             list.
         """
+        # The inner optimizer's state is replaced below; with use_flat_bucket_adam it is copied
+        # back into the flat shard buffers before the next step.
+        self._flat_adam_state_dirty = True
         if self.ddp_config.use_megatron_fsdp:
             # When using Megatron-FSDP, directly load the optimizer state
             # into the wrapped optimizer.
@@ -3145,6 +3473,10 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
             # during the backward pass.
             return
 
+        if self._use_flat_bucket_adam:
+            # The flat Adam kernel reads the 16-bit grads from the grad buffer.
+            return
+
         if self._cudagraphed_grad_copy is None:
             return self._copy_model_grads_to_main_grads_eager()
 
@@ -3730,7 +4062,17 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
         Under the hood, either launch synchronous param all-gathers or get ready to launch
         asynchorous all-gathers that get overlapped with the next forward pass.
         """
-        update_successful = super().step_with_ready_grads()
+        if self._use_flat_bucket_adam:
+            timers = self.config.timers
+            if timers is not None:
+                timers('optimizer-inner-step', log_level=1).start(
+                    barrier=self.config.barrier_with_L1_time
+                )
+            update_successful = self._step_with_flat_bucket_adam()
+            if timers is not None:
+                timers('optimizer-inner-step').stop()
+        else:
+            update_successful = super().step_with_ready_grads()
 
         should_sync_params = not self.ddp_config.overlap_param_gather and not getattr(
             self, '_defer_param_sync', False

@@ -12,8 +12,7 @@ import torch
 
 from megatron.core.dist_checkpointing.mapping import ShardedObject
 from megatron.core.dist_checkpointing.utils import add_prefix_for_sharding
-from megatron.core.optimizer.clip_grads import clip_grad_by_total_norm_fp32
-from megatron.core.optimizer.optimizer import MegatronOptimizer
+from megatron.core.optimizer.optimizer import MegatronOptimizer, _clip_optimizer_grads_by_total_norm
 from megatron.core.optimizer.optimizer_config import OptimizerConfig
 from megatron.core.process_groups_config import ProcessGroupCollection
 from megatron.core.utils import unwrap_model
@@ -96,14 +95,19 @@ class MimoOptimizer(MegatronOptimizer):
         for opt in self._active_optimizers:
             if getattr(opt, "is_stub_optimizer", False):
                 continue
-            params = opt.get_parameters()
-            if params and opt.config.clip_grad > 0.0:
-                clip_grad_by_total_norm_fp32(
-                    params,
-                    max_norm=opt.config.clip_grad,
-                    total_norm=grad_norm,
-                    use_decoupled_grad=opt.config.use_precision_aware_optimizer,
-                )
+            if opt.config.clip_grad <= 0.0:
+                continue
+            # Each leaf clips its own params through its clip hook, as ChainedOptimizer does.
+            for leaf in getattr(opt, "chained_optimizers", [opt]):
+                params = leaf.get_parameters()
+                if params:
+                    _clip_optimizer_grads_by_total_norm(
+                        leaf,
+                        params,
+                        max_norm=opt.config.clip_grad,
+                        total_norm=grad_norm,
+                        use_decoupled_grad=opt.config.use_precision_aware_optimizer,
+                    )
 
         num_zeros = self.count_zeros() if self.config.log_num_zeros_in_grad else None
         success = self.step_with_ready_grads()

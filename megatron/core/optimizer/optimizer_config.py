@@ -593,6 +593,19 @@ class OptimizerConfig:
     optimizer_cuda_graph: bool = False
     """If true, enables CUDA graph for optimizer step."""
 
+    use_flat_bucket_adam: bool = False
+    """If true, the distributed optimizer keeps the FP32 main params and the Adam moments of each
+    bucket shard in flat buffers and updates each shard with one Transformer Engine
+    multi_tensor_adam_flat launch. The kernel reads the 16-bit gradient shard from the grad buffer,
+    applies the gradient-clipping coefficient and writes the updated 16-bit params into the param
+    buffer. This replaces the FP32 gradient copy, the gradient scaling, the FusedAdam step and the
+    param copy of the default path and gives bitwise identical results. The grad norm is computed
+    from the 16-bit gradient shards. Requires optimizer='adam' with Transformer Engine FusedAdam,
+    the distributed optimizer, 16-bit params and grads, no loss scaling and no precision-aware
+    optimizer, CPU offload, optimizer CUDA graph, Megatron-FSDP, FP8/FP4 param gather or
+    dsa_indexer_clip_grad.
+    """
+
     def validate_embedding_min_norm(self) -> None:
         """Check the embedding floor even on stages without a trainable embedding."""
         if self.embedding_min_norm is None:
@@ -684,6 +697,27 @@ class OptimizerConfig:
             raise ValueError("muon_split_qkv_per_head requires muon_split_qkv=True.")
         if self.muon_split_mla_qkv and not self.muon_split_qkv:
             raise ValueError("muon_split_mla_qkv requires muon_split_qkv=True.")
+
+        if self.use_flat_bucket_adam:
+            unsupported = {
+                "optimizer != 'adam'": self.optimizer != 'adam',
+                "use_distributed_optimizer=False": not self.use_distributed_optimizer,
+                "use_precision_aware_optimizer": self.use_precision_aware_optimizer,
+                "optimizer_cpu_offload": self.optimizer_cpu_offload,
+                "optimizer_cuda_graph": self.optimizer_cuda_graph,
+                "reuse_grad_buf_for_mxfp8_param_ag": self.reuse_grad_buf_for_mxfp8_param_ag,
+                "log_num_zeros_in_grad": self.log_num_zeros_in_grad,
+                # The separate DSA indexer clip calls clip_grad_by_total_norm_fp32 on the main
+                # params directly, with two coefficients; the flat kernel takes one.
+                "dsa_indexer_clip_grad": self.dsa_indexer_clip_grad is not None,
+                "fp16 (loss scaling)": self.fp16,
+                "loss_scale": self.loss_scale is not None,
+                # The flat kernel writes the 16-bit params with round-to-nearest-even.
+                "main_params_rounding='stochastic'": self.main_params_rounding == 'stochastic',
+            }
+            enabled = [name for name, value in unsupported.items() if value]
+            if enabled:
+                raise ValueError(f"use_flat_bucket_adam does not support: {', '.join(enabled)}.")
 
         if self.muon_expert_tp_mode is not None and self.optimizer not in ('muon', 'dist_muon'):
             # Only the muon entry builds one base optimizer per weight family; every other
