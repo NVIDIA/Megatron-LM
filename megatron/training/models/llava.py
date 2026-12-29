@@ -89,3 +89,13 @@ class LLaVAModelConfig:
             and self.seq_length < bound
         ):
             raise ValueError("LLaVA position capacity must cover max_seq_length_per_sample")
+        # The existing LLaVA producer owns a zigzag CP boundary. Its global-layout
+        # adapter is deferred; reject unsupported inputs before model construction.
+        if (
+            self.transformer.context_parallel_size > 1
+            and self.transformer.global_cp_layout != "zigzag"
+        ):
+            raise ValueError(
+                "LLaVA context parallelism currently requires global_cp_layout='zigzag'; "
+                "contiguous/global-layout input adaptation is not supported yet."
+            )

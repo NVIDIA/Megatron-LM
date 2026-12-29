@@ -13,7 +13,7 @@ from ..optimizer.param_layout import FullParamLayout
 from ..process_groups_config import ProcessGroupCollection
 from ..transformer.cuda_graphs import is_graph_capturing
 from ..transformer.transformer_config import TransformerConfig
-from ..utils import PARAM_READY_CALLBACK_ATTR, log_single_rank
+from ..utils import PARAM_READY_CALLBACK_ATTR, is_torch_min_version, log_single_rank
 
 try:
     from nemo.lens.helpers import trace_fn as _otel_trace_fn
@@ -112,9 +112,18 @@ class DistributedDataParallel(_BaseDataParallel):
         config: TransformerConfig, ddp_config: DistributedDataParallelConfig
     ) -> None:
         """Validate resolved buffer policy and model settings before wrapper setup."""
+        if not is_torch_min_version("2.6.0"):
+            raise RuntimeError(
+                "DistributedDataParallel requires PyTorch >= 2.6.0 to schedule gradient "
+                "accumulator hooks on the correct device when fused weight-gradient "
+                "accumulation returns None."
+            )
+
         if ddp_config.reuse_grad_buf_for_mxfp8_param_ag:
+            # With fp4_param_gather, the MXFP8 params are linears that the quant_recipe gives
+            # MXFP8 params in an FP4 model.
             assert (
-                ddp_config.fp8_param_gather
+                ddp_config.fp8_param_gather or ddp_config.fp4_param_gather
             ), "Reuse grad buffer only when keeping params in MXFP8."
             if ddp_config.grad_buffer_offload:
                 raise ValueError(
@@ -129,8 +138,8 @@ class DistributedDataParallel(_BaseDataParallel):
                 )
             if not ddp_config.reuse_grad_buf_for_mxfp8_param_ag:
                 raise ValueError(
-                    "MoonEP with MXFP8 requires reuse_grad_buf_for_mxfp8_param_ag=True "
-                    "(--reuse-grad-buf-for-mxfp8-param-ag)."
+                    "MoonEP with MXFP8 requires reuse_grad_buf_for_mxfp8_param_ag=True, which "
+                    "the training CLI sets for --fp8-recipe mxfp8 with --fp8-param-gather."
                 )
 
     def __init__(
@@ -481,6 +490,40 @@ class DistributedDataParallel(_BaseDataParallel):
                             # publishes nothing, so the stale callback must go.
                             delattr(param, PARAM_READY_CALLBACK_ATTR)
 
+        # Param all-gather dispatch order for param_gather_in_forward_order: sort the bucket
+        # groups by the registration index of their first parameter. Megatron registers the
+        # parameters in forward order (the buckets are laid out from the end of the model), so
+        # this is forward order also when several buffers (for example BF16 and FP32 parameters,
+        # or dense and expert-parallel parameters) interleave across the layers.
+        self._forward_order_bucket_groups = None
+        if self.ddp_config.param_gather_in_forward_order:
+            param_index = {param: i for i, param in enumerate(self.module.parameters())}
+
+            def first_param_index(bucket_group):
+                return min(
+                    (
+                        param_index.get(param, len(param_index))
+                        for bucket in bucket_group.buckets
+                        for param in bucket.params_list
+                    ),
+                    default=len(param_index),
+                )
+
+            # sorted() is stable, so groups with the same key keep their bucket order.
+            self._forward_order_bucket_groups = sorted(
+                self.bucket_groups + self.expert_parallel_bucket_groups, key=first_param_index
+            )
+            # The same list drives the prefetch chain, so a finished all-gather starts the next
+            # group in dispatch order (also across buffers, for example an embedding in its own
+            # buffer under the layer-wise optimizer).
+            if self.ddp_config.overlap_param_gather:
+                order = self._forward_order_bucket_groups
+                for bucket_group in order:
+                    bucket_group.next_param_gather_bucket_group = None
+                for current, following in zip(order, order[1:]):
+                    current.next_param_gather_bucket_group = following
+        self._check_param_gather_order_agrees()
+
         # Delete references to weight_tensor if they exist since we don't want two parameter copies
         # if we re-mapped parameters (which happens when we use the distributed optimizer).
         # This is a temporary workaround around a TE bug that is fixed with
@@ -525,7 +568,7 @@ class DistributedDataParallel(_BaseDataParallel):
                         param, 'register_grad_accum_hook'
                     ):
                         # GTP_remat computes wgrad via an async reduce-scatter, so autograd's
-                        # AccumulateGrad sees only a dummy; grad-ready is driven manually from
+                        # AccumulateGrad receives None; grad-ready is driven manually from
                         # _handle_megatron_grad_accum (the hook passed here). RETAINING the node
                         # keeps it on the capture stream for full-iteration CUDA-graph capture.
                         # No autograd hook or grad_accs entry: either would fire on a stale grad.
@@ -544,6 +587,43 @@ class DistributedDataParallel(_BaseDataParallel):
         if self.use_forward_hook:
             self.enable_forward_pre_hook()
         self.overlap_param_gather_with_optimizer_step = False
+
+    def _check_param_gather_order_agrees(self):
+        """Check that all ranks of each data-parallel group use the same param gather order.
+
+        A rank that dispatches the bucket groups in a different order than its peers pairs
+        all-gathers of different bucket groups. When the buckets have the same size, the
+        collectives succeed and silently mix the parameters, so check the option once here.
+        """
+        if not torch.distributed.is_initialized():
+            return
+        flag = int(self.ddp_config.param_gather_in_forward_order)
+        groups = [self.intra_dp_cp_group]
+        if self.expert_parallel_bucket_groups:
+            groups.append(self.intra_expt_dp_group)
+        for group in groups:
+            if group is None or group.size() == 1:
+                continue
+            # MAX of (flag, -flag) gives the largest and the negated smallest value.
+            values = torch.tensor(
+                [flag, -flag], dtype=torch.int32, device=torch.cuda.current_device()
+            )
+            torch.distributed.all_reduce(values, op=torch.distributed.ReduceOp.MAX, group=group)
+            assert values[0].item() == -values[1].item(), (
+                "param_gather_in_forward_order must have the same value on all ranks of a "
+                "data-parallel group."
+            )
+
+    def param_gather_bucket_groups(self, force_sync: bool = False) -> list:
+        """Return the bucket groups in the order their param all-gathers are dispatched.
+
+        Forward order with param_gather_in_forward_order (unless force_sync), else bucket
+        order (dense groups, then expert-parallel groups). Every rank of a data-parallel group
+        uses the same order.
+        """
+        if self._forward_order_bucket_groups is not None and not force_sync:
+            return list(self._forward_order_bucket_groups)
+        return self.bucket_groups + self.expert_parallel_bucket_groups
 
     def enable_forward_pre_hook(self):
         """
@@ -628,13 +708,15 @@ class DistributedDataParallel(_BaseDataParallel):
                 assert param.requires_grad
                 cudagraph_wgrad_ready_event = getattr(param, '_cudagraph_wgrad_ready_event', None)
                 if self.ddp_config.overlap_grad_reduce and cudagraph_wgrad_ready_event is None:
-                    # GTP_remat keeps its real wgrad in main_grad (via finalize); param.grad here is
-                    # throwaway (None or a dummy), so skip this assert and rely on
-                    # grad_added_to_main_grad below.
+                    # GTP_remat drives grad readiness after its wgrad finalize step. For
+                    # other fused-wgrad parameters, main_grad already holds the gradient
+                    # even when autograd receives no param.grad.
                     if not getattr(param, 'is_gtp_weight_remat', False):
-                        assert (
-                            param.grad is not None
-                        ), 'param.grad being None is not safe when overlap_grad_reduce is True'
+                        assert param.grad is not None or param.grad_added_to_main_grad, (
+                            'param.grad must not be None when overlap_grad_reduce is True '
+                            'unless the gradient has already been accumulated into main_grad '
+                            '(i.e. param.grad_added_to_main_grad is True).'
+                        )
                 if param.grad is not None and (
                     not param.grad_added_to_main_grad or getattr(param, 'zero_out_wgrad', False)
                 ):
@@ -671,7 +753,13 @@ class DistributedDataParallel(_BaseDataParallel):
         of bucket groups (e.g. a chained ``LayerWiseDistributedOptimizer`` +
         ``DistributedOptimizer`` pair) can sync only their own buckets without
         losing the post-processing that follows the collective.
+
+        Bucket groups that do not dispatch parameter sync through DDP are skipped:
+        their parameters are published by the owning optimizer (the compact LayerWise layout
+        without overlap or grad-buffer reuse gathers in ``allgather_params()``).
         """
+        if not bucket_group.param_sync_via_bucket_group:
+            return
         bucket_group.start_param_sync(force_sync=force_sync)
 
         if self.ddp_config.overlap_param_gather:
@@ -698,7 +786,7 @@ class DistributedDataParallel(_BaseDataParallel):
             if self.overlap_param_gather_with_optimizer_step and not force_dispatch:
                 return
 
-        for bucket_group in self.bucket_groups + self.expert_parallel_bucket_groups:
+        for bucket_group in self.param_gather_bucket_groups(force_sync=force_sync):
             self._start_bucket_group_param_sync(bucket_group, force_sync=force_sync)
 
     def reset_param_sync_dispatch_state(self):

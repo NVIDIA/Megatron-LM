@@ -29,10 +29,6 @@ class SchedulePolicy:
         register_hooks: Register automatic forward/backward execution hooks.
             Disable when an external scheduler drives the FSDP lifecycle explicitly.
             The state-dict safety hook remains registered independently.
-        grad_accumulation_count: Total parameter-gradient callbacks per reduction
-            window, including separate GraphTasks and delayed weight gradients.
-            None defaults to one callback per owned trainable parameter. The scheduler
-            must declare the complete count before sharding the unit.
         unshard_all_planes_in_backward: Whether backward unshards and prefetches of this
             module gather MXFP8 rowwise planes along with columnwise ones. Enable it when
             activations recomputed in backward use this module's MXFP8 weights without
@@ -55,7 +51,6 @@ class SchedulePolicy:
     forward_prefetch_size: int | None = None
     backward_prefetch_size: int | None = None
     register_hooks: bool = True
-    grad_accumulation_count: int | None = None
     unshard_all_planes_in_backward: bool = False
     unshard_all_planes_in_forward: bool = False
     all_planes_in_backward_parameters: frozenset[str] = frozenset()

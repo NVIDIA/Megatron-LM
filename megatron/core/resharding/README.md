@@ -45,9 +45,10 @@ swap_model_weights(
 ### With MXFP8 inference model
 
 Call `prepare_swap_model_weights` once during initialization while the
-target model's parameters are still in BF16.  This quantizes the target
-decoder weights to persistent MXFP8Tensor buffers (whose device pointers
-are later captured by CUDA graphs) and caches the transform on the plan.
+target model's parameters are still in BF16.  This quantizes every target
+weight with MXFP8 storage, starting from the model root, to persistent
+MXFP8Tensor buffers (whose device pointers are later captured by CUDA
+graphs) and caches the transform on the plan.
 Subsequent `swap_model_weights` calls pick it up automatically.
 
 ```python
@@ -352,6 +353,15 @@ across refits.
 
 Call `clear_all_caches()` before destroying distributed process groups
 to avoid stale references.  This also finalizes NVSHMEM resources.
+
+## Failure recovery
+
+Transfers are not transactional. If a backend raises after execution starts,
+completed batches may already be visible while later tensors remain unchanged;
+cache refresh and the final barrier do not run. Keep the destination quiesced,
+discard that partial weight generation, and close the failed service before a
+full retry from known-good weights. Call `clear_service_cache()` when the public
+API was given a backend name, because that service is otherwise cached.
 
 ## Process Group Requirements
 

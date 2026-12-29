@@ -7,6 +7,7 @@ from unittest.mock import patch
 import pytest
 
 from megatron.core.models.hybrid.hybrid_layer_allocation import (
+    HybridLayerPattern,
     MTPSplit,
     ParsedHybridPattern,
     PipelineSplit,
@@ -15,11 +16,13 @@ from megatron.core.models.hybrid.hybrid_layer_allocation import (
     get_hybrid_total_layer_count,
     get_hybrid_total_pipeline_segment_count,
     get_layer_maps_from_layer_type_list,
+    get_layer_type_list_from_layer_config_list,
     parse_hybrid_layer_config_list,
     parse_hybrid_pattern,
     pattern_from_ratios,
     select_pipeline_segment,
     select_pipeline_segment_from_config_list,
+    select_pipeline_segment_pattern,
     validate_segment_layers,
 )
 from megatron.core.models.hybrid.layers import utils as layer_utils
@@ -163,10 +166,67 @@ class TestPatternFromRatios:
 
 
 @pytest.mark.internal
+class TestHybridLayerPattern:
+
+    def test_flat_layers_and_schedule_entries(self):
+        pattern = HybridLayerPattern.parse("M[*E]-")
+        assert pattern.layers == ("M", "*", "E", "-")
+        assert pattern.num_layers() == 4
+        assert pattern.schedule_group_sizes == (1, 2, 1)
+        assert list(pattern.groups()) == [("M",), ("*", "E"), ("-",)]
+        assert pattern.has_groups
+        assert str(pattern) == "M[*E]-"
+        assert not HybridLayerPattern.parse("M*E-").has_groups
+
+    def test_single_layer_groups_are_plain_layers(self):
+        pattern = HybridLayerPattern.parse("[M][E]")
+        assert pattern.schedule_group_sizes == (1, 1)
+        assert not pattern.has_groups
+        assert str(pattern) == "ME"
+
+    @pytest.mark.parametrize(
+        "start, stop, expected",
+        [(0, 1, "M"), (1, 3, "[*E]"), (0, 3, "M[*E]"), (3, 4, "-"), (1, 1, "")],
+    )
+    def test_slice_keeps_whole_groups(self, start, stop, expected):
+        assert str(HybridLayerPattern.parse("M[*E]-").slice(start, stop)) == expected
+
+    @pytest.mark.parametrize("start, stop", [(0, 2), (2, 4), (2, 3), (-1, 2), (0, 5), (3, 2)])
+    def test_slice_rejects_split_groups_and_bad_ranges(self, start, stop):
+        with pytest.raises(ValueError):
+            HybridLayerPattern.parse("M[*E]-").slice(start, stop)
+
+    @pytest.mark.parametrize(
+        "layers, sizes", [(("M", "E"), (1,)), (("E", "M"), (2,)), (("M",), (0, 1))]
+    )
+    def test_rejects_invalid_partitions(self, layers, sizes):
+        with pytest.raises(ValueError):
+            HybridLayerPattern(layers, sizes)
+
+
+@pytest.mark.internal
 class TestValidateSegmentLayers:
 
     def setup_method(self):
         self.config = _make_transformer_config()
+
+    def test_group_patterns(self):
+        """Brackets group schedule entries. Layer configs stay one per physical layer."""
+        result = validate_segment_layers("M[M*]-", self.config)
+        _assert_layer_config_types(result, "MM*-")
+        assert get_layer_type_list_from_layer_config_list(result) == ['M', 'M', '*', '-']
+        assert len({id(config) for config in result}) == len(result)
+
+    @pytest.mark.parametrize(
+        "group",
+        ["M*E", "M*-", "MGE", "M+E", "MD-", "*", "MCE", "MHE", "MWE", "MM", "**", "M*M*-", "-E"],
+    )
+    def test_group_patterns_parse(self, group):
+        """Groups keep each layer's own checkpoint key, so layer types may repeat."""
+        pattern = HybridLayerPattern.parse(f"[{group}]")
+        assert pattern.layers == tuple(group)
+        assert pattern.schedule_group_sizes == (len(group),)
+        _assert_layer_config_types(validate_segment_layers(f"[{group}]", self.config), group)
 
     def test_valid_patterns(self):
         """Test that valid segment patterns produce configs in the correct order."""
@@ -260,6 +320,10 @@ class TestValidateSegmentLayers:
         with pytest.raises(ValueError):
             validate_segment_layers("M/M", self.config)  # MTP separator not valid in a segment
         with pytest.raises(ValueError):
+            validate_segment_layers("M[[M]]", self.config)  # nested groups are not valid
+        with pytest.raises(ValueError):
+            validate_segment_layers("M[EM]", self.config)  # MoE must be last in a group
+        with pytest.raises(ValueError):
             # Not allowed to have both standard Attention and MLA/DSA
             validate_segment_layers("MDM*-", self.config)
         with pytest.raises(ValueError):
@@ -287,6 +351,8 @@ class TestGetHybridTotalLayerCount:
         assert get_hybrid_total_layer_count("M*M*") == 4
         assert get_hybrid_total_layer_count("MMMM") == 4
         assert get_hybrid_total_layer_count("M") == 1
+        assert get_hybrid_total_layer_count("[M*E]") == 3
+        assert get_hybrid_total_layer_count("M[M*]-") == 4
 
     def test_with_pipe_separators(self):
         assert get_hybrid_total_layer_count("M-M-|M-M*-") == 9
@@ -332,6 +398,8 @@ class TestParseHybridPattern:
         """Test patterns without MTP (no / separator)."""
         test_cases = [
             ("M*M*", "M*M*"),
+            ("[M*E]", "[M*E]"),
+            ("M[M*]-", "M[M*]-"),
             ("MMMM", "MMMM"),
             ("*M*M", "*M*M"),
             ("MM-*", "MM-*"),
@@ -416,10 +484,21 @@ class TestParseHybridPattern:
             "M*X*",  # X is not valid
             "MaMM",  # a is not valid
             "M*M*1",  # 1 is not valid
+            "M[M*]X",  # X is not valid after a group
         ]
         for pattern in invalid_patterns:
             with pytest.raises(ValueError, match="not a valid layer symbol"):
                 parse_hybrid_pattern(pattern)
+
+    def test_invalid_group_syntax(self):
+        with pytest.raises(ValueError, match="without a matching"):
+            parse_hybrid_pattern("M[M*")
+        with pytest.raises(ValueError, match="not supported"):
+            parse_hybrid_pattern("M[M[*]]")
+        with pytest.raises(ValueError, match="cannot be empty"):
+            parse_hybrid_pattern("M[]")
+        with pytest.raises(ValueError, match="must be the last"):
+            parse_hybrid_pattern("M[EM]")
 
     def test_invalid_symbols_in_mtp_pattern(self):
         """Test that invalid symbols in MTP pattern raise ValueError."""
@@ -625,6 +704,21 @@ class TestGetHybridLayerCounts:
             'W': 0,
         }
 
+    def test_group_pattern(self):
+        assert get_hybrid_layer_counts("M[M*]E") == {
+            '*': 1,
+            'C': 0,
+            'D': 0,
+            'G': 0,
+            'H': 0,
+            'K': 0,
+            'M': 2,
+            '+': 0,
+            '-': 0,
+            'E': 1,
+            'W': 0,
+        }
+
     def test_mtp_with_attention(self):
         # MTP pattern "*M" repeated 3 depths -> 3 attn + 3 mamba from MTP
         assert get_hybrid_layer_counts("MMMM/*M/*M/*M") == {
@@ -790,6 +884,21 @@ class TestSelectPipelineSegment:
             )
             _assert_layer_config_types(layer_configs, expected_pattern)
             assert offset == expected_offset, f"Failed for vp_stage={vp_stage}"
+
+    @patch('megatron.core.models.hybrid.hybrid_layer_allocation.log_on_each_pipeline_stage')
+    def test_group_segment_offsets(self, mock_log):
+        layer_configs, offset = select_pipeline_segment(
+            "[M*E]|M-", self.config, pp_group=None, vp_stage=1
+        )
+        _assert_layer_config_types(layer_configs, "M-")
+        assert offset == 3
+
+    @patch('megatron.core.models.hybrid.hybrid_layer_allocation.log_on_each_pipeline_stage')
+    def test_group_segment_pattern(self, mock_log):
+        segment, offset = select_pipeline_segment_pattern("M-|[M*E]-", pp_group=None, vp_stage=1)
+        assert str(segment) == "[M*E]-"
+        assert segment.schedule_group_sizes == (3, 1)
+        assert offset == 2
 
     @patch('megatron.core.models.hybrid.hybrid_layer_allocation.log_on_each_pipeline_stage')
     def test_empty_segment(self, mock_log):
@@ -1036,6 +1145,15 @@ class TestSelectPipelineSegmentLegacyFallback:
             mock_warn.assert_called_once()
             call_args = mock_warn.call_args
             assert "DEPRECATION" in call_args[0][2]
+
+    def test_auto_split_keeps_groups_whole(self):
+        layers, offset = self._call_for_rank("[M*][M*]", pp_rank=1, pp_size=2)
+        _assert_layer_config_types(layers, "M*")
+        assert offset == 2
+
+    def test_auto_split_rejects_splitting_a_group(self):
+        with pytest.raises(ValueError, match="split a bracketed"):
+            self._call_for_rank("[M*M*]", pp_rank=0, pp_size=2)
 
     def test_all_ranks_cover_full_pattern(self):
         """All ranks together should reconstruct the original layer list."""

@@ -205,8 +205,17 @@ def get_compute_units():
     return NUM_SMS
 
 
-def matmul_persistent(a: torch.Tensor, b: torch.Tensor, bias: torch.Tensor | None = None):
-    """Persistent matmul kernel used by batch-invariant GEMM."""
+def matmul_persistent(
+    a: torch.Tensor,
+    b: torch.Tensor,
+    bias: torch.Tensor | None = None,
+    out: torch.Tensor | None = None,
+):
+    """Persistent matmul kernel used by batch-invariant GEMM.
+
+    With ``out`` (a 2-D [M, N] tensor of ``a``'s dtype, any strides), the result is written
+    there, e.g. straight into a symmetric-memory buffer; the bits do not depend on it.
+    """
     # Check constraints.
     assert a.shape[1] == b.shape[0], "Incompatible dimensions"
     assert a.dtype == b.dtype, "Incompatible dtypes"
@@ -218,8 +227,11 @@ def matmul_persistent(a: torch.Tensor, b: torch.Tensor, bias: torch.Tensor | Non
     M, K = a.shape
     K, N = b.shape
     dtype = a.dtype
-    # Allocates output.
-    c = torch.empty((M, N), device=a.device, dtype=dtype)
+    if out is None:
+        c = torch.empty((M, N), device=a.device, dtype=dtype)
+    else:
+        assert out.shape == (M, N) and out.dtype == dtype, "out must be [M, N] of a's dtype"
+        c = out
 
     # 1D launch kernel where each block gets its own program.
     def grid(META):
@@ -533,6 +545,12 @@ def mm_batch_invariant(a, b):
     return matmul_persistent(a, b)
 
 
+def mm_out_batch_invariant(a, b, *, out):
+    """Batch-invariant replacement for `aten::mm.out`: same bits as `mm_batch_invariant`,
+    written into ``out`` (so `torch.matmul(..., out=buffer)` needs no extra copy)."""
+    return matmul_persistent(a, b, out=out)
+
+
 def addmm_batch_invariant(bias, a, b):
     """Batch-invariant replacement for `aten::addmm` (the "triton" backend)."""
     return matmul_persistent(a, b, bias=bias)
@@ -843,30 +861,24 @@ class BatchInvariantTEGemmFn(torch.autograd.Function):
         transa = layout[0].upper() == "T"
         transb = layout[1].upper() == "T"
 
-        opA = A.transpose(0, 1) if transa else A  # [K, O] or [I, O]
+        # TE flattens the outer dims of both operands before applying the layout's transposes,
+        # and its output keeps B's leading dims unless B is transposed.
+        if A.dim() < 2 or B.dim() < 2:
+            raise ValueError(
+                f"TE GEMM operands must have at least two dimensions: {A.shape}, {B.shape}"
+            )
+        A_2d = A.reshape(-1, A.shape[-1]) if A.dim() > 2 else A
+        B_2d = B.reshape(-1, B.shape[-1]) if B.dim() > 2 else B
+
+        opA = A_2d.transpose(0, 1) if transa else A_2d  # [K, O] or [I, O]
         # Triton's persistent GEMM consumes the operand strides directly. A
         # contiguous copy here materializes large TE projection weights on
         # every forward, including each CUDA-graph replay. Non-transposed
         # layouts retain their existing behavior.
         if not transa:
             opA = opA.contiguous()
-        opB = B.transpose(0, 1).contiguous() if transb else B.contiguous()  # [..., K]
-
-        # Flatten opA to 2D if needed (weight tensors should be 2D, but validate)
-        if opA.dim() > 2:
-            opA = opA.reshape(-1, opA.shape[-1])
-        elif opA.dim() < 2:
-            raise ValueError(f"opA has insufficient dimensions: {opA.shape}")
-        assert opA.dim() == 2, f"opA must be 2D, got shape {opA.shape}"
-
-        # Flatten all leading dims of opB except the last feature dim to match TE behavior
-        if opB.dim() >= 2:
-            leading_shape = opB.shape[:-1]
-            K = opB.shape[-1]
-            opB_2d = opB.reshape(-1, K)
-        else:
-            leading_shape = ()
-            opB_2d = opB
+        opB_2d = B_2d.transpose(0, 1).contiguous() if transb else B_2d.contiguous()  # [N, K]
+        leading_shape = opB_2d.shape[:-1] if transb else B.shape[:-1]
 
         # Perform GEMM: (N_total, K) @ (K, O) -> (N_total, O)
         base_2d = mm_batch_invariant(opB_2d, opA)
@@ -901,9 +913,11 @@ class BatchInvariantTEGemmFn(torch.autograd.Function):
         transb = ctx.transb
         leading_shape = ctx.leading_shape
 
-        # Reconstruct opA/opB for gradients
-        opA = A.transpose(0, 1).contiguous() if transa else A  # [K, O]
-        opB = B.transpose(0, 1).contiguous() if transb else B  # [..., K]
+        # Reconstruct opA/opB for gradients, flattening outer dims first as in forward
+        A_2d = A.reshape(-1, A.shape[-1]) if A.dim() > 2 else A
+        B_2d = B.reshape(-1, B.shape[-1]) if B.dim() > 2 else B
+        opA = A_2d.transpose(0, 1).contiguous() if transa else A_2d  # [K, O]
+        opB = B_2d.transpose(0, 1).contiguous() if transb else B_2d  # [N, K]
 
         # Flatten grad_output to 2D to mirror forward flatten
         if grad_output.dim() >= 2 and isinstance(leading_shape, tuple) and len(leading_shape) > 0:
@@ -918,23 +932,21 @@ class BatchInvariantTEGemmFn(torch.autograd.Function):
         d_opB_2d = grad_out_2d.matmul(opA.transpose(0, 1).contiguous())
         d_opA = opB.reshape(-1, opB.shape[-1]).transpose(0, 1).contiguous().matmul(grad_out_2d)
 
-        # Reshape d_opB back to original opB shape
-        d_opB = (
-            d_opB_2d.reshape(*leading_shape, d_opB_2d.shape[-1])
-            if grad_output.dim() >= 2
-            else d_opB_2d
-        )
-
-        # Map back to dA, dB based on trans flags
+        # Map back to dA, dB based on trans flags, then restore the operands' outer dims
         if transa:
             dA = d_opA.transpose(0, 1).contiguous()
         else:
             dA = d_opA
 
         if transb:
-            dB = d_opB.transpose(0, 1).contiguous()
+            dB = d_opB_2d.transpose(0, 1).contiguous()
         else:
-            dB = d_opB
+            dB = d_opB_2d
+
+        if A.dim() > 2:
+            dA = dA.reshape(A.shape)
+        if B.dim() > 2:
+            dB = dB.reshape(B.shape)
 
         # Bias grad along last dimension of Y, if bias was added in forward
         if ctx.bias_present:
@@ -1008,7 +1020,8 @@ def _te_apply_normalization_patched(
         ln_out.copy_(out_fp32)
     else:
         ln_out = out_fp32.to(output_dtype)
-    return ln_out, None, rsigma.squeeze(-1)
+    # TE's rmsnorm backward requires a 1-D [rows] rsigma, whatever the input's rank.
+    return ln_out, None, rsigma.reshape(-1)
 
 
 def _te_general_gemm_patched(*args, **kwargs) -> List[torch.Tensor]:
@@ -1041,6 +1054,13 @@ def _te_general_gemm_patched(*args, **kwargs) -> List[torch.Tensor]:
             "Batch-invariant GEMM does not support Userbuffers/overlap "
             "(extra_output/ub/ub_type/bulk_overlap)."
         )
+
+    if grad and layout.upper() == "NT":
+        # Weight gradients reduce over tokens rather than the forward's K axis.
+        # Keep TE's native backward, including FP32 main_grad and accumulation;
+        # the replacement below rounds to the input dtype and overwrites out.
+        # Native GEMMs retain the workspace pin installed by this mode.
+        return _TE_GENERAL_GEMM_ORIG(*args, **kwargs)
 
     # Compute via autograd-aware function matching TE's layout semantics
     result = BatchInvariantTEGemmFn.apply(A, B, bias if not grad else None, out_dtype, layout)
@@ -1152,7 +1172,14 @@ _TE_NATIVE_WORKSPACE_BYTES = 1024
 # Originals saved by _enable_te_native_workspace_starvation for restoration.
 _TE_WORKSPACE_SIZE_FN_ORIG = None
 _TE_GROUPED_WORKSPACE_FN_ORIG = None
-_TE_NATIVE_ENV_ORIG: dict = {}
+
+# Originals saved by _enable_aten_gemm_workspace_starvation for restoration.
+_ATEN_GEMM_ENV_ORIG: dict = {}
+_ATEN_GEMM_CUBLASLT_WORKSPACE_ORIG = None
+_ATEN_GEMM_BLAS_ORIG = None
+_ATEN_GEMM_FALLBACK_FILTER = None
+# How PyTorch's warning starts when cuBLASLt fails a GEMM and PyTorch reruns it on cuBLAS.
+_CUBLASLT_FALLBACK_WARNING = "bgemm_internal_cublaslt error"
 
 
 def te_supports_batch_invariant_grouped_gemm(device: int | None = None) -> bool:
@@ -1181,52 +1208,119 @@ def _get_te_native_grouped_workspace(device: int, layout: str) -> torch.Tensor:
     return torch.empty(_TE_WORKSPACE_SIZE_FN_ORIG(), dtype=torch.uint8, device=device)
 
 
-def _enable_te_native_workspace_starvation(workspace_bytes: int = _TE_NATIVE_WORKSPACE_BYTES):
-    """Make the NATIVE cuBLASLt GEMM kernels batch-invariant via workspace starvation.
+def _enable_aten_gemm_workspace_starvation():
+    """Keep the aten GEMMs that a backend leaves native from splitting K.
 
-    cuBLASLt selects split-K reduction variants per M (the co-batch token count),
+    cuBLAS(Lt) selects split-K reduction variants per M (the co-batch token count),
     which changes the fp32 accumulation order across batch compositions. Split-K
-    variants require workspace; starving the workspace to ~1KB disqualifies them,
-    pinning every M to the same serial-K reduction recipe — batch-invariant at
-    native kernel speed, with no kernel substitution. (Tile shape selection may
-    still vary with M, but M/N tiling does not affect bits: bf16 products are
-    exact in fp32, so only the K-reduction order matters.)
+    variants require workspace; starving the workspace disqualifies them, pinning
+    every M to the same serial-K reduction recipe with the native kernels. (Tile shape
+    selection may still vary with M, but M/N tiling does not affect bits: bf16
+    products are exact in fp32, so only the K-reduction order matters.)
 
-    Two knobs must both land:
-    - cuBLASLt env pins for kernels that honor them (set before first use).
-    - Transformer Engine's own workspace: TE (<= 2.15 verified) hardcodes 32MiB in
-      get_cublas_workspace_size_bytes() and ignores CUBLASLT_WORKSPACE_SIZE, so the
-      env pin alone never engages for TE-launched GEMMs — patch the size fn and
-      clear its lru_cache.
+    te_native leaves every aten GEMM native; triton replaces aten::mm and aten::addmm
+    but leaves aten::bmm and aten::baddbmm, which einsum lowers to.
+    Three knobs must all land:
+    - A zero cuBLASLt workspace. PyTorch >= 2.14 looks the size up at every GEMM, so
+      setting it with torch.backends.cuda.cublaslt_workspace_size holds however late
+      the mode is enabled. Earlier versions read CUBLASLT_WORKSPACE_SIZE once, at
+      cuBLASLt's first GEMM, so there the mode must be enabled before the first GEMM.
+      The env var is pinned on every version, which also covers child processes.
+    - PyTorch's preferred BLAS library: on CUDA it defaults to cuBLAS, whose workspace
+      the env pin does not starve. Prefer cuBLASLt. This relies on
+      torch.backends.cuda.preferred_blas_library, which PyTorch marks experimental.
+    - When cuBLASLt fails a GEMM, PyTorch warns and reruns it on cuBLAS with its full
+      workspace. Raise that warning as an error while the mode is on, so a GEMM cannot
+      lose invariance silently.
+
+    Not covered: fp32 and fp64 matrix-vector and dot products (torch.mv, a matmul
+    with a 1-D operand), which PyTorch always runs on cuBLAS.
     """
     import logging
     import os
 
-    global _TE_GROUPED_WORKSPACE_FN_ORIG, _TE_WORKSPACE_SIZE_FN_ORIG
+    global _ATEN_GEMM_CUBLASLT_WORKSPACE_ORIG, _ATEN_GEMM_BLAS_ORIG, _ATEN_GEMM_FALLBACK_FILTER
     logger = logging.getLogger(__name__)
 
+    cublaslt_workspace_size = getattr(torch.backends.cuda, "cublaslt_workspace_size", None)
+    if not torch.cuda.is_available():
+        cublaslt_workspace_size = None
+    if cublaslt_workspace_size is not None and _ATEN_GEMM_CUBLASLT_WORKSPACE_ORIG is None:
+        # Read the size before the env pin below, so disabling the mode restores what
+        # cuBLASLt used before it. The explicit size takes precedence over the env var.
+        _ATEN_GEMM_CUBLASLT_WORKSPACE_ORIG = cublaslt_workspace_size()
+        cublaslt_workspace_size(0)
     # CUBLASLT_WORKSPACE_SIZE must be pinned (not setdefault): a preset value
     # (e.g. from a determinism launcher) large enough for split-K would make
-    # te_native silently non-invariant on the aten GEMM path.
+    # the mode silently non-invariant on the aten GEMM path.
     for var, pinned in (("CUBLASLT_WORKSPACE_SIZE", "0"),):
         prev = os.environ.get(var)
         if prev is not None and prev != pinned:
             logger.warning(
-                "te_native batch-invariant backend overriding %s=%s with %s "
+                "Batch-invariant mode overriding %s=%s with %s "
                 "(split-K disqualification requires a starved workspace).",
                 var,
                 prev,
                 pinned,
             )
-        _TE_NATIVE_ENV_ORIG[var] = prev
+        _ATEN_GEMM_ENV_ORIG[var] = prev
         os.environ[var] = pinned
-    if torch.cuda.is_initialized():
+    if cublaslt_workspace_size is None and torch.cuda.is_initialized():
         logger.warning(
-            "te_native backend enabled after CUDA initialization; cuBLASLt "
-            "handles created earlier may retain their original workspace and "
-            "remain batch-variant. Enable batch-invariant mode before the "
-            "first GEMM."
+            "Batch-invariant mode enabled after CUDA initialization on a PyTorch "
+            "without torch.backends.cuda.cublaslt_workspace_size: if cuBLASLt already "
+            "ran a GEMM, it keeps its workspace, and aten GEMMs may split K and remain "
+            "batch-variant. Enable batch-invariant mode before the first GEMM."
         )
+    if _ATEN_GEMM_BLAS_ORIG is None and torch.cuda.is_available():
+        _ATEN_GEMM_BLAS_ORIG = torch.backends.cuda.preferred_blas_library()
+        torch.backends.cuda.preferred_blas_library("cublaslt")
+    if _ATEN_GEMM_FALLBACK_FILTER is None:
+        caller_filters = list(warnings.filters)
+        warnings.filterwarnings("error", message=_CUBLASLT_FALLBACK_WARNING, category=UserWarning)
+        _ATEN_GEMM_FALLBACK_FILTER = warnings.filters[0]
+        # filterwarnings drops an equal rule the caller installed before prepending its own.
+        # Keep the caller's rules as they were, behind the mode's, so that disabling the mode
+        # removes only the mode's rule and the caller's policy and precedence survive.
+        warnings.filters[1:] = caller_filters
+
+
+def _disable_aten_gemm_workspace_starvation():
+    """Restore the warning filters, BLAS library, workspace and env set for native aten GEMMs."""
+    import os
+
+    global _ATEN_GEMM_CUBLASLT_WORKSPACE_ORIG, _ATEN_GEMM_BLAS_ORIG, _ATEN_GEMM_FALLBACK_FILTER
+    if _ATEN_GEMM_FALLBACK_FILTER is not None:
+        # Match by identity: a caller's rule can equal the mode's, and must stay.
+        for i, rule in enumerate(warnings.filters):
+            if rule is _ATEN_GEMM_FALLBACK_FILTER:
+                del warnings.filters[i]
+                break
+        _ATEN_GEMM_FALLBACK_FILTER = None
+    if _ATEN_GEMM_BLAS_ORIG is not None:
+        torch.backends.cuda.preferred_blas_library(_ATEN_GEMM_BLAS_ORIG)
+        _ATEN_GEMM_BLAS_ORIG = None
+    if _ATEN_GEMM_CUBLASLT_WORKSPACE_ORIG is not None:
+        torch.backends.cuda.cublaslt_workspace_size(_ATEN_GEMM_CUBLASLT_WORKSPACE_ORIG)
+        _ATEN_GEMM_CUBLASLT_WORKSPACE_ORIG = None
+    for var, prev in _ATEN_GEMM_ENV_ORIG.items():
+        if prev is None:
+            os.environ.pop(var, None)
+        else:
+            os.environ[var] = prev
+    _ATEN_GEMM_ENV_ORIG.clear()
+
+
+def _enable_te_native_workspace_starvation(workspace_bytes: int = _TE_NATIVE_WORKSPACE_BYTES):
+    """Make Transformer Engine's NATIVE cuBLASLt GEMMs batch-invariant via workspace starvation.
+
+    The mechanism of _enable_aten_gemm_workspace_starvation (a starved workspace
+    disqualifies split-K), applied to TE's own workspace: TE (<= 2.15 verified)
+    hardcodes 32MiB in get_cublas_workspace_size_bytes() and ignores
+    CUBLASLT_WORKSPACE_SIZE, so the env pin alone never engages for TE-launched
+    GEMMs — patch the size fn and clear its lru_cache.
+    """
+    global _TE_GROUPED_WORKSPACE_FN_ORIG, _TE_WORKSPACE_SIZE_FN_ORIG
     try:
         import transformer_engine.pytorch.cpp_extensions.gemm as _te_gemm_mod
 
@@ -1253,9 +1347,7 @@ def _enable_te_native_workspace_starvation(workspace_bytes: int = _TE_NATIVE_WOR
 
 
 def _disable_te_native_workspace_starvation():
-    """Restore the TE workspace function and env pinned by the te_native backend."""
-    import os
-
+    """Restore the TE workspace functions patched by the te_native backend."""
     global _TE_GROUPED_WORKSPACE_FN_ORIG, _TE_WORKSPACE_SIZE_FN_ORIG
     if _TE_GROUPED_WORKSPACE_FN_ORIG is not None:
         _get_te_native_grouped_workspace.cache_clear()
@@ -1278,12 +1370,6 @@ def _disable_te_native_workspace_starvation():
         except ImportError:
             pass
         _TE_WORKSPACE_SIZE_FN_ORIG = None
-    for var, prev in _TE_NATIVE_ENV_ORIG.items():
-        if prev is None:
-            os.environ.pop(var, None)
-        else:
-            os.environ[var] = prev
-    _TE_NATIVE_ENV_ORIG.clear()
 
 
 _BATCH_INVARIANT_COLLECTIVE = "ordered"
@@ -1310,6 +1396,9 @@ def enable_batch_invariant_mode(backend: str = "te_native", collective: str = "o
             Triton `matmul_persistent` kernel (works for bf16/fp16/fp32 and on any
             CUDA device). Both keep TE's native grouped GEMMs under the same
             workspace starvation. "deepgemm" is deprecated and runs as "te_native".
+            The aten GEMMs a backend leaves native (all of them for "te_native";
+            `aten::bmm`/`aten::baddbmm`, which einsum lowers to, for "triton")
+            run on cuBLASLt with a starved workspace.
     """
     global _batch_invariant_MODE, _batch_invariant_LIB, _BATCH_INVARIANT_BACKEND
     global _BATCH_INVARIANT_COLLECTIVE
@@ -1327,12 +1416,16 @@ def enable_batch_invariant_mode(backend: str = "te_native", collective: str = "o
     dispatch_key = getattr(torch.accelerator.current_accelerator(), "type", "cpu").upper()
     _batch_invariant_MODE = True
     _batch_invariant_LIB = torch.library.Library("aten", "IMPL")
-    # Native cuBLASLt GEMMs are batch-invariant under a starved workspace (split-K
+    # Every backend leaves aten GEMMs native: te_native all of them, triton aten::bmm
+    # and aten::baddbmm. Keep those from splitting K.
+    _enable_aten_gemm_workspace_starvation()
+    # TE's native cuBLASLt GEMMs are batch-invariant under a starved workspace too (split-K
     # disqualified => fixed K-reduction recipe at every M). te_native relies on it for
-    # every GEMM; under "triton" it covers the GEMMs not substituted, TE's grouped GEMMs.
+    # every TE GEMM; under "triton" it covers the TE GEMMs not substituted, the grouped GEMMs.
     _enable_te_native_workspace_starvation()
     if backend != "te_native":
         _batch_invariant_LIB.impl("aten::mm", mm_batch_invariant, dispatch_key)
+        _batch_invariant_LIB.impl("aten::mm.out", mm_out_batch_invariant, dispatch_key)
         _batch_invariant_LIB.impl("aten::addmm", addmm_batch_invariant, dispatch_key)
     _batch_invariant_LIB.impl("aten::_log_softmax", _log_softmax_batch_invariant, dispatch_key)
     _batch_invariant_LIB.impl("aten::mean.dim", mean_batch_invariant, dispatch_key)
@@ -1366,6 +1459,7 @@ def disable_batch_invariant_mode():
     # Restore Transformer Engine kernels if previously patched
     _te_unpatch_for_batch_invariant()
     _disable_te_native_workspace_starvation()
+    _disable_aten_gemm_workspace_starvation()
     _unpin_mamba_autotuners()
 
 

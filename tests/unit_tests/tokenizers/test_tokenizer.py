@@ -16,9 +16,13 @@ from megatron.core.tokenizers import MegatronTokenizer
 from megatron.core.tokenizers.text import MegatronTokenizerText
 from megatron.core.tokenizers.text.libraries.bytelevel_tokenizer import ByteLevelTokenizer
 from megatron.core.tokenizers.text.libraries.sft_tokenizer import IGNORE_INDEX
+from megatron.core.tokenizers.utils import check_if_safe_class
 from megatron.core.tokenizers.utils.build_tokenizer import build_tokenizer
 
 try:
+    from tokenizers import Tokenizer, models, pre_tokenizers
+    from transformers import PreTrainedTokenizerFast
+
     from megatron.core.tokenizers.text.libraries.huggingface_tokenizer import (
         HAVE_TRANSFORMERS,
         HuggingFaceTokenizer,
@@ -549,6 +553,28 @@ def test_hf_ids_to_text_eos_with_include_and_remove_special_tokens(
 
 
 @pytest.mark.skipif(not HAVE_TRANSFORMERS, reason="transformers not installed")
+def test_hf_ids_to_text_removes_only_special_tokens(tmp_path):
+    """Removal drops the special-tokens map, not every added token flagged special."""
+    vocab = {"[UNK]": 0, "hello": 1, "world": 2, "<eos>": 3}
+    backend = Tokenizer(models.WordLevel(vocab=vocab, unk_token="[UNK]"))
+    backend.pre_tokenizer = pre_tokenizers.Whitespace()
+    PreTrainedTokenizerFast(
+        tokenizer_object=backend, unk_token="[UNK]", eos_token="<eos>"
+    ).save_pretrained(tmp_path)
+    tokenizer = HuggingFaceTokenizer(str(tmp_path), additional_special_tokens=["<extra>"])
+    tokenizer.tokenizer.add_tokens(["<think>"], special_tokens=True)
+
+    extra, think = tokenizer.tokens_to_ids(["<extra>", "<think>"])
+    # The last id is outside the vocabulary, so it has no token.
+    ids = [1, 3, extra, 2, think, 0, len(tokenizer.tokenizer) + 5]
+    assert tokenizer.ids_to_text(ids, remove_special_tokens=True) == "hello world <think>"
+    assert (
+        tokenizer.ids_to_text(ids, remove_special_tokens=False)
+        == "hello <eos> <extra> world <think> [UNK]"
+    )
+
+
+@pytest.mark.skipif(not HAVE_TRANSFORMERS, reason="transformers not installed")
 @pytest.mark.parametrize("skip_special_tokens", [True, False])
 def test_hf_detokenize_skip_special_tokens(skip_special_tokens):
     """Test that MegatronTokenizerText.detokenize forwards skip_special_tokens correctly."""
@@ -746,6 +772,7 @@ def test_write_metadata_hf(tmp_path):
         tokenizer_library=tokenizer_library,
         tokenizer_class=CustomTokenizerClass,
         overwrite=True,
+        trust_remote_class=True,
     )
 
     with open(metadata_path, "r") as f:
@@ -809,14 +836,82 @@ def test_own_metadata_class(tmp_path):
         tokenizer_library=tokenizer_library,
         tokenizer_class=CustomTokenizerClass,
         overwrite=True,
+        trust_remote_class=True,
     )
 
     # Load tokenizer with custom class
     tokenizer = MegatronTokenizer.from_pretrained(
-        tokenizer_path=tokenizer_path, metadata_path=metadata_path
+        tokenizer_path=tokenizer_path, metadata_path=metadata_path, trust_remote_class=True
     )
 
     assert isinstance(tokenizer, CustomTokenizerClass)
+
+
+def test_check_if_safe_class():
+    safe_path = MegatronTokenizerText.__module__
+    # Safe classes and a missing class (default is used) always pass.
+    check_if_safe_class(MegatronTokenizerText)
+    check_if_safe_class(None)
+    check_if_safe_class("MegatronTokenizerText", tokenizer_class_path=safe_path)
+
+    # Unsafe classes are rejected unless explicitly trusted.
+    with pytest.raises(ValueError, match="CustomTokenizerClass"):
+        check_if_safe_class(CustomTokenizerClass)
+    with pytest.raises(ValueError, match="CustomTokenizerClass"):
+        check_if_safe_class(
+            "CustomTokenizerClass", tokenizer_class_path=CustomTokenizerClass.__module__
+        )
+    check_if_safe_class(CustomTokenizerClass, trust_remote_class=True)
+    check_if_safe_class(
+        "CustomTokenizerClass",
+        trust_remote_class=True,
+        tokenizer_class_path=CustomTokenizerClass.__module__,
+    )
+
+    # A safe class name from a different module must not be trusted.
+    with pytest.raises(ValueError):
+        check_if_safe_class("MegatronTokenizerText", tokenizer_class_path="evil.module")
+
+
+@pytest.mark.parametrize("value", ["false", "False", "0", "true", 1, "yes"])
+def test_non_bool_trust_remote_class_rejected(value):
+    # Only a real ``True`` may enable custom classes; truthy strings/ints must be rejected.
+    with pytest.raises(ValueError, match="CustomTokenizerClass"):
+        check_if_safe_class(CustomTokenizerClass, trust_remote_class=value)
+    with pytest.raises(ValueError, match="CustomTokenizerClass"):
+        check_if_safe_class(
+            "CustomTokenizerClass",
+            trust_remote_class=value,
+            tokenizer_class_path="nonexistent.module_should_not_import",
+        )
+
+
+def test_unsafe_class_requires_trust(tmp_path):
+    tokenizer_path = str(tmp_path)
+    metadata_path = str(tmp_path / "test_metadata.json")
+    with pytest.raises(ValueError, match="not safe"):
+        MegatronTokenizer.write_metadata(
+            tokenizer_path=tokenizer_path,
+            metadata_path=metadata_path,
+            tokenizer_library="huggingface",
+            tokenizer_class=CustomTokenizerClass,
+        )
+
+    # A metadata file naming an unsafe class cannot authorize itself.
+    with open(metadata_path, "w") as f:
+        json.dump(
+            {
+                "library": "huggingface",
+                "class_name": "CustomTokenizerClass",
+                "class_path": CustomTokenizerClass.__module__,
+                "trust_remote_class": True,
+            },
+            f,
+        )
+    with pytest.raises(ValueError, match="not safe"):
+        MegatronTokenizer.from_pretrained(
+            tokenizer_path=tokenizer_path, metadata_path=metadata_path
+        )
 
 
 def test_multimodal_tokenizer():

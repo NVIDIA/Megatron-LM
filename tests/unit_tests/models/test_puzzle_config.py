@@ -41,6 +41,7 @@ def test_small_puzzle_forward_backward():
             moe_shared_expert_intermediate_size=64,
             moe_shared_expert_overlap=False,
             moe_grouped_gemm=True,
+            moe_token_dispatcher_type="alltoall",
             activation_func=squared_relu,
             normalization="RMSNorm",
             add_bias_linear=False,

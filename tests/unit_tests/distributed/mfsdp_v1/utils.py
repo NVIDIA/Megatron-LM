@@ -72,6 +72,7 @@ def make_moe_args_model_and_optimizer(ut_filename, **overrides):
         hidden_dropout=0.0,
         attention_dropout=0.0,
         num_experts=4,
+        moe_token_dispatcher_type="alltoall",
         moe_shared_expert_intermediate_size=256,
         moe_layer_freq=[0, 0, 1, 1],
         moe_permute_fusion=True,

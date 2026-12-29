@@ -14,6 +14,7 @@ from megatron.training import async_utils, global_vars, training
 from megatron.training.argument_utils import (
     checkpoint_config_from_args,
     inference_cfg_container_from_args,
+    pretrain_cfg_container_from_args,
     project_checkpoint_policy,
 )
 from megatron.training.arguments import parse_args, validate_args
@@ -21,6 +22,7 @@ from megatron.training.config import (
     CheckpointConfig,
     InferenceConfigContainer,
     InferenceSetupConfig,
+    RLConfig,
 )
 from megatron.training.utils import common_utils
 
@@ -324,11 +326,48 @@ def test_legacy_checkpoint_gloo_requirement_follows_optimizer_kind(run_config, o
         with pytest.raises(AssertionError):
             run_config.validate()
     else:
-        run_config.validate()
-        # Validation accepts the future layer-wise path without resolving it in place.
+        # The gloo rule lets the future layer-wise path through; the optimizer section then
+        # rejects the legacy torch format, which does not save the layer-wise state.
+        with pytest.raises(ValueError, match="--ckpt-format torch does not save"):
+            run_config.validate()
+        # Validation does not resolve the layer-wise path in place.
         assert run_config.optimizer.optimizer == optimizer
         assert run_config.optimizer.use_distributed_optimizer is True
         assert run_config.optimizer.use_layer_wise_distributed_optimizer is False
+
+
+@pytest.mark.parametrize(
+    "optimizer, convert_format, save_optim, skip_train, rejected",
+    [
+        ("muon", "torch", True, False, True),
+        ("dist_muon", "torch", True, False, True),
+        # The sharded format saves the layer-wise state.
+        ("muon", "torch_dist", True, False, False),
+        # A model-only conversion, or one that builds no optimizer, saves no optimizer state.
+        ("muon", "torch", False, False, False),
+        ("muon", "torch", True, True, False),
+        # The standard DistributedOptimizer keeps its legacy parameter-state save.
+        ("adam", "torch", True, False, False),
+    ],
+)
+def test_torch_conversion_rejects_saving_layer_wise_optimizer_state(
+    run_config, optimizer, convert_format, save_optim, skip_train, rejected
+):
+    run_config.optimizer.optimizer = optimizer
+    run_config.optimizer.use_distributed_optimizer = True
+    run_config.checkpoint = CheckpointConfig(
+        load="/ckpt",
+        ckpt_convert_format=convert_format,
+        ckpt_convert_save="/converted",
+        save_optim=save_optim,
+    )
+    run_config.validation.skip_train = skip_train
+
+    if rejected:
+        with pytest.raises(ValueError, match="--ckpt-convert-format torch does not save"):
+            run_config.validate()
+    else:
+        run_config.validate()
 
 
 def test_inference_container_does_not_require_training_wrappers():
@@ -376,7 +415,8 @@ def test_finalize_derives_the_conversion_exit_flag_once(
     assert len(warnings_log) == (0 if inference else 1)
 
 
-def test_the_invalid_combinations_are_errors_not_flips(monkeypatch, run_config, warnings_log):
+@pytest.mark.parametrize("skip", ["skip_train", "rl_skip_optimizer"])
+def test_the_invalid_combinations_are_errors_not_flips(monkeypatch, run_config, warnings_log, skip):
     """What validate_args used to warn about and rewrite is rejected by validate() (as
     Megatron-Bridge does): an asynchronous distributed save without the persistent worker, a
     replication jump without replication. The legacy conditions still bound the rules."""
@@ -395,16 +435,46 @@ def test_the_invalid_combinations_are_errors_not_flips(monkeypatch, run_config, 
     zero_jump.validate()
     zero_jump.finalize()
     assert zero_jump.checkpoint.replication_jump == 0
-    # --skip-train only evaluates, under an RL step too (rollout collection without updates is
-    # --rl-rollout-only, which keeps its optimizer): the optimizer load is disabled, once.
-    run_config.validation.skip_train = True
+    # A run that builds no optimizer has no optimizer state to load: --skip-train (under an RL
+    # step too) and --rl-skip-optimizer disable the load, once.
+    run_config.validation.skip_train = skip == "skip_train"
     run_config.rl.perform_rl_step = True
+    run_config.rl.rl_skip_optimizer = skip == "rl_skip_optimizer"
     run_config.train.micro_batch_size = 1
     monkeypatch.setattr(global_vars, "_GLOBAL_ARGS", Namespace(batch_parallel_size=1))
-    monkeypatch.setattr(run_config, "_validate_rl_config", lambda *a, **k: None)
+    monkeypatch.setattr(type(run_config), "_validate_rl_config", lambda *a, **k: None)
     run_config.finalize()
     assert run_config.checkpoint.load_optim is False
-    assert warnings_log == ['enabling --no-load-optim when skipping training.']
+    assert warnings_log == ['enabling --no-load-optim: the run builds no optimizer.']
+
+
+@pytest.mark.parametrize("cli", [False, True], ids=["native", "cli"])
+def test_a_run_without_an_optimizer_accepts_the_streaming_load(run_config, warnings_log, cli):
+    """--stream-ckpt-dequant requires load_optim off; it is left unset here. A rollout-only run is
+    rejected while it builds its optimizer and accepted under --rl-skip-optimizer: validate() checks
+    the load policy finalize() derives, which validate_args has already derived on the CLI."""
+
+    def container(**skips):
+        rl = dict(perform_rl_step=True, rl_rollout_only=True, **skips)
+        if cli:
+            flags = ["--" + name.replace("_", "-") for name in rl]
+            args = _validated("--stream-ckpt-dequant", "--train-iters", "10", *flags)
+            return pretrain_cfg_container_from_args(args)
+        run_config.checkpoint = CheckpointConfig(stream_ckpt_dequant=True)
+        run_config.rl = RLConfig(**rl)
+        run_config.train.micro_batch_size, run_config.train.train_iters = 1, 10
+        return run_config
+
+    with pytest.raises(AssertionError, match="requires --no-load-optim"):
+        container(rl_skip_trainer_logprobs=True).validate()
+    cfg = container(rl_skip_optimizer=True, rl_skip_trainer_logprobs=True)
+    before = asdict(cfg.checkpoint)
+    cfg.validate()
+    assert asdict(cfg.checkpoint) == before and cfg.checkpoint.load_optim is (not cli)
+    cfg.finalize()
+    cfg.finalize()
+    assert cfg.checkpoint.load_optim is False
+    assert len(warnings_log) == (0 if cli else 1)
 
 
 def test_set_global_variables_finalizes_an_inference_container(monkeypatch):
@@ -506,7 +576,7 @@ def test_autoresume_saves_only_when_the_section_has_a_save_directory(
     run_config.checkpoint.save = "/section/save" if section_saves else None
     args = _validated()
     args.save = None if section_saves else "/namespace/save"
-    monkeypatch.setattr(common_utils, "get_args", lambda: args)
+    monkeypatch.setattr(global_vars, "_GLOBAL_ARGS", args)
     autoresume = SimpleNamespace(termination_requested=lambda: True, request_resume=Mock())
     monkeypatch.setattr(common_utils, "get_adlr_autoresume", lambda: autoresume)
     monkeypatch.setattr(
@@ -586,7 +656,7 @@ def test_the_cli_gloo_check_sees_the_rewritten_distributed_optimizer(monkeypatch
         "--dist-ckpt-optim-fully-reshardable",
         "--distrib-optim-fully-reshardable-mem-efficient",
     ]
-    with pytest.raises(AssertionError, match="requires -enable-gloo-process-groups"):
+    with pytest.raises(AssertionError, match="fully-reshardable-mem-efficient requires Gloo"):
         _validated(*argv)
 
 
