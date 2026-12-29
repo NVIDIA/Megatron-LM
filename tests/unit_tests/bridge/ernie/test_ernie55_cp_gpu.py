@@ -116,7 +116,7 @@ _COMMON_CONFIG = dict(
     num_layers=1,
     csa_compress_ratios=[128],
     context_parallel_size=CP,
-    cp_partition_mode="contiguous",
+    attention_cp_layout="contiguous",
     cp_comm_type="all_gather",
     dsa_kernel_backend="cudnn",
     dsa_indexer_loss_coeff=0.01,
@@ -164,7 +164,7 @@ _D_LAYOUTS = {
 # Rank boundaries 2048 and 6144 cut compression blocks (document offsets 1048 and 48, not multiples of 128);
 # 4096 is a document start.
 _H_LAYOUT = [1000, 3096, 2000, 2096]
-# The H layers' zigzag partition (dsv4_cp_zigzag) takes one document per pack: 8 chunks of 1024 rows (8 blocks).
+# The single-document zigzag case has eight 1024-row chunks (eight blocks per chunk).
 _H_ZIGZAG_DOCUMENT = 8192
 _ZIGZAG_FORWARD_MAX_REL_ERR = 5e-3
 
@@ -1355,16 +1355,13 @@ def test_h_layer_cp4_zigzag_matches_contiguous_and_cp1(cp4, monkeypatch, rope):
 
     from megatron.bridge.models.ernie.modeling_ernie55 import install_ernie55_fused_ops
     from megatron.bridge.models.ernie.modeling_ernie55.fused_dispatch import triton_available
-    from megatron.core.transformer.transformer_config import TransformerConfig
     from tests.unit_tests.bridge.ernie.ernie55_test_utils import isolate_fused_dispatch
 
-    if not hasattr(TransformerConfig, "dsv4_cp_zigzag"):
-        _skip("Megatron-Core without dsv4_cp_zigzag (the H layers' zigzag CP partition)")
     dispatch = isolate_fused_dispatch(monkeypatch)
     if rope == "fused" and not triton_available():
         _skip("the ERNIE 5.5 Triton RoPE needs Triton")
     total = _H_ZIGZAG_DOCUMENT
-    zigzag = dict(cp_partition_mode="zigzag", dsv4_cp_zigzag=True)
+    zigzag = dict(attention_cp_layout="zigzag")
     zigzag_module, cp1_module = _twins(
         "csa_qk_layernorm_layer", cp4, seed=4322, compress_ratio=128, config_overrides=zigzag
     )

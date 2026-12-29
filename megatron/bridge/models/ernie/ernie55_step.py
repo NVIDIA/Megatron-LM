@@ -33,7 +33,7 @@ Pass :func:`forward_step` to the native Megatron pretraining loop.
    CP boundary exchange gets more pads on its last document), puts one ``cu_seqlens`` tensor
    in all four packed fields, prebuilds the context-parallel partition routes and slices this
    rank's rows of the model's ``cp_partition_mode``. When the H layers run in the zigzag
-   partition (``cp_partition_mode="zigzag"`` with Megatron-Core's ``dsv4_cp_zigzag``), a
+   partition (``attention_cp_layout="zigzag"``), a
    single-document micro-batch uses ``2 * CP`` chunks of whole compression blocks of at least
    the H layers' window. A multi-document micro-batch uses per-document ``2 * CP`` alignment;
    the packed H attention path assembles partial compression blocks and halos across CP ranks

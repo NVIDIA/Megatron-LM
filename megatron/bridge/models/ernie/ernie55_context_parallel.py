@@ -36,7 +36,7 @@ training step can wire them in:
   padded to a multiple of ``2 * CP`` rows (pad tokens with label ``-100`` and continuing
   positions), the documents' boundaries become one ``cu_seqlens`` tensor shared by queries and
   keys, the CP partition routes are prebuilt, and the rows of this CP rank are sliced out.
-  When the H layers run in the zigzag partition (Megatron-Core's ``dsv4_cp_zigzag``), every
+  For a single document with ``attention_cp_layout="zigzag"``, every
   chunk is also padded to whole compression blocks and to the H layers' window
   (:func:`ernie55_cp_zigzag_chunk_rows`).
 
@@ -229,10 +229,8 @@ def uses_h_layer_zigzag(config: object, *, cp_size: int | None = None) -> bool:
     partition.
 
     That is the case at a context-parallel size above 1 with ``cp_partition_mode="zigzag"``
-    and H layers in the stack (a ``csa_compress_ratios`` entry above 1). The model config
-    accepts it only with Megatron-Core's ``dsv4_cp_zigzag``
-    (:class:`~megatron.bridge.models.ernie.ernie55_config.Ernie55ModelConfig`); a D-only stack
-    in the zigzag partition has no H layer and is not affected.
+    and H layers in the stack (a ``csa_compress_ratios`` entry above 1). Megatron-Core
+    normalizes the partition to the attention layout during finalization.
 
     Args:
         config: Model (transformer) config.
@@ -254,7 +252,7 @@ def ernie55_cp_zigzag_chunk_rows(config: object) -> tuple[int, int]:
     """Row multiple and minimum of a zigzag chunk for the single-document H fast path.
 
     In the zigzag partition every document is cut into ``2 * CP`` chunks, and rank ``r`` holds
-    chunks ``r`` and ``2 * CP - 1 - r``. Megatron-Core's zigzag H layers (``dsv4_cp_zigzag``)
+    chunks ``r`` and ``2 * CP - 1 - r``. For a single document, zigzag H layers
     need every chunk to be whole compression blocks (a multiple of each H ratio) and at least
     ``D_window = max(csa_window_size, d_comp)`` rows, so that each of the rank's two boundary
     halos comes from one neighbour (:func:`ernie55_cp_min_local_rows` has the same
@@ -315,9 +313,8 @@ def build_ernie55_thd_cp_batch(
     (:func:`~megatron.bridge.models.ernie.modeling_ernie55.ops.record_pack_boundaries`). The
     rank keeps its rows of ``cp_partition_mode``:
 
-    * ``"contiguous"`` (the DSv4 hybrid stack): rows ``[r * T / CP, (r + 1) * T / CP)``;
-    * ``"zigzag"`` (a D-only stack, or a DSv4 hybrid stack whose H layers run Megatron-Core's
-      ``dsv4_cp_zigzag``): chunks ``r`` and ``2 * CP - 1 - r`` of every sample.
+    * ``"contiguous"`` gives rows ``[r * T / CP, (r + 1) * T / CP)``.
+    * ``"zigzag"`` gives chunks ``r`` and ``2 * CP - 1 - r`` of every sample.
 
     Under the zigzag partition a one-document batch is padded further, to ``2 * CP`` chunks of
     a multiple of ``zigzag_chunk_multiple`` rows and of at least ``zigzag_min_chunk_rows``

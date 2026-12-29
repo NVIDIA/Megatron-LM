@@ -214,7 +214,7 @@ def test_fused_thd_cp_local_rope_matches_unfused(inverse, shape, dtype):
 @pytest.mark.parametrize("inverse", [False, True])
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
 def test_fused_thd_cp_local_rope_with_zigzag_positions_matches_unfused(inverse, dtype):
-    """The H layers' zigzag partition (``dsv4_cp_zigzag``) rotates two chunks by explicit positions, bit-exact."""
+    """The H layers' zigzag partition rotates two chunks by explicit positions, bit-exact."""
     from megatron.bridge.models.ernie.modeling_ernie55.fused_ops import fused_thd_cp_local_rope
     from megatron.core.models.common.embeddings import RotaryEmbedding
     from megatron.core.transformer.experimental_attention_variant.csa_utils import cp_utils

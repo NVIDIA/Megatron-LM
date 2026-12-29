@@ -19,7 +19,7 @@
 """CPU tests of the ERNIE 5.5 training step, its SFT data and its metric logging.
 
 * The batch contract: documents from ``cu_seqlens``, labels masked by ``loss_mask``, padding rows dropped.
-* The batch of the H layers' zigzag partition (Megatron-Core's ``dsv4_cp_zigzag``): whole compression blocks for
+* The batch of the H layers' zigzag partition: whole compression blocks for
   one-document batches, per-document ``2 * CP`` alignment for packed batches and the rows of each zigzag segment.
 * The loss pairing: ``ernie_per_row_loss`` selects the per-row loss and requires
   ``calculate_per_token_loss=False``; at CP > 1 anything else must be per-token.
@@ -186,12 +186,9 @@ class TestBatchContract:
         assert batch.packed_seq_params.cu_seqlens_kv is batch.packed_seq_params.cu_seqlens_q_padded
 
 
-# A stack with an H layer whose H layers run Megatron-Core's opt-in zigzag partition (dsv4_cp_zigzag).
+# A finalized stack with an H layer in the zigzag partition.
 _H_ZIGZAG_CONFIG = SimpleNamespace(
-    cp_partition_mode="zigzag",
-    dsv4_cp_zigzag=True,
-    csa_compress_ratios=[128, 0, 0, 0],
-    csa_window_size=5,
+    cp_partition_mode="zigzag", csa_compress_ratios=[128, 0, 0, 0], csa_window_size=5
 )
 
 

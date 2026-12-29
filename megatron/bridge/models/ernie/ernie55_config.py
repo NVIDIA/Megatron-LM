@@ -729,12 +729,11 @@ class Ernie55ModelConfig(BridgeHybridModelConfig):
     * ``experimental_attention_variant="dsv4_hybrid"``, ``position_embedding_type="none"`` (every ERNIE
       attention owns its RoPE) and an untied output layer;
     * with H layers, Megatron-Core's ``DSv4HybridAttention._post_o_group_proj`` hook exists (Megatron-Core
-      dev f78809f6d or later), and at context_parallel_size > 1 the stack is contiguous
-      (``cp_partition_mode="contiguous"``), the DSv4 layout, or, opt-in, zigzag (``cp_partition_mode="zigzag"`` with
-      Megatron-Core's ``dsv4_cp_zigzag=True``: the H layers run the per-sequence zigzag partition, which balances
-      their causal work over the CP ranks, and the D and MTP layers convert nothing. Single-document batches use
-      the chunk alignment of :func:`~megatron.bridge.models.ernie.ernie55_context_parallel.ernie55_cp_zigzag_chunk_rows`;
-      packed documents use ``2 * CP`` alignment);
+      dev f78809f6d or later). At CP > 1, ``attention_cp_layout`` selects either a contiguous partition
+      or per-document zigzag. In zigzag, H layers balance causal work over the CP ranks and D and MTP
+      layers need no conversion. Single-document batches use the chunk alignment of
+      :func:`~megatron.bridge.models.ernie.ernie55_context_parallel.ernie55_cp_zigzag_chunk_rows`.
+      Packed documents use ``2 * CP`` alignment.
     * with pipeline parallelism and no ``|`` in the pattern, the pattern is split at ERNIE-layer boundaries
       (:func:`ernie55_pipeline_layer_pattern`); with pipeline parallelism ``variable_seq_lengths`` is turned on,
       because the ERNIE 5.5 SFT data path emits one packed THD row per micro-batch whose length is data-dependent
@@ -900,17 +899,4 @@ class Ernie55ModelConfig(BridgeHybridModelConfig):
             if (transformer.context_parallel_size or 1) > 1:
                 # Megatron-Core main has no CP partition modes (no cp_partition_mode field): say so first.
                 require_cp_layout_api("ERNIE 5.5 stacks at context_parallel_size > 1")
-                # The zigzag partition of the H layers is Megatron-Core's opt-in dsv4_cp_zigzag (absent in older
-                # builds); Megatron-Core validates its envelope when the transformer config is finalized.
-                h_zigzag = transformer.cp_partition_mode == "zigzag" and bool(
-                    getattr(transformer, "dsv4_cp_zigzag", False)
-                )
-                if transformer.cp_partition_mode != "contiguous" and not h_zigzag:
-                    raise ValueError(
-                        "ERNIE 5.5 stacks with H layers run context parallelism in the contiguous partition "
-                        "(Megatron-Core DSv4's layout), or in the zigzag partition with Megatron-Core's opt-in "
-                        "dsv4_cp_zigzag; set cp_partition_mode='contiguous', or cp_partition_mode='zigzag' with "
-                        f"dsv4_cp_zigzag=True, got cp_partition_mode={transformer.cp_partition_mode!r} with "
-                        f"dsv4_cp_zigzag={getattr(transformer, 'dsv4_cp_zigzag', None)!r}."
-                    )
         super().finalize()

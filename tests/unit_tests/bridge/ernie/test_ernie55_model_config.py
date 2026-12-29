@@ -39,22 +39,17 @@ from megatron.bridge.models.ernie.modeling_ernie55 import (
 from megatron.core.transformer.experimental_attention_variant import (
     deepseek_v4_hybrid_attention as dsv4,
 )
-from megatron.core.transformer.transformer_config import TransformerConfig
 from tests.unit_tests.bridge.ernie.ernie55_hf_configs import PROXY_CONFIG, PROXY_PATTERN
 from tests.unit_tests.bridge.ernie.test_ernie55_bridge_config import _hf
 from tests.unit_tests.bridge.ernie.test_ernie55_mhc_mtp import needs_hook
 
 pytestmark = pytest.mark.unit
 
-_requires_zigzag = pytest.mark.skipif(
-    context_parallel.load_cp_layout_api() is None
-    or not hasattr(TransformerConfig, "dsv4_cp_zigzag"),
-    reason="requires DSv4 zigzag CP and partition conversion",
+_requires_cp = pytest.mark.skipif(
+    context_parallel.load_cp_layout_api() is None, reason="requires CP partition conversion"
 )
-_ZIGZAG = dict(
+_CP = dict(
     context_parallel_size=2,
-    cp_partition_mode="zigzag",
-    dsv4_cp_zigzag=True,
     cp_comm_type="all_gather",
     ernie_per_row_loss=True,
     calculate_per_token_loss=False,
@@ -236,53 +231,28 @@ class TestFinalize:
         single_stage.finalize()
         assert single_stage.transformer.variable_seq_lengths is False
 
-    @pytest.mark.skipif(
-        context_parallel.load_cp_layout_api() is None,
-        reason="no CP partition converter (MCore main)",
-    )
-    def test_context_parallel_stack_is_contiguous(self):
-        with pytest.raises(ValueError, match="contiguous"):
-            _config(context_parallel_size=2, cp_partition_mode="zigzag").finalize()
-        # MTP included: the per-row MTP loss normalizes each depth over the CP group.
-        config = _config(
-            context_parallel_size=2,
-            cp_partition_mode="contiguous",
-            cp_comm_type="all_gather",
-            ernie_per_row_loss=True,
-            calculate_per_token_loss=False,
-        )
-        config.finalize()
-        assert config.cp_partition_mode == "contiguous"
-        assert config.mtp_num_layers == 1
-
-    @_requires_zigzag
-    def test_context_parallel_stack_is_zigzag_with_dsv4_cp_zigzag(self):
-        """Megatron-Core's opt-in dsv4_cp_zigzag runs the whole stack, H layers included, in the zigzag partition."""
-        config = _config(**_ZIGZAG, thd_max_packed_sequences=2)
+    @_requires_cp
+    @pytest.mark.parametrize("layout", ["contiguous", "zigzag"])
+    def test_context_parallel_stack_uses_attention_layout(self, layout):
+        """The H, D and MTP layers share the finalized data partition."""
+        config = _config(**_CP, attention_cp_layout=layout, thd_max_packed_sequences=2)
         config.finalize()
         transformer = config.transformer
-        assert (
-            transformer.cp_partition_mode,
-            transformer.attention_cp_layout,
-            transformer.linear_cp_layout,
-        ) == ("zigzag", "zigzag", "zigzag")
-        assert transformer.thd_max_packed_sequences == 2
-        with pytest.raises(ValueError, match="dsv4_cp_zigzag=True"):
-            _config(**(_ZIGZAG | {"dsv4_cp_zigzag": False})).finalize()
-        with pytest.raises(ValueError, match="dsv4_cp_zigzag requires cp_partition_mode"):
-            _config(**(_ZIGZAG | {"cp_partition_mode": "contiguous"})).finalize()
+        assert transformer.cp_partition_mode == transformer.attention_cp_layout == layout
+        assert transformer.linear_cp_layout == layout
+        assert transformer.mtp_num_layers == 1 and transformer.thd_max_packed_sequences == 2
 
     def test_zigzag_rejects_legacy_fused_compressor(self):
         """Old layer configs must reject unsupported fused compression."""
         from types import SimpleNamespace
 
-        config = _config(**_ZIGZAG)
+        config = _config(**_CP, attention_cp_layout="zigzag")
         config.finalize()
         legacy = SimpleNamespace(**vars(config.transformer), ernie_hca_fused_compressor=True)
         with pytest.raises(ValueError, match="ernie_hca_fused_compressor is not validated"):
             validate_ernie55_hca_config(legacy)
 
-    @_requires_zigzag
+    @_requires_cp
     @pytest.mark.parametrize(
         "overrides, message",
         [
@@ -297,7 +267,7 @@ class TestFinalize:
     )
     def test_zigzag_stack_fails_closed(self, overrides, message):
         with pytest.raises(ValueError, match=message):
-            _config(**_ZIGZAG, **overrides).finalize()
+            _config(**_CP, attention_cp_layout="zigzag", **overrides).finalize()
 
     @pytest.mark.skipif(
         context_parallel.load_cp_layout_api() is None,

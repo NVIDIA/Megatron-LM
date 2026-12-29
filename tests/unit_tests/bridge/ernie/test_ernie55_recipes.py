@@ -34,6 +34,20 @@ def recipe(monkeypatch):
     return ernie55_pretrain_256k_64gpu_gb300_bf16_config()
 
 
+def test_layout_overrides_keep_the_data_partition_in_sync(recipe):
+    """Either CP option overrides the preset, with legacy contiguous taking precedence."""
+    model = recipe.model.transformer
+    assert model.attention_cp_layout == model.cp_partition_mode == "zigzag"
+    apply_overrides(recipe, ["model.cp_partition_mode=contiguous"])
+    assert model.attention_cp_layout == model.cp_partition_mode == "contiguous"
+    apply_overrides(recipe, ["model.attention_cp_layout=zigzag"])
+    assert model.attention_cp_layout == model.cp_partition_mode == "zigzag"
+    apply_overrides(
+        recipe, ["model.cp_partition_mode=contiguous", "model.attention_cp_layout=zigzag"]
+    )
+    assert model.attention_cp_layout == model.cp_partition_mode == "contiguous"
+
+
 def test_overrides_reach_native_owners_and_serialization(recipe):
     apply_overrides(
         recipe,
@@ -123,6 +137,9 @@ def test_model_owned_rows_survive_serialization(factory, monkeypatch):
 
     monkeypatch.delenv(ERNIE55_HF_PATH_ENV, raising=False)
     cfg = factory()
+    if cfg.model.context_parallel_size > 1:
+        layout = "contiguous" if cfg.checkpoint.finetune else "zigzag"
+        assert cfg.model.attention_cp_layout == cfg.model.cp_partition_mode == layout
     apply_overrides(cfg, ["dataset.mock_document_lengths=[3,5]", "dataset.seed=888"])
     cfg.validate()
     restored = instantiate(cfg.to_dict()["data"])

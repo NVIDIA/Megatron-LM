@@ -73,6 +73,7 @@ def apply_overrides(cfg: PretrainConfigContainer, overrides: list[str]) -> None:
     """Apply ordered dotted KEY=VALUE arguments before native validation and finalization."""
     from omegaconf import OmegaConf
 
+    cp_layouts = {}
     for entry in overrides:
         path, sep, literal = entry.partition("=")
         if not sep:
@@ -96,6 +97,10 @@ def apply_overrides(cfg: PretrainConfigContainer, overrides: list[str]) -> None:
                 raise ValueError(f"Unknown torch dtype in {entry!r}")
         elif isinstance(current, tuple) and isinstance(value, list):
             value = tuple(value)
+        if owner is cfg.model.transformer and name in ("cp_partition_mode", "attention_cp_layout"):
+            if value not in ("contiguous", "zigzag"):
+                raise ValueError(f"Invalid ERNIE context-parallel layout in {entry!r}")
+            cp_layouts[name] = value
         if isinstance(owner, dict):
             owner[name] = value
         else:
@@ -103,6 +108,12 @@ def apply_overrides(cfg: PretrainConfigContainer, overrides: list[str]) -> None:
         if path == "dataset.seq_length" or path == "data.ernie55.seq_length":
             # The native execution bound follows the data. model.seq_length is positional capacity.
             cfg.model.max_seq_length_per_sample = value
+
+    if cp_layouts:
+        # Either spelling can override a recipe. If both were supplied, contiguous
+        # wins as in DSv4 finalization. Keep dry-run metadata in sync with the rows.
+        layout = "contiguous" if "contiguous" in cp_layouts.values() else "zigzag"
+        cfg.model.transformer.attention_cp_layout = cfg.model.transformer.cp_partition_mode = layout
 
 
 class _Ernie55Training(Callback):

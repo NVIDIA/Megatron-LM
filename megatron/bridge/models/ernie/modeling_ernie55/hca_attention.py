@@ -77,8 +77,8 @@ At context_parallel_size > 1 the rows' RoPE (q, kv and the inverse on the output
 Megatron-Core's ``cp_utils.apply_thd_cp_local_rope_unfused``; with ``ernie_fused_ops`` it runs the
 reference implementation's Triton kernel on CUDA
 (:mod:`~megatron.bridge.models.ernie.modeling_ernie55.fused_dispatch`). In the contiguous partition a rank's rows
-are one interval of global positions; in Megatron-Core's opt-in zigzag partition (``dsv4_cp_zigzag``) they are two
-chunks, and Megatron-Core passes their positions explicitly (``position_ids``), which both paths honour.
+are one interval of global positions. Zigzag gives two chunks per document, with explicit per-row
+positions (``position_ids``) for both RoPE implementations.
 
 Expected numerical differences from the reference implementation (rounding only):
 
@@ -171,8 +171,8 @@ def validate_ernie55_hca_config(config: TransformerConfig) -> None:
 
     Context parallelism (CP > 1) is Megatron-Core's: DSv4 runs it in the contiguous partition on
     packed THD input (it exchanges the CP-boundary rows the window and the compressor need and
-    gathers the compressed keys), or, with Megatron-Core's opt-in ``dsv4_cp_zigzag`` and
-    ``cp_partition_mode="zigzag"``, in the per-sequence zigzag partition (two chunks per rank, two boundary halos).
+    gathers the compressed keys), or, with ``attention_cp_layout="zigzag"``, in the per-document
+    zigzag partition (two chunks per rank per document).
     The ERNIE additions are per row (VHA, gate) or per layer (plain
     RoPE or YaRN, see :meth:`Ernie55HCASelfAttention._use_plain_rope`). The CP envelope is shared with the D
     layer
@@ -213,12 +213,11 @@ def validate_ernie55_hca_config(config: TransformerConfig) -> None:
     require(
         not (
             config.context_parallel_size > 1
-            and getattr(config, "dsv4_cp_zigzag", False)
             and getattr(config, "ernie_hca_fused_compressor", False)
+            and config.attention_cp_layout == "zigzag"
         ),
-        "ernie_hca_fused_compressor is not validated with the zigzag context-parallel partition (dsv4_cp_zigzag=True) "
-        "yet (its kernels have not been checked on the rank's two-chunk compressor layout). Keep the eager compressor "
-        "(ernie_hca_fused_compressor=False) or use cp_partition_mode='contiguous'.",
+        "ernie_hca_fused_compressor is not validated with the zigzag context-parallel partition. "
+        "Keep the eager compressor or use attention_cp_layout='contiguous'.",
     )
     require(not config.delay_wgrad_compute, "delay_wgrad_compute is not supported.")
     require(not config.add_bias_linear, "add_bias_linear must be False.")
@@ -485,9 +484,9 @@ class Ernie55HCASelfAttention(DSv4HybridSelfAttention):
         embedding is rebound to one ``RotaryEmbedding(qk_pos_emb_head_dim,
         rotary_base=csa_compress_rotary_base, cp_group=<the layer's CP group>)``, so the forward,
         the compressor and the core's inverse RoPE all read the same plain table. The context-parallel
-        path reads the same holders: it applies the table at the rows' positions, one contiguous interval or, under
-        ``dsv4_cp_zigzag``, the two zigzag chunks (``cp_utils.apply_thd_cp_local_rope_*``), the compressor rotates its
-        blocks with its own ``rotary_pos_emb`` and the core's inverse RoPE (``_OutputInverseRope``) reads the core's.
+        path applies the table at the rows' contiguous or zigzag positions
+        (``cp_utils.apply_thd_cp_local_rope_*``). The compressor rotates its blocks with its own
+        ``rotary_pos_emb`` and the core's inverse RoPE (``_OutputInverseRope``) reads the core's.
 
         Afterwards no rotary embedding other than the plain one may be reachable from the layer, as a
         registered submodule or as a plain attribute (also inside a list, tuple, dict or partial), so a

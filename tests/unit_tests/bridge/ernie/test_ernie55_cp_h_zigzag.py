@@ -40,7 +40,6 @@ from megatron.bridge.models.ernie.modeling_ernie55 import (
 from megatron.core import parallel_state
 from megatron.core.transformer.experimental_attention_variant import dsa
 from megatron.core.transformer.multi_token_prediction import MTPLossAutoScaler, MTPLossLoggingHelper
-from megatron.core.transformer.transformer_config import TransformerConfig
 from tests.unit_tests.bridge.ernie.ernie55_test_utils import (  # noqa: F401
     assert_cp_case,
     cp_results,
@@ -58,13 +57,8 @@ from tests.unit_tests.bridge.ernie.test_ernie55_cp_model import (
 from tests.unit_tests.bridge.ernie.test_ernie55_cp_model import setup_rank as _setup_cp_model_rank
 from tests.unit_tests.bridge.ernie.test_ernie55_mhc_mtp import VOCAB, _build_model
 
-_HAS_H_ZIGZAG = "dsv4_cp_zigzag" in {field.name for field in dataclasses.fields(TransformerConfig)}
-
 pytestmark = [
     pytest.mark.unit,
-    pytest.mark.skipif(
-        not _HAS_H_ZIGZAG, reason="needs Megatron-Core's dsv4_cp_zigzag (H-layer zigzag CP)"
-    ),
     pytest.mark.skipif(
         not PER_ROW_MTP_LOSS_SUPPORTED, reason="needs Megatron-Core dev's grouped MTP roll"
     ),
@@ -264,8 +258,7 @@ def case_h_zigzag_stack_full_recompute(rank: _Rank) -> None:
                 pattern=PATTERN,
                 seed=seed,
                 context_parallel_size=cp_size,
-                cp_partition_mode=mode,
-                dsv4_cp_zigzag=mode == "zigzag",
+                attention_cp_layout=mode,
                 **values,
             )
             # The zigzag batch pads the document itself; the contiguous partition would pad it only to 2 * CP rows,

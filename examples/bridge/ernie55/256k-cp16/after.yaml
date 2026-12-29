@@ -18,8 +18,7 @@ model:
   expert_tensor_parallel_size: 1
   max_seqlen_per_dp_cp_rank: 16384
   thd_max_packed_sequences: 1
-  cp_partition_mode: zigzag
-  dsv4_cp_zigzag: true
+  attention_cp_layout: zigzag
   dsa_kernel_backend: cudnn
   ernie_reuse_checkpoint_topk: true
   ernie_overlap_latent_kv_gather: true

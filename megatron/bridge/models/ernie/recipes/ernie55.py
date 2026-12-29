@@ -284,7 +284,7 @@ def _ernie55_common_config(
         average_in_collective=False,
     )
     if context_parallel_size > 1:
-        model.cp_partition_mode = "contiguous"
+        model.attention_cp_layout = model.cp_partition_mode = "contiguous"
     data = Ernie55DataConfig(
         ernie55=Ernie55SFTDatasetConfig(
             seq_length=seq_length,
@@ -392,8 +392,7 @@ def ernie55_pretrain_256k_64gpu_gb300_bf16_config(
     cfg.checkpoint.exit_on_missing_checkpoint = False
     model = cfg.model
     model.context_parallel_size = 16
-    model.cp_partition_mode = "zigzag"
-    model.dsv4_cp_zigzag = True
+    model.attention_cp_layout = model.cp_partition_mode = "zigzag"
     model.max_seqlen_per_dp_cp_rank = 16_384
     model.thd_max_packed_sequences = 12
     model.moe_token_dispatcher_type = "flex"

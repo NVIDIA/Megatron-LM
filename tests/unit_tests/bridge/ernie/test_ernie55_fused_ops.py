@@ -29,7 +29,7 @@ them. Here, on CPU:
   SiTU-GLU scales they run the kernel for;
 * the dispatch conditions of every kernel: CPU tensors run the eager code bitwise, and so does every input the
   kernel does not take; inputs it takes reach it (the kernel replaced by a recorder, the device check forced);
-* the THD-CP RoPE's explicit per-row positions (the H layers' zigzag partition, ``dsv4_cp_zigzag``) reach the kernel
+* the THD-CP RoPE's explicit per-row positions (the H layers' zigzag partition) reach the kernel
   and Megatron-Core's function, and the kernel reads the same angles from them as from ``global_start``;
 * the multimax head reads the flag when it is installed.
 

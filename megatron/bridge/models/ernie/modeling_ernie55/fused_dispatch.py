@@ -329,8 +329,7 @@ def fused_thd_cp_local_rope(
     """Count, log and run the Triton THD-CP local RoPE (:func:`fused_ops.fused_thd_cp_local_rope`).
 
     Arguments are those of ``cp_utils.apply_thd_cp_local_rope_unfused`` without the config: exactly one of
-    ``global_start`` (the contiguous partition) and ``position_ids`` (explicit per-row positions, the zigzag
-    partition of ``dsv4_cp_zigzag``).
+    ``global_start`` (the contiguous partition) and ``position_ids`` (explicit positions for zigzag rows).
 
     Returns:
         A new tensor with the shape and dtype of ``x``.
@@ -445,8 +444,7 @@ def _thd_cp_local_rope_dispatcher(unfused: Callable[..., Tensor]) -> Callable[..
     """Wrap ``cp_utils.apply_thd_cp_local_rope_unfused``: the Triton kernel for ERNIE configs, else ``unfused``.
 
     The wrapper keeps Megatron-Core's signature, including the ``position_ids`` keyword (explicit per-row positions
-    instead of ``global_start``) that the zigzag partition of the H layers (``dsv4_cp_zigzag``) passes; it reaches
-    ``unfused`` only when given, so a Megatron-Core build without it keeps its own call.
+    instead of ``global_start``) for zigzag H layers. It passes this keyword to ``unfused`` only when given.
     """
 
     def apply_thd_cp_local_rope_unfused(
