@@ -286,35 +286,49 @@ def _report(label: str, **metrics) -> None:
 
 
 def _graph_against_eager(
-    setup: _Setup, wrapper, captured: GraphRecord, params, *, seed: int, label: str
+    setup: _Setup,
+    wrapper,
+    captured: GraphRecord,
+    params,
+    *,
+    seed: int,
+    label: str,
+    expect_replay: bool = True,
 ) -> list[str]:
-    """Replay the graph on a row, run the same row eagerly twice, and compare (also the tracker's indexer loss)."""
+    """Compare replay or fallback with eager, checking graph usage on every invocation."""
     hidden, grad_output = graph_row(setup, wrapper, seed=seed)
-    replays_before = len(captured.replays)
-    graph, graph_ms = _timed(
-        f"{label}: graph replay", _run_wrapper, wrapper, hidden, grad_output, params
-    )
     failures = []
-    if len(captured.replays) != replays_before + 1:
-        failures.append(
-            f"the graph ran {len(captured.replays) - replays_before} times, expected once"
-        )
-    with eager_wrappers(wrapper):
-        eager, eager_ms = _timed(
-            f"{label}: eager", _run_wrapper, wrapper, hidden, grad_output, params
-        )
-        rerun, rerun_ms = _timed(
-            f"{label}: eager again", _run_wrapper, wrapper, hidden, grad_output, params
-        )
-    _report(
-        f"{label}, forward and backward",
-        graph_ms=graph_ms,
-        eager_ms=eager_ms,
-        eager_again_ms=rerun_ms,
+
+    def run(candidate):
+        before = len(captured.replays)
+        with contextlib.nullcontext() if candidate else eager_wrappers(wrapper):
+            tensors = _run_wrapper(wrapper, hidden, grad_output, params)
+        expected = int(candidate and expect_replay)
+        actual = len(captured.replays) - before
+        if actual != expected:
+            failures.append(f"{label}: expected {expected} graph calls, got {actual}")
+        return tensors
+
+    graph, graph_ms = _timed(f"{label}: candidate", run, True)
+    eager, eager_ms = _timed(f"{label}: eager", run, False)
+    rerun = run(False)
+    _report(label, candidate_ms=graph_ms, eager_ms=eager_ms)
+
+    # Hopper's atomic sparse backward can nearly cancel a local scalar gradient.
+    # Use the same paired local and CP-sum checks for replay and fallback.
+    gate_failures, gates = compare_mhc_gate_samples(
+        graph,
+        eager,
+        run_candidate=lambda: run(True),
+        run_reference=lambda: run(False),
+        cp_group=setup.cp_group,
+        label=label,
+        report=_report,
     )
-    if len(captured.replays) != replays_before + 1:
-        failures.append("an eager run replayed the graph")
-    return failures + compare_graph_tensors(graph, eager, rerun, label)
+    others = [
+        {k: v for k, v in sample.items() if k not in gates} for sample in (graph, eager, rerun)
+    ]
+    return failures + gate_failures + compare_graph_tensors(*others, label)
 
 
 def _set_indexer_loss_scale(*, cp_size: int, num_microbatches: int) -> None:
@@ -361,43 +375,15 @@ def test_d_graph_falls_back_for_other_compositions(cp_setup):
     (captured,) = capture_graphs(cp_setup, [wrapper], track_indexer=True)
     failures = []
     try:
-        label = f"D2 CP{cp_setup.cp} two documents, eager fallback"
-        hidden, grad_output = graph_row(cp_setup, wrapper, seed=31)
-        fallback, fallback_ms = _timed(
-            f"{label}: fallback", _run_wrapper, wrapper, hidden, grad_output, two
+        failures += _graph_against_eager(
+            cp_setup,
+            wrapper,
+            captured,
+            two,
+            seed=31,
+            label=f"D2 CP{cp_setup.cp} two documents, eager fallback",
+            expect_replay=False,
         )
-        if captured.replays:
-            failures.append("the graph replayed a two-document row")
-        with eager_wrappers(wrapper):
-            eager, eager_ms = _timed(
-                f"{label}: eager", _run_wrapper, wrapper, hidden, grad_output, two
-            )
-            rerun, _ = _timed(
-                f"{label}: eager again", _run_wrapper, wrapper, hidden, grad_output, two
-            )
-        _report(f"{label}, forward and backward", fallback_ms=fallback_ms, eager_ms=eager_ms)
-
-        def eager_row():
-            with eager_wrappers(wrapper):
-                return _run_wrapper(wrapper, hidden, grad_output, two)
-
-        gate_failures, gates = compare_mhc_gate_samples(
-            fallback,
-            eager,
-            run_candidate=lambda: _run_wrapper(wrapper, hidden, grad_output, two),
-            run_reference=eager_row,
-            cp_group=cp_setup.cp_group,
-            label=label,
-            report=_report,
-        )
-        failures += gate_failures
-        if captured.replays:
-            failures.append("a repeated two-document fallback replayed the graph")
-        others = [
-            {k: v for k, v in sample.items() if k not in gates}
-            for sample in (fallback, eager, rerun)
-        ]
-        failures += compare_graph_tensors(*others, label)
         failures += _graph_against_eager(
             cp_setup,
             wrapper,
