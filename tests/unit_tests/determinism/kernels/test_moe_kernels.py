@@ -17,8 +17,8 @@ FlashInfer per-token NVFP4 experts on Blackwell.
 
 import inspect
 import os
-import subprocess
 import sys
+from contextlib import suppress
 
 import pytest
 import torch
@@ -1167,8 +1167,31 @@ def _megakernel_moe_layer(monkeypatch):
     return layer, backend
 
 
+def _wait_for_mok_replay(agent, *, timeout=600, grace=35):
+    """Give torchrun time to shut down its workers before killing survivors."""
+    import psutil
+
+    try:
+        return agent.wait(timeout=timeout)
+    except psutil.TimeoutExpired:
+        # Torchrun starts workers in separate sessions. Record their identities
+        # before SIGTERM so they remain addressable even if torchrun exits first.
+        processes = [agent]
+        with suppress(psutil.NoSuchProcess):
+            processes.extend(agent.children(recursive=True))
+            agent.terminate()
+        _, survivors = psutil.wait_procs(processes, timeout=grace)
+        for process in survivors:
+            with suppress(psutil.NoSuchProcess):
+                process.kill()
+        psutil.wait_procs(survivors, timeout=5)
+        raise
+
+
 def _replay_mok_replicas_isolated(request):
     """Run this EP4 case with fresh CUDA symmetric memory after the NCCL planner cases."""
+    import psutil
+
     Utils.initialize_distributed()
     # Leave the GPUs idle for the child while every parent rank waits for its result.
     group = dist.new_group(backend="gloo")
@@ -1186,13 +1209,11 @@ def _replay_mok_replicas_isolated(request):
             launch = [sys.executable, "-m", "torch.distributed.run", "--standalone"]
             launch += ["--local-addr=127.0.0.1", "--nproc-per-node=4", "-m", "pytest", "-q"]
             try:
-                result[0] = subprocess.run(
-                    [*launch, request.node.nodeid],
-                    cwd=request.config.rootpath,
-                    env=env,
-                    timeout=600,
-                ).returncode
-            except (OSError, subprocess.TimeoutExpired) as exc:
+                with psutil.Popen(
+                    [*launch, request.node.nodeid], cwd=request.config.rootpath, env=env
+                ) as agent:
+                    result[0] = _wait_for_mok_replay(agent)
+            except (OSError, psutil.Error) as exc:
                 result[0] = str(exc)
         dist.broadcast_object_list(result, src=0, group=group)
     finally:

@@ -4289,7 +4289,6 @@ class TransformerConfig(ModelParallelConfig):
             if mok:
                 # The planner runs after the logical router. MoK owns dispatch,
                 # materializes no TE expert slots, and consumes logical router bias normally.
-                required_values["cuda_graph_impl"] = "none"
                 if self.moe_megakernel_backend == "cutemok":
                     # The CuTe replica descriptors below use BF16 views in both directions.
                     required_values["fp8"] = None
@@ -6033,6 +6032,11 @@ class TransformerConfig(ModelParallelConfig):
                 )
 
         if self.moe_megakernel_backend in ("mok", "cutemok"):
+            # Legacy flags and full-iteration scopes have now migrated to cuda_graph_impl.
+            if self.moe_virtual_expert_load_balance and self.cuda_graph_impl != "none":
+                raise ValueError(
+                    "MoK virtual-expert load balancing requires cuda_graph_impl='none'."
+                )
             if self.cuda_graph_impl in ("local", "transformer_engine"):
                 if CudaGraphModule.moe_preprocess in self.cuda_graph_modules:
                     raise ValueError(
