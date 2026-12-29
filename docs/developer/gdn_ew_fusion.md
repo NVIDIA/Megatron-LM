@@ -5,7 +5,7 @@ GDN-family layers have two independent, opt-in `TransformerConfig` options:
 | Option | Fused operations | Default |
 | --- | --- | --- |
 | `gdn_pre_gated_delta_rule_fusion` | Causal convolution, SiLU, layout transforms, Q/K L2 normalization, head expansion, beta and decay preparation | `False` |
-| `gdn_gated_output_norm_fusion` | Output RMSNorm and SiLU (GDN) or sigmoid (KDA) gating after the gated delta rule | `False` |
+| `gdn_gated_output_norm_fusion` | Output RMSNorm and SiLU or sigmoid gating after the gated delta rule | `False` |
 
 Both options support the `gdn` attention variant, including the deprecated
 `gated_delta_net` alias, and the `kda` variant. They can be enabled independently or
@@ -29,6 +29,11 @@ config = TransformerConfig(
 )
 ```
 
+GDN defaults to a SiLU output gate. Set `gdn_output_gate_activation="sigmoid"`
+(`--gdn-output-gate-activation sigmoid`) to compute `RMSNorm(x) * sigmoid(gate)`
+with or without post-GDR fusion. The convolution still uses SiLU.
+This option applies only to GDN.
+
 For KDA, set `experimental_attention_variant="kda"`; both fusion options apply, and
 `gdn_pre_gated_delta_rule_fusion=True` requires `kda_two_stage_gates=False`.
 KDA uses sigmoid gating regardless of the convolution activation. Its fused
@@ -47,7 +52,7 @@ existing unfused path.
 The supported configuration requires:
 
 - `deterministic_mode=False`;
-- an `RMSNorm` output normalization module; GDN also requires SiLU/Swish activation;
+- an `RMSNorm` output normalization module and SiLU/Swish activation for the SiLU gate;
 - nonempty CUDA BF16 or FP16 recurrence output;
 - matching output and gate shapes `[batch, sequence_length, local_heads, head_dim]`
   with a power-of-two head dimension;

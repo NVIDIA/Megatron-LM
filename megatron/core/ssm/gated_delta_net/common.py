@@ -290,7 +290,7 @@ class _GDNBase(MegatronModule, TwoStageAttentionLayer):
         # Attributes from config
         self.config = config
         self.hidden_size = config.hidden_size
-        # GDN-family convolution and output gates use SiLU independently of the FFN activation.
+        # The convolution uses SiLU independently of the FFN activation and output gate.
         self.act_fn = nn.functional.silu
         self.activation = self.act_fn.__name__
         self.conv_kernel_dim = config.linear_conv_kernel_dim

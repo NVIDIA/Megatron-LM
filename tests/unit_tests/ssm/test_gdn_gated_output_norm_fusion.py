@@ -96,6 +96,12 @@ def test_post_fusion_requires_gdn_family(variant):
         )
 
 
+@pytest.mark.parametrize("variant,gate", [("gdn2", "sigmoid"), ("kda", "silu"), ("gdn", "relu")])
+def test_invalid_gdn_output_gate(variant, gate):
+    with pytest.raises(ValueError, match="gdn_output_gate_activation"):
+        _config(experimental_attention_variant=variant, gdn_output_gate_activation=gate)
+
+
 @pytest.fixture
 def model_parallel():
     if not torch.cuda.is_available():
@@ -179,11 +185,38 @@ def _assert_close(actual, expected, grads, reference_grads):
         assert relative_l2 < tolerance
 
 
+@pytest.mark.parametrize("fused", [False, True])
+def test_gdn_sigmoid_output_gate(model_parallel, fused):
+    model = _model(False, gdn_output_gate_activation="sigmoid", gdn_gated_output_norm_fusion=fused)
+    x = torch.randn(2, 17, 4, 128, device="cuda", dtype=torch.bfloat16, requires_grad=True)
+    gate = torch.randn_like(x, requires_grad=True)
+    dy = torch.randn_like(x)
+    inputs = (x, gate, model.out_norm.weight)
+    norm = model.out_norm(x.flatten(0, 2)).view_as(x)
+    expected = (norm.float() * torch.sigmoid(gate.float())).to(x.dtype)
+    actual = model._apply_gated_norm(x, gate)
+    torch.testing.assert_close(actual, expected, atol=0.03, rtol=0.03)
+    torch.testing.assert_close(
+        torch.autograd.grad(actual, inputs, dy),
+        torch.autograd.grad(expected, inputs, dy),
+        atol=0.05,
+        rtol=0.03,
+    )
+
+
 @pytest.mark.parametrize("packed", [False, True])
 @pytest.mark.parametrize("recompute", [False, True])
-@pytest.mark.parametrize("variant,pre_fusion", [("gdn", False), ("gdn", True), ("kda", False)])
-def test_post_fusion_module_parity(model_parallel, packed, recompute, variant, pre_fusion):
-    model = _model(pre_fusion, recompute, experimental_attention_variant=variant)
+@pytest.mark.parametrize(
+    "variant,pre_fusion,gate",
+    [("gdn", False, None), ("gdn", True, None), ("gdn", True, "sigmoid"), ("kda", False, None)],
+)
+def test_post_fusion_module_parity(model_parallel, packed, recompute, variant, pre_fusion, gate):
+    model = _model(
+        pre_fusion,
+        recompute,
+        experimental_attention_variant=variant,
+        gdn_output_gate_activation=gate,
+    )
     hidden, dy, metadata = _inputs(packed)
     expected, reference_grads = _run(model, hidden, dy, metadata)
     model.config.gdn_gated_output_norm_fusion = True
