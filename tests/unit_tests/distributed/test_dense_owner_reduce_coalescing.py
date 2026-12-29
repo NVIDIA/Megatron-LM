@@ -1,11 +1,13 @@
 # Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 
 from contextlib import nullcontext
+from functools import partial
 from types import SimpleNamespace
 
 import pytest
 import torch
 import torch.distributed as dist
+from torch.utils.checkpoint import checkpoint
 
 from megatron.core.distributed import DistributedDataParallel, DistributedDataParallelConfig
 from megatron.core.distributed.dense_owner_grad import DenseOwnerGradients
@@ -50,6 +52,27 @@ def test_dense_owner_rejects_cuda_graphs_before_buffer_setup(impl):
     ddp.shard_dense_gradients_to_optimizer_owners = True
     with pytest.raises(ValueError, match="do not support CUDA graphs"):
         DistributedDataParallel._validate_config(model, ddp)
+
+
+def test_dense_owner_requires_ownership_and_ddp_microbatch_boundaries():
+    """Reject unsupported setups before allocating buffers, preserving ordinary DDP."""
+    from megatron.core.optimizer.param_layout import FullParamLayout
+
+    model = TransformerConfig(num_layers=1, hidden_size=8, num_attention_heads=1)
+    ddp = DistributedDataParallelConfig(
+        grad_reduce_in_fp32=True, shard_dense_gradients_to_optimizer_owners=True
+    )
+    with pytest.raises(ValueError, match="full_param_layout"):
+        DistributedDataParallel._validate_config(model, ddp)
+    DistributedDataParallel._validate_config(model, ddp, full_param_layout=FullParamLayout())
+    ddp.use_distributed_optimizer = True
+    DistributedDataParallel._validate_config(model, ddp)
+
+    model.overlap_moe_expert_parallel_comm = True
+    with pytest.raises(ValueError, match="overlap_moe_expert_parallel_comm"):
+        DistributedDataParallel._validate_config(model, ddp)
+    ddp.shard_dense_gradients_to_optimizer_owners = False
+    DistributedDataParallel._validate_config(model, ddp)
 
 
 def test_small_reduces_follow_original_owners_and_reuse_window_storage(monkeypatch):
@@ -153,8 +176,12 @@ def test_dense_owner_buffer_preserves_padded_fp32_views():
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
-@pytest.mark.parametrize("separate_bias", [False, True], ids=["linear", "fused_bda"])
-def test_dense_owner_linear_replays_native_fp32_gradients(separate_bias):
+@pytest.mark.parametrize(
+    "separate_bias,checkpointed",
+    [(False, False), (True, False), (False, True)],
+    ids=["linear", "fused_bda", "nonreentrant_checkpoint"],
+)
+def test_dense_owner_linear_replays_native_fp32_gradients(separate_bias, checkpointed):
     """Match replicated DDP with two BF16 microbatches and a fresh FP32 workspace per backward."""
     pytest.importorskip("fused_weight_gradient_mlp_cuda")
     Utils.initialize_model_parallel()
@@ -182,6 +209,9 @@ def test_dense_owner_linear_replays_native_fp32_gradients(separate_bias):
                 skip_bias_add=separate_bias,
                 tp_group=pg.tp,
             ).cuda()
+            if sharded and checkpointed:
+                # Recompute the layer inside DDP so each microbatch enters DDP once.
+                linear.forward = partial(checkpoint, linear.forward, use_reentrant=False)
             ddp = DistributedDataParallelConfig(
                 grad_reduce_in_fp32=True,
                 use_distributed_optimizer=sharded,
