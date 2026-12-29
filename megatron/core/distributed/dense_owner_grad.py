@@ -28,6 +28,8 @@ class _OwnerParameter(torch.nn.Parameter):
 
 
 class _OwnerGradient:
+    index: int
+
     def __init__(self, reducer, param, bucket, distributed_adam) -> None:
         self.reducer = reducer
         self.param = param
@@ -93,14 +95,14 @@ class DenseOwnerGradients:
         self.small_reduce_inputs = 0
         self.small_reduce_calls = 0
         self.coalescing_buffer_bytes = 0
-        self.local_norms = []
+        self.local_norms: list[torch.Tensor] = []
         self.rank = group.rank()
         self.world = group.size()
         self.group = group
         self.global_ranks = dist.get_process_group_ranks(group)
         self.stream = torch.cuda.Stream()
         self.op = dist.ReduceOp.AVG if average else dist.ReduceOp.SUM
-        self.states = []
+        self.states: list[_OwnerGradient] = []
         for buffer in buffers:
             for bucket in buffer.buckets:
                 for param in bucket.params_list:
@@ -123,7 +125,7 @@ class DenseOwnerGradients:
         self.active = False
         self.initialized = False
         self.buckets = None
-        self.pending = deque()
+        self.pending: deque[tuple[torch.cuda.Event, list[torch.Tensor], int]] = deque()
         self.live_work_bytes = 0
         self.peak_work_bytes = 0
         self.launched_buckets = 0
