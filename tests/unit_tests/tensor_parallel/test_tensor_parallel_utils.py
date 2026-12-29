@@ -1,12 +1,44 @@
 # Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 
+import pytest
 import torch
 
-import megatron.core.parallel_state as ps
 import megatron.core.tensor_parallel.utils as util
+from megatron.core.process_groups_config import ProcessGroupCollection
 from tests.unit_tests.test_utilities import Utils
 
 rank = Utils.rank
+
+
+def test_logical_frobenius_reduces_shared_group_once_and_excludes_padding():
+    """A shared TP/GTP group contributes each valid row exactly once."""
+    Utils.initialize_distributed()
+    group = torch.distributed.group.WORLD
+    groups = ProcessGroupCollection(tp=group, gtp_remat=group)
+    weight = torch.tensor([[1.0, 2.0], [3.0, 4.0]], device="cpu")
+    weight.tensor_model_parallel = True
+    weight.partition_dim = 0
+    weight.is_gtp_weight_remat = True
+    weight.pad_length = 1
+    if group.rank() == group.size() - 1:
+        weight[-1].fill_(float("nan"))
+
+    product = util.logical_frobenius_inner_product(weight, torch.ones_like(weight), weight, groups)
+    norm = util.logical_frobenius_norm(weight, weight, groups)
+    torch.testing.assert_close(product, weight.new_tensor(10 * group.size() - 7))
+    torch.testing.assert_close(norm, weight.new_tensor(30 * group.size() - 25).sqrt())
+
+
+@pytest.mark.parametrize("axis", ["TP", "GTP-remat"])
+def test_logical_frobenius_rejects_missing_expert_shard_group(axis):
+    """Missing expert groups must not silently fall back to dense groups or local norms."""
+    weight = torch.ones(2, 2)
+    weight.allreduce = False
+    weight.tensor_model_parallel = axis == "TP"
+    weight.partition_dim = 0
+    weight.is_gtp_weight_remat = axis == "GTP-remat"
+    with pytest.raises(RuntimeError, match=f"Missing {axis} group"):
+        util.logical_frobenius_norm(weight, weight, ProcessGroupCollection())
 
 
 def test_split_tensor_along_last_dim():
