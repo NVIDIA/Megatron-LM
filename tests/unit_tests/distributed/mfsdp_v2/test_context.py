@@ -134,7 +134,7 @@ def test_recorded_execution_order(distributed_setup):
     # finish_grad_sync() orders the copy after the inner reduction without blocking the CPU.
     # Copy because .grad views the accumulator, which the next microbatch overwrites in place.
     context.finish_grad_sync()
-    inner_only_grads = [parameter.grad.to_local().clone() for parameter in model.parameters()]
+    inner_only_grads = [parameter.grad.clone() for parameter in model.parameters()]
     assert not context.is_recording_execution_order
     assert list(context.execution_order) == [
         ExecutionEvent(model, ExecutionEvent.Kind.PRE_FORWARD),
@@ -165,7 +165,7 @@ def test_recorded_execution_order(distributed_setup):
         torch.testing.assert_close(
             inner_only_grad, torch.full_like(inner_only_grad, 8.0 * (outer_rank + 1))
         )
-        grad = parameter.grad.to_local()
+        grad = parameter.grad
         torch.testing.assert_close(grad, torch.full_like(grad, 12.0))
 
 
