@@ -11,26 +11,27 @@ from unittest.mock import Mock
 
 import pytest
 import torch
-from torch.distributed.device_mesh import DeviceMesh
-from torch.distributed.tensor import DTensor, Shard
 
+from megatron.core.distributed import DistributedDataParallelConfig, FullyShardedDataParallel
 from megatron.core.optimizer import (
     Adam,
     OptimizerConfig,
     _get_param_groups,
     fully_sharded_optimizer,
+    get_megatron_optimizer,
     get_standard_config_overrides,
 )
 from megatron.core.optimizer.clip_grads import clip_grad_by_total_norm_fp32, get_grad_norm_fp32
 from megatron.core.optimizer.cpu_offloading import HybridDeviceOptimizer
 from megatron.core.optimizer.distrib_optimizer import DistributedOptimizer
-from megatron.core.optimizer.fully_sharded_optimizer import FullyShardedOptimizer
 from megatron.core.optimizer.param_norm_constraints import (
     EmbeddingMinNorm,
     ParamNormConstraint,
     ParamNormPlan,
 )
 from megatron.core.optimizer_param_scheduler import OptimizerParamScheduler
+from megatron.core.process_groups_config import ProcessGroupCollection
+from megatron.core.transformer import TransformerConfig
 from megatron.training.tensor_metrics.definitions import L2NormMetric, _fused_l2_norm_impl
 from megatron.training.utils.common_utils import _get_param_data
 from tests.unit_tests.determinism.kernels.harness import (
@@ -90,24 +91,33 @@ class TestGradNormAndClip:
             fn, tuple(grads), replays=8, backward=False, contention=True, what="get_grad_norm_fp32"
         )
 
-    def test_fully_sharded_grad_norm_replays(self):
-        """Replay fused FP32, BF16, and FP16 gradient norms under side-stream contention."""
+    @pytest.mark.parametrize(
+        "main_grads_dtype", [torch.float32, torch.bfloat16], ids=["fp32", "bf16"]
+    )
+    def test_fully_sharded_grad_norm_replays(self, main_grads_dtype):
+        """Replay the fused Megatron-FSDP v2 gradient norm under side-stream contention."""
         if fully_sharded_optimizer._te_l2_norm is None:
             pytest.skip("Requires Transformer Engine multi-tensor L2")
         seeded()
-        group = torch.distributed.group.WORLD
-        mesh = DeviceMesh.from_group(group, "cuda")
-        dtypes = (torch.float32, torch.bfloat16, torch.float16)
-        params = []
-        for index, local_grad in enumerate(_grads(num=16)):
-            local_grad = local_grad.to(dtypes[index % len(dtypes)])
-            grad = DTensor.from_local(local_grad, mesh, [Shard(0)])
-            param = torch.nn.Parameter(torch.zeros_like(grad))
-            param.grad = grad
-            params.append(param)
-        optimizer = FullyShardedOptimizer.__new__(FullyShardedOptimizer)
-        optimizer.optimizer = SimpleNamespace(param_groups=[{"params": params}])
-        optimizer.grad_stats_parallel_group = group
+        config = TransformerConfig(num_layers=1, hidden_size=1024, num_attention_heads=1)
+        ddp_config = DistributedDataParallelConfig(
+            use_megatron_fsdp=True,
+            megatron_fsdp_version=2,
+            data_parallel_sharding_strategy="optim_grads_params",
+            megatron_fsdp_main_grads_dtype=main_grads_dtype,
+        )
+        pg_collection = ProcessGroupCollection.use_mpu_process_groups()
+        model = FullyShardedDataParallel(
+            config=config,
+            ddp_config=ddp_config,
+            module=torch.nn.Sequential(*(torch.nn.Linear(1024, 1024) for _ in range(4))).cuda(),
+            pg_collection=pg_collection,
+        )
+        optimizer = get_megatron_optimizer(
+            OptimizerConfig(optimizer="sgd", lr=0.1), [model], pg_collection=pg_collection
+        )
+        model(torch.randn(8, 1024, device="cuda")).sum().backward()
+        model.finish_grad_sync()
 
         assert_replays_bit_exact(
             optimizer.get_grad_norm,
