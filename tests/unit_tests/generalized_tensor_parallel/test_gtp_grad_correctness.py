@@ -743,9 +743,9 @@ def _worker_depth_grad_invariance(rank, world_size, port, moe=False):
                     for layer in ddp_model.module.children():
                         out, _ = layer(out, attention_mask=None)
                     out.float().mean().backward()
-                assert all(not q for q in gtp_module._INFLIGHT_WGRAD_RS.values()), (
-                    f"depth={depth}: leaked queued RS after microbatch {mb}"
-                )
+                assert all(
+                    not q for q in gtp_module._INFLIGHT_WGRAD_RS.values()
+                ), f"depth={depth}: leaked queued RS after microbatch {mb}"
             wait_for_gtp_grad_reduction_on_current_stream()
             ddp_model.finish_grad_sync()
             torch.cuda.synchronize()
@@ -761,9 +761,7 @@ def _worker_depth_grad_invariance(rank, world_size, port, moe=False):
             ) = saved
 
     def _worst_delta(a, b):
-        return max(
-            ((ref.float() - b[n].float()).abs().max().item(), n) for n, ref in a.items()
-        )
+        return max(((ref.float() - b[n].float()).abs().max().item(), n) for n, ref in a.items())
 
     reference = _grads_at_depth(1)
     assert reference and any(g.abs().max() > 0 for g in reference.values())
