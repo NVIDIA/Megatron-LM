@@ -453,6 +453,16 @@ class _Ernie55GraphedHybridLayer(HyperConnectionHybridLayer):
     _GRAPH_KIND = "attention"
     """Layer kind in the messages: ``"H"``, ``"D"`` or ``"MTP D"``."""
 
+    def _is_thd_cuda_graph(self) -> bool:
+        """Report the packed inputs allocated by this wrapper's get_layer_static_inputs."""
+        # ERNIE reserves all four cu_seqlens tensors itself, independently of
+        # the native sequence packing scheduler used by the default mHC wrapper.
+        return (
+            self.config.cuda_graph_impl == "transformer_engine"
+            and _is_positive_int(self.config.max_seqlen_per_dp_cp_rank)
+            and _is_positive_int(self.config.thd_max_packed_sequences)
+        )
+
     def _graph_stream_dtype(self) -> torch.dtype:
         """Dtype of the graph's static hidden states: the streams this wrapper receives (fp32 in the decoder)."""
         return torch.float32
