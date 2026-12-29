@@ -325,10 +325,10 @@ def _graph_against_eager(
         label=label,
         report=_report,
     )
-    others = [
-        {k: v for k, v in sample.items() if k not in gates} for sample in (graph, eager, rerun)
-    ]
-    return failures + gate_failures + compare_graph_tensors(*others, label)
+    for sample in (graph, eager, rerun):
+        for name in gates:
+            sample.pop(name)
+    return failures + gate_failures + compare_graph_tensors(graph, eager, rerun, label)
 
 
 def _set_indexer_loss_scale(*, cp_size: int, num_microbatches: int) -> None:
