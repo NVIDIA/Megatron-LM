@@ -150,6 +150,15 @@ def validate_layer_wise_param_layout(layout: str) -> None:
         )
 
 
+def validate_layer_wise_ddp_instances(num_instances: int) -> None:
+    """LayerWise assigns whole parameters across the full data-parallel group."""
+    if num_instances != 1:
+        raise ValueError(
+            "Layer-wise optimizers with DDP require "
+            f"num_distributed_optimizer_instances=1 (got {num_instances})."
+        )
+
+
 def resolve_layer_wise_distributed_optimizer(
     optimizer: str, use_distributed_optimizer: bool, use_layer_wise_distributed_optimizer: bool
 ) -> Tuple[str, bool]:
@@ -491,7 +500,8 @@ class OptimizerConfig:
     """Use :class:`LayerWiseDistributedOptimizer` for emerging optimizers (e.g. Muon).
     An emerging optimizer with ``use_distributed_optimizer=True`` resolves to this flag (see
     :func:`resolve_layer_wise_distributed_optimizer`). Finalization preserves the requested
-    ``use_distributed_optimizer`` value; the factory selects the wrapper by optimizer name."""
+    ``use_distributed_optimizer`` value; the factory selects the wrapper by optimizer name.
+    With Megatron DDP, both compact and padded layouts require one optimizer instance."""
 
     layer_wise_param_layout: str = "padded"
     """Buffer layout for the parameters the layer-wise optimizer updates whole on one rank.
@@ -793,6 +803,11 @@ class OptimizerConfig:
                 self.overlap_param_gather
             ), 'Must use --overlap-param-gather-with-optimizer-step with --overlap-param-gather'
 
+    def validate_ddp_optimizer_instances(self, num_instances: int) -> None:
+        """Check the instance count for layer-wise optimizers using Megatron DDP."""
+        if self.uses_layer_wise_distributed_optimizer():
+            validate_layer_wise_ddp_instances(num_instances)
+
     def validate_run(
         self,
         *,
@@ -801,6 +816,9 @@ class OptimizerConfig:
         ckpt_format: str | None,
     ) -> None:
         """Check settings shared with DDP and checkpointing without modifying them."""
+        if not use_torch_fsdp2 and not ddp_config.use_megatron_fsdp:
+            self.validate_ddp_optimizer_instances(ddp_config.num_distributed_optimizer_instances)
+
         if self.main_params_rounding == 'stochastic':
             assert not (
                 ddp_config.use_megatron_fsdp

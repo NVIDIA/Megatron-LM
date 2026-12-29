@@ -969,6 +969,10 @@ def _get_megatron_emerging_optimizer(
             param_norm_check,
         )
 
+    ddp_config = getattr(model_chunks[0], 'ddp_config', None)
+    if use_layer_wise and ddp_config is not None and not ddp_config.use_megatron_fsdp:
+        config.validate_ddp_optimizer_instances(ddp_config.num_distributed_optimizer_instances)
+
     if not HAVE_EMERGING_OPTIMIZERS:
         raise ImportError(
             f"emerging-optimizers package is required for optimizer='{eopt_name}'. "
@@ -1056,7 +1060,6 @@ def _get_megatron_emerging_optimizer(
     distopt_process_groups = None
     distopt_per_model_buffers = None
     if use_layer_wise:
-        ddp_config = getattr(model_chunks[0], 'ddp_config', None)
         if ddp_config is None or not ddp_config.use_distributed_optimizer:
             raise ValueError(
                 f"optimizer={config.optimizer!r} resolves to the layer-wise distributed "
