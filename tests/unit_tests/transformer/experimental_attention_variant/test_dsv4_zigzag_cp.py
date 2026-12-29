@@ -613,6 +613,8 @@ _ZIGZAG = dict(cp_partition_mode="zigzag", dsv4_cp_zigzag=True)
             None,
         ),
         (_ZIGZAG | dict(cuda_graph_impl="local"), "CUDA graphs"),
+        (_ZIGZAG | dict(cuda_graph_modules="full_iteration"), "CUDA graphs"),
+        (_ZIGZAG | dict(cuda_graph_scope="full_iteration"), "CUDA graphs"),
         (_ZIGZAG | dict(context_parallel_size=1), None),
     ],
 )

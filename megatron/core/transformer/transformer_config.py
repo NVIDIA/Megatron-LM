@@ -5911,6 +5911,9 @@ class TransformerConfig(ModelParallelConfig):
             )
             setattr(self, migration_attr, migration_value)
         self.cuda_graph_modules = normalized_scopes
+        # A legacy full_iteration scope can enable capture after the CP checks above.
+        if deprecated_scopes and self.dsv4_cp_zigzag:
+            self._validate_dsv4_cp_zigzag(has_context_parallelism)
 
         uses_mhc_recompute = self.recompute_granularity == "selective" and "mhc" in (
             self.recompute_modules or []
