@@ -1,4 +1,4 @@
-# Copyright (c) 2026, NVIDIA CORPORATION. All rights reserved.
+# Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
 # you may not use this file except in compliance with the License.
@@ -14,13 +14,15 @@
 
 """Transformer Engine MXFP8 distributed buffers composed from physical planes."""
 
+import contextlib
 import functools
 from collections.abc import Iterable
 
 import torch
+import torch.distributed as dist
 import torch.nn.functional as F
 from torch.distributed import DeviceMesh
-from torch.distributed.tensor.placement_types import Placement
+from torch.distributed.tensor.placement_types import Placement, Replicate
 
 try:
     import transformer_engine.pytorch as te
@@ -407,12 +409,82 @@ class QuantizedDBuffer:
                 "Expected out rowwise-data placements "
                 f"{new_placements!r}, got {out.rowwise_data.placements!r}."
             )
-        for plane, out_plane in zip(
-            self.planes_for(rowwise=rowwise, columnwise=columnwise),
-            out.planes_for(rowwise=rowwise, columnwise=columnwise),
-        ):
+        selected_in = self.planes_for(rowwise=rowwise, columnwise=columnwise)
+        selected_out = out.planes_for(rowwise=rowwise, columnwise=columnwise)
+        axes = tuple(
+            ax
+            for ax, (old, new) in enumerate(
+                zip(selected_in[0].placements, selected_out[0].placements)
+            )
+            if old != new
+        )
+        if self._try_coalesced_allgather(selected_in, selected_out, axes):
+            return out
+        for plane, out_plane in zip(selected_in, selected_out):
             plane.redistribute(out_plane.placements, out=out_plane)
         return out
+
+    def _try_coalesced_allgather(
+        self,
+        planes: tuple[DBuffer, ...],
+        out_planes: tuple[DBuffer, ...],
+        axes: tuple[int, ...],
+    ) -> bool:
+        """Coalesce equal-size multi-plane NCCL all-gathers per axis when eligible."""
+        if (
+            len(planes) < 2
+            or not axes
+            or (torch.cuda.is_available() and torch.cuda.is_current_stream_capturing())
+        ):
+            return False
+        for plane, out_plane in zip(planes, out_planes):
+            if (
+                not plane.layout.has_equal_shard_sizes
+                or plane.is_symmetric_memory
+                or out_plane.is_symmetric_memory
+                or plane.mesh != self.mesh
+                or out_plane.mesh != self.mesh
+                or plane.device != planes[0].device
+                or out_plane.device != plane.device
+            ):
+                return False
+            changed = tuple(
+                ax
+                for ax, (old, new) in enumerate(zip(plane.placements, out_plane.placements))
+                if old != new
+            )
+            if changed != axes or not all(
+                plane.placements[ax].is_shard() and out_plane.placements[ax].is_replicate()
+                for ax in axes
+            ):
+                return False
+        inps = list(planes)
+        placements_list = [list(plane.placements) for plane in planes]
+        out_validated = [
+            plane._create_or_validate_out(out_plane, placements=out_plane.placements)
+            for plane, out_plane in zip(planes, out_planes)
+        ]
+        for axis in axes:
+            group = self.mesh.get_group(axis)
+            next_inps = []
+            ops = []
+            for inp, out_buf, pl in zip(inps, out_validated, placements_list):
+                pl[axis] = Replicate()
+                view = out_buf.view(pl)
+                ops.append((view.local_buffer, inp.local_buffer))
+                next_inps.append(view)
+            cm = (
+                dist._coalescing_manager(group, async_ops=False)
+                if dist.get_backend(group) == "nccl"
+                else contextlib.nullcontext()
+            )
+            with cm:
+                for dst_buf, src_buf in ops:
+                    dist.all_gather_into_tensor(
+                        output_tensor=dst_buf, input_tensor=src_buf, group=group
+                    )
+            inps = next_inps
+        return True
 
     def allgather(
         self, mesh_axis: int | Iterable[int], *, out: "QuantizedDBuffer | None" = None
@@ -423,6 +495,13 @@ class QuantizedDBuffer:
             mesh_axis = tuple(mesh_axis)
         if out is None:
             return self._from_planes(*(plane.allgather(mesh_axis) for plane in self.planes))
+        raw_axes = (mesh_axis,) if isinstance(mesh_axis, int) else mesh_axis
+        if (
+            len(raw_axes) == len(set(raw_axes))
+            and all(0 <= ax < self.mesh.ndim for ax in raw_axes)
+            and self._try_coalesced_allgather(self.planes, out.planes, tuple(sorted(raw_axes)))
+        ):
+            return out
         for plane, out_plane in zip(self.planes, out.planes):
             plane.allgather(mesh_axis, out=out_plane)
         return out
