@@ -80,9 +80,11 @@ from megatron.bridge.conversion.transformers_compat import (
     rope_theta_from_hf,
 )
 from megatron.bridge.conversion.utils import (
+    _broadcast_fsdp_v2_embedding,
     _fsdp_v2_import_targets,
     _materialize_full_weight,
     _megatron_fsdp_version,
+    _refresh_fsdp_v2_caches,
     _reject_fsdp_v2_streaming_import,
     _reject_meta_parameters,
     extract_sort_key,
@@ -2538,14 +2540,17 @@ class MegatronModelBridge(
                 return
             embd_group_ranks = torch.distributed.get_process_group_ranks(embd_group)
             if torch.distributed.get_rank() in embd_group_ranks:
-                # Get embeddings and output weights from rank 0
-                if hasattr(unwrapped_model, "embedding") and hasattr(
-                    unwrapped_model.embedding, "word_embeddings"
-                ):
-                    embd_weights = unwrapped_model.embedding.word_embeddings.weight.data
+                embedding = getattr(
+                    getattr(unwrapped_model, "embedding", None), "word_embeddings", None
+                )
+                layer = embedding if embedding is not None else unwrapped_model.output_layer
+                if _megatron_fsdp_version(layer.weight) == 2:
+                    _broadcast_fsdp_v2_embedding(layer, embd_group, embd_group_ranks[0])
+                    return
+                if embedding is not None:
+                    embd_weights = embedding.weight.data
                 else:
-                    assert hasattr(unwrapped_model, "output_layer"), "Output layer not found"
-                    embd_weights = torch.empty_like(unwrapped_model.output_layer.weight.data)
+                    embd_weights = torch.empty_like(layer.weight.data)
                 torch.distributed.broadcast(embd_weights, src=embd_group_ranks[0], group=embd_group)
                 if hasattr(unwrapped_model, "output_layer"):
                     unwrapped_model.output_layer.weight.data.copy_(embd_weights)
@@ -2556,7 +2561,16 @@ class MegatronModelBridge(
 
         self._broadcast_shared_embeddings(megatron_model)
         refresh_module_caches = getattr(resharding, "refresh_module_caches", None)
-        if refresh_module_caches is not None:
+        if refresh_module_caches is None:
+            return
+        models = megatron_model if isinstance(megatron_model, list) else [megatron_model]
+        if any(
+            isinstance(param, DTensor) and _megatron_fsdp_version(param) == 2
+            for model in models
+            for param in model.parameters()
+        ):
+            _refresh_fsdp_v2_caches(models)
+        else:
             refresh_module_caches(megatron_model)
 
     @staticmethod

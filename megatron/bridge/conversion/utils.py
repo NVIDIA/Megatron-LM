@@ -651,6 +651,54 @@ def _fsdp_v2_import_targets(
     return targets
 
 
+@torch.no_grad()
+def _broadcast_fsdp_v2_embedding(
+    layer: torch.nn.Module, group: torch.distributed.ProcessGroup, src: int
+) -> None:
+    """Copy tied main weights between stages whose flat buffers can partition rows differently."""
+    from megatron.core.distributed.fsdp.src.megatron_fsdp.experimental import (
+        uneven_dtensor_to_full_tensor,
+    )
+
+    weight = layer.weight
+    is_source = torch.distributed.get_rank() == src
+    if is_source:
+        # Keep main-weight precision. The compute weights may already be rounded to BF16.
+        full_weight = uneven_dtensor_to_full_tensor(weight)
+    else:
+        full_weight = torch.empty(weight.shape, dtype=weight.dtype, device=weight.device)
+    torch.distributed.broadcast(full_weight, src=src, group=group)
+    if not is_source:
+        parameter_group, index = _fsdp_v2_import_targets([layer])[weight]
+        parameter_group.main_weight.copy_from(index, full_weight)
+
+
+@torch.no_grad()
+def _refresh_fsdp_v2_caches(models: Iterable[torch.nn.Module]) -> None:
+    """Refresh derived caches from the imported weights, one cache owner at a time."""
+    for model in models:
+        for module in model.modules():
+            if not isinstance(module, MegatronModule) or (
+                type(module).refresh_cache is MegatronModule.refresh_cache
+            ):
+                continue
+            # Mamba reads its direct parameters in compute precision. Leave child projections
+            # and expert banks sharded, even when their parent implements refresh_cache.
+            sharded = {
+                name: param
+                for name, param in module.named_parameters(recurse=False, remove_duplicate=False)
+                if _megatron_fsdp_version(param) == 2
+            }
+            try:
+                for name, param in sharded.items():
+                    module._parameters[name] = torch.nn.Parameter(
+                        _materialize_full_weight(param), requires_grad=False
+                    )
+                module.refresh_cache()
+            finally:
+                module._parameters.update(sharded)
+
+
 def _reject_fsdp_v2_streaming_import(models: Iterable[torch.nn.Module]) -> None:
     """Only in-place import can write v2 buffers and refresh the compute weights."""
     for model in models:
