@@ -118,7 +118,7 @@ class Ernie55TransformerConfig(MLATransformerConfig):
     (``cuda_graph_impl="transformer_engine"``, ``cuda_graph_modules=["attn"]``, with hyper-connections, an H layer in
     the decoder, ``use_te_rng_tracker``, ``max_seqlen_per_dp_cp_rank`` and ``thd_max_packed_sequences``; see
     :mod:`~megatron.bridge.models.ernie.modeling_ernie55.cuda_graph`), plus, opt-in, of the D layers
-    (:attr:`ernie_graph_d_layers`, :attr:`ernie_graph_mtp_layers`). The ERNIE training adapter selects
+    (:attr:`ernie_graph_d_layers`, :attr:`ernie_graph_mtp_layers`). The adapter selects
     :class:`~megatron.bridge.models.ernie.modeling_ernie55.cuda_graph.Ernie55TECudaGraphHelper`.
     """
 

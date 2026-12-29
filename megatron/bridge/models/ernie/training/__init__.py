@@ -214,6 +214,8 @@ def _training_bindings(model: Ernie55ModelConfig):
             return native_flops(model_config, batch_size, **kwargs)
 
         class IndexerLogger(native_logger):
+            """Average both D-layer losses over ERNIE decoder layers and MTP depths."""
+
             @staticmethod
             def track_indexer_metrics(*args, **kwargs):
                 # The loop sets the CSA count to zero in dense mode. D indexers
