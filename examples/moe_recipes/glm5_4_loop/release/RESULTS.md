@@ -1,0 +1,76 @@
+# GLM-5.4 text training on 256 GB300 GPUs
+
+[Setup and launch](README.md) · [43 measured commands](measurements.csv) · [1M stage data](pp4_stages.csv) · [Load across nine EPCO configurations](pp4_balance.csv)
+
+**At GBS8, PP1 with four replicas was faster than the measured PP4 runs.** PP1 reached 715.83 useful TFLOP/s/GPU at 1M with 17 retained R2 blocks. For more memory headroom, 16 retained blocks gave 713.99 against a same-allocation 700.30 control. The highest PP4 result was 625.67. The two schedules have different dense sharding, graph mode and activation policies.
+
+## Matched backend comparisons
+
+Each row ran MoK and then EPCO on the same placement. Other rows used separate allocations. All values are per GPU. The last three numeric columns give MoK and EPCO in that order.
+
+| Context | GBS | Document CP | Schedule | Run | Median useful TF | Pooled useful TF | Peak device GiB |
+|---|---:|---:|---|---:|---:|---:|---:|
+| 4K | 2,048 | 1 | PP4 Balance | 1017596 | 916.26 / 894.65 | 911.52 / 887.16 | 248.75 / 256.25 |
+| 4K | 2,048 | 1 | PP1 GTP8 | 1017597 | 900.65 / 832.14 | 893.60 / 834.03 | 242.16 / 249.00 |
+| 128K | 64 | 32 | PP4 Margin | 1018600 | 894.60 / 916.69 | 892.57 / 911.36 | 262.93 / 269.18 |
+| 128K | 64 | 32 | PP1 GTP8 | 1017599 | 821.53 / 862.18 | 816.74 / 845.85 | 266.61 / 273.93 |
+| 1M | 8 | 64 | PP4 GTP1 | 1107227 | 541.13 / 625.29 | 540.63 / 624.08 | 244.33 / 272.54 |
+| 1M | 8 | 64 | PP1 GTP32 | 1113147 | 684.37 / 699.97 | 682.23 / 696.02 | 224.87 / 234.42 |
+
+PP counts physical pipeline stages. DP counts replicas. EPCO is the Transformer Engine fused MoE backend. The dynamic CP pool can contain more than one document, so the table gives each document's CP degree. At 1M, one CP64 group holds one document at a time and there are four 64-GPU domains. PP1 assigns the domains to replicas. PP4 assigns them to stages.
+
+The two schedules run the same 26 + 28 × 2 + 24 trunk visits, with a trained indexer and seven shared MTP visits. The released gate evaluates a biased scalar projection after parameter-free RMS normalization. These experiments use mock THD input and forced expert balancing. The indexer uses MXFP8 selection, BF16 weight projection output and no Hadamard rotation. Latent RMSNorm epsilon is 1e-6. These are throughput recipes. They do not certify convergence or reference-model parity.
+
+Each measurement includes all 20 updates from 13 through 32, including GC and slow steps. Compute useful rates from valid-token forward and backward work. Exclude padding and replay from the numerator and include the whole optimizer update in the denominator. Median TF is the median of the individual rates. Pooled TF is total work over total time. U33 profiles are separate. The measured runs used the experiment snapshots from which these implementations were integrated. The launcher reproduces their model options without the instrumentation that collected the original counters.
+
+## Capacity and time at 1M
+
+| Run | Schedule and backend | Retained / 106 | Full replays | Median TF | Median s | Peak device GiB |
+|---|---|---:|---:|---:|---:|---:|
+| 1122553 | PP1 EPCO control | 0 | 106 | 700.30 | 25.77770 | 234.42 |
+| 1122553 | PP1 EPCO, live R2 | 16 | 90 | 713.99 | 25.28330 | 273.98 |
+| 1126338 | PP1 EPCO, live R2 | 17 | 89 | 715.83 | 25.21835 | 276.52 |
+| 1127107 | PP4 EPCO, highest throughput | 21 | 85 | 625.67 | 28.85240 | 271.25 |
+| 1130497 | PP4 EPCO, most retained | 24 | 82 | 624.69 | 28.89770 | 272.55 |
+| 1118561 | PP4 MoK, 131,072-row macrobatch | 12 | 94 | 602.90 | 29.94210 | 259.88 |
+| 1128142 | PP4 MoK, most retained | 49 | 57 | 560.37 | 32.21455 | 276.51 |
+
+The R2 variants combine activation offload, local KV storage and one-ahead CP prefetch. Retaining 16 blocks improved the matched median by 1.96% with 3.57 GiB of nominal headroom. The 17-block run used a different allocation and had 1.03 GiB left. The 0.26% difference between these results is smaller than the variation across steps. An 18-block trial passed five updates, then ran out of memory on update 13 in the longer run.
+
+PP4 uses the Margin split, three physical chunks per stage and four logical traversals. The two core passes share parameters. Multiple forward activations can remain live until their backwards run. Full replays count the original trunk visits per microbatch and exclude gate and draft replay. Retaining a visit can still entail selective norm and query projection recomputation. Across the measured cuts, PP4 with EPCO retained up to 24 visits. The 25-visit cut failed on stages 0–2 at capture. PP4 with MoK retained 49 visits. A 50-visit cut failed on stage 3, which had the same retention count as in the 49-visit trial. These are feasibility observations for the tested allocations.
+
+Full replay count alone does not explain the PP4 slowdown. At the best PP4 EPCO point the model replayed four fewer trunk visits per microbatch than at the highest PP1 point. Reducing PP4 replay even further with MoK did not yield a faster end-to-end configuration. The distribution of the work and time spent waiting for other stages matter.
+
+## Pipeline exposure
+
+For 1127107, these are measured seconds on ranks 0, 64, 128 and 192 in the U33 graph. S0–S3 are stages of **one PP4 run**. The last column estimates how much of the exposed time elapsed before a matching primary endpoint began work on its peer.
+
+| Stage | Work outside P2P before gradient sync | SendRecv sum | SendRecv union | SendRecv exposed | GPU idle | Estimated early wait |
+|---|---:|---:|---:|---:|---:|---:|
+| S0 | 23.784 | 10.300 | 8.837 | 4.397 | 0.042 | 3.963 |
+| S1 | 24.629 | 6.333 | 5.060 | 3.074 | 0.063 | 2.854 |
+| S2 | 25.187 | 6.858 | 5.655 | 2.180 | 0.101 | 1.994 |
+| S3 | 23.165 | 20.079 | 12.488 | 3.655 | 0.053 | 3.041 |
+
+The sum counts overlapping streams repeatedly. Union counts each instant once. Exposed means SendRecv was running without any other recorded GPU operation, including copies. It includes waits and protocol work. It cannot be summed across concurrent stages or converted directly to a speedup. [The SQLite tool](pp_exposure.py) reproduces these per-device intervals. The gradient synchronization tail begins at the first of the independently verified final DDP reductions.
+
+The peer estimate additionally pairs forward and backward endpoints by traversal and microbatch, fits constant clock offsets subject to paired kernel overlap and excludes auxiliary traffic. It counts only intervals in which all active primary endpoints are early. On S2 the feasible range is 1.951–2.047 s, including 1.994 s at the fitted alignment. The S2 exposure was about 1.079 s during fill, 0.141 s during steady operation and 0.961 s during drain. This suggests that the steady-state wire transfer itself accounts for little of the observed exposure.
+
+S2 is 0.996 s above the four-stage average and 2.022 s above S3 before gradient synchronization. It has the greatest non-P2P workload in eight of nine EPCO traces. A dependency model puts the most critical-path task service on S2 in all nine. The 5+2 MTP split places five draft visits there. Study shifting work from S2 toward S3, subject to activation headroom and draft transfer costs. The observations cannot establish a unique slowest rank across 256 GPUs.
+
+## Isolated comparisons
+
+- **MoK macrobatch (1118561).** With the PP4 GTP4 3/3/4/2 layout, changing 16,384 to 131,072 rows improved the median from 538.14 to 602.90 (+12.03%). It raised peak device usage by 19.53 GiB. The main backward kernel fell from 23.87 to 11.83 ms per invocation. The outer checkpoint count stayed fixed. Expert routing padding can still require a partial extra macrobatch.
+- **EPCO reservation (1118589).** At PP1 GTP32, reserving 0/8/16/32 SMs gave 701.75/695.41/693.12/686.96 TF with a common 234.42 GiB peak. Transport retained 32 CTAs in each direction, while reservation also changed reduction and GEMM launch geometry. The GTP overlap with EPCO averaged about 18 ms at both endpoints. The EPCO kernel union grew by 590 ms, close to the 554 ms change in median step time.
+- **Selective checkpoints (1113107).** At PP4 GTP8 with 16 retained visits and MoK, selective recomputation reduced peak usage from 260.35 to 234.84 GiB and changed median throughput from 533.53 to 538.73 TF. Adding local KV prefetch reduced the peak to 220.10 GiB and throughput to 531.85 TF.
+- **EPCO KV prefetch (1113632).** With the same live counts, the median went from 624.08 to 623.97 TF while the peak fell from 264.98 to 251.23 GiB. In both KV experiments the original differentiable gather still owns the single dKV reduction.
+
+## Validation and limitations
+
+The 256-GPU measurements came from the corresponding experiment snapshots. During integration we checked the rendered training arguments against 51 archived commands, recomputed the 43 time series in the table from complete logs and exercised 32 configurations through the Megatron argument parser and validation functions.
+
+Smaller runs exercised the native training code. A 32-GPU PP1 test completed five MoK updates with graph replay and three eager EPCO updates. A 16-GPU PP4 test completed five EPCO updates and a separate four-stage profile, including graph capture and replay. These tests used reduced parallel degrees. They check integration and do not independently reproduce 256-GPU throughput.
+
+The 1M EPCO path saves the dispatch handle and offsets with the activation rows for non-reentrant checkpoint replay. With unchanged expert counts, dispatch may still reorder tokens within each expert. Reusing the original handle for reordered activations can silently corrupt the backward pass. A fixed-input GPU comparison checked both activations and gradients.
+
+The scheduler recorded 1113147 as failed when an early postprocessor treated the name of a zero-valued NaN counter as an error. All six execution steps completed and a corrected check passed on the original logs. Mixed-capacity runs 1122553 and 1128142 also finished their reported arms successfully before or after a separate arm ran out of memory. The measurements table includes only complete runs that passed the training and profile checks.

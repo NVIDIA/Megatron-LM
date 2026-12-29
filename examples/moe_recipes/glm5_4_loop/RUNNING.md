@@ -1,5 +1,8 @@
 # Run the GLM Loop benchmarks
 
+Use the [GLM-5.4 release launcher](release/README.md) for PP1 and Ring PP4
+with MoK or EPCO, including the 1M CP64 runs. This page covers the original recipes.
+
 Run from the root of this Megatron-LM checkout. All profiles use mock packed data, one rank per GB300 and four GPUs per node. The table lists the measured runtime for each set of profiles.
 
 | Profiles in `gb300/` | Nodes × GPUs | Runtime |

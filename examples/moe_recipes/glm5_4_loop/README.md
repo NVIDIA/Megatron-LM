@@ -1,5 +1,9 @@
 # GB300 training performance for GLM-5.2 and a two-pass GLM-5.4-style Loop
 
+For the GLM-5.4 text model with the released loop gates, start with the
+[PP1 and Ring PP4 results](release/RESULTS.md) and [launch instructions](release/README.md).
+The comparisons below document the earlier model and measurement windows.
+
 This tracker compares a reproduction of the trained-indexer GLM-5.2 benchmark from
 [PR #6944](https://github.com/NVIDIA/Megatron-LM/pull/6944) with a two-pass Loop
 variant built on that model. “GLM-5.4-style” describes the loop and cache-sharing
