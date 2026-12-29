@@ -1050,12 +1050,11 @@ def _packed_h_error(actual, reference, label, limit, group, sharded):
 def _replay_packed_attention(model, sample, grad, packed, group):
     """Check the local output and all gradients before the CP sum can hide a mismatch."""
     from tests.unit_tests.transformer.experimental_attention_variant.test_dsv4_hybrid_attention_cp import (
-        _deterministic_torch_algorithms,
         _run_dsv4_attention_forward_backward,
     )
 
     def run():
-        with torch.random.fork_rng(devices=[sample.device]), _deterministic_torch_algorithms():
+        with torch.random.fork_rng(devices=[sample.device]):
             y, dx, grads = _run_dsv4_attention_forward_backward(model, sample, grad, packed)
         return {"output": y, "input_grad": dx, **grads}
 
@@ -1169,6 +1168,7 @@ class TestPackedDSv4ZigzagCPDistributed:
         from megatron.core.extensions.transformer_engine import HAVE_TE
         from megatron.core.process_groups_config import ProcessGroupCollection
         from tests.unit_tests.transformer.experimental_attention_variant.test_dsv4_hybrid_attention_cp import (
+            _deterministic_torch_algorithms,
             _make_thd_packed_seq_params,
         )
 
@@ -1237,7 +1237,8 @@ class TestPackedDSv4ZigzagCPDistributed:
             ),
             "zigzag": _packed_document_zigzag_rows(padded, group.rank(), cp_size),
         }
-        for name in ("contiguous", "zigzag"):
+
+        def check_partition(name):
             packed = _make_thd_packed_seq_params(lengths, padded)
             packed.cp_partition_mode = name
             indices = rows[name]
@@ -1293,3 +1294,9 @@ class TestPackedDSv4ZigzagCPDistributed:
                     leaks.tolist(),
                     changed_rows.item(),
                 )
+
+        check_partition("contiguous")
+        # PyTorch determinism selects eager compressor pooling. Keep replay and the
+        # perturbed forward on the same backend for the exact document isolation check.
+        with _deterministic_torch_algorithms() if replay else nullcontext():
+            check_partition("zigzag")
