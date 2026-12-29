@@ -64,24 +64,37 @@ For NVIDIA GPU Cloud (NGC) container setup and all installation options, review 
 
 # Project Structure
 
-```
+```text
 Megatron-LM/
 ├── megatron/
-│   ├── core/                    # Megatron Core (kernels, parallelism, building blocks)
+│   ├── core/                    # Megatron Core (GPU-optimized building blocks)
 │   │   ├── models/              # Transformer, hybrid, and multimodal models
 │   │   ├── transformer/         # Transformer building blocks
+│   │   ├── ops/                 # Operations, kernels, and backend adapters
 │   │   ├── tensor_parallel/     # Tensor parallelism
 │   │   ├── pipeline_parallel/   # Pipeline parallelism
 │   │   ├── context_parallel/    # Context parallelism
-│   │   ├── distributed/         # Distributed training (Megatron FSDP, DDP)
-│   │   ├── dist_checkpointing/  # Distributed checkpoint saving, loading, and resharding
+│   │   ├── distributed/         # Distributed data parallelism (DDP, FSDP)
+│   │   ├── dist_checkpointing/  # Distributed checkpointing and resharding
 │   │   ├── optimizer/           # Optimizers
-│   │   ├── datasets/            # Dataset loaders
-│   │   ├── inference/           # Inference engines and server
-│   │   └── export/              # Model export (example: TensorRT-LLM)
-│   ├── training/                # Training scripts
-│   └── post_training/           # Post-training (quantization, distillation, pruning, etc.)
-└── examples/                    # Ready-to-use training examples
+│   │   ├── datasets/            # Dataset loaders and builders
+│   │   ├── tokenizers/          # Tokenizer implementations
+│   │   ├── inference/           # Inference engines and serving
+│   │   └── export/              # TensorRT-LLM model export
+│   ├── bridge/                  # Megatron Bridge
+│   │   ├── models/              # Model implementations, weight mappings, and recipes
+│   │   ├── conversion/          # Hugging Face checkpoint import and export
+│   │   ├── data/                # Text and multimodal data pipelines
+│   │   ├── hf_pretrained/       # Hugging Face model and configuration loaders
+│   │   ├── decorators/          # Dispatch and torchrun decorators
+│   │   └── utils/               # Shared model and training utilities
+│   ├── training/                # Training loop, configuration, and checkpointing
+│   ├── inference/               # Inference utilities and Dynamo integration
+│   ├── post_training/           # ModelOpt integration for quantization and distillation
+│   ├── rl/                      # Reinforcement learning and rollout generation
+│   └── elastification/          # Flextron elastic model training
+├── examples/                    # Training, inference, and post-training examples
+└── tools/                       # Data preprocessing and checkpoint utilities
 ```
 
 # Performance Benchmarking
