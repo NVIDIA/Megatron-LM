@@ -185,6 +185,7 @@ class _OffloadedStorage(NamedTuple):
 
     @staticmethod
     def create(storage: torch.UntypedStorage) -> "_OffloadedStorage":
+        """Create an offloaded-storage pair with a persistent byte view and pinned host buffer."""
         nbytes = storage.nbytes()
         device_bytes = torch.empty(0, dtype=torch.uint8, device=storage.device)
         device_bytes.set_(storage, 0, (nbytes,), (1,))
