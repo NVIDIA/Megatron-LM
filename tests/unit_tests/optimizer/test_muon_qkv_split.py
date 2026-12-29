@@ -24,10 +24,17 @@ def test_qkv_layouts():
     assert layout.projection_split_shapes == (64, 64, 16, 16)
     assert layout.per_head_split_shapes == (16,) * 10
     # The default projection split matches the shapes Muon always used.
-    assert emerging_optimizers._get_qkv_split_shapes(config) == [64, 64, 16, 16]
-    assert emerging_optimizers._get_qkv_split_shapes(config, split_qkv_per_head=True) == [16] * 10
+    assert emerging_optimizers._get_qkv_split_shapes(config) == (
+        [64, 64, 16, 16],
+        [64, 64, 16, 16] * 2,
+    )
+    assert emerging_optimizers._get_qkv_split_shapes(config, split_qkv_per_head=True) == (
+        [16] * 20,
+        [16] * 20,
+    )
 
     mla = QKVLayout.for_mla_up_projection(4, (24, 8))
+    assert mla == QKVLayout.from_mla_head_components(4, (24, 8))
     assert mla.is_mla and mla.num_groups == 4
     assert mla.projection_split_shapes == mla.per_head_split_shapes == (24, 8)
     with pytest.raises(ValueError, match="same rows"):
@@ -64,8 +71,10 @@ def test_per_head_orthogonalization_matches_each_head(head_split_shapes):
     )
     num_groups, cols = 3, 20
     grad = torch.randn(num_groups * sum(head_split_shapes), cols)
-    param = SimpleNamespace(is_qkv=True, qkv_split_shapes=list(head_split_shapes))
-    result = optimizer._orthogonalize_qkv_per_head(param, grad, list(head_split_shapes))
+    param = SimpleNamespace(
+        is_qkv=True, qkv_split_shapes_global=list(head_split_shapes) * num_groups
+    )
+    result = optimizer._orthogonalize_qkv_per_head(param, grad, tp_group=None)
     # Reference: the optimizer's own 2D Newton-Schulz on every head, one at a time.
     expected = torch.cat(
         [
