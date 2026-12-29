@@ -224,7 +224,6 @@ def _render(template: str, **context) -> str:
     def evaluate(expression: str) -> str:
         """Evaluate one GitHub expression with Python's boolean operators."""
         expression = expression.replace("&&", " and ").replace("||", " or ")
-        expression = re.sub(r"!(?!=)", " not ", expression)
         return str(eval(f"({expression})", {"__builtins__": {}}, names))
 
     return re.sub(r"\$\{\{(.*?)\}\}", lambda match: evaluate(match[1]), template, flags=re.DOTALL)
@@ -271,84 +270,6 @@ def test_cpu_suite_routing(tmp_path: Path, shell_environment: dict[str, str]) ->
             _render(_runs_on("populate-build-cache.yml", "populate-testmon-cache"), matrix=matrix)
             == label
         )
-
-
-@pytest.mark.parametrize(
-    ("workflow", "job", "cloud"),
-    [
-        ("_unit-tests.yml", "run", "aws"),
-        ("_unit-tests.yml", "run", "gcp"),
-        ("populate-build-cache.yml", "populate-testmon-cache", "aws"),
-    ],
-)
-def test_cpu_image_pull_isolated_from_checkout(tmp_path, workflow, job, cloud):
-    """The first step hands only a local image ID to the checkout and its Testmon helpers."""
-    steps = yaml.safe_load((ROOT / ".github/workflows" / workflow).read_text())["jobs"][job][
-        "steps"
-    ]
-    pull = steps[0]
-    assert pull["id"] == "cpu-image"
-    sha = "a" * 40
-    if cloud == "aws":
-        runner, helper = "nvidia-ci-aws-cpu", "ecr-login"
-        registry = "766267172432.dkr.ecr.us-east-1.amazonaws.com"
-    else:
-        runner, helper = "nvidia-ci-gcp-cpu-h100", "gcr"
-        registry = "asia-southeast1-docker.pkg.dev/nv-nemoautomati-20260505210812/megatron-lm"
-    image = f"{registry}/megatron-lm:{sha}-{cloud}-h100"
-    image_id = "sha256:" + "b" * 64
-    home, temp = tmp_path / "home", tmp_path / "temp"
-    home.mkdir()
-    temp.mkdir()
-    env = {
-        "HOME": str(home),
-        "RUNNER_TEMP": str(temp),
-        "CPU_RUNNER": runner,
-        "SOURCE_SHA": sha,
-        "GITHUB_SHA": sha,
-        "IMAGE": image,
-        "EXPECTED_CONFIG": json.dumps(
-            {"credHelpers": {registry.split("/")[0]: helper}}, separators=(",", ":")
-        ),
-        "IMAGE_ID": image_id,
-    }
-    docker = """
-        docker() {
-          if [[ "$1" == --config ]]; then
-            [[ "$3" == pull && "$4" == "$IMAGE" && "$AWS_ECR_DISABLE_CACHE" == true ]]
-            [[ "$(cat "$2/config.json")" == "$EXPECTED_CONFIG" ]]
-            touch "$2/fake-token"
-            return "$PULL_STATUS"
-          fi
-          [[ "$*" == "image inspect --format id={{.Id}} $IMAGE" ]]
-          echo "id=$IMAGE_ID"
-        }
-    """
-    result, outputs = _run(
-        docker + pull["run"], tmp_path, {**env, "IMAGE": image + "-other", "PULL_STATUS": "0"}
-    )
-    assert result.returncode != 0 and not outputs
-    for status in ("42", "0"):
-        result, outputs = _run(docker + pull["run"], tmp_path, {**env, "PULL_STATUS": status})
-        assert result.returncode == int(status), result.stderr
-        assert not list(home.iterdir()) and not list(temp.iterdir())
-        assert outputs == ({"id": image_id} if status == "0" else {})
-
-    action_source = (ROOT / ".github/actions/action.yml").read_text()
-    assert "amazon-ecr-login" not in action_source
-    assert "docker-credential-gcr" not in action_source
-    action = yaml.safe_load(action_source)
-    shared_pull = next(s for s in action["runs"]["steps"] if s["name"] == "Pull container")
-    for local_id in ("", image_id):
-        passed = _expression(
-            steps[-1]["with"]["container-image"].replace("inputs.container-image", "inputs.image"),
-            steps={"cpu-image": {"id": local_id}},
-            inputs=SimpleNamespace(image=image),
-            matrix=SimpleNamespace(image=image),
-        )
-        assert passed == (local_id or image)
-        condition = shared_pull["if"].replace("inputs.container-image", "inputs.image")
-        assert _expression(condition, inputs=SimpleNamespace(image=passed)) == str(not local_id)
 
 
 def test_cpu_route_applies_to_every_shard_and_rejects_runner_labels(
@@ -473,6 +394,26 @@ def test_recipe_job_names_are_unique(tmp_path, shell_environment, platform, shar
         bucket: [f"{number}/{count}" for number in range(1, count + 1)]
         for bucket, count in sharded.items()
     }
+
+
+def test_cpu_suites_use_the_runners_docker_config(tmp_path):
+    """Normal and recovery jobs pass the image directly to the shared pull step."""
+    for workflow, job, image in [
+        ("_unit-tests.yml", "run", "${{ inputs.container-image }}"),
+        ("populate-build-cache.yml", "populate-testmon-cache", "${{ matrix.image }}"),
+    ]:
+        document = yaml.safe_load((ROOT / ".github/workflows" / workflow).read_text())
+        steps = document["jobs"][job]["steps"]
+        assert steps[-1]["with"]["container-image"] == image
+    action = yaml.safe_load((ROOT / ".github/actions/action.yml").read_text())
+    pull = next(step for step in action["runs"]["steps"] if step["name"] == "Pull container")
+    result, _ = _run(
+        'docker() { echo "$@" >> calls; }\n' + pull["run"],
+        tmp_path,
+        {"CONTAINER_IMAGE": "registry.example/megatron-lm:ci", "UNIT_TEST_RUNNER": "cpu"},
+    )
+    assert result.returncode == 0, result.stderr
+    assert (tmp_path / "calls").read_text().splitlines() == ["pull registry.example/megatron-lm:ci"]
 
 
 def test_action_hands_the_bucket_shard_to_the_container(tmp_path):
@@ -1988,20 +1929,15 @@ def test_h100_jobs_run_on_the_runners_of_their_own_attempt(
         )
         == build_runner
     )
-    pull = _step("_unit-tests.yml", "run", "cpu-image")
-    inputs = SimpleNamespace(
-        runner=outputs["h100_gpu_runs_on"], cpu_runner=outputs["h100_build_runner"]
-    )
     for request, expected in [(None, gpu_runner), ("cpu", build_runner)]:
-        matrix = SimpleNamespace(runner=request)
         assert _render(
-            _runs_on("_unit-tests.yml", "run"), inputs=inputs, matrix=matrix, github=github
+            _runs_on("_unit-tests.yml", "run"),
+            inputs=SimpleNamespace(
+                runner=outputs["h100_gpu_runs_on"], cpu_runner=outputs["h100_build_runner"]
+            ),
+            matrix=SimpleNamespace(runner=request),
+            github=github,
         ) == str(expected)
-        managed_cpu = request == "cpu" and build_runner in (
-            "nvidia-ci-aws-cpu",
-            "nvidia-ci-gcp-cpu-h100",
-        )
-        assert _expression(pull["if"], inputs=inputs, matrix=matrix) == str(managed_cpu)
     assert _render(
         _runs_on("cicd-main.yml", "cicd-integration-tests-latest-h100"),
         needs=SimpleNamespace(configure=configure),

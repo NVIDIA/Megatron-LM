@@ -182,32 +182,6 @@ jobs:
       PIP_DEFAULT_TIMEOUT: 120
       PIP_RETRIES: 5
     steps:
-      # Even the prepared-checkout restore runs PR code. Finish the pull first,
-      # without logging in, caching a token, or changing the runner's Docker config.
-      - name: Pull CPU unit-test image
-        id: cpu-image
-        if: >-
-          matrix.runner == 'cpu' && !startsWith(fromJSON(inputs.runner), 'ephe-v2-') &&
-          (inputs.cpu_runner == 'nvidia-ci-aws-cpu' || inputs.cpu_runner == 'nvidia-ci-gcp-cpu-h100')
-        shell: bash
-        env:
-          CPU_RUNNER: ${{ inputs.cpu_runner }}
-          IMAGE: ${{ inputs.container-image }}
-          SOURCE_SHA: ${{ inputs.sha }}
-        run: |
-          case "$CPU_RUNNER:$IMAGE" in
-            nvidia-ci-aws-cpu:766267172432.dkr.ecr.us-east-1.amazonaws.com/megatron-lm:"$SOURCE_SHA"-aws-h100)
-              helper=ecr-login ;;
-            nvidia-ci-gcp-cpu-h100:asia-southeast1-docker.pkg.dev/nv-nemoautomati-20260505210812/megatron-lm/megatron-lm:"$SOURCE_SHA"-gcp-h100)
-              helper=gcr ;;
-            *) echo "::error::Unexpected CI image for the CPU runner"; exit 1 ;;
-          esac
-          config=$(mktemp -d "$RUNNER_TEMP/cpu-pull.XXXXXX")
-          trap 'rm -rf -- "$config"' EXIT
-          printf '{"credHelpers":{"%s":"%s"}}\n' "${IMAGE%%/*}" "$helper" > "$config/config.json"
-          AWS_ECR_DISABLE_CACHE=true docker --config "$config" pull "$IMAGE"
-          docker image inspect --format 'id={{.Id}}' "$IMAGE" >> "$GITHUB_OUTPUT"
-
       - name: Checkout
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
@@ -238,7 +212,7 @@ jobs:
           tag: latest
           timeout: ${{ matrix.timeout || 30 }}
           is_unit_test: "true"
-          container-image: ${{ steps.cpu-image.outputs.id || inputs.container-image }}
+          container-image: ${{ inputs.container-image }}
           platform: ${{ inputs.platform }}
           sha: ${{ inputs.sha }}
           unit_testmon_prepared_sha: ${{ steps.testmon-checkout.outputs.sha }}

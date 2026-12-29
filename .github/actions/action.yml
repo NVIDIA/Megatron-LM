@@ -183,9 +183,7 @@ runs:
         [[ "$TARGET_BRANCH" == "main" && "$SUITE_TAG" == "latest" ]]
         [[ "$REQUESTED_SHA" == "$SOURCE_SHA" && "$(git rev-parse HEAD)" == "$SOURCE_SHA" ]]
 
-    # Managed CPU jobs already pulled the image and pass its local ID.
     - name: Pull container
-      if: "!startsWith(inputs.container-image, 'sha256:')"
       shell: bash -x -e -u -o pipefail {0}
       env:
         CONTAINER_IMAGE: ${{ inputs.container-image }}

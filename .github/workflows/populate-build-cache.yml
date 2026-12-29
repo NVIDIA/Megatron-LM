@@ -132,22 +132,6 @@ jobs:
     runs-on: ${{ matrix.runner == 'cpu' && 'nvidia-ci-aws-cpu' || matrix.gpu_runner }}
     timeout-minutes: 90
     steps:
-      # Match the pre-checkout CPU pull in _unit-tests.yml. Recovery only uses AWS.
-      - name: Pull CPU unit-test image
-        id: cpu-image
-        if: matrix.runner == 'cpu'
-        shell: bash
-        env:
-          IMAGE: ${{ matrix.image }}
-        run: |
-          registry=766267172432.dkr.ecr.us-east-1.amazonaws.com
-          [[ "$IMAGE" == "$registry/megatron-lm:$GITHUB_SHA-aws-h100" ]]
-          config=$(mktemp -d "$RUNNER_TEMP/cpu-pull.XXXXXX")
-          trap 'rm -rf -- "$config"' EXIT
-          printf '{"credHelpers":{"%s":"ecr-login"}}\n' "$registry" > "$config/config.json"
-          AWS_ECR_DISABLE_CACHE=true docker --config "$config" pull "$IMAGE"
-          docker image inspect --format 'id={{.Id}}' "$IMAGE" >> "$GITHUB_OUTPUT"
-
       - name: Checkout cache source
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
@@ -161,7 +145,7 @@ jobs:
           test_case: ${{ matrix.bucket }}
           unit_test_shard: ${{ matrix.shard || '' }}
           platform: ${{ matrix.platform }}
-          container-image: ${{ steps.cpu-image.outputs.id || matrix.image }}
+          container-image: ${{ matrix.image }}
           sha: ${{ github.sha }}
           tag: latest
           is_unit_test: "true"
