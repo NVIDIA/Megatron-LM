@@ -858,6 +858,11 @@ class LinearAdapter(nn.Module):
             device=orig_linear.weight.device,
             base_dtype=orig_linear.weight.dtype,
         )
+        # The adapter weights are replicated across TP ranks like the base weight, so
+        # finalize_model_grads must sum their gradients over TP whenever it sums the base's.
+        sequence_parallel = getattr(orig_linear.weight, "sequence_parallel", False)
+        for param in self.parameters():
+            setattr(param, "sequence_parallel", sequence_parallel)
 
     @torch.no_grad
     def _init_adapter(
