@@ -740,9 +740,9 @@ class Compressor(MegatronModule):
             kv = self._overlap_transform_thd(kv, is_first, fill_value=0)
             score = self._overlap_transform_thd(score, is_first, fill_value=float("-inf"))
         if (
-            self.training
+            getattr(self, "training", False)
             and torch.is_grad_enabled()
-            and self.config.fine_grained_activation_offloading
+            and getattr(self.config, "fine_grained_activation_offloading", False)
             and "core_attn" in self.config.offload_modules
             and kv.dtype == torch.bfloat16
             and score.dtype == torch.float32
