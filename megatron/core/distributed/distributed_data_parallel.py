@@ -1,4 +1,4 @@
-# Copyright (c) 2024, NVIDIA CORPORATION. All rights reserved.
+# Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 
 import logging
 import math
@@ -21,6 +21,7 @@ except ImportError:
     from megatron.core.telemetry.fallbacks import trace_fn as _otel_trace_fn
 
 from .data_parallel_base import _BaseDataParallel
+from .dense_owner_grad import DenseOwnerGradients
 from .distributed_data_parallel_config import DistributedDataParallelConfig
 from .param_and_grad_buffer import _ParamAndGradBuffer, group_params_for_buffers, partition_buckets
 
@@ -109,7 +110,9 @@ class DistributedDataParallel(_BaseDataParallel):
 
     @staticmethod
     def _validate_config(
-        config: TransformerConfig, ddp_config: DistributedDataParallelConfig
+        config: TransformerConfig,
+        ddp_config: DistributedDataParallelConfig,
+        full_param_layout: Optional[FullParamLayout] = None,
     ) -> None:
         """Validate resolved buffer policy and model settings before wrapper setup."""
         if not is_torch_min_version("2.6.0"):
@@ -118,6 +121,53 @@ class DistributedDataParallel(_BaseDataParallel):
                 "accumulator hooks on the correct device when fused weight-gradient "
                 "accumulation returns None."
             )
+
+        if ddp_config.dense_owner_reduce_coalesce_window < 0:
+            raise ValueError("dense_owner_reduce_coalesce_window must be nonnegative")
+        if (
+            ddp_config.dense_owner_reduce_coalesce_window
+            and not ddp_config.shard_dense_gradients_to_optimizer_owners
+        ):
+            raise ValueError("Dense owner Reduce coalescing requires owner-sharded dense gradients")
+        if ddp_config.shard_dense_gradients_to_optimizer_owners:
+            # The per-microbatch workspace is released after each reduction.
+            # A replay would keep writing to the captured gradient addresses.
+            if (
+                config.cuda_graph_impl != "none"
+                or config.enable_cuda_graph
+                or config.external_cuda_graph
+            ):
+                raise ValueError("Owner-sharded dense gradients do not support CUDA graphs")
+            if not ddp_config.use_distributed_optimizer and full_param_layout is None:
+                raise ValueError(
+                    "Owner-sharded dense gradients require a distributed optimizer "
+                    "or an explicit full_param_layout"
+                )
+            # The combined 1F1B schedule calls the unwrapped model's plan directly,
+            # bypassing the microbatch boundary in DistributedDataParallel.forward.
+            if config.overlap_moe_expert_parallel_comm:
+                raise ValueError(
+                    "Owner-sharded dense gradients do not support overlap_moe_expert_parallel_comm"
+                )
+            if (
+                ddp_config.num_distributed_optimizer_instances != 1
+                or ddp_config.overlap_param_gather
+                or ddp_config.grad_buffer_offload
+                or ddp_config.nccl_ub
+                or ddp_config.delay_wgrad_compute
+                or config.tensor_model_parallel_size != 1
+                or config.pipeline_model_parallel_size != 1
+                or config.gtp_weight_remat_size != 1
+                or getattr(config, "flextron", False)
+            ):
+                raise ValueError(
+                    "Owner-sharded gradients require one optimizer domain, TP1/PP1, "
+                    "eager gradients and independent parameter storage"
+                )
+            if ddp_config.check_for_large_grads:
+                raise ValueError(
+                    "Replicated pre-collective bucket norm checks require replicated gradients"
+                )
 
         if ddp_config.reuse_grad_buf_for_mxfp8_param_ag:
             # With fp4_param_gather, the MXFP8 params are linears that the quant_recipe gives
@@ -152,7 +202,7 @@ class DistributedDataParallel(_BaseDataParallel):
         full_param_layout: Optional[FullParamLayout] = None,
     ):
         ddp_config.finalize()
-        self._validate_config(config, ddp_config)
+        self._validate_config(config, ddp_config, full_param_layout)
         super().__init__(config=config, module=module)
         if has_config_logger_enabled(config):
             log_config_to_disk(config, locals(), prefix=type(self).__name__)
@@ -396,6 +446,10 @@ class DistributedDataParallel(_BaseDataParallel):
                 self.ddp_config.nccl_ub,
                 pg_collection,
                 param_layout=param_layout,
+                owner_sharded_grads=(
+                    ddp_config.shard_dense_gradients_to_optimizer_owners
+                    and not buffer_key.is_expert_parallel
+                ),
             )
             if buffer_key.is_expert_parallel:
                 self.expert_parallel_buffers.append(buffer)
@@ -490,6 +544,16 @@ class DistributedDataParallel(_BaseDataParallel):
                             # publishes nothing, so the stale callback must go.
                             delattr(param, PARAM_READY_CALLBACK_ATTR)
 
+        self.dense_owner_gradients = None
+        if ddp_config.shard_dense_gradients_to_optimizer_owners:
+            self.dense_owner_gradients = DenseOwnerGradients(
+                self.buffers,
+                self.intra_dp_cp_group,
+                ddp_config.average_in_collective,
+                check_for_nan=ddp_config.check_for_nan_in_grad,
+                coalesce_window=ddp_config.dense_owner_reduce_coalesce_window,
+            )
+
         # Delete references to weight_tensor if they exist since we don't want two parameter copies
         # if we re-mapped parameters (which happens when we use the distributed optimizer).
         # This is a temporary workaround around a TE bug that is fixed with
@@ -553,6 +617,11 @@ class DistributedDataParallel(_BaseDataParallel):
         if self.use_forward_hook:
             self.enable_forward_pre_hook()
         self.overlap_param_gather_with_optimizer_step = False
+
+    def forward(self, *inputs, **kwargs):
+        if self.dense_owner_gradients is not None and self.training and torch.is_grad_enabled():
+            self.dense_owner_gradients.begin_microbatch()
+        return super().forward(*inputs, **kwargs)
 
     def enable_forward_pre_hook(self):
         """
@@ -652,7 +721,10 @@ class DistributedDataParallel(_BaseDataParallel):
                     param.main_grad.add_(param.grad.data)
                 param.grad = None
 
-                if self.ddp_config.overlap_grad_reduce:
+                owner_state = getattr(param, "_dense_owner_grad", None)
+                if owner_state is not None:
+                    self.dense_owner_gradients.ready(owner_state)
+                elif self.ddp_config.overlap_grad_reduce:
                     self.param_to_bucket_group[param].register_grad_ready(
                         param, self.force_all_reduce
                     )
@@ -662,7 +734,8 @@ class DistributedDataParallel(_BaseDataParallel):
     @contextmanager
     def no_sync(self):
         """
-        Context manager that turns off gradient synchronization.
+        Defer ordinary DDP bucket synchronization. Owner-sharded dense gradients
+        still reduce per microbatch so their temporary buffers can be released.
         """
         for bucket_group in self.bucket_groups + self.expert_parallel_bucket_groups:
             bucket_group.is_last_microbatch = False
@@ -766,7 +839,12 @@ class DistributedDataParallel(_BaseDataParallel):
         calls. When overlap_grad_reduce is set to False, calls synchronous
         communication ops.
         """
-        for bucket_group in self.bucket_groups + self.expert_parallel_bucket_groups:
+        if self.dense_owner_gradients is not None:
+            self.dense_owner_gradients.end_microbatch()
+        else:
+            for bucket_group in self.bucket_groups:
+                bucket_group.start_grad_sync()
+        for bucket_group in self.expert_parallel_bucket_groups:
             bucket_group.start_grad_sync()
 
     @_otel_trace_fn('communication', 'megatron.grad_sync.finish')
@@ -779,7 +857,14 @@ class DistributedDataParallel(_BaseDataParallel):
         calls to complete. When overlap_grad_reduce is set to False, calls synchronous
         communication ops.
         """
-        for bucket_group in self.bucket_groups + self.expert_parallel_bucket_groups:
+        if self.dense_owner_gradients is not None:
+            if force_all_reduce:
+                raise ValueError("Cannot force full all-reduce when using owner-sharded gradients")
+            self.dense_owner_gradients.finish()
+        else:
+            for bucket_group in self.bucket_groups:
+                bucket_group.finish_grad_sync(force_all_reduce=force_all_reduce)
+        for bucket_group in self.expert_parallel_bucket_groups:
             bucket_group.finish_grad_sync(force_all_reduce=force_all_reduce)
 
     def free_overlap_buffers(self):
@@ -789,7 +874,12 @@ class DistributedDataParallel(_BaseDataParallel):
 
     def scale_gradients(self, scaling_factor: torch.Tensor):
         """Scale all gradients inside the buffers by `scaling_factor`."""
-        for buffer in self.buffers + self.expert_parallel_buffers:
+        if self.dense_owner_gradients is not None:
+            self.dense_owner_gradients.scale(scaling_factor)
+        else:
+            for buffer in self.buffers:
+                buffer.scale_gradients(scaling_factor)
+        for buffer in self.expert_parallel_buffers:
             buffer.scale_gradients(scaling_factor)
 
     def zero_grad_buffer(self):
@@ -806,7 +896,12 @@ class DistributedDataParallel(_BaseDataParallel):
             # to True, and there will be a double-GA.
             for param in self.params_with_grad:
                 param.grad_added_to_main_grad = False
-        for buffer in self.buffers + self.expert_parallel_buffers:
+        if self.dense_owner_gradients is not None:
+            self.dense_owner_gradients.reset()
+        else:
+            for buffer in self.buffers:
+                buffer.reset()
+        for buffer in self.expert_parallel_buffers:
             buffer.reset()
         for bucket_group in self.bucket_groups + self.expert_parallel_bucket_groups:
             bucket_group.reset()

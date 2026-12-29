@@ -1,4 +1,4 @@
-# Copyright (c) 2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 
 # Parts of the code here are adapted from PyTorch
 # repo: https://github.com/pytorch/pytorch
@@ -14,7 +14,7 @@ import torch.nn.functional as F
 from torch.nn.parameter import Parameter
 from typing_extensions import override
 
-from megatron.core.fusions.fused_bias_grad import try_accumulate_bias_grad
+from megatron.core.fusions.fused_bias_grad import has_transient_bias_grad, try_accumulate_bias_grad
 from megatron.core.inference.utils import InferenceMode
 from megatron.core.model_parallel_config import ModelParallelConfig
 from megatron.core.ops.collectives.ordered_reduce import use_ordered_tp_reduce
@@ -773,10 +773,18 @@ class LinearWithGradAccumulationAndAsyncCommunication(torch.autograd.Function):
         output_dtype,
     ):
         """Forward."""
-        if gradient_accumulation_fusion and hasattr(weight, "main_grad"):
-            main_grad = weight.main_grad
-        else:
-            main_grad = None
+        # Checkpoint hooks may unpack a plain Tensor without the owner's Python
+        # attributes. Keep the parameter, but resolve its transient buffer in backward.
+        ctx.owner_weight = (
+            weight
+            if gradient_accumulation_fusion and hasattr(weight, "_dense_owner_grad")
+            else None
+        )
+        main_grad = (
+            getattr(weight, "main_grad", None)
+            if gradient_accumulation_fusion and ctx.owner_weight is None
+            else None
+        )
         ctx.save_for_backward(input, weight)
 
         if gtp_remat_size > 1:
@@ -788,10 +796,10 @@ class LinearWithGradAccumulationAndAsyncCommunication(torch.autograd.Function):
         ctx.main_grad = main_grad
         ctx.use_bias = bias is not None
         ctx.bias = bias
-        # FSDP gradient buckets are transient: acquire them in backward only.
+        # FSDP and dense owner sharding provide their writable buffers in backward.
         ctx.bias_main_grad = (
             getattr(bias, "main_grad", None)
-            if bias is not None and not hasattr(bias, "__fsdp_param__")
+            if bias is not None and not has_transient_bias_grad(bias)
             else None
         )
         ctx.bias_gradient_accumulation_fusion = gradient_accumulation_fusion
@@ -839,7 +847,7 @@ class LinearWithGradAccumulationAndAsyncCommunication(torch.autograd.Function):
         handle = None
         tp_group = ctx.tp_group
 
-        if ctx.gradient_accumulation_fusion:
+        if ctx.gradient_accumulation_fusion and ctx.owner_weight is None:
             weight.main_grad = main_grad
 
         wgrad_compute = True
@@ -896,6 +904,10 @@ class LinearWithGradAccumulationAndAsyncCommunication(torch.autograd.Function):
             # reduce scatter is scheduled before the weight gradient computation
 
         if ctx.gradient_accumulation_fusion:
+            # dgrad used the saved tensor. Both the wgrad destination and the DDP
+            # accumulation flag belong to the original owner parameter.
+            if ctx.owner_weight is not None:
+                weight = ctx.owner_weight
             if wgrad_compute:
                 # In case of Megatron-FSDP, need to create main grad buffers in-place
                 if hasattr(weight, "__fsdp_param__"):

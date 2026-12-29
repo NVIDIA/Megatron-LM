@@ -16,6 +16,9 @@ FlashInfer per-token NVFP4 experts on Blackwell.
 """
 
 import inspect
+import os
+import sys
+from contextlib import suppress
 
 import pytest
 import torch
@@ -48,7 +51,10 @@ from megatron.core.transformer.moe.experts import (
     _te_supports_scaled_tanh_srelu,
 )
 from megatron.core.transformer.moe.moe_layer import MoELayer
-from megatron.core.transformer.moe.ops.virtual_expert_triton import VirtualExpertPlannerWorkspace
+from megatron.core.transformer.moe.ops.virtual_expert_triton import (
+    VirtualExpertPlannerWorkspace,
+    launch_virtual_expert_planner,
+)
 from megatron.core.transformer.moe.router import InferenceTopKRouter, TopKRouter
 from megatron.core.transformer.moe.router_replay import RouterReplay, RouterReplayAction
 from megatron.core.transformer.moe.shared_experts import FusedSharedExpertMLP
@@ -426,6 +432,38 @@ def test_virtual_expert_planner_matches_reference(
         skews,
         alignments=(1, 32, 128, 256, 1, 256),
     )
+
+
+@pytest.mark.internal
+@pytest.mark.parametrize("ep_size", [2])
+def test_mok_virtual_expert_plan_replays_sparse_lanes(virtual_expert_planner_group, ep_size):
+    """Replay MoK's masked planner kernel on the same symmetric allocator as the other planners."""
+    group = virtual_expert_planner_group
+    rank = dist.get_rank(group)
+    device = torch.device("cuda", torch.cuda.current_device())
+    logical = torch.tensor([[0, 1], [1, 0]]).repeat(ep_size, 257, 1)
+    logical[:, ::2, 1] = -1
+    logical[:, -1] = -1
+    valid = logical >= 0
+    compact = logical[valid].reshape(ep_size, -1, 1)
+    _, _, copies, mapped = _reference_plan(compact, 4, alignment=256)
+    expected = torch.full_like(logical, -1, dtype=mapped.dtype)
+    expected[valid] = mapped.flatten()
+    assert (copies >= 0).any()
+    local = logical[rank].to(device=device, dtype=torch.int32)
+    workspace = VirtualExpertPlannerWorkspace(num_experts=4, device=device, group=group)
+    errors = []
+    try:
+        for _ in range(3):
+            physical, copy_table = launch_virtual_expert_planner(
+                local, workspace, alignment=256, masked_routes=True
+            )
+            _check_equal(physical.cpu(), expected[rank], "physical routes", errors)
+            _check_equal(copy_table.cpu(), copies, "replica IDs", errors)
+            dist.barrier(group=group, device_ids=[device.index])
+        _report(errors, group)
+    finally:
+        workspace.destroy()
 
 
 @pytest.mark.internal
@@ -1129,6 +1167,60 @@ def _megakernel_moe_layer(monkeypatch):
     return layer, backend
 
 
+def _wait_for_mok_replay(agent, *, timeout=600, grace=35):
+    """Give torchrun time to shut down its workers before killing survivors."""
+    import psutil
+
+    try:
+        return agent.wait(timeout=timeout)
+    except psutil.TimeoutExpired:
+        # Torchrun starts workers in separate sessions. Record their identities
+        # before SIGTERM so they remain addressable even if torchrun exits first.
+        processes = [agent]
+        with suppress(psutil.NoSuchProcess):
+            processes.extend(agent.children(recursive=True))
+            agent.terminate()
+        _, survivors = psutil.wait_procs(processes, timeout=grace)
+        for process in survivors:
+            with suppress(psutil.NoSuchProcess):
+                process.kill()
+        psutil.wait_procs(survivors, timeout=5)
+        raise
+
+
+def _replay_mok_replicas_isolated(request):
+    """Run this EP4 case with fresh CUDA symmetric memory after the NCCL planner cases."""
+    import psutil
+
+    Utils.initialize_distributed()
+    # Leave the GPUs idle for the child while every parent rank waits for its result.
+    group = dist.new_group(backend="gloo")
+    result = [None]
+    try:
+        if dist.get_rank() == 0:
+            env = dict(os.environ, MCORE_MOK_REPLICA_CHILD="1")
+            # The parent already selected this exact node, including its bucket shard.
+            for name in (
+                "UNIT_TEST_SHARD",
+                "UNIT_TEST_BUCKET_SHARD",
+                "UNIT_TEST_BUCKET_SHARD_RECORDS",
+            ):
+                env.pop(name, None)
+            launch = [sys.executable, "-m", "torch.distributed.run", "--standalone"]
+            launch += ["--local-addr=127.0.0.1", "--nproc-per-node=4", "-m", "pytest", "-q"]
+            try:
+                with psutil.Popen(
+                    [*launch, request.node.nodeid], cwd=request.config.rootpath, env=env
+                ) as agent:
+                    result[0] = _wait_for_mok_replay(agent)
+            except (OSError, psutil.Error) as exc:
+                result[0] = str(exc)
+        dist.broadcast_object_list(result, src=0, group=group)
+    finally:
+        dist.destroy_process_group(group)
+    assert result[0] == 0, f"isolated MoK replica replay failed: {result[0]}"
+
+
 class TestMoEModules:
     def teardown_method(self, method):
         Utils.destroy_model_parallel()
@@ -1139,16 +1231,21 @@ class TestMoEModules:
 
     @pytest.mark.parametrize("backend", ["mok", "cutemok"])
     @pytest.mark.parametrize(
-        "tp,latent,shared,mxfp8,gated",
+        "tp,latent,shared,mxfp8,gated,replicas",
         [
-            (1, None, None, False, False),
-            (2, 256, 512, False, False),
-            (1, None, None, True, False),
-            (1, None, 256, False, False),
-            (1, None, 256, False, True),
+            (1, None, None, False, False, False),
+            (2, 256, 512, False, False, False),
+            (1, None, None, True, False, False),
+            (1, None, 256, False, False, False),
+            (1, None, 256, False, True, False),
+            pytest.param(
+                1, None, None, False, False, True, marks=pytest.mark.launch_on_gb200, id="replicas"
+            ),
         ],
     )
-    def test_mok_moe_layer_replays(self, tp, latent, shared, mxfp8, gated, backend, monkeypatch):
+    def test_mok_moe_layer_replays(
+        self, tp, latent, shared, mxfp8, gated, replicas, backend, monkeypatch, request
+    ):
         """Replay real routed-only SiTU and legacy fused SwiGLU, including MXFP8 and dP."""
         if not HAVE_TE or torch.cuda.get_device_capability() not in ((10, 0), (10, 3)):
             pytest.skip("MOK requires Transformer Engine and SM100/SM103 GPUs")
@@ -1167,6 +1264,9 @@ class TestMoEModules:
                 pytest.skip("MOK build with routed-only and SiTU support is required")
         if mxfp8 and te_post_all_gather_processing is None:
             pytest.skip("MOK MXFP8 requires TE post_all_gather_processing support")
+        if replicas and os.environ.get("MCORE_MOK_REPLICA_CHILD") != "1":
+            _replay_mok_replicas_isolated(request)
+            return
         Utils.initialize_model_parallel(
             tensor_model_parallel_size=tp,
             expert_model_parallel_size=4,
@@ -1187,7 +1287,9 @@ class TestMoEModules:
             moe_latent_up_projection_rmsnorm=latent is not None,
             moe_shared_expert_intermediate_size=shared,
             moe_shared_expert_gate=gated,
-            activation_func=F.silu if fused else situlu,
+            activation_func=F.silu if fused or replicas else situlu,
+            activation_func_tanh_clamp_scale=2.0 if replicas else None,
+            activation_func_tanh_clamp_scale_linear=8.0 if replicas else None,
             situ_glu_beta1=2.0,
             situ_glu_beta2=8.0,
             bias_activation_fusion=False,
@@ -1199,6 +1301,7 @@ class TestMoEModules:
             fp8_recipe="mxfp8",
             fp8_param=mxfp8,
             moe_megakernel_backend=backend,
+            moe_virtual_expert_load_balance=replicas,
             moe_megakernel_backend_config=dict(
                 shared_expert_mode="fused" if fused else "native",
                 fwd_num_comm_sms=2,
@@ -1215,6 +1318,13 @@ class TestMoEModules:
             layer = MoELayer(config, get_submodules(spec)).cuda()
         megakernel = layer.megakernel_experts
         assert (megakernel.cutemok is None) == (backend == "mok")
+        if replicas:
+            assert megakernel.virtual_layout is not None
+            for linear in (layer.experts.linear_fc1, layer.experts.linear_fc2):
+                assert linear.num_virtual_experts == 0
+                assert (
+                    linear.num_gemms == config.num_moe_experts // config.expert_model_parallel_size
+                )
         assert layer.token_dispatcher is None and layer.megakernel_fuses_shared_expert == fused
         assert (megakernel.shared_fc1_weight is not None) == fused
         assert (megakernel.shared_output_gate_weight is not None) == gated
