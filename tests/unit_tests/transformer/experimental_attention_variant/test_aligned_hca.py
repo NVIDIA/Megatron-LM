@@ -159,6 +159,7 @@ def test_thd_cp_forward_selects_hca_only_with_grad(training, grad_enabled):
     group.size.return_value, group.rank.return_value = 8, 7
     module.pg_collection = SimpleNamespace(cp=group)
     module.config = SimpleNamespace(
+        attention_cp_layout="contiguous",
         hca_aligned_backward=True,
         dsa_indexer_loss_coeff=0.0,
         dsa_indexer_use_sparse_loss=True,
