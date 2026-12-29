@@ -5,7 +5,6 @@
 
 # Essentially re-written in entirety
 
-import gc
 import logging
 import os
 import shutil
@@ -1065,9 +1064,9 @@ class IndexedDatasetBuilder(object):
             assert index.sequence_modes is not None, "sequence_modes cannot not be None"
             self.sequence_modes.extend(index.sequence_modes)
 
-        # Free up memory to make space for new indices
+        # Free up memory to make space for new indices. Nothing refers back to the reader, so this
+        # releases it and its memory map without a garbage collection pass
         del index
-        gc.collect()
 
         # Concatenate data
         with maybe_msc.open(get_bin_path(path_prefix), "rb") as f:
