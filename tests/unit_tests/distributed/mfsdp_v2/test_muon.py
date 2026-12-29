@@ -207,3 +207,51 @@ def test_muon_batches_each_optimizer_group(distributed_setup, weight_decay_metho
     reference_losses = _train(reference, (reference_optimizer,), inputs)
     losses = _train(model, (optimizer,), inputs)
     torch.testing.assert_close(losses, reference_losses, atol=0, rtol=0)
+
+
+def test_muon_syrk_warmup_preserves_rng_and_matches_tp_backend(distributed_setup):
+    """First-use SYRK tuning runs before pipelined P2P and leaves training RNG untouched."""
+    from megatron.core.optimizer.emerging_optimizers import TensorParallelMuon
+    from megatron.core.process_groups_config import ProcessGroupCollection
+
+    device = distributed_setup.device
+    mesh = init_device_mesh("cuda", (distributed_setup.world_size, 1), mesh_dim_names=("dp", "tp"))
+    placements = Placements(
+        dp_axes=[0], parameter=[RowAtomic()], gradient=[RowAtomic()], optimizer=[RowAtomic()]
+    )
+    torch.manual_seed(137)
+    model = nn.Sequential(
+        nn.Linear(3072, 3072, bias=False),
+        nn.Linear(3072, 64, bias=False),
+        nn.Linear(64, 3072, bias=False),
+    ).to(device)
+    reference = copy.deepcopy(model)
+    with fully_shard_context(FsdpContext(device=device)):
+        for layer in model:
+            fully_shard(layer, mesh=mesh["dp"], placements=placements)
+    kwargs = dict(
+        lr=1e-4,
+        momentum=0.9,
+        nesterov=False,
+        weight_decay=0.0,
+        use_syrk=True,
+        num_ns_steps=2,
+        coefficient_type="quintic",
+        scale_mode="spectral",
+        extra_scale_factor=1.0,
+        fp32_matmul_prec="medium",
+    )
+    optimizer = muon.FsdpMuon(model.parameters(), num_groups_in_flight=8, **kwargs)
+    fully_shard_optimizer(optimizer, precision_aware=True)
+    reference_optimizer = TensorParallelMuon(
+        reference.parameters(),
+        pg_collection=ProcessGroupCollection(tp=mesh["tp"].get_group()),
+        **kwargs,
+    )
+    inputs = torch.randn(2, 1, 3072, device=device)
+    rng = torch.cuda.get_rng_state(device).clone()
+    losses = _train(model, (optimizer,), inputs)
+    assert torch.equal(torch.cuda.get_rng_state(device), rng)
+    reference_losses = _train(reference, (reference_optimizer,), inputs)
+    torch.testing.assert_close(losses, reference_losses, atol=0, rtol=0)
+    assert losses.isfinite().all()
