@@ -22,6 +22,7 @@ sys.path.append(
 )
 
 from megatron.core.inference.apis import MegatronAsyncLLM, ServeConfig
+from megatron.core.inference.bind_address import resolve_bind_host
 from megatron.core.inference.shards import build_inference_pg_collections_for_shards
 from megatron.core.inference.shards_spec import spec_declares_disaggregation
 from megatron.core.utils import configure_nvtx_profiling
@@ -39,9 +40,7 @@ from megatron.training.global_vars import get_run_config, get_tokenizer, set_run
 def add_serve_args(parser: ArgumentParser) -> ArgumentParser:
     parser = add_inference_args(parser)
     group = parser.add_argument_group(title='High-level inference server')
-    group.add_argument("--coordinator-host", type=str, default=None)
     group.add_argument("--coordinator-port", type=int, default=None)
-    group.add_argument("--host", type=str, default="0.0.0.0", help="HTTP bind host")
     group.add_argument("--port", type=int, default=5000, help="HTTP bind port")
     group.add_argument("--parsers", type=str, nargs="+", default=[], help="Response parser names")
     group.add_argument(
@@ -115,7 +114,7 @@ async def _serve(args, model, tokenizer, inference_config):
         coordinator_port=args.coordinator_port,
     ) as llm:
         serve_config = ServeConfig(
-            host=args.host,
+            host=resolve_bind_host(args.host),
             port=args.port,
             parsers=args.parsers,
             verbose=args.verbose,

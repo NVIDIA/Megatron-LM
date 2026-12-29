@@ -161,12 +161,12 @@ import torch
 from torch import Tensor
 
 from megatron.bridge.models.ernie.modeling_ernie55 import context_parallel, ops
-from megatron.bridge.utils.cuda_graph import cuda_graph_module_names
 from megatron.core.extensions.te_cuda_graphs import TECudaGraphMixin
 from megatron.core.models.hybrid.hybrid_block import HyperConnectionHybridLayer
 from megatron.core.packed_seq_params import PackedSeqParams
 from megatron.core.transformer.cuda_graphs import TECudaGraphHelper
 from megatron.core.utils import get_pg_size, log_single_rank
+from megatron.training.utils.cuda_graph import _member_name_list
 
 logger = logging.getLogger(__name__)
 
@@ -310,7 +310,11 @@ def validate_ernie55_cuda_graph_config(config: Any, *, layer: str) -> None:
         impl == "transformer_engine",
         f"are not supported with cuda_graph_impl={impl!r}; {supported}",
     )
-    modules = cuda_graph_module_names(config)
+    # Read both current and legacy graph scopes without changing the shared resolver.
+    names = _member_name_list(getattr(config, "cuda_graph_modules", None))
+    names += _member_name_list(getattr(config, "cuda_graph_scope", None))
+    full = {"full", "full_iteration", "full_iteration_inference"}
+    modules = [name for name in dict.fromkeys(names) if name not in full]
     scope = (
         "only the attention layers are graphed (H, and D with ernie_graph_d_layers); the MoE dispatch runs eagerly."
         if graph_d

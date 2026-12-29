@@ -127,6 +127,7 @@ def test_micro_batch_routing_ema_and_retry_lifecycle(monkeypatch):
     router.qb_beta_count.fill_(3)
     runner = PagedStashRunner.__new__(PagedStashRunner)
     runner.moe_layers = [SimpleNamespace(router=router)]
+    runner.megakernel_moe_layers = []
     ptr = router.qb_beta_accum.data_ptr()
     runner._reset_qb_histograms()
     assert router.qb_beta_accum.data_ptr() == ptr

@@ -9,8 +9,9 @@ from types import SimpleNamespace
 import pytest
 import torch
 
-from megatron.bridge.models.ernie.modeling_ernie55 import fused_mhc
+from megatron.bridge.models.ernie.modeling_ernie55 import fused_dispatch, fused_mhc, fused_ops
 from megatron.bridge.models.ernie.modeling_ernie55.ops import vha_postmix
+from megatron.core.models.common.embeddings import RotaryEmbedding
 from tests.unit_tests.bridge.ernie.ernie55_vha_utils import make_inputs
 from tests.unit_tests.determinism.kernels.harness import (
     CONTENTION_TOKENS,
@@ -239,3 +240,32 @@ def test_strict_mtp_logits_gradient_replay():
     torch.testing.assert_close(replay, grad, rtol=0, atol=0)
     assert grad[0].min() >= 0
     assert (grad[1:].gather(1, labels[1:, None]) < 0).all()
+
+
+@pytest.mark.parametrize("inverse", [False, True])
+def test_zigzag_local_rope_replay(inverse):
+    """Replay the two non-adjacent chunks owned by rank zero of a CP4 document."""
+    seeded()
+    rows = CONTENTION_TOKENS
+    half = rows // 2
+    total = rows * 4
+    cu = torch.tensor([0, total], device="cuda", dtype=torch.int32)
+    positions = torch.cat(
+        (torch.arange(half, device="cuda"), torch.arange(total - half, total, device="cuda"))
+    )
+    freqs = RotaryEmbedding(64, rotary_percent=1.0, rotary_base=160000)(total, packed_seq=True)
+    x = torch.randn(rows, 64, 512, device="cuda", dtype=torch.bfloat16, requires_grad=True)
+    output, grads = assert_replays_bit_exact(
+        lambda x: fused_dispatch.fused_thd_cp_local_rope(
+            x, freqs, 448, 64, cu, None, inverse=inverse, position_ids=positions
+        ),
+        (x,),
+        grad_outputs={"out": torch.randn_like(x)},
+        contention=True,
+        what=f"zigzag local RoPE inverse={inverse}",
+    )
+    expected = fused_ops.fused_thd_cp_local_rope(
+        x, freqs, 448, 64, cu, None, inverse=inverse, position_ids=positions
+    )
+    torch.testing.assert_close(output["out"], expected, rtol=0, atol=0)
+    assert len(grads) == 1

@@ -14,6 +14,8 @@ from tests.unit_tests.determinism.kernels.harness import (
     seeded,
 )
 
+pytestmark = pytest.mark.single_rank
+
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="Liger kernels need CUDA")
 @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])

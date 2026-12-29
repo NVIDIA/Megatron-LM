@@ -309,7 +309,7 @@ def test_sibling_roots_finish_grad_sync_once_after_last_microbatch(
     finish_grad_sync = Mock(wraps=context.finish_grad_sync)
     monkeypatch.setattr(context, "finish_grad_sync", finish_grad_sync)
 
-    with context.finalize_gradients(mode=GradientFinalizationMode.SKIP_OUTER):
+    with context.finalize_gradients(mode=GradientFinalizationMode.REDUCE_INNER_ONLY):
         model(torch.ones(2, 4, device=device)).sum().backward()
     finish_grad_sync.assert_not_called()
 
@@ -453,7 +453,7 @@ def test_fully_shard_rejects_child_from_another_context(distributed_setup):
 
 
 @pytest.mark.parametrize(
-    "mode", [GradientFinalizationMode.SKIP_OUTER, GradientFinalizationMode.REDUCE_OUTER]
+    "mode", [GradientFinalizationMode.REDUCE_INNER_ONLY, GradientFinalizationMode.REDUCE_OUTER]
 )
 @pytest.mark.parametrize("initial_mode", list(GradientFinalizationMode))
 def test_finalize_gradients_scopes_context(distributed_setup, mode, initial_mode):

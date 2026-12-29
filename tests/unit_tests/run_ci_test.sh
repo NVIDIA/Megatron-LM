@@ -3,7 +3,7 @@ set -euxo pipefail
 
 # Parse command line arguments
 usage() {
-    echo "Usage: $0 --tag {latest|legacy} --environment {lts|dev} --bucket BUCKET [--platform {h100|gb200}] [--unit-test-repeat N] [--unit-test-timeout N] --log-dir LOG_DIR"
+    echo "Usage: $0 --tag {latest|legacy} --environment {lts|dev} --bucket BUCKET [--bucket-shard K/N] [--platform {h100|gb200}] [--unit-test-repeat N] [--unit-test-timeout N] --log-dir LOG_DIR"
     exit 1
 }
 
@@ -18,6 +18,8 @@ LOG_DIR=$(pwd)/logs
 PLATFORM=h100
 UNIT_TESTMON_MODE=${UNIT_TESTMON_MODE:-full}
 UNIT_TESTMON_CACHE_DIR=${UNIT_TESTMON_CACHE_DIR:-assets_dir/testmon}
+UNIT_TEST_BUCKET_SHARD=${UNIT_TEST_BUCKET_SHARD:-}
+UNIT_TEST_BUCKET_SHARD_FILE=${UNIT_TEST_BUCKET_SHARD_FILE:-assets_dir/unit-test-shard}
 
 # Parse arguments
 while [[ $# -gt 0 ]]; do
@@ -35,6 +37,10 @@ while [[ $# -gt 0 ]]; do
         ;;
     --bucket)
         BUCKET="$2"
+        shift 2
+        ;;
+    --bucket-shard)
+        UNIT_TEST_BUCKET_SHARD="$2"
         shift 2
         ;;
     --platform)
@@ -110,6 +116,28 @@ else
 fi
 
 cd $TEST_PATH
+
+# Bucket shards. A recipe bucket with `shards: N` runs as N CI jobs. Job K runs the bucket's tests
+# whose node ids tests/unit_tests/shard_selection.py assigns to shard K, in every phase, launch
+# and Testmon mode, so the N jobs together run each test once. The CI action writes "K/N" to
+# UNIT_TEST_BUCKET_SHARD_FILE in the checkout the container mounts here; --bucket-shard sets it
+# for a manual run. conftest.py reads the exported UNIT_TEST_BUCKET_SHARD in every rank.
+resolve_bucket_shard() {
+    if [[ -z "$UNIT_TEST_BUCKET_SHARD" && -s "$UNIT_TEST_BUCKET_SHARD_FILE" ]]; then
+        UNIT_TEST_BUCKET_SHARD=$(< "$UNIT_TEST_BUCKET_SHARD_FILE")
+    fi
+    if [[ -n "$UNIT_TEST_BUCKET_SHARD" ]]; then
+        if [[ ! "$UNIT_TEST_BUCKET_SHARD" =~ ^([1-9][0-9]*)/([1-9][0-9]*)$ ]] \
+            || (( BASH_REMATCH[1] > BASH_REMATCH[2] )); then
+            echo "Error: invalid bucket shard $UNIT_TEST_BUCKET_SHARD (expected K/N, 1 <= K <= N)"
+            usage
+        fi
+        echo "Running shard $UNIT_TEST_BUCKET_SHARD of $BUCKET."
+    fi
+    export UNIT_TEST_BUCKET_SHARD
+}
+
+resolve_bucket_shard
 
 # Profiles are launches a bucket needs apart from its main launch at GPUS_PER_NODE ranks: a
 # fresh process per FP8 recipe, or a fixed world size per file. They run the tests in
@@ -223,6 +251,11 @@ set_unit_profiles() {
 }
 
 set_unit_profiles
+if (( ${#UNIT_PROFILES[@]} )) && [[ -n "$UNIT_TEST_BUCKET_SHARD" ]]; then
+    # validate_profile_results requires tests from every profile, which a shard need not hold.
+    echo "Error: $BUCKET runs profiles, which bucket shards do not support." >&2
+    exit 1
+fi
 if (( ${#UNIT_PROFILES[@]} )); then
     UNIT_RESULTS_DIR="$(cd "$LOG_DIR" && pwd)/unit-results"
     rm -rf -- "$UNIT_RESULTS_DIR"
@@ -265,6 +298,14 @@ MASTER_PORT=${MASTER_PORT:-29500}
 NUM_NODES=${NUM_NODES:-${SLURM_NNODES:-1}}
 GPUS_PER_NODE=${GPUS_PER_NODE:-8}
 NODE_RANK=${SLURM_NODEID:-${SLURM_NODEID:-0}}
+# The catch-all and dedicated Bridge suites also exercise the in-tree Bridge package.
+coverage_sources=megatron/core
+extra_coverage=()
+if [[ "$BUCKET" == 'tests/unit_tests/**/*.py' || "$BUCKET" == tests/unit_tests/bridge/* ]]; then
+    coverage_sources+=,megatron/bridge
+    extra_coverage+=(--cov=megatron/bridge)
+fi
+
 # Nodes can share the checkout. Keep their coverage inputs and combined files
 # separate so one node cannot consume or overwrite another node's results.
 export COVERAGE_FILE=${COVERAGE_FILE:-.coverage}
@@ -331,7 +372,7 @@ run_sharded() {
             uv run --no-sync python -m torch.distributed.run \
             --standalone --nproc_per_node "$world" \
             --log-dir "$LOG_DIR/shard-$world-$shard" --tee "0:3" --redirects "3" \
-            -m coverage run --data-file=${COVERAGE_FILE}.unit_tests --source=megatron/core \
+            -m coverage run --data-file=${COVERAGE_FILE}.unit_tests --source="${coverage_sources:-megatron/core}" \
             -m pytest "$@" &
         pids+=("$!")
     done
@@ -582,7 +623,7 @@ run_prod_tests() {
         args+=(-m "not experimental and ${MARKER_ARG}")
     fi
     run_test_cmd uv run --no-sync python -m torch.distributed.run "${DISTRIBUTED_ARGS[@]}" \
-        -m coverage run --data-file=${COVERAGE_FILE}.unit_tests --source=megatron/core \
+        -m coverage run --data-file=${COVERAGE_FILE}.unit_tests --source="${coverage_sources:-megatron/core}" \
         -m pytest "${args[@]}" "$@" || rc=$?
     # The single_rank lane can take every test, which leaves the full-width launch nothing.
     [[ "$rc" -eq 0 || ( "$rc" -eq 5 && "$PACK_SINGLE_RANK" == true ) ]] || return "$rc"
@@ -635,16 +676,38 @@ run_bucket() {
     run_profiled_command "$phase" "$mode" "$append" "$@"
 }
 
+# start_bucket_shard_records: give the pytest processes of a bucket shard's full or baseline
+# run a fresh directory to record how many tests each kept (conftest.py, shard_selection.py).
+start_bucket_shard_records() {
+    UNIT_TEST_BUCKET_SHARD_RECORDS=
+    [[ -z "${UNIT_TEST_BUCKET_SHARD:-}" ]] || UNIT_TEST_BUCKET_SHARD_RECORDS=$(mktemp -d)
+    export UNIT_TEST_BUCKET_SHARD_RECORDS
+}
+
+# check_bucket_shard_ran: fail a bucket shard's full or baseline run in which no launch kept a
+# test. conftest.py runs pytest's "no tests collected" as a success, so a shard whose bucket
+# has fewer tests than shards, or none that hash to it, would otherwise pass silently. A
+# Testmon selection may legitimately be empty, so selective runs are not checked.
+check_bucket_shard_ran() {
+    [[ -n "${UNIT_TEST_BUCKET_SHARD:-}" ]] || return 0
+    if ! grep -qsvx 0 "${UNIT_TEST_BUCKET_SHARD_RECORDS:?}"/*; then
+        echo "Error: shard $UNIT_TEST_BUCKET_SHARD of $BUCKET ran no tests;" \
+            "lower the bucket's shards in its recipe." >&2
+        return 1
+    fi
+}
+
 run_full_tests() {
     UNIT_RESULTS_MODE=full
     local phase
     local -a launch
+    start_bucket_shard_records
     UNIT_TARGETS=("$(echo "$BUCKET" | sed 's|/\*\*/\*\.py$||')")
     for i in $(seq $UNIT_TEST_REPEAT); do
         for phase in prod experimental; do
             [[ "$phase" != experimental || "$TAG" == latest ]] || continue
             if [[ "$phase" == prod ]]; then
-                launch=(-m coverage run --data-file=${COVERAGE_FILE}.unit_tests --source=megatron/core
+                launch=(-m coverage run --data-file=${COVERAGE_FILE}.unit_tests --source="${coverage_sources:-megatron/core}"
                     -m pytest -vs "${IGNORE_ARGS[@]}" -m "not experimental and ${MARKER_ARG}")
             else
                 launch=(-m pytest -vs --experimental "${IGNORE_ARGS[@]}"
@@ -655,6 +718,7 @@ run_full_tests() {
     done
 
     coverage combine -q
+    check_bucket_shard_ran
 }
 
 write_testmon_summary() {
@@ -666,7 +730,7 @@ write_testmon_summary() {
         echo "### Unit Testmon"
         echo
         echo "- Mode: \`$UNIT_TESTMON_MODE\`"
-        echo "- Bucket: \`$BUCKET\`"
+        echo "- Bucket: \`$BUCKET\`${UNIT_TEST_BUCKET_SHARD:+ (shard $UNIT_TEST_BUCKET_SHARD)}"
         echo "- Result: $result"
         if [[ -n "$selected_count" ]]; then
             echo "- Selected pytest targets across phases: \`$selected_count\`"
@@ -704,11 +768,12 @@ run_baseline_tests() {
     rm -rf -- "$cache_root/prod" "$cache_root/experimental" "$cache_root/.testmon-work"
     rm -f -- "$cache_root/summary.md"
     mkdir -p "$cache_root"
+    start_bucket_shard_records
 
     # Testmon pauses an outer `coverage run` tracer, so collect production
     # coverage through pytest-cov, which Testmon forwards recorded lines to.
     run_testmon_phase baseline prod \
-        --cov=megatron/core --cov-config=pyproject.toml --cov-report= \
+        --cov=megatron/core "${extra_coverage[@]}" --cov-config=pyproject.toml --cov-report= \
         -vs "${IGNORE_ARGS[@]}" -m "not experimental and ${MARKER_ARG}" "$target"
     run_testmon_phase baseline experimental \
         -vs --experimental "${IGNORE_ARGS[@]}" -m "experimental and ${MARKER_ARG}" "$target"
@@ -716,6 +781,7 @@ run_baseline_tests() {
     if compgen -G '.coverage.unit_tests*' > /dev/null; then
         coverage combine -q
     fi
+    check_bucket_shard_ran
     write_testmon_summary "baseline produced"
 }
 
@@ -772,7 +838,7 @@ run_selected_phase() {
         launch=(
             -m coverage run
             --data-file=${COVERAGE_FILE}.unit_tests
-            --source=megatron/core
+            --source="${coverage_sources:-megatron/core}"
             -m pytest
             -vs
             "${IGNORE_ARGS[@]}"
@@ -806,8 +872,8 @@ run_enforced_tests() {
         # Consume the CPU decision without running selection again on GPU.
         if ! uv run --no-sync python tests/unit_tests/testmon_selector.py prepare \
                 --plan "$UNIT_TESTMON_CACHE_DIR/plan.json" --cache-dir "$UNIT_TESTMON_CACHE_DIR" \
-                --bucket "$BUCKET" --platform "dgx_$PLATFORM" \
-                --source-sha "$(git rev-parse HEAD)"; then
+                --bucket "$BUCKET" ${UNIT_TEST_BUCKET_SHARD:+--shard "$UNIT_TEST_BUCKET_SHARD"} \
+                --platform "dgx_$PLATFORM" --source-sha "$(git rev-parse HEAD)"; then
             write_testmon_summary "CPU selection plan is unavailable or invalid"
             return 1
         fi
