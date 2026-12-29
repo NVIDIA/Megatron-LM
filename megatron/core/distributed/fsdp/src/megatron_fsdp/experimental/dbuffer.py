@@ -492,6 +492,8 @@ class DBuffer:
             for axis in changed_axes
         ):
             return self.allgather(changed_axes, out=out)
+        # Replicated small units on 2D meshes (HSDP/HFSDP) accumulate Partial gradients on both
+        # axes and reduce both at step end (e.g. inner RS + outer AR in HSDP).
         if len(changed_axes) > 1 and all(
             isinstance(self.placements[axis], Partial)
             and isinstance(new_placements[axis], (Replicate, Shard))
