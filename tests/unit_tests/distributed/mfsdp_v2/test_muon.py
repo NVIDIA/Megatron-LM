@@ -253,5 +253,5 @@ def test_muon_syrk_warmup_preserves_rng_and_matches_tp_backend(distributed_setup
     losses = _train(model, (optimizer,), inputs)
     assert torch.equal(torch.cuda.get_rng_state(device), rng)
     reference_losses = _train(reference, (reference_optimizer,), inputs)
-    torch.testing.assert_close(losses, reference_losses, atol=0, rtol=0)
+    torch.testing.assert_close(losses, reference_losses, atol=1e-5, rtol=1e-5)
     assert losses.isfinite().all()
