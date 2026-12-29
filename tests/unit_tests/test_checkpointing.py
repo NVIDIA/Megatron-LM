@@ -695,6 +695,35 @@ def test_load_args_restores_the_pipeline_split_from_checkpoint(split):
         assert getattr(restored_args, name) == value, name
 
 
+def test_looped_checkpoint_restores_architecture_and_preserves_runtime_loop_count():
+    """A looped run can change depth at evaluation without changing the physical layers."""
+    checkpoint_args = SimpleNamespace(
+        tensor_model_parallel_size=1,
+        pipeline_model_parallel_size=1,
+        n_input_layers=1,
+        n_recurrent_layers=2,
+        n_output_layers=1,
+        n_recurrent_loops=3,
+        input_transform="residual",
+    )
+    restored = _load_parallelism_args(
+        checkpoint_args,
+        n_recurrent_layers=None,
+        n_recurrent_loops=5,
+        input_transform="state_identity",
+    )
+    assert (restored.n_input_layers, restored.n_recurrent_layers, restored.n_output_layers) == (
+        1,
+        2,
+        1,
+    )
+    assert restored.input_transform == "residual"
+    assert restored.n_recurrent_loops == 5
+
+    flat = _load_parallelism_args(checkpoint_args)
+    assert not hasattr(flat, "n_recurrent_layers")
+
+
 def test_load_args_keeps_the_split_of_a_hybrid_layer_pattern():
     """A hybrid run takes its split from its layer pattern, not from a GPT checkpoint's layout."""
     checkpoint_args = SimpleNamespace(

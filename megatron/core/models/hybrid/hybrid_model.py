@@ -585,17 +585,11 @@ class HybridModel(LanguageModule, GraphableMegatronModule):
             schedule_kwargs["preceding_shortcut_pairs"] = sum(
                 1 < number <= layer_offset for number in _moe_layer_numbers(main_layers)
             )
-        self.decoder = build_module(
+        self.decoder = self._build_decoder(
             hybrid_stack_spec,
-            self.config,
-            pre_process=self.pre_process,
-            layer_config_list=layer_config_list,
-            pp_layer_offset=layer_offset,
-            post_process=self.post_process,
-            dtype=config.params_dtype,
-            pg_collection=self.pg_collection,
-            hash_moe_layer_threshold=hash_moe_layer_threshold or None,
-            name="decoder",
+            layer_config_list,
+            layer_offset,
+            hash_moe_layer_threshold,
             **schedule_kwargs,
         )
 
@@ -665,6 +659,29 @@ class HybridModel(LanguageModule, GraphableMegatronModule):
                 quant_name = getattr(module, 'quant_module_name', None) or module_path
                 quant_config = get_quant_config_or_none(quant_name, self.config.quant_recipe)
                 module.finish_init(quant_config)
+
+    def _build_decoder(
+        self,
+        hybrid_stack_spec,
+        layer_config_list,
+        layer_offset,
+        hash_moe_layer_threshold,
+        **schedule_kwargs,
+    ):
+        """Build the decoder for this pipeline segment, allowing subclasses to split the stack."""
+        return build_module(
+            hybrid_stack_spec,
+            self.config,
+            pre_process=self.pre_process,
+            layer_config_list=layer_config_list,
+            pp_layer_offset=layer_offset,
+            post_process=self.post_process,
+            dtype=self.config.params_dtype,
+            pg_collection=self.pg_collection,
+            hash_moe_layer_threshold=hash_moe_layer_threshold or None,
+            name="decoder",
+            **schedule_kwargs,
+        )
 
     @property
     def cp_required_layouts(self):
