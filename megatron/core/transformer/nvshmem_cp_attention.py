@@ -94,6 +94,7 @@ def _import_nvshmem():
         import cupy
         import nvshmem
         import nvshmem.core
+
         try:
             from cuda.core import Device
         except ImportError:
@@ -134,11 +135,7 @@ def _ensure_nvshmem_initialized() -> object:
     torch.distributed.barrier()
 
     nvshmem.core.init(
-        device=nv_device,
-        uid=uid_holder[0],
-        rank=rank,
-        nranks=world_size,
-        initializer_method="uid",
+        device=nv_device, uid=uid_holder[0], rank=rank, nranks=world_size, initializer_method="uid"
     )
     _NVSHMEM_INITIALIZED = True
     _NVSHMEM_INITIALIZATION_ELAPSED_MS = (time.perf_counter() - init_start) * 1000.0
@@ -170,9 +167,7 @@ def validate_nvshmem_cp_microbatch_contract(num_microbatches: int) -> None:
 
 
 def _workspace_allocation_manifest(
-    shape: Tuple[int, ...],
-    dtype: torch.dtype,
-    cp_size: int,
+    shape: Tuple[int, ...], dtype: torch.dtype, cp_size: int
 ) -> Dict[str, object]:
     """Describe every symmetric allocation in its required collective order."""
 
@@ -187,8 +182,8 @@ def _workspace_allocation_manifest(
             "shape": [_ready_block_count(shape)],
             "dtype": str(torch.int32),
         },
-        {"name": "grad_key_return", "shape": list(grad_shape), "dtype": str(dtype)},
-        {"name": "grad_value_return", "shape": list(grad_shape), "dtype": str(dtype)},
+        {"name": "grad_key_return", "shape": list(grad_shape), "dtype": str(torch.float32)},
+        {"name": "grad_value_return", "shape": list(grad_shape), "dtype": str(torch.float32)},
     ]
     allocations.append(
         {"name": "grad_committed_epoch", "shape": [cp_size], "dtype": str(torch.int32)}
@@ -210,10 +205,7 @@ def _workspace_allocation_manifest(
 
 
 def eager_allocate_nvshmem_cp_workspaces_if_enabled(
-    model,
-    *,
-    seq_length: int,
-    micro_batch_size: int,
+    model, *, seq_length: int, micro_batch_size: int
 ) -> int:
     """Collectively allocate every local layer workspace before pipeline execution."""
 
@@ -325,26 +317,18 @@ def eager_allocate_nvshmem_cp_workspaces_if_enabled(
                 )
             return [int(rank) for rank in torch.distributed.get_process_group_ranks(group)]
 
-        tp_group_ranks = group_members(
-            parallel_state.get_tensor_model_parallel_group(), "TP"
-        )
+        tp_group_ranks = group_members(parallel_state.get_tensor_model_parallel_group(), "TP")
         cp_group_ranks = group_members(parallel_state.get_context_parallel_group(), "CP")
-        pp_group_ranks = group_members(
-            parallel_state.get_pipeline_model_parallel_group(), "PP"
-        )
+        pp_group_ranks = group_members(parallel_state.get_pipeline_model_parallel_group(), "PP")
         dp_group_ranks = group_members(
             parallel_state.get_data_parallel_group(
                 with_context_parallel=False, partial_data_parallel=False
             ),
             "dense DP",
         )
-        ep_group_ranks = group_members(
-            parallel_state.get_expert_model_parallel_group(), "EP"
-        )
+        ep_group_ranks = group_members(parallel_state.get_expert_model_parallel_group(), "EP")
         expert_dp_group_ranks = group_members(
-            parallel_state.get_expert_data_parallel_group(
-                partial_expert_data_parallel=False
-            ),
+            parallel_state.get_expert_data_parallel_group(partial_expert_data_parallel=False),
             "expert DP",
         )
         parallel_state_path = Path(parallel_state.__file__).resolve()
@@ -381,10 +365,7 @@ def eager_allocate_nvshmem_cp_workspaces_if_enabled(
             "workspace_preallocated": True,
             "workspace_count": len(specs),
             "workspace_signature": local_signature,
-            "workspace_preallocation_elapsed_ms": (
-                time.perf_counter() - allocation_start
-            )
-            * 1000.0,
+            "workspace_preallocation_elapsed_ms": (time.perf_counter() - allocation_start) * 1000.0,
             "workspaces_frozen": bool(_NVSHMEM_WORKSPACES_FROZEN),
             "nvshmem_disable_cuda_vmm": os.getenv("NVSHMEM_DISABLE_CUDA_VMM"),
             "nvshmem_symmetric_size": os.getenv("NVSHMEM_SYMMETRIC_SIZE"),
@@ -393,9 +374,7 @@ def eager_allocate_nvshmem_cp_workspaces_if_enabled(
         audit_root.mkdir(parents=True, exist_ok=True)
         output = audit_root / f"rank{global_rank:05d}.json"
         temporary = audit_root / f".{output.name}.{os.getpid()}.tmp"
-        temporary.write_text(
-            json.dumps(payload, indent=2, sort_keys=True) + "\n", encoding="utf-8"
-        )
+        temporary.write_text(json.dumps(payload, indent=2, sort_keys=True) + "\n", encoding="utf-8")
         temporary.replace(output)
     return len(specs)
 
@@ -408,10 +387,7 @@ def _cp_group_and_ranks() -> Tuple[torch.distributed.ProcessGroup, List[int], in
 
 
 def _workspace(
-    shape: Tuple[int, ...],
-    dtype: torch.dtype,
-    device: torch.device,
-    layer_number: int | None,
+    shape: Tuple[int, ...], dtype: torch.dtype, device: torch.device, layer_number: int | None
 ) -> NvshmemCpWorkspace:
     _, cp_group_ranks, _ = _cp_group_and_ranks()
     _, _, _, _, nvshmem_torch, get_peer_tensor = _import_nvshmem()
@@ -442,8 +418,8 @@ def _workspace(
     block_ready_epoch = nvshmem_torch.tensor((_ready_block_count(shape),), dtype=torch.int32)
     block_ready_epoch.fill_(0)
     grad_shape = (cp_size,) + tuple(shape)
-    grad_key_return = nvshmem_torch.tensor(grad_shape, dtype=dtype)
-    grad_value_return = nvshmem_torch.tensor(grad_shape, dtype=dtype)
+    grad_key_return = nvshmem_torch.tensor(grad_shape, dtype=torch.float32)
+    grad_value_return = nvshmem_torch.tensor(grad_shape, dtype=torch.float32)
     if raw_return_abi:
         raw_key_return = nvshmem_torch.tensor(grad_shape, dtype=dtype)
         raw_value_return = nvshmem_torch.tensor(grad_shape, dtype=dtype)
@@ -464,9 +440,7 @@ def _workspace(
         carrier_key_slots = nvshmem_torch.tensor(carrier_shape, dtype=dtype)
         carrier_value_slots = nvshmem_torch.tensor(carrier_shape, dtype=dtype)
         carrier_epoch_shape = (
-            (cp_size, carrier_slot_count)
-            if writer_indexed_carrier
-            else (carrier_slot_count,)
+            (cp_size, carrier_slot_count) if writer_indexed_carrier else (carrier_slot_count,)
         )
         carrier_epoch = nvshmem_torch.tensor(carrier_epoch_shape, dtype=torch.int32)
         carrier_epoch.fill_(0)
@@ -568,8 +542,7 @@ def _block_size(name: str, default: int) -> int:
 
 def _ready_block_size() -> int:
     return _block_size(
-        "MEGATRON_NVSHMEM_CP_READY_BLOCK_SIZE",
-        _block_size("MEGATRON_NVSHMEM_CP_FUSED_BLOCK_N", 64),
+        "MEGATRON_NVSHMEM_CP_READY_BLOCK_SIZE", _block_size("MEGATRON_NVSHMEM_CP_FUSED_BLOCK_N", 64)
     )
 
 

@@ -14,12 +14,14 @@ from megatron.core.models.gpt.gpt_layer_specs import (
     get_gpt_layer_with_transformer_engine_spec as gpt_te_spec,
 )
 from megatron.core.models.gpt.gpt_model import GPTModel
+from megatron.core.process_groups_config import ProcessGroupCollection
 from megatron.core.tensor_parallel.random import model_parallel_cuda_manual_seed
 from megatron.core.transformer.spec_utils import ModuleSpec
 from megatron.core.transformer.transformer_config import TransformerConfig
 from megatron.core.utils import is_te_min_version
 from tests.unit_tests.dist_checkpointing.models.common import (
     common_test_parallel_reconfiguration_e2e,
+    common_test_pg_distribution_cache_e2e,
     common_test_simple_sharded_state_dict_save_load,
     common_test_state_dict_comparison,
     common_test_vocab_size_padding_change,
@@ -56,6 +58,7 @@ def initialize_gpt_model(seed, layer_spec_fn=gpt_te_spec, vocab_size=128, **conf
         max_sequence_length=4,
         pre_process=pre_process,
         post_process=post_process,
+        pg_collection=ProcessGroupCollection.use_mpu_process_groups(),
     )
 
     with torch.no_grad():
@@ -155,6 +158,24 @@ class TestGPTModelReconfiguration:
             load_order,
             store_order,
             metadata={'singleton_local_shards': singleton_local_shards},
+        )
+
+    @pytest.mark.parametrize(('tp', 'pp'), [(1, 1), (2, 1), (1, 2), (2, 2)])
+    def test_pg_distribution_cache_e2e(self, tmp_path_dist_ckpt, tp, pp):
+        """A real sharded GPT checkpoint must round-trip identically through the
+        PG-distribution cache (--ckpt-pg-tensors-cache-path).
+
+        Covers tensor and pipeline parallelism: each pipeline stage has its own
+        data-parallel group, hence its own cache file, so the cached distribution
+        must stay stage-local.
+        """
+        Utils.initialize_model_parallel(tp, pp)
+        common_test_pg_distribution_cache_e2e(
+            lambda seed: initialize_gpt_model(
+                seed, gpt_te_spec, tensor_model_parallel_size=tp, pipeline_model_parallel_size=pp
+            ),
+            tmp_path_dist_ckpt,
+            ps.get_data_parallel_group(with_context_parallel=True),
         )
 
     def test_state_dict_comparison(self, tmp_path_dist_ckpt):

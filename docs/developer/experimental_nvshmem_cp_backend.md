@@ -20,10 +20,11 @@ qualified:
 - context parallel size 4;
 - tensor parallel size 1;
 - `cp_comm_type=p2p` as the comparison contract;
+- `attention_cp_layout=zigzag`;
 - multi-head attention with head dimension 128;
 - causal self-attention training;
 - one in-flight microbatch;
-- BF16 Q/K/V for the selected fused path.
+- BF16 Q/K/V with FP32 owner-gradient accumulation slots.
 
 Inference, cross-attention, packed sequences, rotary embeddings at this
 boundary, attention output gates, activation offload, and overlapping pipeline
@@ -34,8 +35,8 @@ microbatches are not supported yet.
 This Megatron integration depends on two experimental lower-level changes that
 are not part of this patch:
 
-1. one Transformer Engine CP=4 global dK/dV owner-return primitive with a
-   stream-ordered epoch protocol;
+1. one Transformer Engine CP-size-generic global dK/dV owner-return primitive
+   with a stream-ordered epoch protocol, used at CP=4 by this integration;
 2. FlashAttention 4 two-section causal backward for two query sections that
    share one K/V prefix.
 
@@ -52,7 +53,37 @@ by Megatron.
 Do not enable the selector against unmodified upstream Transformer Engine or
 FlashAttention builds. Missing extension symbols cause a fail-closed error.
 
-## Four-GPU Evidence
+## Current Four-GPU Validation
+
+The current-main migration passes eleven focused configuration and interface
+tests. The two-stage attention caller receives a core tensor and performs its
+output projection once. A regression also verifies that the actual workspace
+allocator keeps K/V in BF16 and the owner-gradient slots in FP32.
+
+On four GB200 GPUs, the real NVSHMEM initialization, peer mappings, patched
+FlashAttention kernels and Transformer Engine gradient-return primitive pass
+two SelfAttention training updates at sequence length 4096 and hidden size
+256. All 48 output, input-gradient, parameter-gradient and updated-weight
+comparisons pass against full-sequence math SDPA with random upstream
+gradients. The maximum updated-weight difference is 9.54e-7.
+
+This run uses a minimal extension containing the exact public Transformer
+Engine primitive.
+
+A one-layer BF16 GPTModel also passes two updates against a separate-process
+CP=1 stock-attention reference at the same sequence length and hidden size.
+All 224 per-token loss, global loss, parameter-gradient and checkpoint
+comparisons pass. The maximum checkpoint difference is 4.88e-4 under the
+declared BF16-aware tolerance. A rerun using the installed complete Transformer
+Engine wheel passes the same 224 comparisons. This test uses local TorchNorm
+and explicit SGD updates; the training CLI and current long-sequence
+performance remain separate gates.
+
+## Historical Four-GPU Evidence
+
+The measurements below come from the July 2026 dependency stack and allocation
+layout. Re-measure memory and throughput for the current FP32-return layout
+before extending these results to the migrated branch.
 
 The backend was measured on four GB200 GPUs at TP=1, PP=1, DP=1, EP=1, CP=4,
 sequence length 262144, hidden size 2560, 20 heads, head dimension 128, four

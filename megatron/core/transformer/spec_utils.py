@@ -1,12 +1,9 @@
 # Copyright (c) 2023, NVIDIA CORPORATION. All rights reserved.
 import functools
-import logging
 import types
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any, Tuple, Union
-
-logger = logging.getLogger(__name__)
 
 
 @dataclass
@@ -23,6 +20,9 @@ class ModuleSpec:
             module class itself e.g. `ModuleClass` (which is already imported
             using `from module.location import ModuleClass`).
         params (dict): A dictionary of params that need to be passed while init.
+        build_hook: Optional wrapper for class construction. It receives the resolved class
+            followed by its constructor arguments (including spec params and submodules),
+            and returns the constructed instance.
 
     """
 
@@ -30,6 +30,7 @@ class ModuleSpec:
     params: dict = field(default_factory=lambda: {})
     submodules: object = None
     metainfo: dict = field(default_factory=lambda: {})
+    build_hook: Callable[..., Any] | None = None
 
     def __call__(self, *args: Any, **kwargs: Any) -> Any:
         """Builds an instance of the module from the spec.
@@ -50,10 +51,21 @@ def import_module(module_path: Tuple[str]):
     base_path, name = module_path
     try:
         module = __import__(base_path, globals(), locals(), [name])
-    except ImportError as e:
-        logger.error(f"couldn't import module due to {e}")
-        return None
-    return vars(module)[name]
+    except ImportError as exc:
+        raise ImportError(
+            f"Could not import module '{base_path}' for spec '{name}': {exc}"
+        ) from exc
+
+    try:
+        return vars(module)[name]
+    except KeyError:
+        pass
+    # A deprecated import path (megatron.core.ops._compat) serves its names through module
+    # __getattr__, which vars() does not see.
+    try:
+        return getattr(module, name)
+    except AttributeError as exc:
+        raise ImportError(f"Could not find spec '{name}' in module '{base_path}'") from exc
 
 
 # pylint: disable=missing-function-docstring
@@ -116,8 +128,11 @@ def build_module(spec_or_module: Union[ModuleSpec, type], *args, **kwargs):
     if hasattr(spec_or_module, "submodules") and spec_or_module.submodules is not None:
         kwargs["submodules"] = spec_or_module.submodules
 
+    constructor = module
+    if isinstance(spec_or_module, ModuleSpec) and spec_or_module.build_hook is not None:
+        constructor = functools.partial(spec_or_module.build_hook, module)
     try:
-        return module(
+        return constructor(
             *args, **spec_or_module.params if hasattr(spec_or_module, "params") else {}, **kwargs
         )
     except Exception as e:

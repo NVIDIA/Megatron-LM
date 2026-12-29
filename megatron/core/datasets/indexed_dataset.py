@@ -42,6 +42,13 @@ from megatron.core.datasets.object_storage_utils import (
 from megatron.core.msc_utils import MultiStorageClientFeature, maybe_msc
 from megatron.core.utils import log_single_rank
 
+try:
+    import awkward as ak
+
+    HAVE_AWKWARD = True
+except ModuleNotFoundError:
+    HAVE_AWKWARD = False
+
 logger = logging.getLogger(__name__)
 
 _INDEX_HEADER = b"MMIDIDX\x00\x00"
@@ -183,10 +190,11 @@ class _IndexWriter(object):
 
             document_indices (List[int]): The seqyebce indices demarcating the end of each document
         """
-        sequence_pointers = self._sequence_pointers(sequence_lengths)
+        sequence_lengths_array: numpy.ndarray = numpy.asarray(sequence_lengths, dtype=numpy.int32)
+        sequence_pointers = self._sequence_pointers(sequence_lengths_array)
 
         # the number of sequences in the dataset
-        sequence_count = len(sequence_lengths)
+        sequence_count = len(sequence_lengths_array)
         self.idx_writer.write(struct.pack("<Q", sequence_count))
 
         # the number of documents in the dataset
@@ -194,10 +202,10 @@ class _IndexWriter(object):
         self.idx_writer.write(struct.pack("<Q", document_count))
 
         # the number of tokens per sequence
-        self.idx_writer.write(numpy.array(sequence_lengths, dtype=numpy.int32).tobytes(order="C"))
+        self.idx_writer.write(sequence_lengths_array.tobytes(order="C"))
 
         # the byte offsets for all sequences
-        self.idx_writer.write(numpy.array(sequence_pointers, dtype=numpy.int64).tobytes(order="C"))
+        self.idx_writer.write(sequence_pointers.tobytes(order="C"))
 
         # the sequence indices marking the end of each document
         self.idx_writer.write(numpy.array(document_indices, dtype=numpy.int64).tobytes(order="C"))
@@ -208,22 +216,24 @@ class _IndexWriter(object):
 
     def _sequence_pointers(
         self, sequence_lengths: Iterable[Union[int, numpy.integer]]
-    ) -> List[int]:
+    ) -> numpy.ndarray:
         """Build the sequence pointers per the sequence lengths and dtype size
 
         Args:
             sequence_lengths (List[int]): The length of each sequence
 
         Returns:
-            List[int]: The pointer to the beginning of each sequence
+            numpy.ndarray: The pointer to the beginning of each sequence
         """
-        itemsize = numpy.int64(DType.size(self.dtype))
-        curr_ptr = numpy.int64(0)
-        list_ptr = []
-        for length in sequence_lengths:
-            list_ptr.append(curr_ptr.item())
-            curr_ptr += length * itemsize
-        return list_ptr
+        sequence_lengths_array: numpy.ndarray = numpy.asarray(sequence_lengths)
+        sequence_pointers: numpy.ndarray = numpy.empty(
+            len(sequence_lengths_array), dtype=numpy.int64
+        )
+        if sequence_pointers.size > 0:
+            sequence_pointers[0] = 0
+            numpy.cumsum(sequence_lengths_array[:-1], dtype=numpy.int64, out=sequence_pointers[1:])
+            sequence_pointers *= DType.size(self.dtype)
+        return sequence_pointers
 
 
 class _IndexReader(object):
@@ -974,7 +984,64 @@ class IndexedDatasetBuilder(object):
         self.sequence_lengths.extend(lengths)
         self.document_indices.append(len(self.sequence_lengths))
         if self.multimodal:
-            self.sequence_modes.extend(modes if modes is not None else [0] * lengths)
+            self.sequence_modes.extend(modes if modes is not None else [0] * len(lengths))
+
+    def add_documents(
+        self,
+        documents: "ak.Array",
+        modes: Optional[List[int]] = None,
+        eod_token: Optional[int] = None,
+        chunk_size: int = 1_000_000,
+    ) -> None:
+        """Add a list of documents to the dataset in a single batched write
+
+        Each document is treated as a single item; per-item lengths are derived
+        from the document lengths themselves.
+
+        Args:
+            documents (ak.Array): A jagged array of documents, where each element holds
+                the token ids for that document
+
+            modes (Optional[List[int]], optional): The mode for each document. Defaults to None.
+
+            eod_token (Optional[int], optional): The end-of-document token to insert between
+                documents. Defaults to None.
+
+            chunk_size (int, optional): The number of documents to process in a single batch.
+                Defaults to 1_000_000.
+        """
+        if not HAVE_AWKWARD:
+            raise ModuleNotFoundError(
+                "The add_documents method requires the awkward library. "
+                "Please install it with `pip install awkward`."
+            )
+
+        n_docs = len(documents)
+        for start in range(0, n_docs, chunk_size):
+            chunk = documents[start : start + chunk_size]  # cheap view, no copy
+
+            flat = numpy.asarray(ak.flatten(chunk), dtype=self.dtype)
+            doc_lengths = numpy.asarray(ak.num(chunk, axis=1))
+
+            if eod_token is not None:
+                insert_at = numpy.cumsum(doc_lengths)  # one insertion point per doc boundary
+                flat = numpy.insert(flat, insert_at, eod_token).astype(self.dtype, copy=False)
+                doc_lengths = doc_lengths + 1
+
+            self.data_file.write(flat.tobytes(order="C"))
+            del flat  # release chunk before next iteration
+
+            offset = len(self.sequence_lengths)
+            self.sequence_lengths.extend(doc_lengths.tolist())
+            self.document_indices.extend((offset + numpy.arange(1, len(doc_lengths) + 1)).tolist())
+
+            if self.multimodal:
+                chunk_modes = (
+                    modes[start : start + chunk_size]
+                    if modes is not None
+                    else [0] * len(doc_lengths)
+                )
+                self.sequence_modes.extend(chunk_modes)
 
     def end_document(self) -> None:
         """Finalize the document, for use with IndexedDatasetBuilder.add_item"""

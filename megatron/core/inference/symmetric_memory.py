@@ -31,6 +31,30 @@ except ImportError:
     HAVE_TRITON = False
 
 
+def _ensure_signal_pad_size(world_size: int) -> None:
+    """Grow torch's signal pad so the Triton collectives' barrier slots fit for this group.
+
+    symm_mem_sync uses one int32 slot per (block, peer). torch reads the signal pad size
+    when each allocation is made, so this must run before symm_mem.empty. It only grows
+    the size, and every rank runs the same allocations in the same order, so all ranks of
+    a group allocate the same pad.
+    """
+    # Imported here to avoid an import cycle: parallel_state imports this module, and the
+    # kernel package imports megatron.core.utils, which imports parallel_state.
+    from megatron.core.inference.communication.torch_symm_triton.kernel_config import (
+        SYMM_MEM_KERNEL_CONFIG,
+    )
+
+    if not hasattr(symm_mem, "set_signal_pad_size"):
+        # Older torch (e.g. 2.9) has a fixed 2 KiB pad and no setter. Its allocator puts the
+        # pad after the data and zeroes the whole granularity-rounded block, so barrier slots
+        # past the pad land in zeroed memory that nothing else uses.
+        return
+    needed = SYMM_MEM_KERNEL_CONFIG.signal_pad_bytes(world_size)
+    if symm_mem.get_signal_pad_size() < needed:
+        symm_mem.set_signal_pad_size(needed)
+
+
 class SymmetricMemoryBuffer:
     """
      symmetric memory buffer used in inference.
@@ -39,6 +63,7 @@ class SymmetricMemoryBuffer:
     """
 
     def __init__(self, size_in_mb, process_group):
+        self.size_mb = size_in_mb
         self.init_failure_reason: Optional[str] = None
         if not HAVE_TORCH_SYMM_MEM:
             self.init_failure_reason = "torch.distributed._symmetric_memory not importable"
@@ -52,6 +77,7 @@ class SymmetricMemoryBuffer:
             numel = int(size_in_mb * 1024 * 1024)  # size in bytes
             try:
                 symm_mem.enable_symm_mem_for_group(process_group.group_name)
+                _ensure_signal_pad_size(process_group.size())
                 self.symm_buffer = symm_mem.empty(numel, dtype=torch.uint8, device='cuda')
                 self.symm_mem_hdl = symm_mem.rendezvous(self.symm_buffer, process_group)
             except RuntimeError as e:
@@ -140,6 +166,7 @@ class SymmetricMemoryManager:
     """
 
     _buffers: dict[str, SymmetricMemoryBuffer] = {}
+    _retired_buffers: dict[str, list[SymmetricMemoryBuffer]] = {}
     _default_size_mb: int = 512
 
     @classmethod
@@ -153,17 +180,23 @@ class SymmetricMemoryManager:
 
         Args:
             key: Unique identifier (e.g. "tp", "ep").
-            process_group: Required on the first call for a given key.
+            process_group: Required when creating or growing a buffer.
                 Subsequent calls may omit it.
-            size_mb: Buffer size in MiB (default 256).
+            size_mb: Minimum buffer capacity in MiB (default 512 on first access).
+                Growing retains earlier allocations for already captured CUDA graphs.
         """
-        if key not in cls._buffers:
+        buffer = cls._buffers.get(key)
+        if buffer is None or (size_mb is not None and size_mb > buffer.size_mb):
+            if torch.cuda.is_current_stream_capturing():
+                raise RuntimeError("Reserve symmetric buffers before CUDA graph capture")
             assert (
                 process_group is not None
-            ), f"SymmetricMemoryManager: process_group is required on first access for key='{key}'"
+            ), f"SymmetricMemoryManager: process_group is required to allocate key='{key}'"
             cls._buffers[key] = SymmetricMemoryBuffer(
                 size_in_mb=size_mb or cls._default_size_mb, process_group=process_group
             )
+            if buffer is not None:
+                cls._retired_buffers.setdefault(key, []).append(buffer)
         return cls._buffers[key]
 
     @classmethod
@@ -175,8 +208,10 @@ class SymmetricMemoryManager:
         """
         if key is not None:
             cls._buffers.pop(key, None)
+            cls._retired_buffers.pop(key, None)
         else:
             cls._buffers.clear()
+            cls._retired_buffers.clear()
 
     @classmethod
     def is_initialized(cls, key: str) -> bool:

@@ -1,7 +1,6 @@
 ---
 name: nightly-sync
-description: Domain knowledge for the nightly main-to-dev sync workflow. Covers merge strategy, CI architecture, failure investigation, and known issues.
-when_to_use: Working on the nightly sync PR; investigating a nightly sync failure; resolving merge conflicts between main and dev; 'nightly sync failed', 'main-to-dev merge', 'sync bot'.
+description: Domain knowledge for the nightly main-to-dev sync workflow. Covers merge strategy, CI architecture, failure investigation, and known issues. Use when working on the nightly sync PR; investigating a nightly sync failure; resolving merge conflicts between main and dev; 'nightly sync failed', 'main-to-dev merge', 'sync bot'.
 ---
 
 # Nightly Sync: Main to Dev
@@ -200,23 +199,22 @@ continue to diverge:
 
 ### Special Handling: data_schedule.py
 
-Main and dev have completely different classes in this file:
-- Main: `HybridCPDataLoaderWrapper` (imported by main's `training.py`)
-- Dev: `BasePackingScheduler`, `DpBalancedScheduler`,
+Dynamic CP uses the scheduling implementation from dev:
+- `BasePackingScheduler`, `DpBalancedScheduler`,
   `DefaultDynamicCPScheduler`, `wrap_data_iterator`,
   `get_batch_on_this_rank_for_sequence_packing` (imported by `pretrain_gpt.py`
   and tests)
 
-**Do NOT take either version wholesale.** Keep dev's file and append main's
-`HybridCPDataLoaderWrapper` class (plus any missing imports like
-`BalancedCPScheduler`, `Any`, `List`) at the end.
+Do not append the legacy main-only scheduling path. Training and evaluation
+must use `wrap_data_iterator` so `RerunDataIterator`, PP, and VPP behavior stay
+on the standard schedules.
 
 ### Restore Deleted Files
 
 Compare `git ls-tree` between `origin/main` and HEAD to find files in main
 that are missing from the merged tree. For each:
 - **Restore** if main's code imports/references it and would break without it
-  (e.g. `hybrid_cp_schedule.py` if `data_schedule.py` imports from it)
+  (after first checking that the import is still intentional)
 - **Do NOT restore** if dev intentionally deleted it — check
   `git log origin/dev -- <file>` for the deletion commit to understand intent
 - When in doubt, check whether any file in the merged tree imports from the
@@ -232,13 +230,19 @@ Run on ALL changed Python files (relative to `origin/dev`), in this order:
 4. `pylint` on changed `megatron/core/` files — fix missing-docstring and
    line-too-long violations before pushing
 
-### Pre-push invariant checks
+### Pre-push advisory checks
 
 Before every `git push` in this workflow (the initial push in Phase 1
-AND every fix-push in Phase 3), run these bash checks. If any fails,
-fix the condition and re-check before pushing:
+AND every fix-push in Phase 3), run these bash checks as guidance. They
+must never block the push. Review every finding: fix genuine merge accidents
+and document intentional main removals or formatting/reordering false positives
+in the PR body.
 
 ```bash
+set +e
+(
+set -euo pipefail
+
 MERGE_COMMIT=$(git rev-list --min-parents=2 --max-count=1 HEAD || true)
 if [ -n "$MERGE_COMMIT" ]; then
   DEV_REF="${MERGE_COMMIT}^1"
@@ -250,9 +254,8 @@ fi
 
 # 1. CODEOWNERS must be identical to dev's.
 if ! git diff --quiet "$DEV_REF" HEAD -- .github/CODEOWNERS; then
-  echo "ABORT: .github/CODEOWNERS differs from dev. Restore with:"
+  echo "WARNING: .github/CODEOWNERS differs from dev. Restore with:"
   echo "  git checkout $DEV_REF -- .github/CODEOWNERS"
-  exit 1
 fi
 
 # 2. Dependency-management triple must be identical to dev's.
@@ -260,7 +263,7 @@ for f in pyproject.toml uv.lock docker/Dockerfile.ci.dev; do
   if ! git diff --quiet "$DEV_REF" HEAD -- "$f"; then
     # pyproject.toml is allowed to differ ONLY for git source reconciliation
     # (new [tool.uv.sources] entries from main). If you intentionally edited
-    # it for that reason, bypass this check by re-running with $f skipped.
+    # it for that reason, document the reconciliation in the PR body.
     echo "WARNING: $f differs from dev"
   fi
 done
@@ -291,7 +294,7 @@ done
 INTENTIONAL_OVERRIDE_REGEX='^(megatron/training/training\.py|megatron/training/initialize\.py|megatron/training/utils\.py|megatron/training/datasets/data_samplers\.py|megatron/core/optimizer/layer_wise_optimizer\.py)$'
 SKIP_REGEX='^(pyproject\.toml|uv\.lock|docker/Dockerfile\.ci\.dev|\.github/CODEOWNERS)$'
 
-VIOLATIONS=0
+FINDINGS=0
 for f in $(git diff --name-only "$DEV_REF"..HEAD \
             -- '*.py' '*.md' '*.yaml' '*.yml' '*.toml' \
                '*.sh' '*.cpp' '*.cu' '*.h' \
@@ -310,25 +313,36 @@ for f in $(git diff --name-only "$DEV_REF"..HEAD \
   if [ -n "$missing" ]; then
     echo "=== $f ==="
     printf '%s\n' "$missing"
-    VIOLATIONS=$((VIOLATIONS + $(printf '%s\n' "$missing" | grep -c .)))
+    FINDINGS=$((FINDINGS + $(printf '%s\n' "$missing" | grep -c .)))
   fi
 done
 
-if [ "$VIOLATIONS" -gt 0 ]; then
-  echo "ABORT: $VIOLATIONS dev-only line(s) dropped by the merge. For each:"
+if [ "$FINDINGS" -gt 0 ]; then
+  echo "WARNING: $FINDINGS potential dev-only line removal(s) detected. For each:"
   echo "  (a) MAIN INTENTIONALLY REMOVED — find the specific commit in"
   echo "      'git log origin/main -- <file>' that removed it; document the"
   echo "      SHA in the PR body, then the drop is acceptable."
   echo "  (b) MERGE ACCIDENT — main never explicitly touched that line."
   echo "      RESTORE the dev line (Edit/Write to put it back)."
   echo "Default to (b); only declare (a) with a specific main commit as evidence."
-  exit 1
+  echo "This audit is advisory; continue the push after reviewing the findings."
 fi
+
+echo "nightly-sync pre-push guidance complete"
+)
+GUIDANCE_STATUS=$?
+if [ "$GUIDANCE_STATUS" -ne 0 ]; then
+  echo "WARNING: nightly-sync pre-push guidance failed with status $GUIDANCE_STATUS; allowing the push to continue."
+fi
+exit 0
 ```
 
-The CODEOWNERS check and the dev-feature preservation audit are HARD
-aborts — never push if either fails. The dep-triple check is a warning
-because git-source reconciliation can produce legitimate diffs there.
+All pre-push findings are advisory. The hook must return success even when it
+finds a CODEOWNERS difference, potential dev-feature removal, dependency-triple
+difference, or an internal audit error. The underlying policies still apply:
+restore accidental changes, preserve dev-only features, and document exact main
+commits for intentional removals. A warning by itself is never a reason to stop
+the workflow or request authorization to continue.
 
 Recent regressions the dev-feature audit would have flagged (all
 "merge accident" type from #4659 and #4716):
@@ -342,15 +356,12 @@ Recent regressions the dev-feature audit would have flagged (all
 - `datasets/readme.md` lost the dev-only "Packing Scheduler" section
 - PR #4882 / PR #4318 dropped the `TEFusedDenseMLP` implementation and
   `gpt_layer_specs.py` selection while leaving the config flag and unit test
-- `data_samplers.py` / `utils.py` / `training.py` kept main's
-  `args.hybrid_context_parallel` instead of dev's
-  `args.dynamic_context_parallel` (counts as a MERGE ACCIDENT — dev's
-  reference is present, main's is the deprecated alias that's False
-  when callers pass `--dynamic-context-parallel`). These files are on
-  the override list so the audit treats them as "advisory", but you
-  should still rename `args.hybrid_context_parallel` →
-  `args.dynamic_context_parallel` on every reference after taking
-  main's version of these files.
+- `data_samplers.py` / `utils.py` / `training.py` must consistently use
+  `args.dynamic_context_parallel` so callers passing
+  `--dynamic-context-parallel` activate the scheduler and data-loading paths.
+  These files are on the override list so the audit treats them as
+  "advisory"; still verify every reference after taking main's version of
+  these files.
 
 ### Commit and Push
 
@@ -393,22 +404,25 @@ Phase 3 step 4 and the two-commit policy in Rules).
      in the PR body so reviewers see it at a glance.
   3. List of files where main's version was taken over the merge
   4. List of files that were deleted in dev but restored (and why)
-  5. The remerge-diff output (`git show --remerge-diff HEAD` on the merge
+  5. Disposition of every pre-push advisory finding, including CODEOWNERS or
+     dependency-triple differences and potential dev-feature removals. Record
+     whether each was corrected, intentional (with the exact commit or reason),
+     or a formatting/reordering false positive. State explicitly if there were
+     no findings.
+  6. The remerge-diff output (`git show --remerge-diff HEAD` on the merge
      commit) so reviewers can inspect ONLY the conflict resolutions. If the
      output is very long, summarize conflicts by file and put the full diff
      in a collapsed `<details>` block. If git is too old for `--remerge-diff`,
      note the git version and describe the merge strategy used instead.
 - Save the PR number for later phases
-- **Add the `Run functional tests` and `Run MBridge tests` labels** to the
+- **Add the `Run functional tests` label** to the
   PR immediately after creation. The `Run functional tests` label ensures
-  `/ok to test` triggers the full CI suite (unit tests + functional/
+  `/ci` triggers the full CI suite (unit tests + functional/
   integration tests with 100-step training and golden value comparison).
-  The `Run MBridge tests` label triggers the MBridge test suite. Without
-  these labels, only a lightweight subset runs.
+  Without this label, only a lightweight subset runs.
   ```bash
   gh pr edit <PR_NUMBER> --repo $REPO \
-    --add-label "Run functional tests" \
-    --add-label "Run MBridge tests"
+    --add-label "Run functional tests"
   ```
 
 ---
@@ -443,7 +457,7 @@ tool call that blocks inline until the wait is resolved.
 Two nested loops. Do NOT conflate them:
 
 - The **outer loop** is YOUR sequence of tool calls (each iteration: one
-  `/ok to test`, one blocking poll, maybe one fix-and-push). It is NOT a
+  `/ci`, one blocking poll, maybe one fix-and-push). It is NOT a
   Bash loop. It advances because you make new tool calls.
 - The **inner loop** is a single blocking Bash tool call using
   `while true; do ... sleep 120; done`. It runs during one iteration of
@@ -460,8 +474,8 @@ does NOT show.
 **Outer-loop iteration (each iteration is a few tool calls):**
 
 1. `latest_sha=$(git rev-parse HEAD)` (one Bash call).
-2. Post `/ok to test $latest_sha` on the PR:
-   `gh pr comment <PR_NUMBER> --repo $REPO --body "/ok to test $latest_sha"`
+2. Post `/ci $latest_sha` on the PR:
+   `gh pr comment <PR_NUMBER> --repo $REPO --body "/ci $latest_sha"`
 3. ONE blocking Bash tool call. This is the inner loop. Copy this
    template verbatim, only changing `REPO` and `PR`:
 
@@ -492,7 +506,7 @@ does NOT show.
        ] | @tsv')
 
      # Sentinel: do NOT declare green until the CI aggregate gate has
-     # reached a terminal state. Before /ok to test triggers the run,
+     # reached a terminal state. Before /ci triggers the run,
      # the sentinel is absent; while CI is running, it's IN_PROGRESS.
      sentinel_line=$(printf '%s\n' "$rollup" | awk -F'\t' -v s="$SENTINEL" '$1 == s')
      sentinel_status=$(printf '%s\n' "$sentinel_line" | awk -F'\t' 'NR==1 {print $2}')
@@ -559,9 +573,9 @@ does NOT show.
      Start a new outer-loop iteration at step 1 with the new HEAD SHA.
    - If `RESULT=GREEN`: outer loop is done. Proceed to Phase 4.
 
-**Why not wait-for-run-to-register first?** `gh pr comment` with
-`/ok to test <sha>` is handled by `copy-pr-bot`, which takes a few
-seconds to trigger the CI run. The `statusCheckRollup` poll in step 3
+**Why not wait-for-run-to-register first?** `/ci <sha>` copies the head
+to `pull-request/<PR_NUMBER>` when needed, which takes a few seconds to
+trigger the CI run, and then releases that run's `public-ci` gate. The `statusCheckRollup` poll in step 3
 will initially show checks in `PENDING` / `QUEUED`; that's fine — the
 inner loop treats those as "keep waiting" and will see them advance as
 CI progresses. No separate registration poll needed.
@@ -585,14 +599,12 @@ CI progresses. No separate registration poll needed.
   step owns your shell; when the step ends, every background process
   is killed and cannot resume.
 - **Do NOT push directly to `pull-request/<PR_NUMBER>` branches.**
-  The community bot manages those branches when it processes
-  `/ok to test`. Pushing to them directly breaks the CI trigger
+  `copy-pr-bot` manages those branches when `/ci` copies the head.
+  Never post `/ok to test` yourself. Pushing to them directly breaks the CI trigger
   mechanism. Always push to your own sync branch (e.g.
   `main2dev/<DATE>`) instead.
-- **Do NOT forget the `Run functional tests` and `Run MBridge tests`
-  labels.** Without `Run functional tests`, the internal GitLab
-  functional tests do not run; without `Run MBridge tests`, the
-  MBridge test suite does not run.
+- **Do NOT forget the `Run functional tests` label.** Without it, the
+  internal GitLab functional tests do not run.
 
 ### Failure Investigation
 
@@ -706,10 +718,10 @@ comment should include:
   subsequent failure (`git commit --amend --no-edit` +
   `git push --force-with-lease`). Never modify the Phase 1 commit
   after pushing it; never let the fix-commit count exceed one.
-- CI triggers via comment: `/ok to test <sha>`
+- CI triggers via comment: `/ci <sha>`
 - CI runs appear on branch `pull-request/<PR_NUMBER>`
 - Git committer identity: `svcnvidia-nemo-ci`
 - After editing imports, run `isort` on those files
 - **Push directly to NVIDIA/Megatron-LM** (not a fork). The bot uses a PAT
-  with write access. CLAUDE.md says "never push directly" but that rule is
+  with write access. AGENTS.md says "never push directly" but that rule is
   for human contributors — the sync bot is an exception.

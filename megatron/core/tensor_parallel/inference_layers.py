@@ -20,9 +20,22 @@ from megatron.core.inference.quantization.mxfp8_tensor import MXFP8Tensor
 from megatron.core.inference.quantization.utils import mm_mxfp8
 from megatron.core.inference.symmetric_memory import SymmetricMemoryManager
 from megatron.core.model_parallel_config import ModelParallelConfig
+from megatron.core.ops.collectives.ordered_reduce import (
+    ordered_reduce_scatter_shards,
+    symm_ordered_reduce_scatter,
+    symm_ordered_reduce_scatter_shards,
+    use_ordered_tp_reduce,
+)
+from megatron.core.ops.linear.ordered import row_parallel_shard_partials
+from megatron.core.process_groups_config import ProcessGroupCollection, resolve_gtp_remat_group
 from megatron.core.tensor_parallel.mappings import (
     gather_from_tensor_model_parallel_region,
     reduce_scatter_to_sequence_parallel_region,
+)
+from megatron.core.transformer.custom_layers.batch_invariant_kernels import (
+    get_batch_invariant_backend,
+    is_batch_invariant_mode_enabled,
+    rmsnorm_batch_invariant,
 )
 from megatron.core.transformer.transformer_config import TransformerConfig
 from megatron.core.utils import get_tensor_model_parallel_group_if_none
@@ -41,6 +54,12 @@ except ImportError:
 
 
 def _te_rms_norm_kernel(x: torch.Tensor, weight: torch.Tensor, eps: float):
+    # Use the same RMSNorm kernel as the training recompute.
+    if is_batch_invariant_mode_enabled() and get_batch_invariant_backend() != "te_native":
+        # te_native keeps the native TE RMSNorm: the 64-multiple alignment
+        # discipline holds its M%32 reduction bit-class constant, so kernel
+        # substitution is unnecessary (and native is faster).
+        return rmsnorm_batch_invariant(x, weight, eps).to(x.dtype)
     x_shape = x.shape
     x = x.view(-1, x.size(-1))
     out, _, _ = tex.rmsnorm_fwd(
@@ -84,6 +103,7 @@ class InferenceLinear(TELinear):
         symmetric_ar_type: Optional[str] = None,
         tp_group: Optional[torch.distributed.ProcessGroup] = None,
         name: str | None = None,
+        pg_collection: Optional[ProcessGroupCollection] = None,
     ):
         assert HAVE_TE, "--transformer-impl=inference_optimized requires transformer engine"
         super().__init__(
@@ -100,6 +120,8 @@ class InferenceLinear(TELinear):
             symmetric_ar_type=symmetric_ar_type,
             tp_group=tp_group,
             name=name,
+            # TELinear takes the resolved group rather than the collection.
+            gtp_remat_group=resolve_gtp_remat_group(pg_collection, is_expert),
         )
 
     def forward(self, x: torch.Tensor) -> Tuple[torch.Tensor, None]:
@@ -132,6 +154,7 @@ class InferenceLayerNormColumnParallelLinear(TELayerNormColumnParallelLinear):
         tp_comm_buffer_name: Optional[str] = None,
         tp_group: Optional[torch.distributed.ProcessGroup] = None,
         name: str | None = None,
+        pg_collection: Optional[ProcessGroupCollection] = None,
     ):
         assert HAVE_TE, "--transformer-impl=inference_optimized requires transformer engine"
         super().__init__(
@@ -148,6 +171,7 @@ class InferenceLayerNormColumnParallelLinear(TELayerNormColumnParallelLinear):
             tp_comm_buffer_name=tp_comm_buffer_name,
             tp_group=tp_group,
             name=name,
+            pg_collection=pg_collection,
         )
         self.tp_group = get_tensor_model_parallel_group_if_none(tp_group, is_expert=is_expert)
         self.tp_size = dist.get_world_size(self.tp_group)
@@ -165,11 +189,26 @@ class InferenceLayerNormColumnParallelLinear(TELayerNormColumnParallelLinear):
 
         self.triton_nvls_kernels_allowed = not config.inference_disable_triton_nvls_kernels
 
+        # Explicit toggle for the pre-all-gather buffer-reuse barrier. Left False by
+        # default; a caller sets it True when this layer's input all-gather directly
+        # follows another all-gather on the shared symmetric buffer with no
+        # reduce-scatter in between (e.g. the MTP eh_proj projection).
+        self.barrier_before_all_gather = False
+
         # Boolean to be toggled externally for skipping norm and all-gather.
         # This is used when enabling fused reduce-scatter + add + rms-norm + all-gather
         # in tensor parallelism. In this case, the preceeding RowParallelLinear layer
         # has already applied the rms-norm and all-gather.
         self.skip_norm_and_all_gather = False
+
+    def set_barrier_before_all_gather(self, value: bool = True) -> None:
+        """Request a barrier before this layer's input all-gather reuses the buffer.
+
+        Set by callers whose op sequence places another all-gather on the shared
+        symmetric buffer immediately before this layer's all-gather (e.g. the MTP
+        eh_proj projection), so the kernel synchronizes ranks before overwriting.
+        """
+        self.barrier_before_all_gather = value
 
     def _maybe_allocate_symmetric_buffer(self, x: torch.Tensor):
         """
@@ -197,8 +236,14 @@ class InferenceLayerNormColumnParallelLinear(TELayerNormColumnParallelLinear):
             and symm_mem_buffer["handle"] is not None
         )
         if can_use_nvls:
-            # do multimem all gather
-            multimem_all_gather(symm_mem_buffer["tensor"], x, symm_mem_buffer["handle"])
+            # do multimem all gather; barrier before reusing the buffer only when this
+            # all-gather follows another all-gather on it (see barrier_before_all_gather).
+            multimem_all_gather(
+                symm_mem_buffer["tensor"],
+                x,
+                symm_mem_buffer["handle"],
+                barrier_before=self.barrier_before_all_gather,
+            )
             return symm_mem_buffer["tensor"]
         else:
             # revert to torch dist (NCCL) all gather
@@ -217,6 +262,11 @@ class InferenceLayerNormColumnParallelLinear(TELayerNormColumnParallelLinear):
 
         if self.training:
             return super().forward(x)
+
+        # Mirrors TELayerNormColumnParallelLinear's input cast: an fp32 residual stream reaches this
+        # fused norm + linear as fp32, and the norm and GEMM run in the parameter dtype.
+        if x.dtype != self.layer_norm_weight.dtype:
+            x = x.to(self.layer_norm_weight.dtype)
 
         if self.tp_size == 1:
             x = _te_rms_norm_kernel(x=x, weight=self.layer_norm_weight, eps=self.eps)
@@ -261,6 +311,7 @@ class InferenceColumnParallelLinear(TEColumnParallelLinear):
         tp_comm_buffer_name: Optional[str] = None,
         tp_group: Optional[torch.distributed.ProcessGroup] = None,
         name: str | None = None,
+        pg_collection: Optional[ProcessGroupCollection] = None,
     ):
         assert HAVE_TE, "--transformer-impl=inference_optimized requires transformer engine"
         super().__init__(
@@ -277,6 +328,7 @@ class InferenceColumnParallelLinear(TEColumnParallelLinear):
             tp_comm_buffer_name=tp_comm_buffer_name,
             tp_group=tp_group,
             name=name,
+            pg_collection=pg_collection,
         )
         self.tp_group = get_tensor_model_parallel_group_if_none(tp_group, is_expert=is_expert)
         self.tp_size = dist.get_world_size(self.tp_group)
@@ -291,6 +343,21 @@ class InferenceColumnParallelLinear(TEColumnParallelLinear):
             ), "--transformer-impl=inference_optimized requires --sequence-parallel"
 
         self.triton_nvls_kernels_allowed = not config.inference_disable_triton_nvls_kernels
+
+        # Explicit toggle for the pre-all-gather buffer-reuse barrier. Left False by
+        # default; a caller sets it True when this layer's input all-gather directly
+        # follows another all-gather on the shared symmetric buffer with no
+        # reduce-scatter in between (e.g. the MTP eh_proj projection).
+        self.barrier_before_all_gather = False
+
+    def set_barrier_before_all_gather(self, value: bool = True) -> None:
+        """Request a barrier before this layer's input all-gather reuses the buffer.
+
+        Set by callers whose op sequence places another all-gather on the shared
+        symmetric buffer immediately before this layer's all-gather (e.g. the MTP
+        eh_proj projection), so the kernel synchronizes ranks before overwriting.
+        """
+        self.barrier_before_all_gather = value
 
     def _maybe_allocate_symmetric_buffer(self, x: torch.Tensor):
         """
@@ -316,7 +383,14 @@ class InferenceColumnParallelLinear(TEColumnParallelLinear):
             and symm_mem_buffer["handle"] is not None
         )
         if can_use_nvls:
-            multimem_all_gather(symm_mem_buffer["tensor"], x, symm_mem_buffer["handle"])
+            # Barrier before reusing the buffer only when this all-gather follows
+            # another all-gather on it (see barrier_before_all_gather).
+            multimem_all_gather(
+                symm_mem_buffer["tensor"],
+                x,
+                symm_mem_buffer["handle"],
+                barrier_before=self.barrier_before_all_gather,
+            )
             return symm_mem_buffer["tensor"]
         else:
             x, _ = gather_along_first_dim(x, process_group=self.tp_group)
@@ -359,6 +433,7 @@ class InferenceRowParallelLinear(TERowParallelLinear):
         tp_comm_buffer_name: Optional[str] = None,
         tp_group: Optional[torch.distributed.ProcessGroup] = None,
         name: str | None = None,
+        pg_collection: Optional[ProcessGroupCollection] = None,
     ):
         assert HAVE_TE, "--transformer-impl=inference_optimized requires transformer engine"
         super().__init__(
@@ -373,6 +448,7 @@ class InferenceRowParallelLinear(TERowParallelLinear):
             tp_comm_buffer_name=tp_comm_buffer_name,
             tp_group=tp_group,
             name=name,
+            pg_collection=pg_collection,
         )
         self.tp_group = get_tensor_model_parallel_group_if_none(tp_group, is_expert=is_expert)
         self.tp_size = dist.get_world_size(self.tp_group)
@@ -402,6 +478,8 @@ class InferenceRowParallelLinear(TERowParallelLinear):
         it will revert to torch.dist (NCCL) reduce-scatter.
         """
         use_mxfp8 = isinstance(self.weight, MXFP8Tensor)
+        if self._bi_tp_local_shards > 1 or use_ordered_tp_reduce(self.tp_group, x.dtype):
+            return self._matmul_shards_reduce(x, use_mxfp8)
         symm_mem_buffer_dims = list(x.size())
         if use_mxfp8:
             # Remove seq_len dimension for MXFP8 (mm_mxfp8 squeezes internally)
@@ -413,11 +491,15 @@ class InferenceRowParallelLinear(TERowParallelLinear):
         # RS requires bf16 (hardware multimem reduce is bf16-only).
         # Check the matmul output shape: if it is NVLS-eligible, the RS output
         # (world_size times smaller on dim 0) is too.
+        # TP sequence-parallel RS: use NCCL in batch-invariant mode to match
+        # the training reduction path (TP <= 2 here; TP >= 3 returned above).
+        # This does not affect MoE EP NVLS.
         can_use_nvls = (
             self.triton_nvls_kernels_allowed
             and x.dtype == torch.bfloat16
             and are_tensors_nvls_eligible(x)
             and symm_mem_buffer["handle"] is not None
+            and not is_batch_invariant_mode_enabled()
         )
 
         if can_use_nvls:
@@ -458,6 +540,37 @@ class InferenceRowParallelLinear(TERowParallelLinear):
             x, _ = reduce_scatter_along_first_dim(x, tp_group=self.tp_group)
         return x
 
+    def _matmul_shards_reduce(self, x, use_mxfp8):
+        """Compute canonical shard partials once and reduce them in global order.
+
+        One local partial keeps the native/quantized GEMM; several use a strided
+        batched GEMM. TP1 only folds its local partials.
+        """
+        c = self._bi_tp_local_shards
+        assert c == 1 or not use_mxfp8, "MXFP8 with multiple local TP shards is not supported"
+        out, handle = None, None
+        if self.tp_size > 1 and self.triton_nvls_kernels_allowed:
+            buf = SymmetricMemoryManager.get_buffer("tp", process_group=self.tp_group)
+            dims = [c, *x.shape[:-1], self.weight.size(0)]
+            if use_mxfp8:
+                del dims[2]  # mm_mxfp8 returns [tokens, hidden], without the batch axis.
+            symm = buf.maybe_get_tensor(dims, dtype=x.dtype)
+            assert (
+                buf.symm_mem_hdl is None or symm["tensor"] is not None
+            ), "TP scratch exceeds the inference context's max_tokens bound"
+            out, handle = symm["tensor"], symm["handle"]
+        if c == 1:
+            parts = _apply_linear(
+                x, self.weight, self.config, out=out[0] if out is not None else None
+            ).unsqueeze(0)
+        else:
+            parts = row_parallel_shard_partials(x, self.weight, c, out=out)
+        if handle is not None:
+            return symm_ordered_reduce_scatter_shards(parts, handle)
+        # Preserve the explicitly disabled/unavailable peer-access backend, using
+        # the same GEMM rather than a second allocation-size fallback path.
+        return ordered_reduce_scatter_shards(parts, self.tp_group)
+
     def _set_next_layer_norm_weights(self, weights: torch.Tensor):
         """
         Set next layer norm weights for fused reduce-scatter + add + rms-norm + all-gather.
@@ -480,6 +593,8 @@ class InferenceRowParallelLinear(TERowParallelLinear):
             return super().forward(x)
 
         if self.tp_size == 1:
+            if self._bi_tp_local_shards > 1:
+                return self._matmul_shards_reduce(x, isinstance(self.weight, MXFP8Tensor)), None
             x = _apply_linear(x, self.weight, self.config)
             return x, None
         else:
@@ -487,8 +602,23 @@ class InferenceRowParallelLinear(TERowParallelLinear):
             return x, None
 
 
+def is_inference_column_parallel_linear(module) -> bool:
+    """Whether ``module`` is an inference-optimized column-parallel linear.
+
+    These are the layers that perform a symmetric-memory all-gather and therefore
+    expose ``set_barrier_before_all_gather``. Returns ``False`` for anything else
+    (including ``None`` and non-inference linear implementations).
+    """
+    return isinstance(
+        module, (InferenceColumnParallelLinear, InferenceLayerNormColumnParallelLinear)
+    )
+
+
 def inference_all_gather_from_tensor_model_parallel_region(
-    x: torch.Tensor, tp_group: torch.distributed.ProcessGroup, config: TransformerConfig
+    x: torch.Tensor,
+    tp_group: torch.distributed.ProcessGroup,
+    config: TransformerConfig,
+    barrier_before: bool = False,
 ) -> torch.Tensor:
     """NVLS-optimized all-gather along the last dimension, with NCCL fallback.
 
@@ -499,6 +629,10 @@ def inference_all_gather_from_tensor_model_parallel_region(
     along dim-0), then rearranges the result to the last dimension — the same
     semantics as `_gather_along_last_dim` but using hardware multicast when
     possible.
+
+    ``barrier_before`` is forwarded to `multimem_all_gather`: pass ``True`` when
+    this all-gather directly follows another all-gather on the shared symmetric
+    buffer so it barriers before overwriting the previous contents.
     """
     tp_size = dist.get_world_size(tp_group)
     if tp_size == 1:
@@ -515,7 +649,12 @@ def inference_all_gather_from_tensor_model_parallel_region(
         symm_mem_buffer = buf.maybe_get_tensor(ag_buffer_dims, dtype=x.dtype)
 
         if are_tensors_nvls_eligible(x) and symm_mem_buffer["handle"] is not None:
-            multimem_all_gather(symm_mem_buffer["tensor"], x, symm_mem_buffer["handle"])
+            multimem_all_gather(
+                symm_mem_buffer["tensor"],
+                x,
+                symm_mem_buffer["handle"],
+                barrier_before=barrier_before,
+            )
             tensor_list = symm_mem_buffer["tensor"].chunk(tp_size, dim=0)
             return torch.cat(tensor_list, dim=-1).contiguous()
 
@@ -529,6 +668,10 @@ def inference_reduce_scatter_to_sequence_parallel_region(
 
     Replaces `reduce_scatter_to_sequence_parallel_region` in inference paths
     where autograd is not needed and NVLS symmetric-memory is available.
+
+    ``x`` may be a non-contiguous view (e.g. the embedding's [b, s, h] -> [s, b, h]
+    transpose): the symmetric-memory paths copy it into the buffer in the target layout,
+    so the caller needs no separate ``.contiguous()`` copy.
     """
     # TODO(ksanthanam): Refactor InferenceRowParallelLinear._matmul_reduce_scatter
     # to use this function for its non-fused NVLS reduce-scatter path.
@@ -540,7 +683,27 @@ def inference_reduce_scatter_to_sequence_parallel_region(
         config, 'inference_disable_triton_nvls_kernels', False
     )
 
-    if triton_nvls_kernels_allowed and SymmetricMemoryManager.is_initialized("tp"):
+    if use_ordered_tp_reduce(tp_group, x.dtype):
+        # Batch-invariant mode at TP >= 3: fixed rank-order sum, same bits as training.
+        if triton_nvls_kernels_allowed and SymmetricMemoryManager.is_initialized("tp"):
+            buf = SymmetricMemoryManager.get_buffer("tp", process_group=tp_group)
+            symm_mem_buffer = buf.maybe_get_tensor(list(x.size()), dtype=x.dtype)
+            if symm_mem_buffer["handle"] is not None:
+                symm_mem_buffer["tensor"].copy_(x)
+                return symm_ordered_reduce_scatter(
+                    symm_mem_buffer["tensor"], symm_mem_buffer["handle"]
+                )
+        return reduce_scatter_to_sequence_parallel_region(
+            x.contiguous(), group=tp_group, ordered=True
+        )
+
+    # TP sequence-parallel RS: use NCCL in batch-invariant mode to match
+    # training (TP <= 2 here). This does not affect MoE EP NVLS.
+    if (
+        triton_nvls_kernels_allowed
+        and SymmetricMemoryManager.is_initialized("tp")
+        and not is_batch_invariant_mode_enabled()
+    ):
         buf = SymmetricMemoryManager.get_buffer("tp", process_group=tp_group)
         symm_mem_buffer = buf.maybe_get_tensor(list(x.size()), dtype=x.dtype)
 
@@ -556,4 +719,4 @@ def inference_reduce_scatter_to_sequence_parallel_region(
             multimem_reduce_scatter(output, symm_mem_buffer["tensor"], symm_mem_buffer["handle"])
             return output
 
-    return reduce_scatter_to_sequence_parallel_region(x, group=tp_group)
+    return reduce_scatter_to_sequence_parallel_region(x.contiguous(), group=tp_group)

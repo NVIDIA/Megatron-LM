@@ -16,10 +16,9 @@ _FA4_FWD = _FA4_BWD = _FA4_TWO_SECTION_BWD = None
 if os.getenv("MEGATRON_NVSHMEM_CP_BRANCH_B_FA4_GLOBAL") == "1":
     import cutlass as _fa4_cutlass
     import cutlass.cute as _fa4_cute
-    from flash_attn.cute.interface import (
-        _flash_attn_bwd as _FA4_BWD,
-        _flash_attn_fwd as _FA4_FWD,
-    )
+    from flash_attn.cute.interface import _flash_attn_bwd as _FA4_BWD
+    from flash_attn.cute.interface import _flash_attn_fwd as _FA4_FWD
+
     try:
         from flash_attn.cute.interface import (
             _flash_attn_bwd_two_section_causal as _FA4_TWO_SECTION_BWD,
@@ -38,7 +37,6 @@ from megatron.core.transformer.nvshmem_cp_attention import (
     _wait_for_grad_committed_epoch,
     _workspace,
 )
-from megatron.core.typed_torch import apply_module
 
 _NATIVE_FUSED_BACKWARD_CALL_COUNTERS: dict[tuple[int, int], int] = {}
 _BRANCH_B_PIPELINE_COPY_STREAMS: dict[tuple[int, int], torch.cuda.Stream] = {}
@@ -94,9 +92,7 @@ def _branch_b_section_for_peer(peer: int, rank: int) -> str:
     return "upper-triangle"
 
 
-def _branch_b_pipeline_copy_stream(
-    device: torch.device, lane: int = 0
-) -> torch.cuda.Stream:
+def _branch_b_pipeline_copy_stream(device: torch.device, lane: int = 0) -> torch.cuda.Stream:
     device_index = int(device.index if device.index is not None else torch.cuda.current_device())
     key = (device_index, int(lane))
     stream = _BRANCH_B_PIPELINE_COPY_STREAMS.get(key)
@@ -106,9 +102,7 @@ def _branch_b_pipeline_copy_stream(
     return stream
 
 
-def _branch_b_pipeline_compute_stream(
-    device: torch.device, lane: int
-) -> torch.cuda.Stream:
+def _branch_b_pipeline_compute_stream(device: torch.device, lane: int) -> torch.cuda.Stream:
     device_index = int(device.index if device.index is not None else torch.cuda.current_device())
     key = (device_index, int(lane))
     stream = _BRANCH_B_PIPELINE_COMPUTE_STREAMS.get(key)
@@ -118,9 +112,7 @@ def _branch_b_pipeline_compute_stream(
     return stream
 
 
-def _branch_b_dual_section_bwd_stream(
-    device: torch.device, lane: int
-) -> torch.cuda.Stream:
+def _branch_b_dual_section_bwd_stream(device: torch.device, lane: int) -> torch.cuda.Stream:
     device_index = int(device.index if device.index is not None else torch.cuda.current_device())
     key = (device_index, int(lane))
     stream = _BRANCH_B_DUAL_SECTION_BWD_STREAMS.get(key)
@@ -234,9 +226,7 @@ def _branch_b_grouped_sections_forward(
 
     if any(item is None for item in (*outputs, *lses, *rngs)):
         raise NvshmemCpFaOwnerError("Grouped-section Branch-B missed a peer result.")
-    merged = tex.nvshmem_cp_forward_lse_merge(
-        outputs, lses, sections, int(query.shape[0]), "sbhd"
-    )
+    merged = tex.nvshmem_cp_forward_lse_merge(outputs, lses, sections, int(query.shape[0]), "sbhd")
     forward_aux: list[torch.Tensor] = [merged[1]]
     for peer in range(4):
         forward_aux.extend((lses[peer], rngs[peer]))
@@ -262,8 +252,8 @@ def _branch_b_two_prefix_backward(
         raise NvshmemCpFaOwnerError(
             f"Two-prefix Branch-B backward expects four aux tensors, got {len(forward_aux)}."
         )
-    q_first, q_second, first_k, first_v, second_k, second_v = (
-        _branch_b_two_prefix_inputs(query, peer_keys, peer_values, cp_rank)
+    q_first, q_second, first_k, first_v, second_k, second_v = _branch_b_two_prefix_inputs(
+        query, peer_keys, peer_values, cp_rank
     )
     half = int(query.shape[0]) // 2
     first = tex.nvshmem_cp_prefix_fused_attn_backward_execute(
@@ -455,18 +445,10 @@ def _branch_b_grouped_sections_backward(
     dq = torch.zeros_like(query)
     dk_by_owner = [torch.zeros_like(query) for _ in range(4)]
     dv_by_owner = [torch.zeros_like(query) for _ in range(4)]
-    timing_meta = {
-        "cp_rank": int(cp_rank),
-        "cp_world_size": 4,
-        "query": tensor_meta(query),
-    }
+    timing_meta = {"cp_rank": int(cp_rank), "cp_world_size": 4, "query": tensor_meta(query)}
 
     if os.getenv("MEGATRON_NVSHMEM_CP_BRANCH_B_TRUE_FUSED_BACKWARD_NO_TE_BWD") == "1":
-        helper = getattr(
-            tex,
-            "nvshmem_cp_branch_b_true_fused_backward_no_te_bwd_execute",
-            None,
-        )
+        helper = getattr(tex, "nvshmem_cp_branch_b_true_fused_backward_no_te_bwd_execute", None)
         if helper is None:
             raise NvshmemCpFaOwnerError(
                 "Branch-B true fused backward selected, but TE does not expose "
@@ -513,9 +495,7 @@ def _branch_b_grouped_sections_backward(
 
     if os.getenv("MEGATRON_NVSHMEM_CP_BRANCH_B_GROUPED_BACKWARD_NO_MATERIALIZE") == "1":
         helper = getattr(
-            tex,
-            "nvshmem_cp_grouped_noncausal_fused_attn_backward_no_materialize_execute",
-            None,
+            tex, "nvshmem_cp_grouped_noncausal_fused_attn_backward_no_materialize_execute", None
         )
         if helper is None:
             raise NvshmemCpFaOwnerError(
@@ -585,20 +565,14 @@ def _branch_b_grouped_sections_backward(
         False,
     )
     _phase_end(
-        phase,
-        "branch_b_grouped_backward_diagonal_section",
-        section="diagonal",
-        **timing_meta,
+        phase, "branch_b_grouped_backward_diagonal_section", section="diagonal", **timing_meta
     )
     phase = _phase_start()
     dq.add_(diagonal[0])
     dk_by_owner[cp_rank].copy_(diagonal[1])
     dv_by_owner[cp_rank].copy_(diagonal[2])
     _phase_end(
-        phase,
-        "branch_b_grouped_backward_diagonal_scatter",
-        section="diagonal",
-        **timing_meta,
+        phase, "branch_b_grouped_backward_diagonal_scatter", section="diagonal", **timing_meta
     )
 
     lower = list(range(cp_rank))
@@ -732,13 +706,7 @@ def _branch_b_pipelined_stage_forward(
     peer_values: list[torch.Tensor],
     peer_pes: list[int],
     cp_rank: int,
-) -> tuple[
-    torch.Tensor,
-    list[torch.Tensor],
-    list[torch.Tensor],
-    list[torch.Tensor],
-    torch.Tensor,
-]:
+) -> tuple[torch.Tensor, list[torch.Tensor], list[torch.Tensor], list[torch.Tensor], torch.Tensor]:
     """Pipeline remote K/V staging with TE fused per-peer forward sections."""
 
     cp_size = len(peer_keys)
@@ -749,10 +717,7 @@ def _branch_b_pipelined_stage_forward(
     compute_stream = torch.cuda.current_stream(query.device)
     copy_lanes = max(
         1,
-        min(
-            cp_size - 1,
-            int(os.getenv("MEGATRON_NVSHMEM_CP_BRANCH_B_PY_STAGE_COPY_STREAMS", "1")),
-        ),
+        min(cp_size - 1, int(os.getenv("MEGATRON_NVSHMEM_CP_BRANCH_B_PY_STAGE_COPY_STREAMS", "1"))),
     )
     # The fallback Megatron QKV producer returns Q as a strided view into the
     # interleaved QKV tensor. TE's low-level fused-attention entrypoint treats
@@ -766,9 +731,7 @@ def _branch_b_pipelined_stage_forward(
     section_aware_half_stage = (
         os.getenv("MEGATRON_NVSHMEM_CP_BRANCH_B_SECTION_AWARE_HALF_STAGE") == "1"
     )
-    nvshmem_getmem_stage = (
-        os.getenv("MEGATRON_NVSHMEM_CP_BRANCH_B_STAGE_GETMEM") == "1"
-    )
+    nvshmem_getmem_stage = os.getenv("MEGATRON_NVSHMEM_CP_BRANCH_B_STAGE_GETMEM") == "1"
     if len(peer_pes) != cp_size:
         raise NvshmemCpFaOwnerError(
             f"Pipelined Branch-B staging expects {cp_size} NVSHMEM PEs, got {len(peer_pes)}."
@@ -788,9 +751,7 @@ def _branch_b_pipelined_stage_forward(
     # when it reaches that peer, allowing later copies to overlap earlier TE
     # fused-attention sections.
     for copy_index, peer in enumerate(peer_order[1:]):
-        copy_stream = _branch_b_pipeline_copy_stream(
-            query.device, copy_index % copy_lanes
-        )
+        copy_stream = _branch_b_pipeline_copy_stream(query.device, copy_index % copy_lanes)
         with torch.cuda.stream(copy_stream):
             staged_key = torch.empty_like(peer_keys[peer], memory_format=torch.contiguous_format)
             staged_value = torch.empty_like(
@@ -837,9 +798,7 @@ def _branch_b_pipelined_stage_forward(
             ready_events[peer] = ready
 
     softmax_scale = 1.0 / math.sqrt(float(query.shape[-1]))
-    grouped_sections = (
-        os.getenv("MEGATRON_NVSHMEM_CP_BRANCH_B_GROUPED_SECTIONS") == "1"
-    )
+    grouped_sections = os.getenv("MEGATRON_NVSHMEM_CP_BRANCH_B_GROUPED_SECTIONS") == "1"
     if grouped_sections:
         for ready in ready_events:
             if ready is not None:
@@ -857,10 +816,8 @@ def _branch_b_pipelined_stage_forward(
         for ready in ready_events:
             if ready is not None:
                 compute_stream.wait_event(ready)
-        q_first, q_second, first_k, first_v, second_k, second_v = (
-            _branch_b_two_prefix_inputs(
-                query_work, staged_keys, staged_values, cp_rank
-            )
+        q_first, q_second, first_k, first_v, second_k, second_v = _branch_b_two_prefix_inputs(
+            query_work, staged_keys, staged_values, cp_rank
         )
         first = tex.nvshmem_cp_prefix_fused_attn_forward_execute(
             q_first, first_k, first_v, "sbhd", float(softmax_scale), query.dtype, True
@@ -874,10 +831,7 @@ def _branch_b_pipelined_stage_forward(
             )
         output = torch.cat((first[0], second[0]), dim=0)
         native_section_backward = (
-            os.getenv(
-                "MEGATRON_NVSHMEM_CP_BRANCH_B_TWO_PREFIX_NATIVE_SECTION_BACKWARD"
-            )
-            == "1"
+            os.getenv("MEGATRON_NVSHMEM_CP_BRANCH_B_TWO_PREFIX_NATIVE_SECTION_BACKWARD") == "1"
         )
         if native_section_backward:
             first_lse = first[1].squeeze(-1) if first[1].dim() == 4 else first[1]
@@ -969,11 +923,7 @@ def _branch_b_pipelined_stage_forward(
     merge_sections = [item for item in section_by_peer if item is not None]
 
     merged = tex.nvshmem_cp_forward_lse_merge(
-        merge_outputs,
-        merge_lse,
-        merge_sections,
-        int(query.shape[0]),
-        "sbhd",
+        merge_outputs, merge_lse, merge_sections, int(query.shape[0]), "sbhd"
     )
     if not isinstance(merged, (list, tuple)) or len(merged) != 2:
         raise NvshmemCpFaOwnerError(
@@ -985,9 +935,7 @@ def _branch_b_pipelined_stage_forward(
         lse = lse_by_peer[peer]
         rng = rng_by_peer[peer]
         if lse is None or rng is None:
-            raise NvshmemCpFaOwnerError(
-                f"Missing Branch-B forward aux tensors for CP peer {peer}."
-            )
+            raise NvshmemCpFaOwnerError(f"Missing Branch-B forward aux tensors for CP peer {peer}.")
         forward_aux.extend((lse, rng))
     return output, forward_aux, staged_keys, staged_values, query_work
 
@@ -1031,9 +979,7 @@ def _branch_b_fa4_mask(cp_rank: int, half: int, cp_size: int):
     return native_cp_causal_mask
 
 
-def _branch_b_fa4_block_sparse(
-    cp_rank: int, local_seq: int, cp_size: int, device: torch.device
-):
+def _branch_b_fa4_block_sparse(cp_rank: int, local_seq: int, cp_size: int, device: torch.device):
     if os.getenv("MEGATRON_NVSHMEM_CP_BRANCH_B_FA4_BLOCK_SPARSE") != "1":
         return None, None
     cache_key = (cp_rank, local_seq, cp_size, device)
@@ -1056,13 +1002,7 @@ def _branch_b_fa4_block_sparse(
         return kv_idx <= global_q
 
     block_mask = create_block_mask(
-        eager_mask,
-        1,
-        1,
-        local_seq,
-        global_seq,
-        device=str(device),
-        BLOCK_SIZE=(256, 128),
+        eager_mask, 1, 1, local_seq, global_seq, device=str(device), BLOCK_SIZE=(256, 128)
     )
     (
         _seq_q,
@@ -1127,14 +1067,17 @@ def _branch_b_fa4_prewarm(query: torch.Tensor, cp_rank: int, cp_size: int) -> No
         k_packed = torch.cat((k[0, :prefix1], k[0, :prefix2]), dim=0)
         v_packed = torch.cat((v[0, :prefix1], v[0, :prefix2]), dim=0)
         cu_q = torch.tensor([0, half, 2 * half], dtype=torch.int32, device=query.device)
-        cu_k = torch.tensor(
-            [0, prefix1, prefix1 + prefix2], dtype=torch.int32, device=query.device
-        )
+        cu_k = torch.tensor([0, prefix1, prefix1 + prefix2], dtype=torch.int32, device=query.device)
         _FA4_FWD(
-            q_packed, k_packed, v_packed,
-            cu_seqlens_q=cu_q, cu_seqlens_k=cu_k,
-            max_seqlen_q=half, max_seqlen_k=max(prefix1, prefix2),
-            softmax_scale=softmax_scale, causal=True,
+            q_packed,
+            k_packed,
+            v_packed,
+            cu_seqlens_q=cu_q,
+            cu_seqlens_k=cu_k,
+            max_seqlen_q=half,
+            max_seqlen_k=max(prefix1, prefix2),
+            softmax_scale=softmax_scale,
+            causal=True,
         )
     elif os.getenv("MEGATRON_NVSHMEM_CP_BRANCH_B_FA4_SHARED_KV_BATCH") == "1":
         prefix1 = (cp_rank + 1) * half
@@ -1145,9 +1088,13 @@ def _branch_b_fa4_prewarm(query: torch.Tensor, cp_rank: int, cp_size: int) -> No
         seqused_q = torch.full((2,), half, dtype=torch.int32, device=query.device)
         seqused_k = torch.tensor([prefix1, prefix2], dtype=torch.int32, device=query.device)
         _FA4_FWD(
-            q_batch, k_batch, v_batch,
-            seqused_q=seqused_q, seqused_k=seqused_k,
-            softmax_scale=softmax_scale, causal=True,
+            q_batch,
+            k_batch,
+            v_batch,
+            seqused_q=seqused_q,
+            seqused_k=seqused_k,
+            softmax_scale=softmax_scale,
+            causal=True,
         )
     elif os.getenv("MEGATRON_NVSHMEM_CP_BRANCH_B_FA4_TWO_PREFIX") == "1":
         for q_part, prefix_chunks in (
@@ -1155,13 +1102,7 @@ def _branch_b_fa4_prewarm(query: torch.Tensor, cp_rank: int, cp_size: int) -> No
             (q[:, half:], 2 * cp_size - cp_rank),
         ):
             prefix = prefix_chunks * half
-            _FA4_FWD(
-                q_part,
-                k[:, :prefix],
-                v[:, :prefix],
-                softmax_scale=softmax_scale,
-                causal=True,
-            )
+            _FA4_FWD(q_part, k[:, :prefix], v[:, :prefix], softmax_scale=softmax_scale, causal=True)
     else:
         block_sparse_fwd, _ = _branch_b_fa4_block_sparse(
             cp_rank, int(query.shape[0]), cp_size, query.device
@@ -1194,12 +1135,10 @@ def _branch_b_fa4_global_forward(
     if os.getenv("MEGATRON_NVSHMEM_CP_BRANCH_B_FA4_MULTIBASE") == "1":
         q_fa4 = query.view(1, query.shape[0], query.shape[2], query.shape[3])
         peer_k_fa4 = tuple(
-            item.view(1, item.shape[0], item.shape[2], item.shape[3])
-            for item in peer_keys
+            item.view(1, item.shape[0], item.shape[2], item.shape[3]) for item in peer_keys
         )
         peer_v_fa4 = tuple(
-            item.view(1, item.shape[0], item.shape[2], item.shape[3])
-            for item in peer_values
+            item.view(1, item.shape[0], item.shape[2], item.shape[3]) for item in peer_values
         )
         softmax_scale = 1.0 / math.sqrt(float(query.shape[-1]))
         mask_mod = _branch_b_fa4_mask(cp_rank, half, 4)
@@ -1213,14 +1152,10 @@ def _branch_b_fa4_global_forward(
             peer_v=peer_v_fa4,
             return_lse=True,
         )
-        state = (
-            "multibase", q_fa4, peer_k_fa4, peer_v_fa4, out_fa4, lse,
-            mask_mod, softmax_scale,
-        )
+        state = ("multibase", q_fa4, peer_k_fa4, peer_v_fa4, out_fa4, lse, mask_mod, softmax_scale)
         return out_fa4.view_as(query), state
     deferred_detail = (
-        os.getenv("MEGATRON_NVSHMEM_CP_BRANCH_B_DEFERRED_PHASE_EVENTS") == "1"
-        and query.is_cuda
+        os.getenv("MEGATRON_NVSHMEM_CP_BRANCH_B_DEFERRED_PHASE_EVENTS") == "1" and query.is_cuda
     )
     materialization_start = materialization_end = None
     if deferred_detail:
@@ -1262,13 +1197,11 @@ def _branch_b_fa4_global_forward(
         nvshmem.quiet_on_stream(int(stream.cuda_stream))
     else:
         global_key = torch.cat(
-            [item[:half] for item in peer_keys]
-            + [item[half:] for item in reversed(peer_keys)],
+            [item[:half] for item in peer_keys] + [item[half:] for item in reversed(peer_keys)],
             dim=0,
         )
         global_value = torch.cat(
-            [item[:half] for item in peer_values]
-            + [item[half:] for item in reversed(peer_values)],
+            [item[:half] for item in peer_values] + [item[half:] for item in reversed(peer_values)],
             dim=0,
         )
     _branch_b_fa4_trace_sync()
@@ -1293,26 +1226,36 @@ def _branch_b_fa4_global_forward(
         k_packed = torch.cat((k_fa4[0, :prefix1], k_fa4[0, :prefix2]), dim=0)
         v_packed = torch.cat((v_fa4[0, :prefix1], v_fa4[0, :prefix2]), dim=0)
         cu_q = torch.tensor([0, half, 2 * half], dtype=torch.int32, device=query.device)
-        cu_k = torch.tensor(
-            [0, prefix1, prefix1 + prefix2], dtype=torch.int32, device=query.device
-        )
+        cu_k = torch.tensor([0, prefix1, prefix1 + prefix2], dtype=torch.int32, device=query.device)
         packed_result = _FA4_FWD(
-            q_packed, k_packed, v_packed,
-            cu_seqlens_q=cu_q, cu_seqlens_k=cu_k,
-            max_seqlen_q=half, max_seqlen_k=max(prefix1, prefix2),
-            softmax_scale=softmax_scale, causal=True, return_lse=True,
+            q_packed,
+            k_packed,
+            v_packed,
+            cu_seqlens_q=cu_q,
+            cu_seqlens_k=cu_k,
+            max_seqlen_q=half,
+            max_seqlen_k=max(prefix1, prefix2),
+            softmax_scale=softmax_scale,
+            causal=True,
+            return_lse=True,
         )
         out_fa4 = packed_result[0].unsqueeze(0)
         state = (
-            "packed_varlen", q_packed, k_packed, v_packed, packed_result,
-            cu_q, cu_k, prefix1, prefix2, softmax_scale,
+            "packed_varlen",
+            q_packed,
+            k_packed,
+            v_packed,
+            packed_result,
+            cu_q,
+            cu_k,
+            prefix1,
+            prefix2,
+            softmax_scale,
         )
         _branch_b_fa4_trace_sync()
         _branch_b_fa4_trace(cp_rank, "F40 after_fa4_fwd")
         return (
-            out_fa4.view_as(query)
-            if query.shape[1] == 1
-            else out_fa4.transpose(0, 1).contiguous()
+            out_fa4.view_as(query) if query.shape[1] == 1 else out_fa4.transpose(0, 1).contiguous()
         ), state
     if os.getenv("MEGATRON_NVSHMEM_CP_BRANCH_B_FA4_SHARED_KV_BATCH") == "1":
         prefix1 = (cp_rank + 1) * half
@@ -1328,9 +1271,14 @@ def _branch_b_fa4_global_forward(
             fa4_end = torch.cuda.Event(enable_timing=True)
             fa4_start.record()
         batch_result = _FA4_FWD(
-            q_batch, k_batch, v_batch,
-            seqused_q=seqused_q, seqused_k=seqused_k,
-            softmax_scale=softmax_scale, causal=True, return_lse=True,
+            q_batch,
+            k_batch,
+            v_batch,
+            seqused_q=seqused_q,
+            seqused_k=seqused_k,
+            softmax_scale=softmax_scale,
+            causal=True,
+            return_lse=True,
         )
         if fa4_end is not None:
             fa4_end.record()
@@ -1346,15 +1294,21 @@ def _branch_b_fa4_global_forward(
             )
         out_fa4 = torch.cat((batch_result[0][0:1], batch_result[0][1:2]), dim=1)
         state = (
-            "shared_kv_batch", q_batch, k_batch, v_batch, batch_result,
-            seqused_q, seqused_k, prefix1, prefix2, softmax_scale,
+            "shared_kv_batch",
+            q_batch,
+            k_batch,
+            v_batch,
+            batch_result,
+            seqused_q,
+            seqused_k,
+            prefix1,
+            prefix2,
+            softmax_scale,
         )
         _branch_b_fa4_trace_sync()
         _branch_b_fa4_trace(cp_rank, "F40 after_fa4_fwd")
         return (
-            out_fa4.view_as(query)
-            if query.shape[1] == 1
-            else out_fa4.transpose(0, 1).contiguous()
+            out_fa4.view_as(query) if query.shape[1] == 1 else out_fa4.transpose(0, 1).contiguous()
         ), state
     if os.getenv("MEGATRON_NVSHMEM_CP_BRANCH_B_FA4_TWO_PREFIX") == "1":
         prefix1 = (cp_rank + 1) * half
@@ -1377,15 +1331,20 @@ def _branch_b_fa4_global_forward(
         )
         out_fa4 = torch.cat((result1[0], result2[0]), dim=1)
         state = (
-            "two_prefix", q_fa4, k_fa4, v_fa4, result1, result2,
-            prefix1, prefix2, softmax_scale,
+            "two_prefix",
+            q_fa4,
+            k_fa4,
+            v_fa4,
+            result1,
+            result2,
+            prefix1,
+            prefix2,
+            softmax_scale,
         )
         _branch_b_fa4_trace_sync()
         _branch_b_fa4_trace(cp_rank, "F40 after_fa4_fwd")
         return (
-            out_fa4.view_as(query)
-            if query.shape[1] == 1
-            else out_fa4.transpose(0, 1).contiguous()
+            out_fa4.view_as(query) if query.shape[1] == 1 else out_fa4.transpose(0, 1).contiguous()
         ), state
     mask_mod = _branch_b_fa4_mask(cp_rank, half, 4)
     block_sparse_fwd, block_sparse_bwd = _branch_b_fa4_block_sparse(
@@ -1411,8 +1370,16 @@ def _branch_b_fa4_global_forward(
     _branch_b_fa4_trace_sync()
     _branch_b_fa4_trace(cp_rank, "F40 after_fa4_fwd")
     state = (
-        q_fa4, k_fa4, v_fa4, out_fa4, lse, p, row_max, mask_mod,
-        softmax_scale, block_sparse_bwd,
+        q_fa4,
+        k_fa4,
+        v_fa4,
+        out_fa4,
+        lse,
+        p,
+        row_max,
+        mask_mod,
+        softmax_scale,
+        block_sparse_bwd,
     )
     return out_fa4.transpose(0, 1).contiguous(), state
 
@@ -1450,8 +1417,7 @@ def _branch_b_fa4_global_backward(
         print("[branch-b-fa4-bwd-phase] " + json.dumps(payload, sort_keys=True), flush=True)
 
     def torch_global_grad_return(
-        dk_global_tensor: torch.Tensor,
-        dv_global_tensor: torch.Tensor,
+        dk_global_tensor: torch.Tensor, dv_global_tensor: torch.Tensor
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Slow correctness oracle for global dK/dV owner return.
 
@@ -1493,16 +1459,11 @@ def _branch_b_fa4_global_backward(
             return table[(owner_rank, local_half)]
 
         def owner_sum(
-            chunks: list[torch.Tensor],
-            chunk_index: int,
-            *,
-            local_half: int,
+            chunks: list[torch.Tensor], chunk_index: int, *, local_half: int
         ) -> torch.Tensor:
             start = chunk_index * half_tokens
             source_ranks = (
-                te_cp4_sources(cp_rank, local_half)
-                if subset_return
-                else range(len(chunks))
+                te_cp4_sources(cp_rank, local_half) if subset_return else range(len(chunks))
             )
             total = None
             for source_rank in source_ranks:
@@ -1520,10 +1481,7 @@ def _branch_b_fa4_global_backward(
 
     record_phase("start")
     if isinstance(fa4_state[0], str) and fa4_state[0] == "multibase":
-        (
-            _marker, q_fa4, peer_k_fa4, peer_v_fa4, out_fa4, lse,
-            mask_mod, softmax_scale,
-        ) = fa4_state
+        _marker, q_fa4, peer_k_fa4, peer_v_fa4, out_fa4, lse, mask_mod, softmax_scale = fa4_state
         dq_fa4, dk_fa4, dv_fa4 = _FA4_BWD(
             q_fa4,
             peer_k_fa4[0],
@@ -1538,16 +1496,31 @@ def _branch_b_fa4_global_backward(
         )
     elif isinstance(fa4_state[0], str) and fa4_state[0] == "packed_varlen":
         (
-            _marker, q_packed, k_packed, v_packed, packed_result,
-            cu_q, cu_k, prefix1, prefix2, softmax_scale,
+            _marker,
+            q_packed,
+            k_packed,
+            v_packed,
+            packed_result,
+            cu_q,
+            cu_k,
+            prefix1,
+            prefix2,
+            softmax_scale,
         ) = fa4_state
         half = int(q_packed.shape[0]) // 2
         dq_packed, dk_packed, dv_packed = _FA4_BWD(
-            q_packed, k_packed, v_packed, packed_result[0],
-            grad_output.transpose(0, 1).contiguous()[0], packed_result[1],
-            softmax_scale=softmax_scale, causal=True,
-            cu_seqlens_q=cu_q, cu_seqlens_k=cu_k,
-            max_seqlen_q=half, max_seqlen_k=max(prefix1, prefix2),
+            q_packed,
+            k_packed,
+            v_packed,
+            packed_result[0],
+            grad_output.transpose(0, 1).contiguous()[0],
+            packed_result[1],
+            softmax_scale=softmax_scale,
+            causal=True,
+            cu_seqlens_q=cu_q,
+            cu_seqlens_k=cu_k,
+            max_seqlen_q=half,
+            max_seqlen_k=max(prefix1, prefix2),
         )
         dq_fa4 = dq_packed.unsqueeze(0)
         direct_owner_return = (
@@ -1637,8 +1610,16 @@ def _branch_b_fa4_global_backward(
         dv_fa4[0, :prefix2].add_(dv_packed[prefix1:])
     elif isinstance(fa4_state[0], str) and fa4_state[0] == "shared_kv_batch":
         (
-            _marker, q_batch, k_batch, v_batch, batch_result,
-            seqused_q, seqused_k, prefix1, prefix2, softmax_scale,
+            _marker,
+            q_batch,
+            k_batch,
+            v_batch,
+            batch_result,
+            seqused_q,
+            seqused_k,
+            prefix1,
+            prefix2,
+            softmax_scale,
         ) = fa4_state
         half = int(q_batch.shape[1])
         grad_bshd = (
@@ -1656,9 +1637,7 @@ def _branch_b_fa4_global_backward(
         dual_section_stream_bwd = (
             os.getenv("MEGATRON_NVSHMEM_CP_BRANCH_B_FA4_DUAL_SECTION_STREAM_BWD") == "1"
         )
-        two_section_bwd = (
-            two_section_tail_dq or two_section_causal_bwd or dual_section_stream_bwd
-        )
+        two_section_bwd = two_section_tail_dq or two_section_causal_bwd or dual_section_stream_bwd
         direct_owner_return = (
             os.getenv("MEGATRON_NVSHMEM_CP_BRANCH_B_FA4_DIRECT_OWNER_RETURN") == "1"
             and os.getenv("MEGATRON_NVSHMEM_CP_BRANCH_B_FA4_GLOBAL_GRAD_RETURN") == "1"
@@ -1702,14 +1681,10 @@ def _branch_b_fa4_global_backward(
                 dq_fa4 = torch.cat((dq1, dq2), dim=1)
                 global_seq = int(peer_keys[cp_rank].shape[0]) * 4
                 dk_fa4 = torch.zeros(
-                    (1, global_seq, *dk2.shape[2:]),
-                    device=dk2.device,
-                    dtype=dk2.dtype,
+                    (1, global_seq, *dk2.shape[2:]), device=dk2.device, dtype=dk2.dtype
                 )
                 dv_fa4 = torch.zeros(
-                    (1, global_seq, *dv2.shape[2:]),
-                    device=dv2.device,
-                    dtype=dv2.dtype,
+                    (1, global_seq, *dv2.shape[2:]), device=dv2.device, dtype=dv2.dtype
                 )
                 dk_fa4[:, :prefix1].add_(dk1)
                 dk_fa4[:, :prefix2].add_(dk2)
@@ -1762,9 +1737,16 @@ def _branch_b_fa4_global_backward(
                 )
         else:
             dq_batch, dk_batch, dv_batch = _FA4_BWD(
-                q_batch, k_batch, v_batch, batch_result[0], dout_batch, batch_result[1],
-                softmax_scale=softmax_scale, causal=True,
-                seqused_q=seqused_q, seqused_k=seqused_k,
+                q_batch,
+                k_batch,
+                v_batch,
+                batch_result[0],
+                dout_batch,
+                batch_result[1],
+                softmax_scale=softmax_scale,
+                causal=True,
+                seqused_q=seqused_q,
+                seqused_k=seqused_k,
             )
             dq_fa4 = torch.cat((dq_batch[0:1], dq_batch[1:2]), dim=1)
         if direct_owner_return:
@@ -1787,9 +1769,7 @@ def _branch_b_fa4_global_backward(
             )
             if native_return is None:
                 available = [
-                    name
-                    for name in dir(tex)
-                    if "grad_return" in name or "two_prefix" in name
+                    name for name in dir(tex) if "grad_return" in name or "two_prefix" in name
                 ]
                 raise NvshmemCpFaOwnerError(
                     "FA4 shared-KV batch direct owner return requires transformer_engine_torch."
@@ -1838,7 +1818,7 @@ def _branch_b_fa4_global_backward(
                         sort_keys=True,
                     ),
                     flush=True,
-            )
+                )
             return dq, dk, dv
         if not two_section_bwd:
             global_seq = int(peer_keys[cp_rank].shape[0]) * 4
@@ -1853,10 +1833,7 @@ def _branch_b_fa4_global_backward(
             dv_fa4[:, :prefix1].add_(dv_batch[0:1, :prefix1])
             dv_fa4[:, :prefix2].add_(dv_batch[1:2, :prefix2])
     elif isinstance(fa4_state[0], str) and fa4_state[0] == "two_prefix":
-        (
-            _marker, q_fa4, k_fa4, v_fa4, result1, result2,
-            prefix1, prefix2, softmax_scale,
-        ) = fa4_state
+        _marker, q_fa4, k_fa4, v_fa4, result1, result2, prefix1, prefix2, softmax_scale = fa4_state
         grad_bshd = (
             grad_output.view(1, grad_output.shape[0], grad_output.shape[2], grad_output.shape[3])
             if grad_output.shape[1] == 1
@@ -1865,15 +1842,25 @@ def _branch_b_fa4_global_backward(
         half = int(q_fa4.shape[1]) // 2
         record_phase("before_prefix1")
         dq1, dk1, dv1 = _FA4_BWD(
-            q_fa4[:, :half], k_fa4[:, :prefix1], v_fa4[:, :prefix1],
-            result1[0], grad_bshd[:, :half], result1[1],
-            softmax_scale=softmax_scale, causal=True,
+            q_fa4[:, :half],
+            k_fa4[:, :prefix1],
+            v_fa4[:, :prefix1],
+            result1[0],
+            grad_bshd[:, :half],
+            result1[1],
+            softmax_scale=softmax_scale,
+            causal=True,
         )
         record_phase("after_prefix1")
         dq2, dk2, dv2 = _FA4_BWD(
-            q_fa4[:, half:], k_fa4[:, :prefix2], v_fa4[:, :prefix2],
-            result2[0], grad_bshd[:, half:], result2[1],
-            softmax_scale=softmax_scale, causal=True,
+            q_fa4[:, half:],
+            k_fa4[:, :prefix2],
+            v_fa4[:, :prefix2],
+            result2[0],
+            grad_bshd[:, half:],
+            result2[1],
+            softmax_scale=softmax_scale,
+            causal=True,
         )
         record_phase("after_prefix2")
         dq_fa4 = torch.cat((dq1, dq2), dim=1)
@@ -1882,7 +1869,11 @@ def _branch_b_fa4_global_backward(
             and os.getenv("MEGATRON_NVSHMEM_CP_BRANCH_B_FA4_GLOBAL_GRAD_RETURN") == "1"
         )
         if direct_owner_return:
-            if q_fa4.shape[0] != 1 or int(prefix1) % int(half) != 0 or int(prefix2) % int(half) != 0:
+            if (
+                q_fa4.shape[0] != 1
+                or int(prefix1) % int(half) != 0
+                or int(prefix2) % int(half) != 0
+            ):
                 raise NvshmemCpFaOwnerError(
                     "FA4 direct owner return currently expects B=1 and prefix lengths "
                     "aligned to CP half chunks."
@@ -1898,9 +1889,7 @@ def _branch_b_fa4_global_backward(
                 )
                 if native_return is None:
                     available = [
-                        name
-                        for name in dir(tex)
-                        if "grad_return" in name or "two_prefix" in name
+                        name for name in dir(tex) if "grad_return" in name or "two_prefix" in name
                     ]
                     raise NvshmemCpFaOwnerError(
                         "MEGATRON_NVSHMEM_CP_BRANCH_B_FA4_NATIVE_DIRECT_OWNER_RETURN=1 "
@@ -2007,11 +1996,7 @@ def _branch_b_fa4_global_backward(
                 print(
                     "[branch-b-fa4-bwd-phase] "
                     + json.dumps(
-                        {
-                            "cp_rank": cp_rank,
-                            "direct_owner_return": True,
-                            "phases_ms": phases_ms,
-                        },
+                        {"cp_rank": cp_rank, "direct_owner_return": True, "phases_ms": phases_ms},
                         sort_keys=True,
                     ),
                     flush=True,
@@ -2030,8 +2015,16 @@ def _branch_b_fa4_global_backward(
         record_phase("after_global_assembly")
     else:
         (
-            q_fa4, k_fa4, v_fa4, out_fa4, lse, p, row_max, mask_mod,
-            softmax_scale, block_sparse_bwd,
+            q_fa4,
+            k_fa4,
+            v_fa4,
+            out_fa4,
+            lse,
+            p,
+            row_max,
+            mask_mod,
+            softmax_scale,
+            block_sparse_bwd,
         ) = fa4_state
         dq_fa4, dk_fa4, dv_fa4 = _FA4_BWD(
             q_fa4,
@@ -2046,12 +2039,8 @@ def _branch_b_fa4_global_backward(
         )
     if dq_fa4.shape[0] == 1:
         dq = dq_fa4.view(dq_fa4.shape[1], 1, dq_fa4.shape[2], dq_fa4.shape[3])
-        dk_global = dk_fa4.view(
-            dk_fa4.shape[1], 1, dk_fa4.shape[2], dk_fa4.shape[3]
-        )
-        dv_global = dv_fa4.view(
-            dv_fa4.shape[1], 1, dv_fa4.shape[2], dv_fa4.shape[3]
-        )
+        dk_global = dk_fa4.view(dk_fa4.shape[1], 1, dk_fa4.shape[2], dk_fa4.shape[3])
+        dv_global = dv_fa4.view(dv_fa4.shape[1], 1, dv_fa4.shape[2], dv_fa4.shape[3])
     else:
         dq = dq_fa4.transpose(0, 1).contiguous()
         dk_global = dk_fa4.transpose(0, 1).contiguous()
@@ -2131,14 +2120,8 @@ def _branch_b_fa4_global_backward(
     half = int(dq.shape[0]) // 2
     dk_chunks = list(dk_global.split(half, dim=0))
     dv_chunks = list(dv_global.split(half, dim=0))
-    dk_by_owner = [
-        torch.cat((dk_chunks[owner], dk_chunks[7 - owner]), dim=0)
-        for owner in range(4)
-    ]
-    dv_by_owner = [
-        torch.cat((dv_chunks[owner], dv_chunks[7 - owner]), dim=0)
-        for owner in range(4)
-    ]
+    dk_by_owner = [torch.cat((dk_chunks[owner], dk_chunks[7 - owner]), dim=0) for owner in range(4)]
+    dv_by_owner = [torch.cat((dv_chunks[owner], dv_chunks[7 - owner]), dim=0) for owner in range(4)]
     dk, dv = tex.nvshmem_cp_prefix_grad_return_execute(
         dk_by_owner,
         dv_by_owner,
@@ -2167,10 +2150,16 @@ class _BlockReadyNativeFusedOwnerAutograd(torch.autograd.Function):
     """
 
     @staticmethod
-    def forward(ctx, query: torch.Tensor, key: torch.Tensor, value: torch.Tensor, is_causal: bool, layer_number):
+    def forward(
+        ctx,
+        query: torch.Tensor,
+        key: torch.Tensor,
+        value: torch.Tensor,
+        is_causal: bool,
+        layer_number,
+    ):
         deferred_timing = (
-            os.getenv("MEGATRON_NVSHMEM_CP_BRANCH_B_DEFERRED_PHASE_EVENTS") == "1"
-            and query.is_cuda
+            os.getenv("MEGATRON_NVSHMEM_CP_BRANCH_B_DEFERRED_PHASE_EVENTS") == "1" and query.is_cuda
         )
         deferred_forward_start = deferred_forward_end = None
         if deferred_timing:
@@ -2211,7 +2200,9 @@ class _BlockReadyNativeFusedOwnerAutograd(torch.autograd.Function):
                 "block_ready_native_fused requires MEGATRON_NVSHMEM_CP_BLOCK_READY_PROTOCOL=1."
             )
         if not bool(is_causal):
-            raise NvshmemCpFaOwnerError("block_ready_native_fused currently targets causal CP attention.")
+            raise NvshmemCpFaOwnerError(
+                "block_ready_native_fused currently targets causal CP attention."
+            )
 
         if fa4_global:
             from megatron.core import parallel_state
@@ -2235,17 +2226,10 @@ class _BlockReadyNativeFusedOwnerAutograd(torch.autograd.Function):
             with torch.no_grad():
                 ws.grad_key_return.zero_()
                 ws.grad_value_return.zero_()
-                if (
-                    os.getenv(
-                        "MEGATRON_NVSHMEM_CP_BRANCH_B_RESET_GRAD_EPOCH_BEFORE_FORWARD"
-                    )
-                    == "1"
-                ):
+                if os.getenv("MEGATRON_NVSHMEM_CP_BRANCH_B_RESET_GRAD_EPOCH_BEFORE_FORWARD") == "1":
                     ws.grad_committed_epoch.zero_()
                 if (
-                    os.getenv(
-                        "MEGATRON_NVSHMEM_CP_BRANCH_B_RESET_CARRIER_EPOCH_BEFORE_FORWARD"
-                    )
+                    os.getenv("MEGATRON_NVSHMEM_CP_BRANCH_B_RESET_CARRIER_EPOCH_BEFORE_FORWARD")
                     == "1"
                     and getattr(ws, "carrier_epoch", None) is not None
                     and ws.carrier_epoch.numel() > 0
@@ -2271,9 +2255,7 @@ class _BlockReadyNativeFusedOwnerAutograd(torch.autograd.Function):
             forward_epoch = int(ws.block_ready_epoch.detach().min().item()) + 1
             _publish_block_ready_epoch(ws, forward_epoch)
         publish_wall_ms = (
-            (time.perf_counter() - publish_t0) * 1000.0
-            if publish_t0 is not None
-            else None
+            (time.perf_counter() - publish_t0) * 1000.0 if publish_t0 is not None else None
         )
         skip_global_wait = (
             os.getenv("MEGATRON_NVSHMEM_CP_BLOCK_READY_NATIVE_FUSED_SKIP_GLOBAL_WAIT") == "1"
@@ -2311,9 +2293,7 @@ class _BlockReadyNativeFusedOwnerAutograd(torch.autograd.Function):
                 if torch.cuda.is_available() and query.is_cuda:
                     torch.cuda.current_stream().synchronize()
                 _wait_for_block_ready_epoch(ws, forward_epoch, _sync_timeout_seconds())
-        wait_wall_ms = (
-            (time.perf_counter() - wait_t0) * 1000.0 if wait_t0 is not None else None
-        )
+        wait_wall_ms = (time.perf_counter() - wait_t0) * 1000.0 if wait_t0 is not None else None
         native_start = native_end = None
         if timing_on and torch.cuda.is_available() and query.is_cuda:
             native_start = torch.cuda.Event(enable_timing=True)
@@ -2324,9 +2304,7 @@ class _BlockReadyNativeFusedOwnerAutograd(torch.autograd.Function):
         reuse_staged_peer_kv = (
             os.getenv("MEGATRON_NVSHMEM_CP_BRANCH_B_PY_STAGE_REMOTE_KV_REUSE_BWD") == "1"
         )
-        pipelined_stage = (
-            os.getenv("MEGATRON_NVSHMEM_CP_BRANCH_B_PY_PIPELINED_STAGE") == "1"
-        )
+        pipelined_stage = os.getenv("MEGATRON_NVSHMEM_CP_BRANCH_B_PY_PIPELINED_STAGE") == "1"
         if reuse_staged_peer_kv and not pipelined_stage:
             # TE fused-attention kernels lose locality when they repeatedly load
             # mapped peer memory. Stage only remote owners once and retain the
@@ -2334,15 +2312,19 @@ class _BlockReadyNativeFusedOwnerAutograd(torch.autograd.Function):
             # already device-local and need no copy.
             _branch_b_fa4_trace(cp_rank, "F01 before_peer_stage")
             native_peer_keys = [
-                peer_key
-                if peer == cp_rank
-                else peer_key.clone(memory_format=torch.contiguous_format)
+                (
+                    peer_key
+                    if peer == cp_rank
+                    else peer_key.clone(memory_format=torch.contiguous_format)
+                )
                 for peer, peer_key in enumerate(native_peer_keys)
             ]
             native_peer_values = [
-                peer_value
-                if peer == cp_rank
-                else peer_value.clone(memory_format=torch.contiguous_format)
+                (
+                    peer_value
+                    if peer == cp_rank
+                    else peer_value.clone(memory_format=torch.contiguous_format)
+                )
                 for peer, peer_value in enumerate(native_peer_values)
             ]
             torch.cuda.current_stream().synchronize()
@@ -2366,13 +2348,7 @@ class _BlockReadyNativeFusedOwnerAutograd(torch.autograd.Function):
             forward_aux_tensors = [torch.empty(0, device=query.device)]
             result = (output, forward_aux_tensors)
         elif pipelined_stage:
-            (
-                output,
-                forward_aux_tensors,
-                native_peer_keys,
-                native_peer_values,
-                native_query,
-            ) = (
+            output, forward_aux_tensors, native_peer_keys, native_peer_values, native_query = (
                 _branch_b_pipelined_stage_forward(
                     tex=tex,
                     query=query,
@@ -2472,10 +2448,7 @@ class _BlockReadyNativeFusedOwnerAutograd(torch.autograd.Function):
         )
         ctx.two_prefix_native_section_backward = (
             ctx.two_prefix_attention
-            and os.getenv(
-                "MEGATRON_NVSHMEM_CP_BRANCH_B_TWO_PREFIX_NATIVE_SECTION_BACKWARD"
-            )
-            == "1"
+            and os.getenv("MEGATRON_NVSHMEM_CP_BRANCH_B_TWO_PREFIX_NATIVE_SECTION_BACKWARD") == "1"
         )
         ctx.is_causal = bool(is_causal)
         ctx.softmax_scale = 1.0 / math.sqrt(float(query.shape[-1]))
@@ -2518,16 +2491,12 @@ class _BlockReadyNativeFusedOwnerAutograd(torch.autograd.Function):
         backward_total_t0 = time.perf_counter() if timing_on else None
         native_start = native_end = None
         if timing_on and torch.cuda.is_available() and grad_output.is_cuda:
-            if (
-                os.getenv("MEGATRON_NVSHMEM_CP_BACKWARD_DEVICE_SYNC_TIMING") == "1"
-            ):
+            if os.getenv("MEGATRON_NVSHMEM_CP_BACKWARD_DEVICE_SYNC_TIMING") == "1":
                 torch.cuda.synchronize(grad_output.device)
             native_start = torch.cuda.Event(enable_timing=True)
             native_end = torch.cuda.Event(enable_timing=True)
             native_start.record()
-        native_peer_keys = (
-            ctx.native_peer_keys if ctx.reuse_staged_peer_kv else list(ws.peer_keys)
-        )
+        native_peer_keys = ctx.native_peer_keys if ctx.reuse_staged_peer_kv else list(ws.peer_keys)
         native_peer_values = (
             ctx.native_peer_values if ctx.reuse_staged_peer_kv else list(ws.peer_values)
         )
@@ -2542,11 +2511,7 @@ class _BlockReadyNativeFusedOwnerAutograd(torch.autograd.Function):
         )
         if true_fused_no_te_bwd:
             tex = _import_te_for_native_fused_owner()
-            helper = getattr(
-                tex,
-                "nvshmem_cp_branch_b_true_fused_backward_no_te_bwd_execute",
-                None,
-            )
+            helper = getattr(tex, "nvshmem_cp_branch_b_true_fused_backward_no_te_bwd_execute", None)
             if helper is None:
                 raise NvshmemCpFaOwnerError(
                     "Branch-B true fused backward selected, but TE does not expose "
@@ -2680,9 +2645,7 @@ class _BlockReadyNativeFusedOwnerAutograd(torch.autograd.Function):
             )
         native_backward_ms = None
         if native_end is not None and native_start is not None:
-            if (
-                os.getenv("MEGATRON_NVSHMEM_CP_BACKWARD_DEVICE_SYNC_TIMING") == "1"
-            ):
+            if os.getenv("MEGATRON_NVSHMEM_CP_BACKWARD_DEVICE_SYNC_TIMING") == "1":
                 torch.cuda.synchronize(grad_output.device)
             native_end.record()
             native_end.synchronize()
@@ -2773,11 +2736,7 @@ def _phase_end(start_event, event_name: str, **metadata) -> None:
     end_event.record()
     end_event.synchronize()
     record_cp_timing(
-        {
-            "event": event_name,
-            "elapsed_ms": float(start_event.elapsed_time(end_event)),
-            **metadata,
-        }
+        {"event": event_name, "elapsed_ms": float(start_event.elapsed_time(end_event)), **metadata}
     )
 
 
@@ -2800,7 +2759,7 @@ def _normal_qkv_publish(module, hidden_states):
     return query, key, value, key_normal, value_normal
 
 
-def nvshmem_cp_symmetric_qkv_self_attention_forward(
+def nvshmem_cp_symmetric_qkv_core_attention_forward(
     *,
     module,
     hidden_states: torch.Tensor,
@@ -2814,8 +2773,8 @@ def nvshmem_cp_symmetric_qkv_self_attention_forward(
     attention_bias=None,
     packed_seq_params=None,
     sequence_len_offset: int | None = None,
-) -> tuple[torch.Tensor, torch.Tensor | None]:
-    """Run the fail-closed symmetric-QKV backend at the Megatron attention boundary."""
+) -> torch.Tensor:
+    """Run symmetric-QKV core attention before the shared output projection."""
 
     unsupported = {
         "key_value_states": key_value_states,
@@ -2834,13 +2793,23 @@ def nvshmem_cp_symmetric_qkv_self_attention_forward(
             f"The experimental NVSHMEM backend does not support: {', '.join(active)}."
         )
     if module.attention_type != "self":
-        raise NvshmemCpFaOwnerError("The experimental NVSHMEM backend supports self-attention only.")
+        raise NvshmemCpFaOwnerError(
+            "The experimental NVSHMEM backend supports self-attention only."
+        )
     if module.training is False:
-        raise NvshmemCpFaOwnerError("The experimental NVSHMEM backend currently targets training only.")
+        raise NvshmemCpFaOwnerError(
+            "The experimental NVSHMEM backend currently targets training only."
+        )
     if getattr(module.config, "attention_output_gate", False):
-        raise NvshmemCpFaOwnerError("The experimental NVSHMEM backend does not support output gates.")
-    if getattr(module, "offload_qkv_linear", False) or getattr(module, "offload_core_attention", False):
-        raise NvshmemCpFaOwnerError("The experimental NVSHMEM backend does not support activation offload.")
+        raise NvshmemCpFaOwnerError(
+            "The experimental NVSHMEM backend does not support output gates."
+        )
+    if getattr(module, "offload_qkv_linear", False) or getattr(
+        module, "offload_core_attention", False
+    ):
+        raise NvshmemCpFaOwnerError(
+            "The experimental NVSHMEM backend does not support activation offload."
+        )
 
     bindings = _ensure_nvshmem_initialized()
     phase = _phase_start()
@@ -2866,5 +2835,4 @@ def nvshmem_cp_symmetric_qkv_self_attention_forward(
         layer_number=module.layer_number,
     )
     hidden_size = module.num_attention_heads_per_partition * module.hidden_size_per_attention_head
-    core_attn_out = core_attn_out.reshape(hidden_states.size(0), hidden_states.size(1), hidden_size)
-    return module.linear_proj(core_attn_out)
+    return core_attn_out.reshape(hidden_states.size(0), hidden_states.size(1), hidden_size)

@@ -367,14 +367,19 @@ class RADIOViTModel(VisionModule):
             )
 
         if self.separate_video_embedder and self.temporal_patch_dim > 1:
-            embedded_chunks = []
-            for chunk, is_img in zip(x, is_image):
-                if is_img:
-                    emb, _ = self.embedder(chunk)
-                else:
-                    emb, _ = self.video_embedder(chunk)
-                embedded_chunks.append(emb)
-            x = torch.cat(embedded_chunks, dim=1)
+            # Compute image and video embeddings per temporal patch.
+            # x: list of [1, num_patches_for_chunk, 3TP^2 or 3P^2] where
+            # the hidden dimension is the flat concat of patch features
+            # and image -> embedder and video -> video_embedder.
+            local_chunks = [
+                (self.embedder if is_img else self.video_embedder)(
+                    chunk, runtime_gather_output=False
+                )[0]
+                for chunk, is_img in zip(x, is_image)
+            ]
+            # One all-gather for every chunk: back-to-back inference-optimized
+            # gathers on the shared symmetric buffer race across TP ranks.
+            x = self.embedder.gather_tensor_parallel_output(torch.cat(local_chunks, dim=1))
         else:
             x, _ = self.embedder(x)
 
@@ -463,7 +468,7 @@ class RADIOViTModel(VisionModule):
         """Group consecutive video frames into tubelets for temporal compression."""
         T = self.temporal_patch_dim
         total_frames = sum(num_frames)
-        num_imgs_sizes = imgs_sizes.shape[0]
+        num_imgs_sizes = len(imgs_sizes)
         expected_tubelets = sum(1 if nf == 1 else math.ceil(nf / T) for nf in num_frames)
 
         assert total_frames == num_imgs_sizes, (
@@ -538,7 +543,9 @@ class RADIOViTModel(VisionModule):
             device = packed_seq_params.cu_seqlens_q.device
             dtype = packed_seq_params.cu_seqlens_q.dtype
             cu_seqlens_tensor = torch.tensor(cu_seqlens, dtype=dtype, device=device)
-            max_seqlen = torch.tensor(max(seq_lens) if seq_lens else 0, dtype=dtype, device=device)
+            # A host int, as TE's attention takes it: FA4 >= 4.0.0b34 does host arithmetic on
+            # max_seqlen and rejects a device tensor (on SM90; SM100 drops tensor hints).
+            max_seqlen = int(max(seq_lens, default=0))
             new_packed_seq_params = PackedSeqParams(
                 cu_seqlens_q=cu_seqlens_tensor,
                 cu_seqlens_kv=cu_seqlens_tensor,
@@ -610,11 +617,11 @@ class RADIOViTModel(VisionModule):
             return pos_embed
 
         def aspect_ratio_select(pos_embed):
-            (pos_H, pos_W) = pos_embed.shape[-2:]
-            (input_H, input_W) = input_dims
+            pos_H, pos_W = pos_embed.shape[-2:]
+            input_H, input_W = input_dims
             if input_H == input_W:
                 return pos_embed
-            (crop_H, crop_W) = (pos_H, pos_W)
+            crop_H, crop_W = (pos_H, pos_W)
             if input_W < input_H:
                 crop_W = min(pos_W, math.ceil(pos_W * (input_W / input_H)))
             else:
@@ -676,7 +683,7 @@ class RADIOViTModel(VisionModule):
             else:
                 max_dim = max(input_dims)
 
-                (B, C, _H, _W) = pos_embed.shape
+                B, C, _H, _W = pos_embed.shape
                 aspect_ratio_select_required = B * C * max_dim**2 >= torch.iinfo(torch.int32).max
                 if aspect_ratio_select_required or self.cpe_aspect_ratio_select:
                     pos_embed = aspect_ratio_select(pos_embed)

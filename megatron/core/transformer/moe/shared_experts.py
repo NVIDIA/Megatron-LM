@@ -1,5 +1,6 @@
 # Copyright (c) 2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 
+import inspect
 import warnings
 from copy import deepcopy
 from enum import Enum
@@ -9,23 +10,32 @@ from typing import Optional
 import torch
 import torch.nn.functional as F
 
+from megatron.core.activations import situ_glu, tanh_soft_clamp
 from megatron.core.dist_checkpointing.mapping import ShardedStateDict
-from megatron.core.extensions.transformer_engine import HAVE_TE
+from megatron.core.extensions.transformer_engine import (
+    HAVE_TE,
+    TE_GROUPED_GEMM_EXPERT_TOKEN_ALIGNMENT,
+    _get_fused_linears_quant_context,
+    get_te_weight_local_shape,
+)
+from megatron.core.fp4_utils import get_fp4_recipe
+from megatron.core.fp8_utils import get_fp8_recipe
 from megatron.core.fusions.fused_bias_geglu import bias_geglu_impl
 from megatron.core.fusions.fused_bias_gelu import bias_gelu_impl
 from megatron.core.fusions.fused_bias_swiglu import bias_swiglu_impl
+from megatron.core.ops.collectives.ordered_reduce import use_ordered_tp_reduce
 from megatron.core.tensor_parallel.mappings import (
     copy_to_tensor_model_parallel_region,
     gather_from_sequence_parallel_region,
     reduce_from_tensor_model_parallel_region,
     reduce_scatter_to_sequence_parallel_region,
 )
+from megatron.core.transformer.layer_interface import AuxInputs, LayerAuxOutputs, LayerOutput
 from megatron.core.transformer.mlp import MLP, MLPSubmodules
 from megatron.core.transformer.moe.moe_utils import ProcessGroupCollection
 from megatron.core.transformer.transformer_config import TransformerConfig
 from megatron.core.typed_torch import apply_module
 from megatron.core.utils import (
-    get_pg_size,
     is_te_min_version,
     is_torch_min_version,
     make_sharded_tensor_for_checkpoint,
@@ -125,8 +135,13 @@ class SharedExpertMLP(MLP):
         "please set '--disable-bias-linear' instead."
 
         config.ffn_hidden_size = config.moe_shared_expert_intermediate_size
-        # TODO(Hepteract): pass pg_collection to MLP after refactoring MLP
-        super().__init__(config=config, submodules=submodules, tp_group=pg_collection.tp, name=name)
+        super().__init__(
+            config=config,
+            submodules=submodules,
+            tp_group=pg_collection.tp,
+            name=name,
+            pg_collection=pg_collection,
+        )
 
         self.use_shared_expert_gate = gate
         if self.use_shared_expert_gate:
@@ -165,6 +180,9 @@ class SharedExpertMLP(MLP):
                     linear.ub_overlap_ag_dgrad = False
                     linear.ub_overlap_ag_fprop = False
                     linear.ub_overlap_rs_dgrad = False
+                    # Batch-invariant mode: post_forward_comm reduces fc2's partials with
+                    # the ordered reduction, so TELinear must not reduce them as well.
+                    linear.bi_tp_reduce_by_caller = True
                 else:
                     # MCore legacy Linear
                     linear.explicit_expert_comm = True
@@ -191,6 +209,10 @@ class SharedExpertMLP(MLP):
             if SharedExpertMLP.stream is None:
                 SharedExpertMLP.stream = torch.cuda.Stream()
             self.stream = SharedExpertMLP.stream
+
+    def forward_interface(self, hidden_states: torch.Tensor, aux_inputs: AuxInputs) -> LayerOutput:
+        """``forward`` returns only hidden states because shared experts disallow linear bias."""
+        return self(hidden_states), LayerAuxOutputs()
 
     def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
         """Forward function"""
@@ -282,20 +304,41 @@ class SharedExpertMLP(MLP):
                         intermediate_parallel,
                         bias_parallel,
                         self.config.activation_func_fp8_input_store,
+                        clamp_value=self.config.activation_func_clamp_value,
+                        gate_clamp_scale=self.config.activation_func_tanh_clamp_scale,
+                        linear_clamp_scale=self.config.activation_func_tanh_clamp_scale_linear,
                     )
                 else:
                     raise ValueError("Only support fusion of gelu and swiglu")
             else:
                 if bias_parallel is not None:
                     intermediate_parallel = intermediate_parallel + bias_parallel
+                tanh_clamp_scale = self.config.activation_func_tanh_clamp_scale
                 if self.config.gated_linear_unit:
+                    if tanh_clamp_scale is not None:
+                        intermediate_parallel = situ_glu(
+                            intermediate_parallel,
+                            tanh_clamp_scale,
+                            self.config.activation_func_tanh_clamp_scale_linear,
+                            self.config.glu_linear_offset,
+                        )
+                    else:
 
-                    def glu(x):
-                        x = torch.chunk(x, 2, dim=-1)
-                        return self.config.activation_func(x[0]) * x[1]
+                        def glu(x):
+                            x_glu, x_linear = torch.chunk(x, 2, dim=-1)
+                            if (val := self.config.activation_func_clamp_value) is not None:
+                                x_glu = x_glu.clamp(min=None, max=val)
+                                x_linear = x_linear.clamp(min=-val, max=val)
+                            return self.config.activation_func(x_glu) * (
+                                x_linear + self.config.glu_linear_offset
+                            )
 
-                    intermediate_parallel = glu(intermediate_parallel)
+                        intermediate_parallel = glu(intermediate_parallel)
                 else:
+                    if tanh_clamp_scale is not None:
+                        intermediate_parallel = tanh_soft_clamp(
+                            intermediate_parallel, tanh_clamp_scale
+                        )
                     intermediate_parallel = self.activation_func(intermediate_parallel)
 
             self.cached_fc2_input = intermediate_parallel
@@ -329,17 +372,22 @@ class SharedExpertMLP(MLP):
     def post_forward_comm(self):
         """
         Reduce scatter for SP after forward.
+        This reduces the shared FC2's TP partials, not routed-expert EP outputs.
         This function is used to overlap shared experts with the dispatcher.
         It is only useful when --moe-shared-expert-overlap is set and may be changed.
         """
         with torch.cuda.stream(self.stream):
             if self.config.sequence_parallel:
                 self.cached_output = reduce_scatter_to_sequence_parallel_region(
-                    self.cached_fc2_output, group=self.tp_group
+                    self.cached_fc2_output,
+                    group=self.tp_group,
+                    ordered=use_ordered_tp_reduce(self.tp_group, self.cached_fc2_output.dtype),
                 )
             else:
                 self.cached_output = reduce_from_tensor_model_parallel_region(
-                    self.cached_fc2_output, group=self.tp_group
+                    self.cached_fc2_output,
+                    group=self.tp_group,
+                    ordered=use_ordered_tp_reduce(self.tp_group, self.cached_fc2_output.dtype),
                 )
             self.cached_fc2_output = None
             set_tensor_grad_fn_sequence_sr(self.cached_output, torch.iinfo(torch.int).max)
@@ -383,7 +431,14 @@ class FusedSharedExpertMLP(SharedExpertMLP):
         )
         self._fused_grouped_swiglu_ops = None
         self._fused_grouped_swiglu_recipe = None
+        self._fused_grouped_swiglu_unit_scale = None
+        self._fused_grouped_swiglu_tokens_per_expert = {}
         self._validate_fused_grouped_swiglu()
+        # Older TE versions use the legacy environment variable to enable fusion.
+        # Cache API support here to keep signature inspection out of forward.
+        self._grouped_linear_kwargs = {}
+        if "split_alignment" in inspect.signature(te.pytorch.ops.GroupedLinear).parameters:
+            self._grouped_linear_kwargs["split_alignment"] = TE_GROUPED_GEMM_EXPERT_TOKEN_ALIGNMENT
 
     def _validate_fused_grouped_swiglu(self) -> None:
         """Validate the requested GroupedLinear(num_groups=1) SwiGLU path."""
@@ -409,11 +464,14 @@ class FusedSharedExpertMLP(SharedExpertMLP):
                 f"fused kernel, but got activation_func={self.config.activation_func}, "
                 f"gated_linear_unit={self.config.gated_linear_unit}."
             )
-        if self.config.moe_shared_expert_glu_interleave_size is None:
-            raise ValueError(
-                f"{self.__class__.__name__} requires "
-                "moe_shared_expert_glu_interleave_size to be set when "
-                "use_grouped_gemm_for_shared_expert=True."
+        if self.config.activation_func_clamp_value is not None and (
+            not is_te_min_version("2.17.0.dev0")
+            or not hasattr(te.pytorch.ops, "ScaledClampedQGeGLU")
+        ):
+            raise RuntimeError(
+                f"{self.__class__.__name__} requires Transformer Engine >= 2.17.0.dev0 "
+                "with pytorch.ops.ScaledClampedQGeGLU when "
+                "activation_func_clamp_value is set."
             )
         if not isinstance(self.linear_fc1, te.pytorch.Linear):
             raise ValueError(
@@ -425,61 +483,80 @@ class FusedSharedExpertMLP(SharedExpertMLP):
                 f"{self.__class__.__name__} expects FC2 to be Transformer Engine Linear, "
                 f"but found {self.linear_fc2.__class__.__name__}."
             )
+        # TE's scaled GLU kernels, fused or not, read interleaved blocks of a multiple of 32
+        # columns that tile each rank's FFN shard.
+        interleave = self.config.moe_shared_expert_glu_interleave_size
+        ffn_shard = get_te_weight_local_shape(self.linear_fc2.weight)[1]
+        if interleave is not None and (interleave % 32 or ffn_shard % interleave):
+            raise ValueError(
+                f"{self.__class__.__name__} requires moe_shared_expert_glu_interleave_size to be "
+                "a multiple of 32 that divides the shared expert FFN size per tensor-parallel "
+                f"rank, but got {interleave} for an FFN shard of {ffn_shard}."
+            )
 
     def _get_fused_grouped_swiglu_recipe(self):
         """Create the TE recipe used to select the fused grouped MLP kernel."""
         if self._fused_grouped_swiglu_recipe is None:
-            fp4_recipe = getattr(self.config.fp4_recipe, "value", self.config.fp4_recipe)
-            fp8_recipe = getattr(self.config.fp8_recipe, "value", self.config.fp8_recipe)
-            if self.config.fp4 and fp4_recipe == "nvfp4":
-                self._fused_grouped_swiglu_recipe = te.common.recipe.NVFP4BlockScaling()
-            elif self.config.fp8 and fp8_recipe == "mxfp8":
-                self._fused_grouped_swiglu_recipe = te.common.recipe.MXFP8BlockScaling()
-            else:
-                raise ValueError(
-                    f"{self.__class__.__name__} requires fp4_recipe='nvfp4' or "
-                    f"fp8_recipe='mxfp8', but got fp4={self.config.fp4}, "
-                    f"fp4_recipe={self.config.fp4_recipe}, fp8={self.config.fp8}, "
-                    f"fp8_recipe={self.config.fp8_recipe}."
-                )
+            if self.config.fp8:
+                self._fused_grouped_swiglu_recipe = get_fp8_recipe(self.config)
+            elif self.config.fp4:
+                self._fused_grouped_swiglu_recipe = get_fp4_recipe(self.config)
         return self._fused_grouped_swiglu_recipe
 
     def _make_fused_grouped_swiglu_ops(self) -> torch.nn.Module:
-        """Construct GroupedLinear(num_groups=1) -> ScaledSwiGLU -> GroupedLinear."""
+        """Construct the grouped-linear shared-expert MLP operations."""
         ops = te.pytorch.ops.Sequential()
-        tp_world_size = get_pg_size(self.tp_group)
         rng_state_tracker_function = None
         if get_cuda_rng_tracker().is_initialized():
             rng_state_tracker_function = get_cuda_rng_tracker
 
         glu_interleave_size = self.config.moe_shared_expert_glu_interleave_size
         fc1_weight = self.linear_fc1.weight
+        fc1_shape = get_te_weight_local_shape(fc1_weight)
         op = te.pytorch.ops.GroupedLinear(
             num_groups=1,
-            in_features=fc1_weight.size(1),
-            out_features=fc1_weight.size(0) * tp_world_size,
+            in_features=fc1_shape[1],
+            # GroupedLinear sees the TP-local weight gathered across GTP ranks.
+            out_features=fc1_shape[0],
             device="meta",
             dtype=fc1_weight.dtype,
             bias=False,
             rng_state_tracker_function=rng_state_tracker_function,
             accumulate_into_main_grad=self.linear_fc1.fuse_wgrad_accumulation,
+            **self._grouped_linear_kwargs,
         )
         op.weight0 = fc1_weight
         op._glu_interleave_size = glu_interleave_size
         ops.append(op)
 
-        ops.append(te.pytorch.ops.ScaledSwiGLU(glu_interleave_size=glu_interleave_size))
+        clamp_value = self.config.activation_func_clamp_value
+        if clamp_value is None:
+            activation_op = te.pytorch.ops.ScaledSwiGLU(glu_interleave_size=glu_interleave_size)
+        else:
+            activation_op = te.pytorch.ops.ScaledClampedQGeGLU(
+                glu_interleave_size=glu_interleave_size,
+                alpha=1.0,
+                limit=clamp_value,
+                glu_linear_offset=0.0,
+            )
+        # Shared experts are not router-gated. Mark this fused-op instance so
+        # TE can omit the optional forward cuDNN probability tensor without
+        # changing the semantics of routed single-group MLPs.
+        activation_op._grouped_mlp_unit_activation_scale = True
+        ops.append(activation_op)
 
         fc2_weight = self.linear_fc2.weight
+        fc2_shape = get_te_weight_local_shape(fc2_weight)
         op = te.pytorch.ops.GroupedLinear(
             num_groups=1,
-            in_features=fc2_weight.size(1),
-            out_features=fc2_weight.size(0),
+            in_features=fc2_shape[1],
+            out_features=fc2_shape[0],
             device="meta",
             dtype=fc2_weight.dtype,
             bias=False,
             rng_state_tracker_function=rng_state_tracker_function,
             accumulate_into_main_grad=self.linear_fc2.fuse_wgrad_accumulation,
+            **self._grouped_linear_kwargs,
         )
         op.weight0 = fc2_weight
         ops.append(op)
@@ -506,20 +583,50 @@ class FusedSharedExpertMLP(SharedExpertMLP):
         hidden_size = hidden_states.size(-1)
         hidden_states_2d = hidden_states.view(-1, hidden_size)
         total_tokens = hidden_states_2d.size(0)
-        tokens_per_expert = torch.full(
-            (1,), total_tokens, dtype=torch.long, device=hidden_states.device
-        )
-        scales = torch.ones(total_tokens, device=hidden_states.device, dtype=hidden_states.dtype)
+        if total_tokens % TE_GROUPED_GEMM_EXPERT_TOKEN_ALIGNMENT != 0:
+            raise ValueError(
+                f"{self.__class__.__name__} requires the token count after tensor-parallel "
+                f"communication to be divisible by {TE_GROUPED_GEMM_EXPERT_TOKEN_ALIGNMENT}, "
+                f"but got {total_tokens}. "
+                f"split_alignment={TE_GROUPED_GEMM_EXPERT_TOKEN_ALIGNMENT} does not pad the input."
+            )
+        tokens_key = (hidden_states.device, total_tokens)
+        tokens_per_expert = self._fused_grouped_swiglu_tokens_per_expert.get(tokens_key)
+        if tokens_per_expert is None:
+            tokens_per_expert = torch.tensor(
+                [total_tokens], dtype=torch.long, device=hidden_states.device
+            )
+            self._fused_grouped_swiglu_tokens_per_expert[tokens_key] = tokens_per_expert
+        scales = self._fused_grouped_swiglu_unit_scale
+        if (
+            scales is None
+            or scales.device != hidden_states.device
+            or scales.dtype != hidden_states.dtype
+        ):
+            scales = torch.ones(1, device=hidden_states.device, dtype=hidden_states.dtype)
+            self._fused_grouped_swiglu_unit_scale = scales
 
         recipe = self._get_fused_grouped_swiglu_recipe()
         if self._fused_grouped_swiglu_ops is None:
-            with te.pytorch.fp8_autocast(enabled=True, fp8_recipe=recipe):
+            with te.pytorch.fp8_autocast(enabled=recipe is not None, fp8_recipe=recipe):
                 self._fused_grouped_swiglu_ops = (self._make_fused_grouped_swiglu_ops(),)
 
-        with te.pytorch.fp8_autocast(enabled=True, fp8_recipe=recipe):
-            output = self._fused_grouped_swiglu_ops[0](
-                hidden_states_2d, tokens_per_expert, scales, tokens_per_expert
-            )
+        # One unit scale per row, as a stride-0 view (no allocation or kernel here). Whether TE
+        # fuses these ops is decided inside its op fuser: by the TE version,
+        # NVTE_CUTEDSL_FUSED_GROUPED_MLP at TE import, the cuDNN frontend and the shapes. The
+        # fused grouped MLP ignores the scales (the activation op is marked
+        # _grouped_mlp_unit_activation_scale); the unfused ScaledSwiGLU / ScaledClampedQGeGLU
+        # require one scale per row.
+        with te.pytorch.fp8_autocast(enabled=recipe is not None, fp8_recipe=recipe):
+            with _get_fused_linears_quant_context(
+                self.linear_fc1, self.linear_fc2, self.__class__.__name__
+            ):
+                output = self._fused_grouped_swiglu_ops[0](
+                    hidden_states_2d,
+                    tokens_per_expert,
+                    scales.expand(total_tokens),
+                    tokens_per_expert,
+                )
         return output.view(*orig_shape[:-1], output.size(-1))
 
     def _fused_grouped_swiglu_forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
@@ -534,9 +641,17 @@ class FusedSharedExpertMLP(SharedExpertMLP):
         fc2_output = self._fused_grouped_swiglu_no_comm(fc1_input)
 
         if self.config.sequence_parallel:
-            output = reduce_scatter_to_sequence_parallel_region(fc2_output)
+            output = reduce_scatter_to_sequence_parallel_region(
+                fc2_output,
+                group=self.tp_group,
+                ordered=use_ordered_tp_reduce(self.tp_group, fc2_output.dtype),
+            )
         else:
-            output = reduce_from_tensor_model_parallel_region(fc2_output)
+            output = reduce_from_tensor_model_parallel_region(
+                fc2_output,
+                group=self.tp_group,
+                ordered=use_ordered_tp_reduce(self.tp_group, fc2_output.dtype),
+            )
         return output
 
     def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:

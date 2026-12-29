@@ -125,7 +125,7 @@ class MockCoreAttention(torch.nn.Module):
 
 
 def get_mock_mla_config(
-    tensor_model_parallel_size: int, context_parallel_size: int
+    tensor_model_parallel_size: int, context_parallel_size: int, qk_layernorm: bool
 ) -> MLATransformerConfig:
     """Create test config with all attributes used in MLA."""
     return MLATransformerConfig(
@@ -142,6 +142,7 @@ def get_mock_mla_config(
         params_dtype=torch.bfloat16,
         layernorm_epsilon=1e-5,
         normalization="RMSNorm",
+        qk_layernorm=qk_layernorm,
         layernorm_zero_centered_gamma=False,
         expert_model_parallel_size=1,
         tensor_model_parallel_size=tensor_model_parallel_size,
@@ -230,6 +231,7 @@ def get_mla_submodules(
     )
 
 
+@pytest.mark.single_rank
 def test_checkpointed_attention_forward_captures_metadata(monkeypatch):
     """Optional metadata should stay in the closure instead of checkpoint tensor args."""
 
@@ -277,6 +279,7 @@ def test_checkpointed_attention_forward_captures_metadata(monkeypatch):
     assert output is hidden_states
 
 
+@pytest.mark.single_rank
 def test_restore_packed_thd_batch_dim_when_core_output_is_2d():
     """Packed-THD absorbed MLA should restore a missing singleton batch dim."""
     hidden_states = torch.empty(7, 1, 16)
@@ -290,6 +293,7 @@ def test_restore_packed_thd_batch_dim_when_core_output_is_2d():
     assert restored.shape == (7, 1, 16)
 
 
+@pytest.mark.single_rank
 def test_restore_packed_thd_batch_dim_keeps_already_normalized_output():
     """Packed-THD absorbed MLA should keep an already restored batch dim."""
     hidden_states = torch.empty(7, 1, 16)
@@ -304,6 +308,7 @@ def test_restore_packed_thd_batch_dim_keeps_already_normalized_output():
     assert restored.shape == hidden_states.shape
 
 
+@pytest.mark.single_rank
 def test_absorbed_v_up_projection_applies_when_core_did_not_consume_weight():
     """Absorbed MLA should apply V-up when core attention returns latent channels."""
     torch.manual_seed(123)
@@ -326,6 +331,40 @@ def test_absorbed_v_up_projection_applies_when_core_did_not_consume_weight():
     torch.testing.assert_close(projected, expected, rtol=0, atol=0)
 
 
+@pytest.mark.single_rank
+def test_get_kv_up_weights_publishes_weight_first(monkeypatch):
+    """_get_kv_up_weights reads linear_kv_up_proj.weight ahead of that module's forward pre-hook,
+    so it must make the weight ready (finish an overlapped param all-gather) before the read."""
+    num_heads, qk_head_dim, v_head_dim, kv_lora_rank = 2, 3, 4, 5
+    weight = torch.nn.Parameter(torch.zeros(num_heads * (qk_head_dim + v_head_dim), kv_lora_rank))
+    gathered = torch.randn_like(weight)
+    ready_calls = []
+
+    def ensure_params_ready(params):
+        params = tuple(params)
+        ready_calls.append(params)
+        with torch.no_grad():
+            for param in params:
+                param.copy_(gathered)
+
+    monkeypatch.setattr(absorbed_mla_module, "ensure_params_ready", ensure_params_ready)
+    attention = SimpleNamespace(
+        num_attention_heads_per_partition=num_heads,
+        config=SimpleNamespace(
+            qk_head_dim=qk_head_dim, v_head_dim=v_head_dim, kv_lora_rank=kv_lora_rank
+        ),
+        linear_kv_up_proj=SimpleNamespace(weight=weight),
+    )
+
+    k_up, v_up = AbsorbedMLASelfAttention._get_kv_up_weights(attention)
+
+    assert len(ready_calls) == 1 and ready_calls[0][0] is weight
+    per_head = gathered.view(num_heads, qk_head_dim + v_head_dim, kv_lora_rank)
+    torch.testing.assert_close(k_up, per_head[:, :qk_head_dim], rtol=0, atol=0)
+    torch.testing.assert_close(v_up, per_head[:, qk_head_dim:], rtol=0, atol=0)
+
+
+@pytest.mark.single_rank
 def test_absorbed_v_up_projection_skips_when_core_consumed_weight():
     """Absorbed MLA should not reapply V-up when core attention already consumed it."""
     num_heads, kv_lora_rank, v_head_dim = 2, 3, 3
@@ -344,6 +383,7 @@ def test_absorbed_v_up_projection_skips_when_core_consumed_weight():
     assert projected is core_attn_out
 
 
+@pytest.mark.single_rank
 def test_load_from_state_dict_backwards_compatible_with_split_kv_up_projection(monkeypatch):
     """Pre-refactor split K/V up-projection checkpoints load into the combined layout."""
 
@@ -387,7 +427,9 @@ def test_load_from_state_dict_backwards_compatible_with_split_kv_up_projection(m
     assert f"{prefix}linear_v_up_proj._extra_state" not in captured_state_dict
 
 
-@pytest.mark.parametrize("tp_cp", [[1, 1], [2, 1], [1, 2], [2, 2]])
+@pytest.mark.parametrize(
+    "tp_cp", [pytest.param([1, 1], marks=pytest.mark.single_rank), [2, 1], [1, 2], [2, 2]]
+)
 @pytest.mark.parametrize("qkv_format", ['sbhd', 'thd'])
 @pytest.mark.parametrize("down_proj_use_column_parallel", [False, True])
 def test_functionality(tp_cp: List[int], qkv_format: str, down_proj_use_column_parallel: bool):
@@ -399,15 +441,18 @@ def test_functionality(tp_cp: List[int], qkv_format: str, down_proj_use_column_p
     model_parallel_cuda_manual_seed(123)
 
     # Create model
-    config = get_mock_mla_config(tensor_model_parallel_size=tp_size, context_parallel_size=cp_size)
+    qk_layernorm = True
+    config = get_mock_mla_config(
+        tensor_model_parallel_size=tp_size, context_parallel_size=cp_size, qk_layernorm=qk_layernorm
+    )
     absorbed_submodules = get_absorbed_mla_submodules(
         down_proj_use_column_parallel=down_proj_use_column_parallel,
-        qk_layernorm=True,
+        qk_layernorm=qk_layernorm,
         rms_norm=True,
     )
     standard_submodules = get_mla_submodules(
         down_proj_use_column_parallel=down_proj_use_column_parallel,
-        qk_layernorm=True,
+        qk_layernorm=qk_layernorm,
         rms_norm=True,
     )
     absorbed_mla = AbsorbedMLASelfAttention(

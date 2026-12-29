@@ -14,20 +14,55 @@
 
 """Optimizer adapter for the minimal Megatron-FSDP path."""
 
+from itertools import chain
 from typing import Any, NamedTuple
 
 import torch
 from torch import nn
 
-from .parameter_group import contained_in_parameter_group
+from .parameter_group import get_containing_parameter_group, sync_model_weights_from_main_weights
+
+__all__ = ["fully_shard_optimizer", "init_optimizer_state"]
 
 
-def fully_shard_optimizer(optimizer: torch.optim.Optimizer) -> None:
+def init_optimizer_state(optimizer: torch.optim.Optimizer) -> None:
+    """Allocate optimizer state so a DCP load has DTensors to fill.
+
+    :func:`~torch.distributed.checkpoint.state_dict.get_optimizer_state_dict` initializes empty
+    optimizer state via torch's ``_init_optim_state``, but that assigns a parameter-dtype gradient.
+    A Megatron-FSDP sharded parameter advertises the FSDP gradient dtype through ``grad_dtype``,
+    which differs from the (main-weight) parameter dtype under mixed precision, and rejects a
+    mismatched gradient. So initialize the state here with a ``grad_dtype``-matched zero gradient;
+    the subsequent load overwrites it. This is a no-op once the state exists (for example after a
+    training step).
+
+    TODO: this function becomes unnecessary once torch's ``_init_optim_state`` honors a parameter's
+    ``grad_dtype`` when it allocates the placeholder gradient (``torch.zeros_like(param)`` in
+    ``torch/distributed/checkpoint/state_dict.py``); an upstream issue is being filed.
+
+    Args:
+        optimizer: Optimizer whose (possibly empty) state should be materialized.
+    """
+    if optimizer.state:
+        return
+    for group in optimizer.param_groups:
+        for param in group["params"]:
+            if param.grad is None:
+                grad_dtype = getattr(param, "grad_dtype", None) or param.dtype
+                param.grad = torch.zeros_like(param, dtype=grad_dtype)
+    optimizer.step()
+    optimizer.zero_grad()
+
+
+def fully_shard_optimizer(
+    optimizer: torch.optim.Optimizer, *, precision_aware: bool = False
+) -> None:
     """Attach FSDP-aware step hooks to an optimizer instance.
 
-    The adapted optimizer preserves its existing parameter groups and only adds
-    temporary gradient casting around optimizer steps for FSDP sharded
-    parameters whose data dtype differs from their grad dtype.
+    The adapted optimizer preserves its existing parameter groups, temporarily
+    casts gradients around optimizer steps for FSDP sharded parameters whose
+    data dtype differs from their grad dtype unless the optimizer is precision
+    aware, and refreshes compute weights after each optimizer step.
 
     Alternatives considered:
         - Monkey-patching optimizer methods directly on the instance. This is
@@ -46,6 +81,8 @@ def fully_shard_optimizer(optimizer: torch.optim.Optimizer) -> None:
 
     Args:
         optimizer: Optimizer instance to adapt in place.
+        precision_aware: Whether the optimizer accepts FSDP's mixed-precision
+            gradients without temporary casting.
     """
 
     class CastedGrad(NamedTuple):
@@ -86,7 +123,7 @@ def fully_shard_optimizer(optimizer: torch.optim.Optimizer) -> None:
                         "fully_shard_optimizer expected optimizer param groups to contain "
                         f"nn.Parameter values, got {type(parameter)!r}."
                     )
-                if not contained_in_parameter_group(parameter):
+                if precision_aware or get_containing_parameter_group(parameter) is None:
                     continue
                 if parameter.grad is None:
                     continue
@@ -99,10 +136,14 @@ def fully_shard_optimizer(optimizer: torch.optim.Optimizer) -> None:
     def step_post_hook(
         hooked_optimizer: torch.optim.Optimizer, args: tuple[Any, ...], kwargs: dict[str, Any]
     ) -> None:
-        del hooked_optimizer, args, kwargs
+        del args, kwargs
         for parameter, original_grad in casted_grads:
             set_grad(parameter, original_grad)
         casted_grads.clear()
+
+        sync_model_weights_from_main_weights(
+            chain.from_iterable(group["params"] for group in hooked_optimizer.param_groups)
+        )
 
     optimizer.register_step_pre_hook(step_pre_hook)
     optimizer.register_step_post_hook(step_post_hook)

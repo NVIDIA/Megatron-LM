@@ -6,6 +6,11 @@ from typing import Callable, Dict, List, Optional, Union
 import torch
 from torch._utils import _flatten_dense_tensors, _unflatten_dense_tensors
 
+from megatron.core.distributed.fsdp.mcore_adapter_v2 import FullyShardedDataParallelV2
+from megatron.core.distributed.fsdp.src.megatron_fsdp.uneven_dtensor import (
+    uneven_dtensor_to_full_tensor,
+)
+
 try:
     from torch.distributed._tensor import DTensor, distribute_tensor
 
@@ -13,6 +18,7 @@ try:
 except ImportError:
     HAVE_DTENSOR = False
 
+from megatron.core.extensions.transformer_engine import mark_qb_bin_bounds_validated
 from megatron.core.pipeline_parallel.utils import (
     get_pp_last_rank,
     is_pp_first_stage,
@@ -21,7 +27,10 @@ from megatron.core.pipeline_parallel.utils import (
 from megatron.core.process_groups_config import ProcessGroupCollection
 
 from .. import parallel_state
-from ..transformer.moe.moe_utils import get_updated_expert_bias
+from ..transformer.moe.moe_utils import (
+    get_updated_expert_bias,
+    get_updated_expert_bias_with_quantile,
+)
 from ..transformer.transformer_config import TransformerConfig
 from ..utils import (
     get_attr_wrapped_model,
@@ -29,6 +38,7 @@ from ..utils import (
     get_pg_size,
     get_tensor_model_parallel_group_if_none,
 )
+from .param_and_grad_buffer import _ParamAndGradBuffer
 
 
 def _get_main_grad_attr(param: torch.nn.Parameter):
@@ -166,6 +176,7 @@ def _allreduce_word_embedding_grads(
     config: TransformerConfig,
     embd_group: Optional[torch.distributed.ProcessGroup] = None,
     pp_group: Optional[torch.distributed.ProcessGroup] = None,
+    force_all_reduce: bool = False,
 ):
     """All-reduce word-embedding gradients across the first and last PP stages.
 
@@ -185,6 +196,9 @@ def _allreduce_word_embedding_grads(
         pp_group: The pipeline
             parallel process group used to identify first/last stages. If
             ``None``, it will be looked up.
+        force_all_reduce: Whether the DP grad sync used an all-reduce instead of a
+            reduce-scatter; then the full gradient is reduced (see
+            ``DistributedDataParallelConfig.shard_embedding_grad_allreduce``).
     """
     if embd_group is None:
         embd_group = parallel_state.get_embedding_group(check_initialized=False)
@@ -198,7 +212,37 @@ def _allreduce_word_embedding_grads(
         pp_group,
         partial(_get_shared_word_embedding_weight, config=config),
         config=config,
+        force_all_reduce=force_all_reduce,
     )
+
+
+def _full_embedding_grad(orig_grad):
+    """Expand an MFSDP v2 uneven (flat-buffer) sharded embedding grad to the full logical gradient.
+
+    MFSDP v2 shards the shared word embedding with uneven (flat-buffer) offsets, and different
+    PP stages can hold the same logical slice at different flat-buffer offsets with different local
+    shard shapes. ``uneven_dtensor_to_full_tensor`` gathers each rank's chunk metadata and local
+    buffer and reconstructs the full logical gradient in a canonical (uniform-row) layout so that
+    position ``i`` denotes the same logical element on every rank; only then can a cross-stage
+    all-reduce combine matching elements.
+    """
+    return uneven_dtensor_to_full_tensor(orig_grad) if orig_grad is not None else None
+
+
+def _copy_embedding_grad_back(orig_grad, full_grad):
+    """Copy this rank's logical slice from the full gradient back into its shard's local tensor.
+
+    After the all-reduce, ``full_grad`` holds the accumulated logical gradient in canonical layout.
+    Each rank owns a contiguous slice (the chunk ``orig_grad.__create_chunk_list__()[0]``) in its
+    own flattened shard, located by ``offsets``/``sizes``; copying that slice back into
+    ``orig_grad._local_tensor`` restores the stage's local shard without changing the (identical)
+    contents on other ranks.
+    """
+    chunk = orig_grad.__create_chunk_list__()[0]
+    local_slice = tuple(
+        slice(offset, offset + size) for offset, size in zip(chunk.offsets, chunk.sizes)
+    )
+    orig_grad._local_tensor.copy_(full_grad[local_slice])
 
 
 def _allreduce_embedding_grad(
@@ -208,6 +252,7 @@ def _allreduce_embedding_grad(
     weight_getter: Callable[[torch.nn.Module], Optional[torch.nn.Parameter]],
     skip_if_none: bool = True,
     config: TransformerConfig = None,
+    force_all_reduce: bool = False,
 ):
     """Unified helper to all-reduce embedding parameters across pipeline stages.
 
@@ -221,6 +266,8 @@ def _allreduce_embedding_grad(
             (or ``None`` if not applicable).
         skip_if_none (bool, optional): If True, quietly returns when the parameter or its
             gradient is ``None``. Defaults to True.
+        force_all_reduce (bool, optional): Whether the DP grad sync used an all-reduce
+            instead of a reduce-scatter. Defaults to False.
     """
 
     if (
@@ -240,6 +287,7 @@ def _allreduce_embedding_grad(
         else:  # We do not support an interleaved schedule for models with encoders yet.
             model_module = model[0]
 
+        ddp_module = model_module
         ddp_config = model_module.ddp_config
         model_module = get_attr_wrapped_model(model_module, 'pre_process', return_model_obj=True)
 
@@ -250,13 +298,49 @@ def _allreduce_embedding_grad(
         grad_attr = _get_main_grad_attr(weight)
         orig_grad = getattr(weight, grad_attr)
         if ddp_config.use_megatron_fsdp:
-            orig_grad = orig_grad._local_tensor if orig_grad is not None else None
-        grad = _unshard_if_dtensor(orig_grad)
+            # Expand the uneven (flat-buffer) sharded embedding grad to the full logical gradient
+            # so the cross-stage all-reduce below combines matching rows (see _full_embedding_grad).
+            grad = _full_embedding_grad(orig_grad)
+        else:
+            grad = _unshard_if_dtensor(orig_grad)
         # When the embedding is frozen, the grad is None.
         if grad is None and skip_if_none:
             return
-        torch.distributed.all_reduce(grad, group=embd_group)
-        setattr(weight, grad_attr, _reshard_if_dtensor(grad, orig_grad))
+        shard_range = None
+        # Reducing only the distributed-optimizer shards is valid when (1) the DP grad sync was a
+        # reduce-scatter, so nothing reads the rest of the grad (force_all_reduce asks for the
+        # whole grad on every rank), and (2) the grad is the main grad in a DDP grad buffer, whose
+        # layout defines the shards. Megatron-FSDP and torch FSDP2 grads have no such buffer; there
+        # ``grad`` is a gathered copy of a differently sharded DTensor and is reduced whole.
+        if ddp_config.shard_embedding_grad_allreduce and not force_all_reduce:
+            grad_buffer = _grad_buffer_of_param(ddp_module, weight)
+            if grad_buffer is not None:
+                shard_range = grad_buffer.get_grad_shard_range_union(weight, grad, embd_group)
+        if shard_range is None:
+            torch.distributed.all_reduce(grad, group=embd_group)
+        elif shard_range[1] > shard_range[0]:
+            # Only the distributed-optimizer shards of the grad are read after this point, so
+            # reducing the union of the group's shard ranges is enough.
+            torch.distributed.all_reduce(
+                grad.view(-1)[shard_range[0] : shard_range[1]], group=embd_group
+            )
+        if ddp_config.use_megatron_fsdp:
+            _copy_embedding_grad_back(orig_grad, grad)
+        else:
+            setattr(weight, grad_attr, _reshard_if_dtensor(grad, orig_grad))
+
+
+def _grad_buffer_of_param(
+    ddp_module: torch.nn.Module, param: torch.nn.Parameter
+) -> Optional[_ParamAndGradBuffer]:
+    """The DistributedDataParallel grad buffer that holds ``param``'s main grad, or None (e.g. for
+    Megatron-FSDP or torch FSDP2 model chunks, which have no such buffers)."""
+    if param not in getattr(ddp_module, 'param_to_bucket_group', {}):
+        return None
+    for buffer in ddp_module.buffers + ddp_module.expert_parallel_buffers:
+        if param in buffer.param_to_bucket:
+            return buffer
+    return None
 
 
 def _allreduce_position_embedding_grads(
@@ -264,6 +348,7 @@ def _allreduce_position_embedding_grads(
     config: TransformerConfig,
     pos_emb_group: torch.distributed.ProcessGroup,
     pp_group: torch.distributed.ProcessGroup,
+    force_all_reduce: bool = False,
 ):
     """
     All-reduce position_embeddings grad across encoder and decoder stages to ensure that position
@@ -271,7 +356,12 @@ def _allreduce_position_embedding_grads(
     """
 
     _allreduce_embedding_grad(
-        model, pos_emb_group, pp_group, _get_position_embedding_weight, skip_if_none=False
+        model,
+        pos_emb_group,
+        pp_group,
+        _get_position_embedding_weight,
+        skip_if_none=False,
+        force_all_reduce=force_all_reduce,
     )
 
 
@@ -319,7 +409,11 @@ def reset_model_temporary_tensors(config: TransformerConfig, model: List[torch.n
     """
     for model_chunk in model:
         for module in get_attr_wrapped_model(model_chunk, 'modules')():
-            if config.moe_router_enable_expert_bias and hasattr(module, 'expert_bias'):
+            if (
+                config.moe_router_enable_expert_bias
+                and hasattr(module, 'expert_bias')
+                and module.expert_bias is not None
+            ):
                 module.local_tokens_per_expert.zero_()
             if (
                 config.moe_router_load_balancing_type == "global_aux_loss"
@@ -329,6 +423,10 @@ def reset_model_temporary_tensors(config: TransformerConfig, model: List[torch.n
             if getattr(module, 'qb_beta_accum', None) is not None:
                 module.qb_beta_accum.zero_()
                 module.qb_beta_count.zero_()
+            if getattr(module, 'qb_histogram', None) is not None:
+                module.qb_histogram.zero_()
+            if getattr(module, "qb_logit_span", None) is not None:
+                module.qb_logit_span.zero_()
 
 
 def _update_router_expert_bias(
@@ -351,6 +449,7 @@ def _update_router_expert_bias(
             if (
                 hasattr(module, 'expert_bias')
                 and module.training
+                and module.expert_bias is not None
                 and not getattr(module, 'frozen_expert_bias', False)
             ):
                 tokens_per_expert_list.append(module.local_tokens_per_expert)
@@ -413,15 +512,74 @@ def _update_router_qb_beta(
         qb_beta.copy_(new_beta)
 
 
+def _update_router_expert_bias_with_quantile(
+    model: List[torch.nn.Module],
+    config: TransformerConfig,
+    reduction_groups: tuple[Optional[torch.distributed.ProcessGroup], ...] = (),
+):
+    """Pool K3 histograms and update every local router once per global batch."""
+    expert_bias_list = []
+    qb_histogram_list = []
+    qb_bin_bounds_list = []
+    qb_logit_span_list = []
+    for model_chunk in model:
+        for module in get_attr_wrapped_model(model_chunk, 'modules')():
+            if (
+                getattr(module, 'qb_histogram', None) is not None
+                and module.training
+                and not getattr(module, 'frozen_expert_bias', False)
+            ):
+                expert_bias_list.append(module.expert_bias)
+                qb_histogram_list.append(module.qb_histogram)
+                qb_bin_bounds_list.append(module.qb_bin_bounds)
+                if getattr(module, "qb_logit_span", None) is not None:
+                    qb_logit_span_list.append(module.qb_logit_span)
+
+    if not expert_bias_list:
+        return
+
+    stacked_bias = torch.stack(expert_bias_list, dim=0)
+    stacked_histogram = torch.stack(qb_histogram_list, dim=0)
+    stacked_bin_bounds = torch.stack(qb_bin_bounds_list, dim=0)
+    stacked_logit_span = None
+    if qb_logit_span_list:
+        assert len(qb_logit_span_list) == len(
+            expert_bias_list
+        ), "Cannot mix QB bias spaces in one model."
+        stacked_logit_span = torch.stack(qb_logit_span_list)
+    for group in reduction_groups:
+        if get_pg_size(group) > 1:
+            torch.distributed.all_reduce(stacked_histogram, group=group)
+            if stacked_logit_span is not None:
+                torch.distributed.all_reduce(
+                    stacked_logit_span, op=torch.distributed.ReduceOp.MAX, group=group
+                )
+    updated_bias, updated_bin_bounds = get_updated_expert_bias_with_quantile(
+        stacked_histogram,
+        stacked_bin_bounds,
+        stacked_bias,
+        config.moe_router_topk,
+        logit_span=stacked_logit_span,
+    )
+    for bias, bounds, next_bias, next_bounds in zip(
+        expert_bias_list, qb_bin_bounds_list, updated_bias, updated_bin_bounds
+    ):
+        bias.copy_(next_bias)
+        bounds.copy_(next_bounds)
+        if mark_qb_bin_bounds_validated is not None and bounds.is_cuda:
+            mark_qb_bin_bounds_validated(bounds)
+
+
 def _allreduce_non_tensor_model_parallel_grads(
     model: List[torch.nn.Module],
     config: TransformerConfig,
     tp_group: Optional[torch.distributed.ProcessGroup] = None,
 ):
     """
-    All-reduce both layernorm grads (for sequence parallelism) and
-    gradients from modules with average_gradients_across_tp_domain=True
-    across tensor-model-parallel ranks.
+    All-reduce layernorm grads (for sequence parallelism), gradients from modules with
+    average_gradients_across_tp_domain=True, and gradients of parameters with
+    sum_gradients_across_tp_domain=True (e.g. GatedDeltaNet's out_norm) across
+    tensor-model-parallel ranks.
     """
     tp_group = get_tensor_model_parallel_group_if_none(tp_group)
     if tp_group.size() <= 1:
@@ -448,9 +606,12 @@ def _allreduce_non_tensor_model_parallel_grads(
                     else:
                         grad = _unshard_if_dtensor(grad)
                         grads_avg.append(grad.data)
-                # Check if this param needs sum reduction (sequence parallel or qk_layernorm)
-                elif (config.sequence_parallel and getattr(param, "sequence_parallel", False)) or (
-                    config.qk_layernorm and ("q_layernorm" in name or "k_layernorm" in name)
+                # Check if this param needs sum reduction (sequence parallel, qk_layernorm,
+                # or sum_gradients_across_tp_domain)
+                elif (
+                    (config.sequence_parallel and getattr(param, "sequence_parallel", False))
+                    or (config.qk_layernorm and ("q_layernorm" in name or "k_layernorm" in name))
+                    or getattr(param, "sum_gradients_across_tp_domain", False)
                 ):
                     grad_attr = _get_main_grad_attr(param)
                     grad = getattr(param, grad_attr)
@@ -491,6 +652,72 @@ maintain for legacy tests. We can remove this proxy in mcore 0.14.
 _allreduce_layernorm_grads = _allreduce_non_tensor_model_parallel_grads
 
 
+def _allreduce_replicated_grads_over_gtp_remat_group(
+    model: List[torch.nn.Module],
+    gtp_remat_group: Optional[torch.distributed.ProcessGroup],
+    egtp_remat_group: Optional[torch.distributed.ProcessGroup],
+    calculate_per_token_loss: bool = False,
+):
+    """Complete the gtp_remat / egtp_remat axis reduction for replicated parameters.
+
+    Replicated (non-gtp-sharded) params have a grad per gtp_remat peer (each from distinct data);
+    the data-parallel collective only reduced the replicate axis, so the
+    gtp_remat axis is still missing. How to complete it depends on the loss normalization:
+
+    - ``calculate_per_token_loss=False`` (default): the DP collective produced the 1/replicate mean,
+      so a MEAN (AVG) over the gtp_remat axis yields the exact full (replicate x gtp) mean, keeping
+      gradient scaling decoupled from the DP degree. (gtp_remat-sharded params self-average via
+      their reduce-scatter mean and are skipped here.)
+    - ``calculate_per_token_loss=True``: DDP applies NO 1/dp scaling; finalize divides every grad by
+      1/total_global_tokens (which counts the gtp_remat peers' distinct tokens). The gtp_remat axis
+      must therefore be SUM-reduced (like the DP axis) — an AVG would shrink each grad by 1/gtp.
+
+    No-op when GTP_remat is inactive (group size <= 1).
+    """
+    dense_active = gtp_remat_group is not None and gtp_remat_group.size() > 1
+    expert_active = egtp_remat_group is not None and egtp_remat_group.size() > 1
+    if not dense_active and not expert_active:
+        return
+
+    dense_params, dense_grads = [], []
+    expert_params, expert_grads = [], []
+    for model_chunk in model:
+        for name, param in get_attr_wrapped_model(model_chunk, 'named_parameters')():
+            if not param.requires_grad or getattr(param, 'is_gtp_weight_remat', False):
+                continue  # GTP-sharded params: their gtp_remat axis is handled by the RS-mean.
+            grad_attr = _get_main_grad_attr(param)
+            grad = getattr(param, grad_attr, None)
+            if grad is None:
+                continue
+            grad = _unshard_if_dtensor(grad)
+            if getattr(param, 'allreduce', True):
+                dense_params.append(param)
+                dense_grads.append(grad.data)
+            else:
+                expert_params.append(param)
+                expert_grads.append(grad.data)
+
+    for params, grads, group in (
+        (dense_params, dense_grads, gtp_remat_group),
+        (expert_params, expert_grads, egtp_remat_group),
+    ):
+        if not grads or group is None or group.size() <= 1:
+            continue
+        coalesced = _flatten_dense_tensors(grads)
+        # SUM vs AVG per the loss-normalization regime documented above.
+        op = (
+            torch.distributed.ReduceOp.SUM
+            if calculate_per_token_loss
+            else torch.distributed.ReduceOp.AVG
+        )
+        torch.distributed.all_reduce(coalesced, op=op, group=group)
+        for param, buf, synced in zip(params, grads, _unflatten_dense_tensors(coalesced, grads)):
+            buf.copy_(synced)
+            grad_attr = _get_main_grad_attr(param)
+            orig_grad = getattr(param, grad_attr)
+            setattr(param, grad_attr, _reshard_if_dtensor(buf, orig_grad))
+
+
 def finalize_model_grads(
     model: List[torch.nn.Module],
     num_tokens: Optional[torch.Tensor] = None,
@@ -523,22 +750,57 @@ def finalize_model_grads(
             "If you don't need pos_embd_group, you need to explicitly set it to None."
         )
         assert hasattr(pg_collection, 'dp_cp')
-        if config.moe_router_enable_expert_bias:
-            assert hasattr(pg_collection, 'tp_dp_cp') and pg_collection.tp_dp_cp is not None, (
-                "pg_collection must have tp_dp_cp when " "moe_router_enable_expert_bias is enabled."
-            )
+        if config.moe_router_enable_expert_bias or (
+            config.moe_router_load_balancing_type == "quantile_balancing"
+            and config.moe_router_quantile_balancing_estimation_scope == "global_batch"
+            and config.gtp_weight_remat_size <= 1
+        ):
+            assert (
+                hasattr(pg_collection, 'tp_dp_cp') and pg_collection.tp_dp_cp is not None
+            ), "pg_collection must have tp_dp_cp when global router bias updates are enabled."
             tp_dp_cp_group = pg_collection.tp_dp_cp
         tp_group = pg_collection.tp
         pp_group = pg_collection.pp
         embd_group = pg_collection.embd
         pos_emb_group = pg_collection.pos_embd
-        dp_cp_group = pg_collection.dp_cp
+        # Full DP x CP x gtp_remat group: num_tokens (the per-token-loss divisor below) counts the
+        # gtp_remat peers' distinct tokens. Falls back to replicate dp_cp when gtp is inactive.
+        dp_cp_group = getattr(pg_collection, 'dp_cp_gtp_remat', None) or pg_collection.dp_cp
+        gtp_remat_group = getattr(pg_collection, 'gtp_remat', None)
+        egtp_remat_group = getattr(pg_collection, 'expt_gtp_remat', None)
     else:
         tp_group = parallel_state.get_tensor_model_parallel_group()
         pp_group = parallel_state.get_pipeline_model_parallel_group()
         embd_group = parallel_state.get_embedding_group(check_initialized=False)
         pos_emb_group = parallel_state.get_position_embedding_group(check_initialized=False)
         dp_cp_group = parallel_state.get_data_parallel_group(with_context_parallel=True)
+        gtp_remat_group = parallel_state.get_gtp_weight_remat_group(check_initialized=False)
+        egtp_remat_group = parallel_state.get_expert_gtp_weight_remat_group(check_initialized=False)
+
+    # A missing group would silently skip the gtp_remat-axis reduction below and train on
+    # wrong gradients, so fail loudly whenever the config says the axis is active.
+    for axis, group, axis_size in (
+        ('gtp_remat', gtp_remat_group, config.gtp_weight_remat_size),
+        ('expt_gtp_remat', egtp_remat_group, config.expert_gtp_weight_remat_size),
+    ):
+        if axis_size > 1:
+            found = 'None' if group is None else f'a size-{group.size()} group'
+            assert group is not None and group.size() == axis_size, (
+                f"{axis} is enabled (size={axis_size}) but pg_collection provides {found}. "
+                f"Pass a pg_collection carrying `{axis}` to finalize_model_grads."
+            )
+
+    # Fence the current stream against all GTP backward grad work before the DP gradient sync.
+    if config.gtp_weight_remat_size > 1 or config.expert_gtp_weight_remat_size > 1:
+        from megatron.core.tensor_parallel.gtp_api import (
+            wait_for_gtp_grad_reduction_on_current_stream,
+        )
+
+        wait_for_gtp_grad_reduction_on_current_stream()
+
+    # All local MFSDP chunks share one context and have finished backward.
+    if isinstance(model[0], FullyShardedDataParallelV2):
+        model[0].module.context.post_backward()
 
     # All-reduce / reduce-scatter across DP replicas.
     if config.timers is not None:
@@ -566,6 +828,12 @@ def finalize_model_grads(
             barrier=config.barrier_with_L1_time
         )
     _allreduce_non_tensor_model_parallel_grads(model, config, tp_group)
+    _allreduce_replicated_grads_over_gtp_remat_group(
+        model,
+        gtp_remat_group,
+        egtp_remat_group,
+        calculate_per_token_loss=config.calculate_per_token_loss,
+    )
     if config.timers is not None:
         config.timers('non-tensor-parallel-grads-all-reduce').stop()
 
@@ -574,8 +842,12 @@ def finalize_model_grads(
         config.timers('embedding-grads-all-reduce', log_level=1).start(
             barrier=config.barrier_with_L1_time
         )
-    _allreduce_word_embedding_grads(model, config, embd_group, pp_group)
-    _allreduce_position_embedding_grads(model, config, pos_emb_group, pp_group)
+    _allreduce_word_embedding_grads(
+        model, config, embd_group, pp_group, force_all_reduce=force_all_reduce
+    )
+    _allreduce_position_embedding_grads(
+        model, config, pos_emb_group, pp_group, force_all_reduce=force_all_reduce
+    )
 
     if config.timers is not None:
         config.timers('embedding-grads-all-reduce').stop()
@@ -588,7 +860,21 @@ def finalize_model_grads(
         _update_router_expert_bias(model, config, tp_dp_cp_group=tp_dp_cp_group)
 
     if config.moe_router_load_balancing_type == "quantile_balancing":
-        _update_router_qb_beta(model, config, dp_cp_group=dp_cp_group)
+        if config.moe_router_quantile_balancing_estimation_scope == "micro_batch":
+            _update_router_qb_beta(model, config, dp_cp_group=dp_cp_group)
+        else:
+            if config.gtp_weight_remat_size > 1:
+                qb_reduction_groups = (tp_group, dp_cp_group)
+            else:
+                if pg_collection is None:
+                    # Legacy compatibility; modern callers provide pg_collection.tp_dp_cp above.
+                    tp_dp_cp_group = parallel_state.get_tensor_and_data_parallel_group(
+                        with_context_parallel=True
+                    )
+                qb_reduction_groups = (tp_dp_cp_group,)
+            _update_router_expert_bias_with_quantile(
+                model, config, reduction_groups=qb_reduction_groups
+            )
 
     reset_model_temporary_tensors(config, model)
 

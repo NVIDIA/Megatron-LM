@@ -11,6 +11,7 @@ from megatron.core.tensor_parallel.random import (
     get_cuda_rng_tracker,
     model_parallel_cuda_manual_seed,
 )
+from megatron.core.transformer.moe.moe_logging import destroy_moe_metrics_tracker
 from megatron.core.transformer.moe.moe_utils import (
     clear_aux_losses_tracker,
     get_default_pg_collection,
@@ -31,6 +32,7 @@ try:
     from megatron.core.extensions.transformer_engine import (
         fused_moe_aux_loss as _fused_moe_aux_loss,
     )
+    from megatron.core.extensions.transformer_engine import te_supports_deterministic_moe_aux_loss
 
     HAVE_ROUTER_FUSION = (
         _fused_compute_score_for_moe_aux_loss is not None and _fused_moe_aux_loss is not None
@@ -131,6 +133,45 @@ class TestAuxLoss:
             moe_aux_loss_coeff=0.1,
         )
         container.aux_loss_test(self.input, self.baseline_grad, "load_balancing_loss")
+
+
+@pytest.mark.internal
+def test_z_loss_uses_explicit_hybrid_mtp_depth_for_tracker_slot():
+    """Hybrid MTP routers must record z-loss in one of the configured MTP slots."""
+
+    class DummyGroup:
+        @staticmethod
+        def size():
+            return 1
+
+    class DummyConfig:
+        moe_z_loss_coeff = 1.0
+        mtp_num_layers = 2
+        mtp_use_repeated_layer = False
+        num_layers = 8
+
+    class DummyRouter:
+        config = DummyConfig()
+        tp_cp_group = DummyGroup()
+        tp_dp_cp_group = DummyGroup()
+        training = True
+        calculate_per_token_loss = False
+        is_mtp_layer = True
+        layer_number = 5
+        mtp_layer_number = 1
+        _get_metric_layer_number = TopKRouter._get_metric_layer_number
+
+    destroy_moe_metrics_tracker()
+    try:
+        logits = torch.randn(4, 3, requires_grad=True)
+        TopKRouter.apply_z_loss(DummyRouter(), logits)
+
+        values = get_moe_layer_wise_logging_tracker()["z_loss"]["values"]
+        assert values.shape == (10,)
+        assert values[8] > 0
+        assert torch.count_nonzero(values) == 1
+    finally:
+        destroy_moe_metrics_tracker()
 
 
 class TestSeqAuxLoss:
@@ -249,6 +290,7 @@ class TestRouterAuxLoss:
             moe_router_load_balancing_type="aux_loss",
             moe_router_topk=8,
             moe_aux_loss_coeff=0,
+            moe_token_dispatcher_type="alltoall",
             bf16=True,
             params_dtype=torch.bfloat16,
             add_bias_linear=False,
@@ -275,6 +317,8 @@ class TestRouterAuxLoss:
     def teardown_method(self, method):
         Utils.destroy_model_parallel()
 
+    # Shared reinitialization race: https://github.com/NVIDIA/Megatron-LM/issues/7745
+    @pytest.mark.flaky_in_dev
     @pytest.mark.internal
     @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA not available")
     @pytest.mark.parametrize(
@@ -383,6 +427,8 @@ class TestRouterAuxLoss:
         torch.testing.assert_close(aux_loss, seq_aux_loss)
         torch.testing.assert_close(grad1, grad2)
 
+    # Shared reinitialization race: https://github.com/NVIDIA/Megatron-LM/issues/7745
+    @pytest.mark.flaky_in_dev
     @pytest.mark.internal
     @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA not available")
     @pytest.mark.parametrize("with_padding", [False, True])
@@ -462,19 +508,35 @@ class TestRouterAuxLoss:
         reason="CUDA or TE fused router ops not available",
     )
     @pytest.mark.parametrize("aux_type", ["aux_loss", "seq_aux_loss", "global_aux_loss"])
-    def test_aux_loss_fusion_equivalence(self, aux_type):
-        # Compare fused vs unfused aux loss path to ensure numerical equivalence
+    @pytest.mark.parametrize("deterministic", [False, True])
+    def test_aux_loss_fusion_equivalence(self, aux_type, deterministic):
+        if deterministic and not te_supports_deterministic_moe_aux_loss():
+            pytest.skip("TE does not support deterministic fused MoE aux loss")
+
+        # FP32 parameters and inputs expose small gradient errors that BF16 can hide.
+        router_kwargs = dict(
+            moe_router_load_balancing_type=aux_type,
+            moe_aux_loss_coeff=1.0,
+            moe_router_dtype="fp32",
+            deterministic_mode=deterministic,
+            bf16=False,
+            params_dtype=torch.float32,
+        )
         router_ref = self.new_router(
-            moe_router_load_balancing_type=aux_type, moe_aux_loss_coeff=1.0, moe_router_dtype="fp32"
+            **router_kwargs, moe_router_fusion=False, moe_router_aux_loss_fusion=False
         ).cuda()
         router_fused = self.new_router(
-            moe_router_load_balancing_type=aux_type, moe_aux_loss_coeff=1.0, moe_router_dtype="fp32"
+            **router_kwargs, moe_router_fusion=True, moe_router_aux_loss_fusion=True
         ).cuda()
+        # dataclasses.replace would otherwise retain the default config's resolved False
+        # for aux fusion, silently testing only fused TopK routing.
+        assert router_fused.config.moe_router_fusion
+        assert router_fused.config.moe_router_aux_loss_fusion
 
         with torch.no_grad():
             router_fused.weight.copy_(router_ref.weight)
 
-        hidden_states = torch.randn((32, 2, router_ref.config.hidden_size)).cuda().bfloat16()
+        hidden_states = torch.randn((4096, 2, router_ref.config.hidden_size), device="cuda")
 
         # Map aux type to its tracker key
         loss_name_map = {
@@ -484,35 +546,48 @@ class TestRouterAuxLoss:
         }
         loss_name = loss_name_map[aux_type]
 
-        # Unfused
-        router_ref.config.moe_router_fusion = False
-        clear_aux_losses_tracker()
-        router_ref.weight.grad = None
-        scores_ref, routing_ref = router_ref(hidden_states)
-        # Backward zeros to isolate aux-loss-only gradient contribution
-        scores_ref.backward(torch.zeros_like(scores_ref))
-        grad_ref = router_ref.weight.grad.clone()
-        tracker = get_moe_layer_wise_logging_tracker()
-        aux_loss_ref = tracker[loss_name]["values"][0]
-        reduce_from_tensor_model_parallel_region(aux_loss_ref, router_ref.tp_cp_group)
+        def run(router):
+            clear_aux_losses_tracker()
+            if aux_type == "global_aux_loss":
+                router.reset_global_aux_loss_tracker()
+            router.weight.grad = None
+            inputs = hidden_states.detach().clone().requires_grad_(True)
+            scores, routing = router(inputs)
+            # Backward zeros isolate the aux-loss contribution through fused score backward.
+            scores.backward(torch.zeros_like(scores))
+            return {
+                "scores": scores.detach().clone(),
+                "routing": routing.detach().clone(),
+                "loss": get_moe_layer_wise_logging_tracker()[loss_name]["values"][0].clone(),
+                "input_grad": inputs.grad.clone(),
+                "weight_grad": router.weight.grad.clone(),
+            }
 
-        # Fused
-        router_fused.config.moe_router_fusion = True
-        clear_aux_losses_tracker()
-        router_fused.weight.grad = None
-        scores_fused, routing_fused = router_fused(hidden_states)
-        scores_fused.backward(torch.zeros_like(scores_fused))
-        grad_fused = router_fused.weight.grad.clone()
-        tracker = get_moe_layer_wise_logging_tracker()
-        aux_loss_fused = tracker[loss_name]["values"][0]
-        reduce_from_tensor_model_parallel_region(aux_loss_fused, router_fused.tp_cp_group)
+        try:
+            reference = run(router_ref)
+            fused = run(router_fused)
 
-        # Checks
-        assert torch.equal(routing_ref, routing_fused)
-        torch.testing.assert_close(scores_ref, scores_fused, rtol=2.0e-2, atol=1.0e-3)
-        torch.testing.assert_close(aux_loss_ref, aux_loss_fused)
-        torch.testing.assert_close(grad_ref, grad_fused)
+            assert torch.equal(reference["routing"], fused["routing"])
+            for name in ("scores", "loss", "input_grad", "weight_grad"):
+                torch.testing.assert_close(reference[name], fused[name], rtol=1e-4, atol=1e-8)
+            assert torch.count_nonzero(fused["input_grad"]) > 0
+            assert torch.count_nonzero(fused["weight_grad"]) > 0
 
+            if deterministic:
+                # Check the logged scalar too: backward does not consume its numeric value,
+                # so replaying only the router output/gradients would miss the atomic race.
+                for _ in range(3):
+                    replay = run(router_fused)
+                    for name, expected in fused.items():
+                        assert torch.equal(
+                            expected.contiguous().reshape(-1).view(torch.uint8),
+                            replay[name].contiguous().reshape(-1).view(torch.uint8),
+                        ), f"{aux_type}: {name} changed across deterministic replays"
+        finally:
+            clear_aux_losses_tracker()
+
+    # Shared reinitialization race: https://github.com/NVIDIA/Megatron-LM/issues/7745
+    @pytest.mark.flaky_in_dev
     @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA not available")
     @pytest.mark.parametrize(
         "tp_size,ep_size,cp_size", [(8, 1, 1), (4, 2, 1), (1, 1, 8), (2, 1, 4), (2, 2, 2)]
@@ -597,6 +672,149 @@ class TestRouterAuxLoss:
 
     @pytest.mark.internal
     @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA not available")
+    @pytest.mark.parametrize("calculate_per_token_loss", [False, True])
+    @pytest.mark.parametrize(
+        "tp_size,ep_size,cp_size", [(1, 1, 1), (2, 1, 1), (4, 2, 1), (2, 2, 2)]
+    )
+    def test_global_aux_loss_gradient_scale(
+        self, tp_size, ep_size, cp_size, calculate_per_token_loss
+    ):
+        """global_aux_loss must give the same router gradient as aux_loss when every DP rank
+        receives identical input.
+
+        Both losses then describe the same batch statistics, so they must also log the same
+        value. Each rank holds only a 1/dp_size share of global_aux_loss, which DDP would
+        average over DP once more; without compensation the gradient is dp_size times too
+        small. See https://github.com/NVIDIA/Megatron-LM/issues/3672.
+        """
+        Utils.initialize_model_parallel(
+            tensor_model_parallel_size=tp_size,
+            expert_tensor_parallel_size=ep_size,
+            context_parallel_size=cp_size,
+        )
+        model_parallel_cuda_manual_seed(42)
+
+        routers = {}
+        for aux_loss_type in ["aux_loss", "global_aux_loss"]:
+            routers[aux_loss_type] = self.new_router(
+                moe_router_load_balancing_type=aux_loss_type,
+                moe_aux_loss_coeff=1.0,
+                moe_router_dtype="fp64",
+                calculate_per_token_loss=calculate_per_token_loss,
+                tensor_model_parallel_size=tp_size,
+                expert_tensor_parallel_size=ep_size,
+                context_parallel_size=cp_size,
+            ).cuda()
+
+        # Identical weights and input on every rank.
+        generator = torch.Generator().manual_seed(0)
+        weight = torch.randn(routers["aux_loss"].weight.shape, generator=generator)
+        hidden_states = torch.randn(
+            (32, 1, routers["aux_loss"].config.hidden_size), generator=generator
+        )
+        hidden_states = hidden_states.cuda().bfloat16()
+
+        grads, logged = {}, {}
+        for aux_loss_type, loss_name, group in [
+            ("aux_loss", "load_balancing_loss", "tp_cp_group"),
+            ("global_aux_loss", "global_load_balancing_loss", "tp_dp_cp_group"),
+        ]:
+            router = routers[aux_loss_type]
+            with torch.no_grad():
+                router.weight.copy_(weight)
+            clear_aux_losses_tracker()
+            router.weight.grad = None
+            scores, _ = router(hidden_states)
+            # Zero output gradient: only the aux loss contributes to the router gradient.
+            scores.backward(torch.zeros_like(scores))
+            grads[aux_loss_type] = router.weight.grad.clone()
+            value = get_moe_layer_wise_logging_tracker()[loss_name]["values"][0].clone()
+            logged[aux_loss_type] = reduce_from_tensor_model_parallel_region(
+                value, getattr(router, group)
+            )
+        clear_aux_losses_tracker()
+
+        assert torch.equal(grads["aux_loss"], grads["global_aux_loss"]), (
+            "global_aux_loss gradient should match aux_loss gradient with identical input, "
+            f"max diff: {(grads['aux_loss'] - grads['global_aux_loss']).abs().max().item()}"
+        )
+        torch.testing.assert_close(logged["global_aux_loss"], logged["aux_loss"])
+
+    @pytest.mark.internal
+    @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA not available")
+    @pytest.mark.parametrize("tp_size,ep_size,cp_size", [(1, 1, 1), (2, 1, 1), (2, 2, 2)])
+    def test_global_aux_loss_per_token_uneven_padding(self, tp_size, ep_size, cp_size):
+        """The per-token global_aux_loss gradient must not depend on how valid tokens are
+        split across DP ranks.
+
+        With calculate_per_token_loss, the router gradient summed over all ranks (as DDP and
+        the sequence-parallel all-reduce do) must equal the global valid-token count times
+        the gradient of the global-batch loss, which depends only on the set of valid tokens.
+        Weighting each rank by its DP-local valid-token count makes the sum depend on the
+        split instead.
+        """
+        Utils.initialize_model_parallel(
+            tensor_model_parallel_size=tp_size,
+            expert_tensor_parallel_size=ep_size,
+            context_parallel_size=cp_size,
+        )
+        model_parallel_cuda_manual_seed(42)
+        dp_size = torch.distributed.get_world_size() // (tp_size * cp_size)
+        if dp_size < 2 or dp_size % 2 != 0:
+            pytest.skip("Needs an even data-parallel size")
+
+        router = self.new_router(
+            moe_router_load_balancing_type="global_aux_loss",
+            moe_aux_loss_coeff=1.0,
+            moe_router_dtype="fp64",
+            calculate_per_token_loss=True,
+            params_dtype=torch.float32,
+            bf16=False,
+            tensor_model_parallel_size=tp_size,
+            expert_tensor_parallel_size=ep_size,
+            context_parallel_size=cp_size,
+        ).cuda()
+
+        world_size = torch.distributed.get_world_size()
+        rank = torch.distributed.get_rank()
+        seq_len = 16
+        hidden_size = router.config.hidden_size
+        # The global batch: seq_len // 2 valid tokens per rank on average.
+        generator = torch.Generator().manual_seed(0)
+        valid_tokens = torch.randn((world_size * seq_len // 2, hidden_size), generator=generator)
+        with torch.no_grad():
+            router.weight.copy_(torch.randn(router.weight.shape, generator=generator))
+
+        def summed_grad(num_valid):
+            counts = [torch.zeros(1, dtype=torch.long, device="cuda") for _ in range(world_size)]
+            torch.distributed.all_gather(
+                counts, torch.tensor([num_valid], dtype=torch.long, device="cuda")
+            )
+            start = sum(int(count) for count in counts[:rank])
+            hidden_states = torch.zeros((seq_len, 1, hidden_size))
+            hidden_states[:num_valid, 0] = valid_tokens[start : start + num_valid]
+            padding_mask = torch.ones((seq_len, 1), dtype=torch.bool)
+            padding_mask[:num_valid] = False
+
+            router.reset_global_aux_loss_tracker()
+            router.weight.grad = None
+            scores, _ = router(hidden_states.cuda(), padding_mask=padding_mask.cuda())
+            scores.backward(torch.zeros_like(scores))
+            clear_aux_losses_tracker()
+            grad = router.weight.grad.clone()
+            torch.distributed.all_reduce(grad, group=router.tp_dp_cp_group)
+            return grad
+
+        grad_even = summed_grad(seq_len // 2)
+        # The first half of the DP ranks get 3x the valid tokens of the second half.
+        dp_rank = parallel_state.get_data_parallel_rank()
+        grad_uneven = summed_grad(seq_len * 3 // 4 if dp_rank < dp_size // 2 else seq_len // 4)
+        torch.testing.assert_close(grad_uneven, grad_even)
+
+    # Shared reinitialization race: https://github.com/NVIDIA/Megatron-LM/issues/7745
+    @pytest.mark.flaky_in_dev
+    @pytest.mark.internal
+    @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA not available")
     @pytest.mark.parametrize(
         "tp_size,ep_size,cp_size", [(8, 1, 1), (4, 2, 1), (1, 1, 8), (2, 1, 4), (2, 2, 2)]
     )
@@ -651,6 +869,8 @@ class TestRouterAuxLoss:
         assert router.get_aux_loss_coeff("global_aux_loss") == 2.0
         assert router.get_aux_loss_coeff("non_existent_type") == 0.0
 
+    # Intermittent Gloo timeout: https://github.com/NVIDIA/Megatron-LM/issues/7745
+    @pytest.mark.flaky_in_dev
     @pytest.mark.internal
     @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA not available")
     @pytest.mark.parametrize(
@@ -737,6 +957,7 @@ class TestRouterAuxLoss:
             moe_router_topk=2,
             moe_aux_loss_coeff=1.0,
             moe_ffn_hidden_size=64,
+            moe_token_dispatcher_type="alltoall",
             add_bias_linear=False,
             bf16=True,
             params_dtype=torch.bfloat16,
@@ -805,6 +1026,7 @@ class TestPaddingMaskAuxLoss:
             moe_router_load_balancing_type="aux_loss",
             moe_router_topk=8,
             moe_aux_loss_coeff=1.0,
+            moe_token_dispatcher_type="alltoall",
             bf16=True,
             params_dtype=torch.bfloat16,
             add_bias_linear=False,

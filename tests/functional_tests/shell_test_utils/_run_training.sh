@@ -8,6 +8,23 @@
 
 set -euxo pipefail
 
+is_sensitive_env_name() {
+    local name="${1^^}"
+    [[ "$name" == *KEY* || "$name" == *TOKEN* || "$name" == *API* ]]
+}
+
+export_env_assignment() {
+    local key="$1"
+    local value="$2"
+
+    export "$key"="$value"
+    if is_sensitive_env_name "$key"; then
+        printf '%s=<redacted>\n' "$key"
+    else
+        printf '%s=%s\n' "$key" "$value"
+    fi
+}
+
 set +x
 for ARGUMENT in "$@"; do
     KEY=$(echo $ARGUMENT | cut -f1 -d=)
@@ -15,8 +32,7 @@ for ARGUMENT in "$@"; do
     KEY_LENGTH=${#KEY}
     VALUE="${ARGUMENT:$KEY_LENGTH+1}"
 
-    export "$KEY"="$VALUE"
-    echo "$KEY=$VALUE"
+    export_env_assignment "$KEY" "$VALUE"
 done
 set -x
 
@@ -56,6 +72,7 @@ TRAINING_PARAMS_PATH="$TRAINING_PARAMS_PATH.tmp"
 set -x
 
 # Pull env vars to export
+set +x
 ENV_VARS=$(/usr/local/bin/yq '... comments="" | .ENV_VARS | to_entries | .[] | [.key + "=" + .value] | join(" ")' "$TRAINING_PARAMS_PATH")
 while IFS= read -r ARGUMENT; do
     KEY=$(echo $ARGUMENT | cut -f1 -d=)
@@ -63,9 +80,15 @@ while IFS= read -r ARGUMENT; do
     KEY_LENGTH=${#KEY}
     VALUE="${ARGUMENT:$KEY_LENGTH+1}"
 
-    export "$KEY"="$VALUE"
-    echo "$KEY=$VALUE"
+    export_env_assignment "$KEY" "$VALUE"
 done <<<"$ENV_VARS"
+set -x
+
+# --deterministic-mode needs TRITON_CACHE_DIR on a path shared by all ranks when
+# TRITON_CACHE_AUTOTUNING=1. OUTPUT_PATH is per-run and written by every node.
+if [[ "${TRITON_CACHE_AUTOTUNING:-}" == "1" ]]; then
+    export TRITON_CACHE_DIR="${TRITON_CACHE_DIR:-$OUTPUT_PATH/triton_cache}"
+fi
 
 # Run before script
 BEFORE_SCRIPT=$(cat "$TRAINING_PARAMS_PATH" | /usr/local/bin/yq '.BEFORE_SCRIPT')
@@ -170,6 +193,13 @@ fi
 
 # Extract training params
 PARAMS=("${PARAMS[@]}" "${TRAINING_PARAMS_ARRAY[@]}")
+# Keep functional validation on FA2 unless the test case selects its own FlashAttention version.
+if [[ " ${TRAINING_PARAMS_ARRAY[*]} " != *" --flash-attention-version "* ]]; then
+    export NVTE_FLASH_ATTN_V4=0
+    if [[ "$IS_NEMO_TEST" != "true" ]]; then
+        PARAMS+=("--flash-attention-version" "2")
+    fi
+fi
 
 # Set PYTHONPATH
 export PYTHONPATH="$(pwd):${PYTHONPATH:-}"
@@ -201,6 +231,17 @@ DISTRIBUTED_ARGS=(
     --tee "0:3,$LAST_RANK:3"
     --redirects "3"
 )
+
+# On Grace (aarch64), inference engines check that each rank is bound to its GPU's NUMA node.
+MODE=$(/usr/local/bin/yq '.MODE // "pretraining"' "$TRAINING_PARAMS_PATH")
+if [[ "$(uname -m)" == "aarch64" && ( "$MODE" == "inference" || "$MODE" == "rl" ) ]]; then
+    if [[ "$LAUNCHER" == "torchrun" ]]; then
+        DISTRIBUTED_ARGS+=(--numa-binding node)
+    else
+        # ft_launcher has no --numa-binding, so skip the check.
+        PARAMS+=(--no-require-gpu-local-cpu-affinity)
+    fi
+fi
 
 FT_LAUNCHER_ARGS=(
     --max-restarts=3

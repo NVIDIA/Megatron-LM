@@ -6,7 +6,7 @@ from typing import Literal, Optional
 import torch
 from torch import Tensor
 
-from megatron.core import parallel_state, tensor_parallel
+from megatron.core import tensor_parallel
 from megatron.core.config_logger import has_config_logger_enabled, log_config_to_disk
 from megatron.core.inference.contexts import BaseInferenceContext
 from megatron.core.models.bert.bert_lm_head import BertLMHead
@@ -49,6 +49,13 @@ class BertModel(LanguageModule):
         rotary_percent (float): Percent of rotary dimension to use for rotary position embeddings.
             Defaults to 1.0 (100%). Ignored unless position_embedding_type is 'rope'.
         vp_stage (int): Virtual pipeline stage.
+        apply_lm_head (bool): Whether to transform the encoder's final hidden states with
+            ``BertLMHead`` (dense + GeLU + LayerNorm) before the vocabulary projection.
+            Defaults to True. Set to False for architectures whose output projection is
+            applied directly to the encoder output (e.g. models with their own final norm),
+            bypassing BERT's dense+GeLU+LayerNorm transform.
+        output_layer_bias (bool): Whether to include a bias in the vocabulary projection.
+            Defaults to True for backward compatibility.
     """
 
     def __init__(
@@ -70,8 +77,16 @@ class BertModel(LanguageModule):
         return_embeddings=False,
         vp_stage: Optional[int] = None,
         pg_collection: Optional[ProcessGroupCollection] = None,
+        apply_lm_head: bool = True,
+        output_layer_bias: bool = True,
     ):
         super(BertModel, self).__init__(config=config, pg_collection=pg_collection)
+        if self.config.cross_entropy_mxfp8_grad:
+            # Only GPTModel builds the MXFP8 LM head that takes an MXFP8 logits gradient.
+            raise ValueError(
+                "cross_entropy_mxfp8_grad requires GPTModel's MXFP8 LM head; "
+                "BertModel builds a BF16 LM head."
+            )
 
         if has_config_logger_enabled(config):
             log_config_to_disk(config, locals(), prefix=type(self).__name__)
@@ -92,6 +107,8 @@ class BertModel(LanguageModule):
         self.add_binary_head = add_binary_head
         self.return_embeddings = return_embeddings
         self.vp_stage = vp_stage
+        self.apply_lm_head = apply_lm_head
+        self.output_layer_bias = output_layer_bias
 
         # megatron core pipelining currently depends on model type
         self.model_type = ModelType.encoder_or_decoder
@@ -106,6 +123,8 @@ class BertModel(LanguageModule):
                 max_sequence_length=self.max_sequence_length,
                 position_embedding_type=position_embedding_type,
                 num_tokentypes=num_tokentypes,
+                tp_group=self.tp_group,
+                pg_collection=self.pg_collection,
             )
 
         if self.position_embedding_type == 'rope':
@@ -115,6 +134,7 @@ class BertModel(LanguageModule):
                 rotary_interleaved=self.config.rotary_interleaved,
                 seq_len_interpolation_factor=seq_len_interpolation_factor,
                 use_cpu_initialization=self.config.use_cpu_initialization,
+                cp_group=self.cp_group,
             )
 
         # Transformer.
@@ -124,12 +144,13 @@ class BertModel(LanguageModule):
             pre_process=self.pre_process,
             post_process=self.post_process,
             vp_stage=vp_stage,
+            pg_collection=self.pg_collection,
         )
 
         # Output
         if post_process:
             # TODO: Make sure you are passing in the mpu_vocab_size properly
-            self.lm_head = BertLMHead(config.hidden_size, config)
+            self.lm_head = BertLMHead(config.hidden_size, config) if self.apply_lm_head else None
 
             self.output_layer = tensor_parallel.ColumnParallelLinear(
                 config.hidden_size,
@@ -140,10 +161,12 @@ class BertModel(LanguageModule):
                     if config.use_mup and not self.share_embeddings_and_output_weights
                     else config.init_method
                 ),
-                bias=True,
+                bias=self.output_layer_bias,
                 skip_bias_add=False,
                 gather_output=not self.parallel_output,
                 skip_weight_param_allocation=pre_process and share_embeddings_and_output_weights,
+                tp_group=self.tp_group,
+                pg_collection=self.pg_collection,
             )
 
             self.binary_head = None
@@ -154,7 +177,11 @@ class BertModel(LanguageModule):
                 )
 
                 self.pooler = Pooler(
-                    config.hidden_size, config.init_method, config, config.sequence_parallel
+                    config.hidden_size,
+                    config.init_method,
+                    config,
+                    config.sequence_parallel,
+                    tp_group=self.tp_group,
                 )
 
         if self.pre_process or self.post_process:
@@ -317,17 +344,12 @@ class BertModel(LanguageModule):
 
         extended_attention_mask = self.bert_extended_attention_mask(attention_mask)
 
-        if parallel_state.is_pipeline_first_stage():
-            input_ids = input_ids
-            position_ids = self.bert_position_ids(input_ids)
-        else:
-            position_ids = None
-            input_ids = None
-
         # Encoder embedding.
         if self.pre_process:
             encoder_input = self.embedding(
-                input_ids=input_ids, position_ids=position_ids, tokentype_ids=tokentype_ids
+                input_ids=input_ids,
+                position_ids=self.bert_position_ids(input_ids),
+                tokentype_ids=tokentype_ids,
             )
         else:
             # intermediate stage of pipeline
@@ -375,7 +397,9 @@ class BertModel(LanguageModule):
         if self.share_embeddings_and_output_weights:
             output_weight = self.shared_embedding_or_output_weight()
 
-        hidden_states_after_lm_head = self.lm_head(hidden_states=hidden_states)
+        hidden_states_after_lm_head = (
+            self.lm_head(hidden_states=hidden_states) if self.lm_head is not None else hidden_states
+        )
         logits, _ = self.output_layer(hidden_states_after_lm_head, weight=output_weight)
 
         binary_logits = None

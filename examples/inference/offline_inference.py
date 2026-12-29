@@ -43,22 +43,22 @@ from examples.inference.utils import (
 )
 from megatron.core.inference.apis import MegatronAsyncLLM, MegatronLLM
 from megatron.core.inference.sampling_params import SamplingParams
-from megatron.core.tokenizers.utils.build_tokenizer import build_tokenizer
 from megatron.core.utils import configure_nvtx_profiling
 from megatron.inference.utils import (
     add_inference_args,
     get_inference_config_from_model_and_args,
     get_model_for_inference,
+    inference_config_from_args,
 )
 from megatron.training import initialize_megatron
 from megatron.training.arguments import parse_and_validate_args
+from megatron.training.global_vars import get_tokenizer, set_run_config
 
 
 def add_offline_inference_args(parser: ArgumentParser) -> ArgumentParser:
     parser = add_inference_args(parser)
     group = parser.add_argument_group(title='Offline inference (high-level API)')
     group.add_argument("--use-coordinator", action="store_true", default=False)
-    group.add_argument("--coordinator-host", type=str, default=None)
     group.add_argument("--coordinator-port", type=int, default=None)
     group.add_argument(
         "--async-mode",
@@ -263,10 +263,17 @@ async def _run_async(
 
 
 def main():
-    args = parse_and_validate_args(
-        extra_args_provider=add_offline_inference_args,
-        args_defaults={'no_load_rng': True, 'no_load_optim': True},
-    )
+    # Validate args in inference mode, like the other inference entry points: validate_args()
+    # accepts inference-only settings such as --fp8-param-gather without a distributed optimizer
+    # only when grad is disabled. Only parsing is wrapped: the high-level API runs the engine loop
+    # on a runtime thread, which does not inherit inference mode, so the engine state built below
+    # must not be created as inference tensors.
+    with torch.inference_mode():
+        args = parse_and_validate_args(
+            extra_args_provider=add_offline_inference_args,
+            args_defaults={'no_load_rng': True, 'no_load_optim': True},
+        )
+    set_run_config(inference_config_from_args(args))
     initialize_megatron()
     _validate_high_level_api_args(args)
 
@@ -277,7 +284,7 @@ def main():
     logging.basicConfig(level=level, force=True)
     configure_nvtx_profiling(True)
 
-    tokenizer = build_tokenizer(args)
+    tokenizer = get_tokenizer()
     torch.cuda.reset_peak_memory_stats()
 
     sampling_params = SamplingParams(

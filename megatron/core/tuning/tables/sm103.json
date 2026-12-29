@@ -1,0 +1,1022 @@
+{
+ "arch": "sm103",
+ "kernels": {
+  "_bmm_chunk_bwd_kernel": {
+   "chunk_size=128|K=128|torch.bfloat16|torch.float32|torch.bfloat16|torch.float32": {
+    "kwargs": {
+     "BLOCK_SIZE_CS": 32,
+     "BLOCK_SIZE_M": 128,
+     "BLOCK_SIZE_N": 128
+    },
+    "num_stages": 4,
+    "num_warps": 4
+   }
+  },
+  "_bmm_chunk_fwd_kernel": {
+   "chunk_size=128|K=128|IS_CAUSAL=False|torch.bfloat16|torch.bfloat16|torch.float32": {
+    "kwargs": {
+     "BLOCK_SIZE_K": 32,
+     "BLOCK_SIZE_M": 128,
+     "BLOCK_SIZE_N": 128
+    },
+    "num_stages": 4,
+    "num_warps": 4
+   }
+  },
+  "_chunk_cumsum_bwd_kernel": {
+   "chunk_size=128|nheads=128|torch.float32|torch.float32|torch.bfloat16|torch.float32|torch.float32|torch.bfloat16|torch.float32|torch.float32": {
+    "kwargs": {
+     "BLOCK_SIZE_H": 16
+    },
+    "num_stages": 3,
+    "num_warps": 4
+   }
+  },
+  "_chunk_cumsum_fwd_kernel": {
+   "chunk_size=128|nheads=128|torch.bfloat16|torch.float32|torch.float32|torch.float32|torch.float32": {
+    "kwargs": {
+     "BLOCK_SIZE_H": 8
+    },
+    "num_stages": 3,
+    "num_warps": 4
+   }
+  },
+  "_chunk_scan_bwd_dc_kernel": {
+   "chunk_size=128|dstate=128|hdim=64|torch.bfloat16|torch.bfloat16|torch.bfloat16|torch.float32|torch.float32|torch.float32": {
+    "kwargs": {
+     "BLOCK_SIZE_M": 64,
+     "BLOCK_SIZE_N": 128
+    },
+    "num_stages": 3,
+    "num_warps": 4
+   }
+  },
+  "_chunk_scan_bwd_dcb_kernel": {
+   "chunk_size=128|hdim=64|torch.bfloat16|torch.bfloat16|torch.float32|torch.float32|torch.float32": {
+    "kwargs": {
+     "BLOCK_SIZE_M": 32,
+     "BLOCK_SIZE_N": 32
+    },
+    "num_stages": 3,
+    "num_warps": 4
+   }
+  },
+  "_chunk_scan_bwd_ddAcs_stable_kernel": {
+   "chunk_size=128|hdim=64|torch.bfloat16|torch.bfloat16|torch.float32|torch.float32|torch.float32|torch.float32": {
+    "kwargs": {
+     "BLOCK_SIZE_M": 64,
+     "BLOCK_SIZE_N": 32
+    },
+    "num_stages": 3,
+    "num_warps": 4
+   }
+  },
+  "_chunk_scan_bwd_dstates_kernel": {
+   "hdim=64|dstate=128|chunk_size=128|torch.bfloat16|torch.bfloat16|torch.float32|torch.float32": {
+    "kwargs": {
+     "BLOCK_SIZE_K": 32,
+     "BLOCK_SIZE_M": 64,
+     "BLOCK_SIZE_N": 64
+    },
+    "num_stages": 4,
+    "num_warps": 2
+   }
+  },
+  "_chunk_scan_bwd_dz_kernel": {
+   "chunk_size=128|hdim=64|torch.bfloat16|torch.bfloat16|torch.bfloat16|torch.bfloat16|torch.bfloat16|torch.bfloat16|torch.bfloat16|torch.float32": {
+    "kwargs": {
+     "BLOCK_SIZE_M": 64
+    },
+    "num_stages": 3,
+    "num_warps": 4
+   }
+  },
+  "_chunk_scan_chunk_state_bwd_dx_kernel": {
+   "chunk_size=128|hdim=64|dstate=128|torch.bfloat16|torch.float32|torch.bfloat16|torch.float32|torch.float32|torch.bfloat16|torch.bfloat16|torch.bfloat16|torch.bfloat16|torch.float32|torch.float32": {
+    "kwargs": {
+     "BLOCK_SIZE_K": 32,
+     "BLOCK_SIZE_M": 64,
+     "BLOCK_SIZE_N": 64
+    },
+    "num_stages": 4,
+    "num_warps": 4
+   }
+  },
+  "_chunk_scan_fwd_kernel": {
+   "chunk_size=128|hdim=64|dstate=128|IS_CAUSAL=True|torch.float32|torch.bfloat16|torch.bfloat16|torch.bfloat16|torch.bfloat16|torch.float32|torch.float32|torch.bfloat16|torch.bfloat16|torch.bfloat16": {
+    "kwargs": {
+     "BLOCK_SIZE_K": 32,
+     "BLOCK_SIZE_M": 32,
+     "BLOCK_SIZE_N": 64
+    },
+    "num_stages": 5,
+    "num_warps": 2
+   }
+  },
+  "_chunk_state_bwd_db_kernel": {
+   "chunk_size=128|dstate=128|hdim=64|torch.bfloat16|torch.bfloat16|torch.bfloat16|torch.float32|torch.float32|torch.float32|torch.float32": {
+    "kwargs": {
+     "BLOCK_SIZE_M": 64,
+     "BLOCK_SIZE_N": 128
+    },
+    "num_stages": 3,
+    "num_warps": 4
+   }
+  },
+  "_chunk_state_fwd_kernel": {
+   "hdim=64|dstate=128|chunk_size=128|torch.bfloat16|torch.bfloat16|torch.float32|torch.float32|torch.float32": {
+    "kwargs": {
+     "BLOCK_SIZE_K": 32,
+     "BLOCK_SIZE_M": 64,
+     "BLOCK_SIZE_N": 64
+    },
+    "num_stages": 4,
+    "num_warps": 2
+   }
+  },
+  "_state_passing_bwd_kernel": {
+   "dim=8192|torch.float32|torch.float32|torch.float32|torch.bfloat16|torch.float32|torch.bfloat16": {
+    "kwargs": {
+     "BLOCK_SIZE": 512
+    },
+    "num_stages": 3,
+    "num_warps": 4
+   }
+  },
+  "_state_passing_fwd_kernel": {
+   "dim=8192|torch.float32|torch.bfloat16|torch.float32|torch.float32": {
+    "kwargs": {
+     "BLOCK_SIZE": 512
+    },
+    "num_stages": 3,
+    "num_warps": 4
+   },
+   "dim=8192|torch.float32|torch.float32|torch.float32|torch.float32": {
+    "kwargs": {
+     "BLOCK_SIZE": 512
+    },
+    "num_stages": 3,
+    "num_warps": 4
+   }
+  },
+  "cudnn.linear_attention.cutile.kernels.common.l2norm_bwd_kernel": {
+   "l2norm_bwd_kernel|128|128|32|bfloat16|0": {
+    "num_worker_warps": 4,
+    "occupancy": 4
+   },
+   "l2norm_bwd_kernel|128|128|32|bfloat16|1": {
+    "num_worker_warps": 4,
+    "occupancy": 4
+   },
+   "l2norm_bwd_kernel|128|128|32|float16|0": {
+    "num_worker_warps": 4,
+    "occupancy": 4
+   },
+   "l2norm_bwd_kernel|128|128|32|float16|1": {
+    "num_worker_warps": 4,
+    "occupancy": 4
+   },
+   "l2norm_bwd_kernel|64|64|32|bfloat16|0": {
+    "num_worker_warps": 4,
+    "occupancy": 8
+   },
+   "l2norm_bwd_kernel|64|64|32|bfloat16|1": {
+    "num_worker_warps": 4,
+    "occupancy": 8
+   },
+   "l2norm_bwd_kernel|64|64|32|float16|0": {
+    "num_worker_warps": 4,
+    "occupancy": 8
+   },
+   "l2norm_bwd_kernel|64|64|32|float16|1": {
+    "num_worker_warps": 4,
+    "occupancy": 8
+   },
+   "*": {
+    "num_worker_warps": 4,
+    "occupancy": 4
+   }
+  },
+  "cudnn.linear_attention.cutile.kernels.common.l2norm_fwd_kernel": {
+   "l2norm_fwd_kernel|128|128|32|bfloat16": {
+    "num_worker_warps": 4,
+    "occupancy": 8
+   },
+   "l2norm_fwd_kernel|128|128|32|float16": {
+    "num_worker_warps": 4,
+    "occupancy": 8
+   },
+   "l2norm_fwd_kernel|64|64|32|bfloat16": {
+    "num_worker_warps": 4,
+    "occupancy": 8
+   },
+   "l2norm_fwd_kernel|64|64|32|float16": {
+    "num_worker_warps": 4,
+    "occupancy": 8
+   },
+   "*": {
+    "num_worker_warps": 4,
+    "occupancy": 8
+   }
+  },
+  "cudnn.linear_attention.cutile.kernels.gdn.chunk_bwd_kernel_dqkwg": {
+   "16|16|128|128|64|64|64|1|0|1|1|bfloat16": {
+    "num_worker_warps": 4,
+    "occupancy": 1
+   },
+   "16|16|128|128|64|64|64|1|0|1|1|float16": {
+    "num_worker_warps": 4,
+    "occupancy": 4
+   },
+   "32|32|128|128|64|64|64|1|0|1|1|bfloat16": {
+    "num_worker_warps": 4,
+    "occupancy": 1
+   },
+   "32|32|128|128|64|64|64|1|0|1|1|float16": {
+    "num_worker_warps": 4,
+    "occupancy": 1
+   },
+   "32|32|64|64|64|64|64|1|0|1|1|bfloat16": {
+    "num_worker_warps": 4,
+    "occupancy": 1
+   },
+   "32|32|64|64|64|64|64|1|0|1|1|float16": {
+    "num_worker_warps": 4,
+    "occupancy": 1
+   },
+   "*": {
+    "num_worker_warps": 4,
+    "occupancy": 1
+   }
+  },
+  "cudnn.linear_attention.cutile.kernels.gdn.chunk_bwd_kernel_dv_local": {
+   "16|16|128|128|64|64|64|1|0|0|bfloat16": {
+    "num_worker_warps": 4,
+    "occupancy": 4
+   },
+   "16|16|128|128|64|64|64|1|0|0|float16": {
+    "num_worker_warps": 4,
+    "occupancy": 4
+   },
+   "32|32|128|128|64|64|64|1|0|0|bfloat16": {
+    "num_worker_warps": 4,
+    "occupancy": 4
+   },
+   "32|32|128|128|64|64|64|1|0|0|float16": {
+    "num_worker_warps": 4,
+    "occupancy": 4
+   },
+   "32|32|64|64|64|64|64|1|0|0|bfloat16": {
+    "num_worker_warps": 8,
+    "occupancy": 4
+   },
+   "32|32|64|64|64|64|64|1|0|0|float16": {
+    "num_worker_warps": 8,
+    "occupancy": 4
+   },
+   "*": {
+    "num_worker_warps": 4,
+    "occupancy": 4
+   }
+  },
+  "cudnn.linear_attention.cutile.kernels.gdn.chunk_fwd_kernel_o": {
+   "16|16|128|128|64|64|64|1|0|1|bfloat16": {
+    "num_worker_warps": 8,
+    "occupancy": 4
+   },
+   "16|16|128|128|64|64|64|1|0|1|float16": {
+    "num_worker_warps": 8,
+    "occupancy": 4
+   },
+   "32|32|128|128|64|64|64|1|0|1|bfloat16": {
+    "num_worker_warps": 8,
+    "occupancy": 4
+   },
+   "32|32|128|128|64|64|64|1|0|1|float16": {
+    "num_worker_warps": 8,
+    "occupancy": 4
+   },
+   "32|32|64|64|64|64|64|1|0|1|bfloat16": {
+    "num_worker_warps": 4,
+    "occupancy": 4
+   },
+   "32|32|64|64|64|64|64|1|0|1|float16": {
+    "num_worker_warps": 8,
+    "occupancy": 4
+   },
+   "*": {
+    "num_worker_warps": 8,
+    "occupancy": 4
+   }
+  },
+  "cudnn.linear_attention.cutile.kernels.gdn.chunk_gated_delta_rule_bwd_kernel_dhu_blockdim64": {
+   "16|16|128|128|64|64|1|0|1|bfloat16": {
+    "num_worker_warps": 4,
+    "occupancy": 4
+   },
+   "16|16|128|128|64|64|1|0|1|float16": {
+    "num_worker_warps": 8,
+    "occupancy": 4
+   },
+   "32|32|128|128|64|64|1|0|1|bfloat16": {
+    "num_worker_warps": 4,
+    "occupancy": 4
+   },
+   "32|32|128|128|64|64|1|0|1|float16": {
+    "num_worker_warps": 4,
+    "occupancy": 1
+   },
+   "32|32|64|64|64|64|1|0|1|bfloat16": {
+    "num_worker_warps": 4,
+    "occupancy": 1
+   },
+   "32|32|64|64|64|64|1|0|1|float16": {
+    "num_worker_warps": 4,
+    "occupancy": 1
+   },
+   "*": {
+    "num_worker_warps": 4,
+    "occupancy": 4
+   }
+  },
+  "cudnn.linear_attention.cutile.kernels.gdn.chunk_gated_delta_rule_fwd_kernel_h_blockdim64": {
+   "16|16|128|128|64|32|1|0|0|0|1|1|bfloat16": {
+    "num_worker_warps": 4,
+    "occupancy": 1
+   },
+   "16|16|128|128|64|32|1|0|0|0|1|1|float16": {
+    "num_worker_warps": 4,
+    "occupancy": 1
+   },
+   "16|16|128|128|64|32|1|0|0|1|1|1|bfloat16": {
+    "num_worker_warps": 4,
+    "occupancy": 1
+   },
+   "16|16|128|128|64|32|1|0|0|1|1|1|float16": {
+    "num_worker_warps": 4,
+    "occupancy": 1
+   },
+   "16|16|128|128|64|64|1|0|0|0|1|1|bfloat16": {
+    "num_worker_warps": 8,
+    "occupancy": 1
+   },
+   "16|16|128|128|64|64|1|0|0|0|1|1|float16": {
+    "num_worker_warps": 8,
+    "occupancy": 1
+   },
+   "16|16|128|128|64|64|1|0|0|1|1|1|bfloat16": {
+    "num_worker_warps": 4,
+    "occupancy": 1
+   },
+   "16|16|128|128|64|64|1|0|0|1|1|1|float16": {
+    "num_worker_warps": 4,
+    "occupancy": 1
+   },
+   "32|32|128|128|64|64|1|0|0|0|1|1|bfloat16": {
+    "num_worker_warps": 4,
+    "occupancy": 1
+   },
+   "32|32|128|128|64|64|1|0|0|0|1|1|float16": {
+    "num_worker_warps": 8,
+    "occupancy": 1
+   },
+   "32|32|128|128|64|64|1|0|0|1|1|1|bfloat16": {
+    "num_worker_warps": 4,
+    "occupancy": 1
+   },
+   "32|32|128|128|64|64|1|0|0|1|1|1|float16": {
+    "num_worker_warps": 4,
+    "occupancy": 1
+   },
+   "32|32|64|64|64|32|1|0|0|0|1|1|bfloat16": {
+    "num_worker_warps": 8,
+    "occupancy": 1
+   },
+   "32|32|64|64|64|32|1|0|0|0|1|1|float16": {
+    "num_worker_warps": 4,
+    "occupancy": 1
+   },
+   "32|32|64|64|64|32|1|0|0|1|1|1|bfloat16": {
+    "num_worker_warps": 4,
+    "occupancy": 1
+   },
+   "32|32|64|64|64|32|1|0|0|1|1|1|float16": {
+    "num_worker_warps": 4,
+    "occupancy": 1
+   },
+   "*": {
+    "num_worker_warps": 4,
+    "occupancy": 1
+   }
+  },
+  "cudnn.linear_attention.cutile.kernels.gdn.chunk_gated_delta_rule_fwd_kkt_solve_kernel": {
+   "16|16|128|64|16|64|1|bfloat16": {
+    "num_worker_warps": 4,
+    "occupancy": 4
+   },
+   "16|16|128|64|16|64|1|float16": {
+    "num_worker_warps": 4,
+    "occupancy": 4
+   },
+   "32|32|128|64|16|64|1|bfloat16": {
+    "num_worker_warps": 4,
+    "occupancy": 4
+   },
+   "32|32|128|64|16|64|1|float16": {
+    "num_worker_warps": 4,
+    "occupancy": 4
+   },
+   "32|32|64|64|16|64|1|bfloat16": {
+    "num_worker_warps": 4,
+    "occupancy": 4
+   },
+   "32|32|64|64|16|64|1|float16": {
+    "num_worker_warps": 4,
+    "occupancy": 4
+   },
+   "*": {
+    "num_worker_warps": 4,
+    "occupancy": 4
+   }
+  },
+  "cudnn.linear_attention.cutile.kernels.gdn.prepare_wy_repr_bwd_kernel": {
+   "16|16|128|128|64|64|64|1|bfloat16": {
+    "num_worker_warps": 4,
+    "occupancy": 4
+   },
+   "16|16|128|128|64|64|64|1|float16": {
+    "num_worker_warps": 8,
+    "occupancy": 4
+   },
+   "32|32|128|128|64|64|64|1|bfloat16": {
+    "num_worker_warps": 4,
+    "occupancy": 1
+   },
+   "32|32|128|128|64|64|64|1|float16": {
+    "num_worker_warps": 8,
+    "occupancy": 1
+   },
+   "32|32|64|64|64|64|64|1|bfloat16": {
+    "num_worker_warps": 8,
+    "occupancy": 4
+   },
+   "32|32|64|64|64|64|64|1|float16": {
+    "num_worker_warps": 8,
+    "occupancy": 1
+   },
+   "*": {
+    "num_worker_warps": 8,
+    "occupancy": 4
+   }
+  },
+  "cudnn.linear_attention.cutile.kernels.gdn.recompute_w_u_fwd_kernel": {
+   "16|16|128|128|64|64|64|1|bfloat16": {
+    "num_worker_warps": 8,
+    "occupancy": 4
+   },
+   "16|16|128|128|64|64|64|1|float16": {
+    "num_worker_warps": 8,
+    "occupancy": 4
+   },
+   "32|32|128|128|64|64|64|1|bfloat16": {
+    "num_worker_warps": 4,
+    "occupancy": 4
+   },
+   "32|32|128|128|64|64|64|1|float16": {
+    "num_worker_warps": 4,
+    "occupancy": 4
+   },
+   "32|32|64|64|64|64|64|1|bfloat16": {
+    "num_worker_warps": 4,
+    "occupancy": 4
+   },
+   "32|32|64|64|64|64|64|1|float16": {
+    "num_worker_warps": 4,
+    "occupancy": 4
+   },
+   "*": {
+    "num_worker_warps": 8,
+    "occupancy": 4
+   }
+  },
+  "cudnn.linear_attention.cutile.kernels.kda.chunk_gla_fwd_kernel_o": {
+   "chunk_gla_fwd_kernel_o|16|16|128|128|64|64|128|1|bfloat16": {
+    "num_worker_warps": 4,
+    "occupancy": 1
+   },
+   "chunk_gla_fwd_kernel_o|16|16|128|128|64|64|128|1|float16": {
+    "num_worker_warps": 4,
+    "occupancy": 4
+   },
+   "chunk_gla_fwd_kernel_o|32|32|128|128|64|64|128|1|bfloat16": {
+    "num_worker_warps": 4,
+    "occupancy": 2
+   },
+   "chunk_gla_fwd_kernel_o|32|32|128|128|64|64|128|1|float16": {
+    "num_worker_warps": 4,
+    "occupancy": 2
+   },
+   "chunk_gla_fwd_kernel_o|32|32|64|64|64|64|128|1|bfloat16": {
+    "num_worker_warps": 4,
+    "occupancy": 2
+   },
+   "chunk_gla_fwd_kernel_o|32|32|64|64|64|64|128|1|float16": {
+    "num_worker_warps": 4,
+    "occupancy": 2
+   },
+   "*": {
+    "num_worker_warps": 4,
+    "occupancy": 2
+   }
+  },
+  "cudnn.linear_attention.cutile.kernels.kda.chunk_kda_fwd_kernel_inter_diag_compute_solve": {
+   "chunk_kda_fwd_kernel_inter_diag_compute_solve|16|16|128|64|32|128|1|bfloat16|0": {
+    "num_worker_warps": 8,
+    "occupancy": 4
+   },
+   "chunk_kda_fwd_kernel_inter_diag_compute_solve|16|16|128|64|32|128|1|float16|0": {
+    "num_worker_warps": 8,
+    "occupancy": 3
+   },
+   "chunk_kda_fwd_kernel_inter_diag_compute_solve|32|32|128|64|32|128|1|bfloat16|0": {
+    "num_worker_warps": 4,
+    "occupancy": 4
+   },
+   "chunk_kda_fwd_kernel_inter_diag_compute_solve|32|32|128|64|32|128|1|float16|0": {
+    "num_worker_warps": 4,
+    "occupancy": 4
+   },
+   "chunk_kda_fwd_kernel_inter_diag_compute_solve|32|32|64|64|32|64|1|bfloat16|0": {
+    "num_worker_warps": 4,
+    "occupancy": 4
+   },
+   "chunk_kda_fwd_kernel_inter_diag_compute_solve|32|32|64|64|32|64|1|float16|0": {
+    "num_worker_warps": 4,
+    "occupancy": 4
+   },
+   "*": {
+    "num_worker_warps": 4,
+    "occupancy": 4
+   }
+  },
+  "cudnn.linear_attention.cutile.kernels.kda.chunk_kda_fwd_kernel_inter_solve_fused": {
+   "chunk_kda_fwd_kernel_inter_solve_fused|16|16|128|64|32|2|1|1|bfloat16": {
+    "num_worker_warps": 4,
+    "occupancy": 2
+   },
+   "chunk_kda_fwd_kernel_inter_solve_fused|16|16|128|64|32|2|1|1|float16": {
+    "num_worker_warps": 4,
+    "occupancy": 2
+   },
+   "chunk_kda_fwd_kernel_inter_solve_fused|32|32|128|64|32|2|1|1|bfloat16": {
+    "num_worker_warps": 4,
+    "occupancy": 4
+   },
+   "chunk_kda_fwd_kernel_inter_solve_fused|32|32|128|64|32|2|1|1|float16": {
+    "num_worker_warps": 4,
+    "occupancy": 4
+   },
+   "chunk_kda_fwd_kernel_inter_solve_fused|32|32|64|64|32|2|1|1|bfloat16": {
+    "num_worker_warps": 4,
+    "occupancy": 4
+   },
+   "chunk_kda_fwd_kernel_inter_solve_fused|32|32|64|64|32|2|1|1|float16": {
+    "num_worker_warps": 4,
+    "occupancy": 4
+   },
+   "*": {
+    "num_worker_warps": 4,
+    "occupancy": 4
+   }
+  },
+  "cudnn.linear_attention.cutile.kernels.kda.recompute_w_u_fwd_kda_kernel": {
+   "recompute_w_u_fwd_kda_kernel|16|16|128|128|64|32|32|0|1|bfloat16": {
+    "num_worker_warps": 4,
+    "occupancy": 8
+   },
+   "recompute_w_u_fwd_kda_kernel|16|16|128|128|64|32|32|0|1|float16": {
+    "num_worker_warps": 4,
+    "occupancy": 4
+   },
+   "recompute_w_u_fwd_kda_kernel|16|16|128|128|64|32|32|1|1|bfloat16": {
+    "num_worker_warps": 4,
+    "occupancy": 8
+   },
+   "recompute_w_u_fwd_kda_kernel|16|16|128|128|64|32|32|1|1|float16": {
+    "num_worker_warps": 4,
+    "occupancy": 1
+   },
+   "recompute_w_u_fwd_kda_kernel|32|32|128|128|64|32|32|0|1|bfloat16": {
+    "num_worker_warps": 4,
+    "occupancy": 8
+   },
+   "recompute_w_u_fwd_kda_kernel|32|32|128|128|64|32|32|0|1|float16": {
+    "num_worker_warps": 4,
+    "occupancy": 8
+   },
+   "recompute_w_u_fwd_kda_kernel|32|32|128|128|64|32|32|1|1|bfloat16": {
+    "num_worker_warps": 4,
+    "occupancy": 4
+   },
+   "recompute_w_u_fwd_kda_kernel|32|32|128|128|64|32|32|1|1|float16": {
+    "num_worker_warps": 4,
+    "occupancy": 4
+   },
+   "recompute_w_u_fwd_kda_kernel|32|32|64|64|64|32|32|0|1|bfloat16": {
+    "num_worker_warps": 4,
+    "occupancy": 8
+   },
+   "recompute_w_u_fwd_kda_kernel|32|32|64|64|64|32|32|0|1|float16": {
+    "num_worker_warps": 4,
+    "occupancy": 8
+   },
+   "*": {
+    "num_worker_warps": 4,
+    "occupancy": 8
+   }
+  },
+  "megatron.core.fusions.fused_mhc_kernels._triton_h_agg_fwd_kernel": {
+   "*": {
+    "kwargs": {
+     "BLOCK_C": 512,
+     "BLOCK_S": 4
+    },
+    "num_stages": 3,
+    "num_warps": 8
+   }
+  },
+  "megatron.core.fusions.fused_mhc_kernels._triton_hpb_bwd_g_hp_hr_kernel": {
+   "*": {
+    "kwargs": {
+     "BLOCK_C": 256,
+     "BLOCK_S": 4
+    },
+    "num_stages": 3,
+    "num_warps": 4
+   }
+  },
+  "megatron.core.fusions.fused_mhc_kernels._triton_hpb_bwd_g_x_orig_kernel": {
+   "*": {
+    "kwargs": {
+     "BLOCK_C": 256,
+     "BLOCK_S": 4
+    },
+    "num_stages": 3,
+    "num_warps": 4
+   }
+  },
+  "megatron.core.fusions.fused_mhc_kernels._triton_hpb_fwd_kernel": {
+   "*": {
+    "kwargs": {
+     "BLOCK_C": 512,
+     "BLOCK_S": 1
+    },
+    "num_stages": 3,
+    "num_warps": 2
+   },
+   "C=2688|N=4|torch.bfloat16|torch.bfloat16|torch.bfloat16|torch.bfloat16|torch.bfloat16|torch.bfloat16": {
+    "kwargs": {
+     "BLOCK_C": 128,
+     "BLOCK_S": 4
+    },
+    "num_stages": 3,
+    "num_warps": 2
+   }
+  },
+  "megatron.core.fusions.fused_mhc_kernels._triton_sinkhorn_bwd_kernel": {
+   "*": {
+    "kwargs": {},
+    "num_stages": 3,
+    "num_warps": 1
+   }
+  },
+  "megatron.core.fusions.fused_mhc_kernels._triton_sinkhorn_fwd_kernel": {
+   "*": {
+    "kwargs": {},
+    "num_stages": 3,
+    "num_warps": 1
+   }
+  },
+  "megatron.core.fusions.fused_mla_yarn_rope_apply._mla_rope_bwd_inplace_kernel": {
+   "*": {
+    "kwargs": {
+     "BLOCK_H": 32
+    },
+    "num_stages": 3,
+    "num_warps": 4
+   },
+   "emb_dim=64|head_num=128|torch.bfloat16|torch.bfloat16|torch.bfloat16|torch.int32": {
+    "kwargs": {
+     "BLOCK_H": 128
+    },
+    "num_stages": 3,
+    "num_warps": 4
+   },
+   "emb_dim=64|head_num=16|torch.bfloat16|torch.bfloat16|torch.bfloat16": {
+    "kwargs": {
+     "BLOCK_H": 16
+    },
+    "num_stages": 3,
+    "num_warps": 4
+   },
+   "emb_dim=64|head_num=16|torch.bfloat16|torch.bfloat16|torch.bfloat16|torch.int32": {
+    "kwargs": {
+     "BLOCK_H": 16
+    },
+    "num_stages": 3,
+    "num_warps": 4
+   },
+   "emb_dim=64|head_num=1|torch.bfloat16|torch.bfloat16|torch.bfloat16": {
+    "kwargs": {
+     "BLOCK_H": 8
+    },
+    "num_stages": 3,
+    "num_warps": 4
+   },
+   "emb_dim=64|head_num=1|torch.bfloat16|torch.bfloat16|torch.bfloat16|torch.int32": {
+    "kwargs": {
+     "BLOCK_H": 1
+    },
+    "num_stages": 3,
+    "num_warps": 4
+   },
+   "emb_dim=64|head_num=2|torch.bfloat16|torch.bfloat16|torch.bfloat16": {
+    "kwargs": {
+     "BLOCK_H": 8
+    },
+    "num_stages": 3,
+    "num_warps": 4
+   },
+   "emb_dim=64|head_num=2|torch.bfloat16|torch.bfloat16|torch.bfloat16|torch.int32": {
+    "kwargs": {
+     "BLOCK_H": 4
+    },
+    "num_stages": 3,
+    "num_warps": 4
+   },
+   "emb_dim=64|head_num=4|torch.bfloat16|torch.bfloat16|torch.bfloat16": {
+    "kwargs": {
+     "BLOCK_H": 8
+    },
+    "num_stages": 3,
+    "num_warps": 4
+   },
+   "emb_dim=64|head_num=4|torch.bfloat16|torch.bfloat16|torch.bfloat16|torch.int32": {
+    "kwargs": {
+     "BLOCK_H": 4
+    },
+    "num_stages": 3,
+    "num_warps": 4
+   },
+   "emb_dim=64|head_num=64|torch.bfloat16|torch.bfloat16|torch.bfloat16|torch.int32": {
+    "kwargs": {
+     "BLOCK_H": 64
+    },
+    "num_stages": 3,
+    "num_warps": 4
+   },
+   "emb_dim=64|head_num=8|torch.bfloat16|torch.bfloat16|torch.bfloat16": {
+    "kwargs": {
+     "BLOCK_H": 8
+    },
+    "num_stages": 3,
+    "num_warps": 4
+   },
+   "emb_dim=64|head_num=8|torch.bfloat16|torch.bfloat16|torch.bfloat16|torch.int32": {
+    "kwargs": {
+     "BLOCK_H": 8
+    },
+    "num_stages": 3,
+    "num_warps": 4
+   }
+  },
+  "megatron.core.fusions.fused_mla_yarn_rope_apply._mla_rope_bwd_kv_split_kernel": {
+   "*": {
+    "kwargs": {
+     "BLOCK_H": 4
+    },
+    "num_stages": 3,
+    "num_warps": 4
+   },
+   "emb_dim=64|k_dim=128|v_dim=128|head_num=128|torch.bfloat16|torch.bfloat16|torch.bfloat16|torch.bfloat16|torch.bfloat16|torch.bfloat16": {
+    "kwargs": {
+     "BLOCK_H": 64
+    },
+    "num_stages": 3,
+    "num_warps": 4
+   },
+   "emb_dim=64|k_dim=128|v_dim=128|head_num=128|torch.bfloat16|torch.bfloat16|torch.bfloat16|torch.bfloat16|torch.bfloat16|torch.bfloat16|torch.int32": {
+    "kwargs": {
+     "BLOCK_H": 64
+    },
+    "num_stages": 3,
+    "num_warps": 4
+   },
+   "emb_dim=64|k_dim=128|v_dim=128|head_num=16|torch.bfloat16|torch.bfloat16|torch.bfloat16|torch.bfloat16|torch.bfloat16|torch.bfloat16": {
+    "kwargs": {
+     "BLOCK_H": 8
+    },
+    "num_stages": 3,
+    "num_warps": 4
+   },
+   "emb_dim=64|k_dim=128|v_dim=128|head_num=16|torch.bfloat16|torch.bfloat16|torch.bfloat16|torch.bfloat16|torch.bfloat16|torch.bfloat16|torch.int32": {
+    "kwargs": {
+     "BLOCK_H": 8
+    },
+    "num_stages": 3,
+    "num_warps": 4
+   },
+   "emb_dim=64|k_dim=128|v_dim=128|head_num=1|torch.bfloat16|torch.bfloat16|torch.bfloat16|torch.bfloat16|torch.bfloat16|torch.bfloat16": {
+    "kwargs": {
+     "BLOCK_H": 1
+    },
+    "num_stages": 3,
+    "num_warps": 4
+   },
+   "emb_dim=64|k_dim=128|v_dim=128|head_num=1|torch.bfloat16|torch.bfloat16|torch.bfloat16|torch.bfloat16|torch.bfloat16|torch.bfloat16|torch.int32": {
+    "kwargs": {
+     "BLOCK_H": 1
+    },
+    "num_stages": 3,
+    "num_warps": 4
+   },
+   "emb_dim=64|k_dim=128|v_dim=128|head_num=2|torch.bfloat16|torch.bfloat16|torch.bfloat16|torch.bfloat16|torch.bfloat16|torch.bfloat16|torch.int32": {
+    "kwargs": {
+     "BLOCK_H": 2
+    },
+    "num_stages": 3,
+    "num_warps": 4
+   },
+   "emb_dim=64|k_dim=128|v_dim=128|head_num=32|torch.bfloat16|torch.bfloat16|torch.bfloat16|torch.bfloat16|torch.bfloat16|torch.bfloat16": {
+    "kwargs": {
+     "BLOCK_H": 16
+    },
+    "num_stages": 3,
+    "num_warps": 4
+   },
+   "emb_dim=64|k_dim=128|v_dim=128|head_num=32|torch.bfloat16|torch.bfloat16|torch.bfloat16|torch.bfloat16|torch.bfloat16|torch.bfloat16|torch.int32": {
+    "kwargs": {
+     "BLOCK_H": 16
+    },
+    "num_stages": 3,
+    "num_warps": 4
+   },
+   "emb_dim=64|k_dim=128|v_dim=128|head_num=64|torch.bfloat16|torch.bfloat16|torch.bfloat16|torch.bfloat16|torch.bfloat16|torch.bfloat16": {
+    "kwargs": {
+     "BLOCK_H": 8
+    },
+    "num_stages": 3,
+    "num_warps": 4
+   },
+   "emb_dim=64|k_dim=128|v_dim=128|head_num=64|torch.bfloat16|torch.bfloat16|torch.bfloat16|torch.bfloat16|torch.bfloat16|torch.bfloat16|torch.int32": {
+    "kwargs": {
+     "BLOCK_H": 8
+    },
+    "num_stages": 3,
+    "num_warps": 4
+   },
+   "emb_dim=64|k_dim=128|v_dim=128|head_num=8|torch.bfloat16|torch.bfloat16|torch.bfloat16|torch.bfloat16|torch.bfloat16|torch.bfloat16": {
+    "kwargs": {
+     "BLOCK_H": 8
+    },
+    "num_stages": 3,
+    "num_warps": 4
+   },
+   "emb_dim=64|k_dim=128|v_dim=128|head_num=8|torch.bfloat16|torch.bfloat16|torch.bfloat16|torch.bfloat16|torch.bfloat16|torch.bfloat16|torch.int32": {
+    "kwargs": {
+     "BLOCK_H": 8
+    },
+    "num_stages": 3,
+    "num_warps": 4
+   }
+  },
+  "megatron.core.fusions.fused_mla_yarn_rope_apply._mla_rope_fwd_inplace_kernel": {
+   "*": {
+    "kwargs": {
+     "BLOCK_H": 16
+    },
+    "num_stages": 3,
+    "num_warps": 4
+   },
+   "emb_dim=64|head_num=1|torch.bfloat16|torch.bfloat16|torch.bfloat16|torch.int32": {
+    "kwargs": {
+     "BLOCK_H": 1
+    },
+    "num_stages": 3,
+    "num_warps": 4
+   },
+   "emb_dim=64|head_num=2|torch.bfloat16|torch.bfloat16|torch.bfloat16|torch.int32": {
+    "kwargs": {
+     "BLOCK_H": 4
+    },
+    "num_stages": 3,
+    "num_warps": 4
+   },
+   "emb_dim=64|head_num=4|torch.bfloat16|torch.bfloat16|torch.bfloat16|torch.int32": {
+    "kwargs": {
+     "BLOCK_H": 4
+    },
+    "num_stages": 3,
+    "num_warps": 4
+   },
+   "emb_dim=64|head_num=8|torch.bfloat16|torch.bfloat16|torch.bfloat16": {
+    "kwargs": {
+     "BLOCK_H": 8
+    },
+    "num_stages": 3,
+    "num_warps": 4
+   },
+   "emb_dim=64|head_num=8|torch.bfloat16|torch.bfloat16|torch.bfloat16|torch.int32": {
+    "kwargs": {
+     "BLOCK_H": 8
+    },
+    "num_stages": 3,
+    "num_warps": 4
+   }
+  },
+  "megatron.core.fusions.fused_mla_yarn_rope_apply._mla_rope_fwd_kv_split_kernel": {
+   "*": {
+    "kwargs": {
+     "BLOCK_H": 8
+    },
+    "num_stages": 3,
+    "num_warps": 4
+   },
+   "emb_dim=64|k_dim=128|v_dim=128|head_num=128|torch.bfloat16|torch.bfloat16|torch.bfloat16|torch.bfloat16|torch.bfloat16|torch.bfloat16": {
+    "kwargs": {
+     "BLOCK_H": 128
+    },
+    "num_stages": 3,
+    "num_warps": 4
+   },
+   "emb_dim=64|k_dim=128|v_dim=128|head_num=128|torch.bfloat16|torch.bfloat16|torch.bfloat16|torch.bfloat16|torch.bfloat16|torch.bfloat16|torch.int32": {
+    "kwargs": {
+     "BLOCK_H": 128
+    },
+    "num_stages": 3,
+    "num_warps": 4
+   },
+   "emb_dim=64|k_dim=128|v_dim=128|head_num=16|torch.bfloat16|torch.bfloat16|torch.bfloat16|torch.bfloat16|torch.bfloat16|torch.bfloat16": {
+    "kwargs": {
+     "BLOCK_H": 16
+    },
+    "num_stages": 3,
+    "num_warps": 4
+   },
+   "emb_dim=64|k_dim=128|v_dim=128|head_num=1|torch.bfloat16|torch.bfloat16|torch.bfloat16|torch.bfloat16|torch.bfloat16|torch.bfloat16|torch.int32": {
+    "kwargs": {
+     "BLOCK_H": 1
+    },
+    "num_stages": 3,
+    "num_warps": 4
+   },
+   "emb_dim=64|k_dim=128|v_dim=128|head_num=2|torch.bfloat16|torch.bfloat16|torch.bfloat16|torch.bfloat16|torch.bfloat16|torch.bfloat16": {
+    "kwargs": {
+     "BLOCK_H": 4
+    },
+    "num_stages": 3,
+    "num_warps": 4
+   },
+   "emb_dim=64|k_dim=128|v_dim=128|head_num=32|torch.bfloat16|torch.bfloat16|torch.bfloat16|torch.bfloat16|torch.bfloat16|torch.bfloat16": {
+    "kwargs": {
+     "BLOCK_H": 32
+    },
+    "num_stages": 3,
+    "num_warps": 4
+   },
+   "emb_dim=64|k_dim=128|v_dim=128|head_num=32|torch.bfloat16|torch.bfloat16|torch.bfloat16|torch.bfloat16|torch.bfloat16|torch.bfloat16|torch.int32": {
+    "kwargs": {
+     "BLOCK_H": 32
+    },
+    "num_stages": 3,
+    "num_warps": 4
+   },
+   "emb_dim=64|k_dim=128|v_dim=128|head_num=64|torch.bfloat16|torch.bfloat16|torch.bfloat16|torch.bfloat16|torch.bfloat16|torch.bfloat16": {
+    "kwargs": {
+     "BLOCK_H": 128
+    },
+    "num_stages": 3,
+    "num_warps": 4
+   },
+   "emb_dim=64|k_dim=128|v_dim=128|head_num=64|torch.bfloat16|torch.bfloat16|torch.bfloat16|torch.bfloat16|torch.bfloat16|torch.bfloat16|torch.int32": {
+    "kwargs": {
+     "BLOCK_H": 64
+    },
+    "num_stages": 3,
+    "num_warps": 4
+   }
+  },
+  "megatron.core.ops.attention.csa.output_rope._mla_rope_reconstruct_output_kernel": {
+   "*": {
+    "kwargs": {
+     "BLOCK_H": 32
+    },
+    "num_stages": 3,
+    "num_warps": 4
+   }
+  }
+ },
+ "packages": {},
+ "source": "mamba_ssm kernels: nemotron_3_ultra 96-GPU recording, majority vote over ranks; megatron.core MLA RoPE and mHC kernels: two sweeps timing every candidate at 2k, 8k and 32k tokens, smallest worst-case slowdown; cudnn-frontend cuTile GDN/KDA and Q/K L2-norm launch hints: GB300 record sweep (cudnn-frontend#1735 hooks) over 8 shapes (T 512..8192, B 1..4, H 16/32, ragged, head dim 64/128) x bf16/fp16 x 15 repeats, use_qk_l2norm_in_kernel on; the launch key carries heads, head dims, tiles and dtype, not T or B, so every recorded key is listed with its majority over the 15 repeats (the recording keeps one winner per key per repeat, the last shape of the sweep that used it) and the wildcard is the majority over the head-dim-128 keys; megatron.core CSA output-RoPE reconstruction kernel: copied from sm100, not yet measured on sm103",
+ "triton": ""
+}

@@ -22,15 +22,19 @@ from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
 from datetime import datetime
 from functools import lru_cache, reduce, wraps
-from importlib.metadata import version
+from importlib.metadata import PackageNotFoundError, packages_distributions, version
+from importlib.util import find_spec
 from types import TracebackType
-from typing import Any, Callable, Dict, List, Optional, Tuple, Type, TypeVar, Union
+from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple, Type, TypeVar, Union
 
 import numpy
 import torch
 
 from megatron.core import config
-from megatron.core._rank_utils import log_single_rank
+from megatron.core._rank_utils import (  # pylint: disable=unused-import
+    log_single_rank,
+    set_default_log_ranks,
+)
 from megatron.core.package_info import __version__ as mcore_version
 
 try:
@@ -42,9 +46,10 @@ except ImportError:
     HAVE_DTENSOR = False
 
 from megatron.core import parallel_state
-from megatron.core.dist_checkpointing.mapping import ShardedTensor
+from megatron.core.dist_checkpointing.mapping import ShardedTensor, set_checkpoint_parameter_id
 
 try:
+    from packaging.version import InvalidVersion
     from packaging.version import Version as PkgVersion
 
     HAVE_PACKAGING = True
@@ -69,10 +74,12 @@ except Exception:
     # This is a WAR for building docs, where torch is not actually imported
     _torch_version = PkgVersion("0.0.0") if HAVE_PACKAGING else "0.0.0"
 _te_version = None
-_fa_version = None
+# One cached FlashAttention version per family (see get_fa_version); None if unreadable.
+_fa_versions: Dict[int, Optional["PkgVersion"]] = {}
 _flashinfer_version = None
 _mamba_ssm_version = None
 _causal_conv1d_version = None
+_emerging_optimizers_version = None
 
 
 _Wrapped = TypeVar('_Wrapped', bound=Callable)
@@ -353,36 +360,141 @@ def is_torch_min_version(version, check_equality=True):
     return get_torch_version() > PkgVersion(version)
 
 
-def get_fa_version():
-    """Get Flash attention version from __version__; if not available use pip's. Use caching."""
-    if not HAVE_PACKAGING:
-        raise ImportError(
-            "packaging is not installed. Please install it with `pip install packaging`."
-        )
+# The import packages Megatron loads FlashAttention 3 from, in the order it tries them, and the
+# distribution names the FlashAttention 3 builds have shipped under.
+_FA3_MODULES = ("flash_attn_3", "flashattn_hopper")
+_FA3_DISTRIBUTIONS = ("flash-attn-3", "flashattn-hopper")
 
-    def get_fa_version_str():
-        import flash_attn as fa
 
+def _check_fa_family(family):
+    if family not in (2, 3, 4):
+        raise ValueError(f"FlashAttention family must be 2, 3 or 4, not {family!r}.")
+
+
+def _fa_majors(family):
+    """The major versions a family's package reports: flash-attn is FA1 and FA2."""
+    return (1, 2) if family == 2 else (family,)
+
+
+def _distribution_version(name):
+    try:
+        return version(name)
+    except PackageNotFoundError:
+        return None
+
+
+def _module_present(name):
+    try:
+        return find_spec(name) is not None
+    except (ImportError, ValueError):
+        return False
+
+
+def _read_fa_version_str(family):
+    if family == 2:
+        try:
+            import flash_attn as fa
+        except ImportError:
+            return None
         if hasattr(fa, "__version__"):
             return str(fa.__version__)
-        else:
-            return version("flash-attn")
+        # An FA4-only install imports flash_attn as a namespace for flash_attn.cute, with no
+        # flash-attn distribution.
+        return _distribution_version("flash-attn")
+    if family == 3:
+        modules = [module for module in _FA3_MODULES if _module_present(module)]
+        if not modules:
+            return None
+        # A build's import package need not match its distribution name, so try the
+        # distributions that own these packages first, then the known FA3 distribution names.
+        owners = packages_distributions()
+        candidates = [dist for module in modules for dist in owners.get(module, ())]
+        for dist in dict.fromkeys(candidates + list(_FA3_DISTRIBUTIONS)):
+            if (version_str := _distribution_version(dist)) is not None:
+                return version_str
+        return None
+    return _distribution_version("flash-attn-4")
 
-    global _fa_version
-    if _fa_version is None:
-        _fa_version = PkgVersion(get_fa_version_str())
-    return _fa_version
 
+def get_fa_version(*, family=2):
+    """Get the installed version of one FlashAttention family, or None. Use caching.
 
-def is_fa_min_version(version, check_equality=True):
-    """Check if minimum version of `flash-attn` is installed."""
+    The FlashAttention generations are separate packages, each with its own version:
+
+    ======  ==================================  =================================
+    family  distribution                        import path
+    ======  ==================================  =================================
+    2       flash-attn (FA1 and FA2)            flash_attn
+    3       flash-attn-3, flashattn-hopper      flash_attn_3, flashattn_hopper
+    4       flash-attn-4                        flash_attn.cute
+    ======  ==================================  =================================
+
+    FA4 installs into the flash_attn namespace, but flash_attn.__version__ is FA2's version and
+    flash_attn.cute.__version__ is not FA4's, so family 4 reads the flash-attn-4 distribution.
+    Family 2 reads flash_attn.__version__, else the flash-attn distribution. Family 3 reads the
+    distribution of the FA3 build Megatron imports.
+
+    Args:
+        family: The FlashAttention generation, 2, 3 or 4. Keyword-only.
+
+    Returns:
+        The family's version, or None if that family is not installed or its version cannot be
+        read (or is not one of the family's major versions).
+
+    Raises:
+        ValueError: If family is not 2, 3 or 4.
+    """
     if not HAVE_PACKAGING:
         raise ImportError(
             "packaging is not installed. Please install it with `pip install packaging`."
         )
+    _check_fa_family(family)
+    if family not in _fa_versions:
+        fa_version = None
+        if (version_str := _read_fa_version_str(family)) is not None:
+            try:
+                fa_version = PkgVersion(version_str)
+            except InvalidVersion:
+                fa_version = None
+            if fa_version is not None and fa_version.major not in _fa_majors(family):
+                fa_version = None
+        _fa_versions[family] = fa_version
+    return _fa_versions[family]
+
+
+def is_fa_min_version(version, check_equality=True, *, family=2):
+    """Check if a minimum version of one FlashAttention family is installed.
+
+    Args:
+        version: The minimum version, such as "2.7.3" or "4.0.0b20". Its major version must
+            belong to family.
+        check_equality: Whether the minimum version itself passes.
+        family: The FlashAttention generation, 2 (flash-attn, the default), 3 or 4. Keyword-only.
+            See get_fa_version for the package each family reads.
+
+    Returns:
+        False if the family is not installed or its version cannot be read.
+
+    Raises:
+        ValueError: If family is not 2, 3 or 4, or version is not a version of that family.
+    """
+    if not HAVE_PACKAGING:
+        raise ImportError(
+            "packaging is not installed. Please install it with `pip install packaging`."
+        )
+    _check_fa_family(family)
+    min_version = PkgVersion(version)
+    if min_version.major not in _fa_majors(family):
+        raise ValueError(
+            f"{version} is not a FlashAttention {family} version. The FlashAttention families are "
+            "separate packages, so pass the family this version belongs to."
+        )
+    fa_version = get_fa_version(family=family)
+    if fa_version is None:
+        return False
     if check_equality:
-        return get_fa_version() >= PkgVersion(version)
-    return get_fa_version() > PkgVersion(version)
+        return fa_version >= min_version
+    return fa_version > min_version
 
 
 def get_mamba_version():
@@ -487,7 +599,45 @@ def is_flashinfer_min_version(version, check_equality=True):
     return flashinfer_version > PkgVersion(version)
 
 
-_VALID_DSA_KERNEL_BACKENDS = ("none", "tilelang", "cudnn")
+def get_emerging_optimizers_version():
+    """Get emerging_optimizers version from __version__; if not available use pip's. Use caching."""
+    if not HAVE_PACKAGING:
+        raise ImportError(
+            "packaging is not installed. Please install it with `pip install packaging`."
+        )
+
+    def get_emerging_optimizers_version_str():
+        import emerging_optimizers
+
+        if hasattr(emerging_optimizers, "__version__"):
+            return str(emerging_optimizers.__version__)
+        else:
+            # The distribution name is hyphenated even though the module is not.
+            return version("emerging-optimizers")
+
+    global _emerging_optimizers_version
+    if _emerging_optimizers_version is None:
+        _emerging_optimizers_version = PkgVersion(get_emerging_optimizers_version_str())
+    return _emerging_optimizers_version
+
+
+def is_emerging_optimizers_min_version(version, check_equality=True):
+    """Check if minimum version of `emerging_optimizers` is installed."""
+    if not HAVE_PACKAGING:
+        raise ImportError(
+            "packaging is not installed. Please install it with `pip install packaging`."
+        )
+    if check_equality:
+        return get_emerging_optimizers_version() >= PkgVersion(version)
+    return get_emerging_optimizers_version() > PkgVersion(version)
+
+
+# Values that select a fused kernel backend and therefore carry optional dependencies.
+_FUSED_DSA_KERNEL_BACKENDS = ("tilelang", "cudnn")
+# Values that select a DSA implementation needing no optional dependency: "none" plus the
+# DSA-over-GQA paths, which are written in PyTorch and Triton.
+_UNFUSED_DSA_KERNEL_BACKENDS = ("none", "min-memory-triton", "min-memory-torch", "reference")
+_VALID_DSA_KERNEL_BACKENDS = _UNFUSED_DSA_KERNEL_BACKENDS + _FUSED_DSA_KERNEL_BACKENDS
 
 
 def _missing_tilelang_dsa_kernel_dependencies() -> List[str]:
@@ -525,7 +675,7 @@ def _validate_dsa_kernel_backend_dependencies(dsa_kernel_backend: str) -> None:
         raise ValueError(
             "dsa_kernel_backend must be one of: " f"{', '.join(_VALID_DSA_KERNEL_BACKENDS)}."
         )
-    if dsa_kernel_backend == "none":
+    if dsa_kernel_backend in _UNFUSED_DSA_KERNEL_BACKENDS:
         return
     if not torch.cuda.is_available():
         raise ValueError(
@@ -627,6 +777,25 @@ def get_pg_rank(group=None):
     return group.rank()
 
 
+def cat_or_empty(parts: List[torch.Tensor], ref: torch.Tensor) -> torch.Tensor:
+    """Concatenate ``parts`` into one flat tensor, or return an empty tensor matching
+    ``ref``'s dtype and device when there is nothing to concatenate.
+
+    Typical use: the send buffer of an all_to_all whose input splits are all zero on
+    this rank, where ``torch.cat`` of an empty list would raise.
+
+    Args:
+        parts: Tensors to concatenate along dim 0 (may be empty).
+        ref: Tensor whose dtype and device the empty result should match.
+
+    Returns:
+        torch.Tensor: The concatenation, or an empty 1-D tensor.
+    """
+    if parts:
+        return torch.cat(parts)
+    return torch.empty(0, dtype=ref.dtype, device=ref.device)
+
+
 def get_pg_src_rank(group=None):
     """Calculate the global rank corresponding to the first local rank
     in the given process group.
@@ -717,6 +886,27 @@ class GlobalMemoryBuffer:
                 )
 
         return self.buffer[(name, dtype)][0:required_len].view(*tensor_shape)
+
+
+_GLOBAL_MEMORY_BUFFER: Optional[GlobalMemoryBuffer] = None
+
+
+def get_global_memory_buffer() -> GlobalMemoryBuffer:
+    """Return the process-wide GlobalMemoryBuffer, creating it on first use.
+
+    The buffer is scratch memory shared by every model in the process. It does not depend on any
+    process group, so it is available without ``parallel_state.initialize_model_parallel``.
+    """
+    global _GLOBAL_MEMORY_BUFFER
+    if _GLOBAL_MEMORY_BUFFER is None:
+        _GLOBAL_MEMORY_BUFFER = GlobalMemoryBuffer()
+    return _GLOBAL_MEMORY_BUFFER
+
+
+def destroy_global_memory_buffer() -> None:
+    """Drop the process-wide GlobalMemoryBuffer; the next use creates an empty one."""
+    global _GLOBAL_MEMORY_BUFFER
+    _GLOBAL_MEMORY_BUFFER = None
 
 
 def _kernel_make_viewless_tensor(inp, requires_grad):
@@ -825,6 +1015,22 @@ def safely_set_viewless_tensor_data(tensor, new_data_tensor):
     tensor.data = new_data_tensor
 
 
+def copy_parameter_metadata(destination: torch.Tensor, source: torch.Tensor) -> None:
+    """Copy dynamically attached Megatron metadata between parameters.
+
+    Megatron records sharding and refit metadata as public Python attributes.
+    Tensor subclasses use private attributes for their storage and quantization
+    implementation details; those must not leak into a replacement tensor.
+
+    Args:
+        destination: Tensor receiving the metadata.
+        source: Tensor whose metadata should be copied.
+    """
+    for name, value in vars(source).items():
+        if not name.startswith("_"):
+            setattr(destination, name, value)
+
+
 def init_method_normal(sigma):
     """Init method based on N(0, sigma)."""
     return functools.partial(torch.nn.init.normal_, mean=0.0, std=sigma)
@@ -859,6 +1065,8 @@ def mup_scaled_init_method_normal(sigma, num_layers, width_mult, multiplier=2.0)
 
 def log_on_each_pipeline_stage(
     logger: logging.Logger,
+    level: int,
+    msg: object,
     *args: Any,
     tp_group: Optional[torch.distributed.ProcessGroup] = None,
     dp_cp_group: Optional[torch.distributed.ProcessGroup] = None,
@@ -869,27 +1077,40 @@ def log_on_each_pipeline_stage(
     Args:
         logger (logging.Logger): The logger to write the logs
 
-        args (Tuple[Any]): All logging.Logger.log positional arguments
+        level (int): Logging level for the message.
+
+        msg (object): Message format string.
+
+        args (Tuple[Any]): Message format arguments.
 
         kwargs (Dict[str, Any]): All logging.Logger.log keyword arguments
     """
     assert torch.distributed.is_initialized()
 
+    if (tp_group is None) != (dp_cp_group is None):
+        raise ValueError("tp_group and dp_cp_group must be provided or not provided together")
+
+    if not logger.isEnabledFor(level):
+        return
+
     if tp_group is None and dp_cp_group is None:
         tp_rank = parallel_state.get_tensor_model_parallel_rank()
         dp_cp_rank = parallel_state.get_data_parallel_rank(with_context_parallel=True)
-    elif tp_group is not None and dp_cp_group is not None:
+    else:
+        assert tp_group is not None and dp_cp_group is not None
         tp_rank = tp_group.rank()
         dp_cp_rank = dp_cp_group.rank()
-    else:
-        raise ValueError("tp_group and dp_cp_group must be provided or not provided together")
 
     if tp_rank == 0 and dp_cp_rank == 0:
-        logger.log(*args, **kwargs)
+        logger.log(level, msg, *args, **kwargs)
 
 
 def check_param_hashes_across_dp_replicas(
-    model: List[torch.nn.Module], cross_check: bool = False
+    model: List[torch.nn.Module],
+    cross_check: bool = False,
+    *,
+    dp_group: Optional[torch.distributed.ProcessGroup] = None,
+    expt_dp_group: Optional[torch.distributed.ProcessGroup] = None,
 ) -> bool:
     """Computes hashes of all parameters in model, all-gathers hashes across DP replicas,
     and then checks for equality between the locally-computed hashes and those of other ranks.
@@ -898,15 +1119,34 @@ def check_param_hashes_across_dp_replicas(
     tensors from GPU to CPU first; as a result, this function is not intended to be called
     very frequently in the main training loop.
 
+    The DP replicas are given by the model's data-parallel groups. If neither group is passed,
+    the data-parallel groups of the global parallel state are used.
+
     Args:
         model (List[torch.nn.Module]): List of model chunks whose parameter hashes need to
             be checked.
         cross_check (bool): If true, will check whether hashes match across all DP replicas.
+        dp_group (torch.distributed.ProcessGroup, optional): The model's data-parallel
+            replicate group (``pg_collection.dp``), across which the hashes of non-expert
+            parameters are compared.
+        expt_dp_group (torch.distributed.ProcessGroup, optional): The model's expert
+            data-parallel replicate group (``pg_collection.expt_dp``), across which the hashes
+            of expert parameters (``param.allreduce`` is False) are compared. May be None for a
+            model without expert parameters.
 
     Returns:
         True if all param hashes match with corresponding hash on DP replica 0 or
         across all replicas if cross_check is enabled, False otherwise.
+
+    Raises:
+        ValueError: If a group is passed, but this rank holds non-expert parameters and
+            ``dp_group`` is None, or expert parameters and ``expt_dp_group`` is None.
     """
+    if dp_group is None and expt_dp_group is None:
+        # Migration fallback for callers that do not pass the model's groups: the replicate
+        # data-parallel groups of the global parallel state.
+        dp_group = parallel_state.get_data_parallel_group(with_gtp_remat=False)
+        expt_dp_group = parallel_state.get_expert_data_parallel_group(with_gtp_remat=False)
 
     # Compute per-parameter hashes on this rank.
     # Keep track of expert and non-expert parameters separately since they need to be
@@ -928,13 +1168,26 @@ def check_param_hashes_across_dp_replicas(
                 expert_params.append((model_chunk_id, param_name, param))
                 local_expert_param_hashes.append(param_hash)
 
+    # Before the first collective, make sure there is a group for each kind of parameter that
+    # this rank holds.
+    if non_expert_params and dp_group is None:
+        raise ValueError(
+            "check_param_hashes_across_dp_replicas: dp_group is None, but the model has "
+            "non-expert parameters; pass the model's pg_collection.dp."
+        )
+    if expert_params and expt_dp_group is None:
+        raise ValueError(
+            "check_param_hashes_across_dp_replicas: expt_dp_group is None, but the model has "
+            "expert parameters; pass the model's pg_collection.expt_dp."
+        )
+
     # Use data-modulo-expert parallel group to all-gather expert param hashes, regular
     # data-parallel group for non-expert param hashes.
     all_param_hashes_match = True
     for params, local_param_hashes, all_gather_group in zip(
         [non_expert_params, expert_params],
         [local_non_expert_param_hashes, local_expert_param_hashes],
-        [parallel_state.get_data_parallel_group(), parallel_state.get_expert_data_parallel_group()],
+        [dp_group, expt_dp_group],
     ):
         # Collect per-parameter hashes across all ranks in group.
         assert len(params) == len(local_param_hashes)
@@ -1008,8 +1261,11 @@ def make_tp_sharded_tensor_for_checkpoint(
 
     new_offsets.append((tp_axis + prepend_axis_num, tp_rank, tp_size))
 
-    if HAVE_DTENSOR and isinstance(tensor, DTensor):
-        # TP + FSDP2 sharding
+    is_torch_fsdp2_param = (
+        hasattr(tensor, "is_torch_fsdp2_param") and HAVE_DTENSOR and isinstance(tensor, DTensor)
+    )
+    if is_torch_fsdp2_param:
+        # When using FSDP2, every DP shard is a main replica.
         dp_replica_id = 0
         tensor = tensor._local_tensor
 
@@ -1022,10 +1278,55 @@ def make_tp_sharded_tensor_for_checkpoint(
             # FSDP2 shards axis 0 and TP shards some other axis
             new_offsets.append((prepend_axis_num, dp_rank, dp_size))
 
+    gtp_pad_length = 0  # overwritten below for GTP params
+
+    # GTP: a GTP param additionally shards out_features (axis 0) by 1/gtp_remat. Layer that
+    # split onto TP offset — mirrors make_sharded_tensors_for_checkpoint_with_gtp_remat so direct
+    # callers (e.g. VocabParallelEmbedding, which can't use that wrapper because it needs
+    # allow_shape_mismatch) still save GTP weights with correct global offsets/shape.
+    from megatron.core.tensor_parallel.gtp_api import HAVE_GTP
+
+    if HAVE_GTP:
+        from megatron.core.fp8_utils import is_float8tensor
+        from megatron.core.tensor_parallel.gtp_api import (
+            dequantize_gtp_native_fp8,
+            gtp_replica_rank,
+            is_gtp_param,
+        )
+
+        if is_gtp_param(tensor):
+            gtp_rank = get_pg_rank(tensor.group)
+            gtp_remat_size = get_pg_size(tensor.group)
+            if tp_axis == 0:
+                # same axis as TP → one composite axis-0 offset
+                new_offsets[0] = (
+                    prepend_axis_num,
+                    tp_rank * gtp_remat_size + gtp_rank,
+                    tp_size * gtp_remat_size,
+                )
+            else:
+                # GTP shards axis 0, TP shards a different axis → add a separate axis-0 offset
+                new_offsets.append((prepend_axis_num, gtp_rank, gtp_remat_size))
+            # Elect the writer over the gtp_remat-EXCLUDED DP group (its true replicas): the
+            # group stamped on the param by the caller's pg_collection, else the MPU globals.
+            dp_replica_id = gtp_replica_rank(tensor)
+            gtp_pad_length = getattr(tensor, "pad_length", 0)
+            # Native-FP8 GTP shard: the param IS a QuantizedTensor (reports a fake BF16 dtype
+            # over FP8 bytes). Dequantize to real BF16 so the checkpoint stores portable
+            # high-precision values, not raw FP8 bytes mislabeled as BF16. Offsets above were
+            # already read from the FP8 param's GTP attrs; shape is preserved by dequantize.
+            # dequantize_gtp_native_fp8 also handles older TE releases that reject subclasses.
+            if is_float8tensor(tensor):
+                fp8_param = tensor
+                tensor = dequantize_gtp_native_fp8(tensor)
+                set_checkpoint_parameter_id(tensor, fp8_param)
+                # Keep the legacy backlink for existing GTP checkpoint consumers.
+                tensor._gtp_dequant_src = fp8_param
+
     if replica_id is None:
         replica_id = (0, 0, dp_replica_id)
 
-    return ShardedTensor.from_rank_offsets(
+    sharded_tensor = ShardedTensor.from_rank_offsets(
         key,
         tensor,
         *prepend_offsets,
@@ -1034,6 +1335,101 @@ def make_tp_sharded_tensor_for_checkpoint(
         prepend_axis_num=prepend_axis_num,
         **kwargs,
     )
+    if is_torch_fsdp2_param:
+        # Marker used downstream for FSDP2-related logic, such as TP-DP
+        # sharding / loading for non-trivial parameters like SwiGLU.
+        sharded_tensor.is_torch_fsdp2_param = is_torch_fsdp2_param
+    # Plain attribute (not a ShardedTensor field, so DCP never serializes it): global_shape minus
+    # this gives the true unpadded dim0. Read later by grant_shape_mismatch_for_gtp_padding.
+    sharded_tensor.gtp_pad_length = gtp_pad_length
+    return sharded_tensor
+
+
+def resolve_gtp_pad_for_alignment(*, fp4=False, fp8_recipe=None, fp8=False):
+    """Map a training recipe to the GTP dim-0 alignment tile size.
+
+    Zero-dependency by design (no TE/GTP imports) -- must stay safe to call from checkpoint
+    loading in a non-GTP run, unlike importing generalized_tensor_parallelism.py or gtp_api.py's
+    non-HAVE_GTP symbols.
+    """
+    if fp4:
+        return 16
+    if fp8_recipe == "mxfp8":
+        return 32
+    if fp8:
+        return 16
+    # No MXFP8/NVFP4 tile-size requirement in this recipe -- pad only to the minimum
+    # gtp_remat_size needed for even AG/RS sharding, not a fixed quantization tile size.
+    return 1
+
+
+def grant_shape_mismatch_for_gtp_padding(
+    sharded_state_dict, checkpoint_dir, pad_for_alignment, sharded_strategy=None
+):
+    """Decide, per tensor, whether a checkpoint-vs-expected shape mismatch is GTP padding.
+
+    Reads the checkpoint's real on-disk shape and sets ``allow_shape_mismatch`` for every
+    tensor, GTP-tagged or plain -- narrowing GTP's blanket bypass to real padding, and letting a
+    non-GTP load recognize a GTP-padded checkpoint. A tensor that already has the flag set to
+    ``True`` is left untouched (granted for an unrelated reason, e.g. vocab padding).
+
+    The other 3 of these 4 (save, load) padding combinations can produce a shape difference
+    (an equal size always short-circuits below, regardless of cell)::
+
+        save \\ load     no pad              pads
+        no pad           declared==expected  declared(==dim0_unpadded) < expected
+        pads             declared > expected declared != expected (different pad amounts)
+
+    ``pad_for_alignment`` must come from the caller (the training recipe), not ``GTP_CONFIG`` --
+    that global is only set when GTP is active in *this* process.
+
+    ``sharded_strategy`` reads the checkpoint metadata; pass the strategy of the load that follows
+    so that both share its metadata cache. Defaults to the default load strategy.
+    """
+    from megatron.core.dist_checkpointing.dict_utils import nested_values
+
+    sharded_tensors = [v for v in nested_values(sharded_state_dict) if isinstance(v, ShardedTensor)]
+    if not sharded_tensors:
+        return
+
+    try:
+        from megatron.core.dist_checkpointing.serialization import load_tensors_metadata
+
+        checkpoint_metadata = load_tensors_metadata(str(checkpoint_dir), sharded_strategy)
+    except Exception as e:  # noqa: BLE001
+        logger.warning(
+            f"grant_shape_mismatch_for_gtp_padding: could not read metadata, "
+            f"skipping GTP padding check: {e}"
+        )
+        return
+
+    for sh_ten in sharded_tensors:
+        if sh_ten.allow_shape_mismatch:
+            continue  # already granted for an unrelated reason (e.g., vocab padding)
+        if sh_ten.key not in checkpoint_metadata:
+            continue  # let the normal load path raise its own "key missing" error
+        ckpt_shape = checkpoint_metadata[sh_ten.key].global_shape
+        # The GTP-padded axis is dim0 of the WEIGHT, not necessarily index 0 of global_shape --
+        # e.g. a PP-layer axis prepended via prepend_offsets/sharded_offsets shifts it to
+        # prepend_axis_num. The checkpoint-side ShardedTensor is metadata-only (its own
+        # prepend_axis_num is meaningless, always 0), so index both shapes by the live tensor's.
+        axis0 = sh_ten.prepend_axis_num
+        if axis0 >= len(ckpt_shape):
+            continue  # axis layout mismatch -- not a shape this function understands
+        ckpt_dim0 = int(ckpt_shape[axis0])
+        required_dim0 = int(sh_ten.global_shape[axis0])
+        if ckpt_dim0 == required_dim0:
+            continue  # no difference -- nothing to fix
+        dim0_unpadded = required_dim0 - int(getattr(sh_ten, "gtp_pad_length", 0))
+        # Valid padding: either an unpadded save (ckpt_dim0 == dim0_unpadded exactly), or an
+        # alignment-padded one (ckpt_dim0 a multiple of pad_for_alignment). At
+        # pad_for_alignment == 1 (bf16) every integer is "a multiple", so that disjunct is gated
+        # off there -- otherwise any ckpt_dim0 >= required_dim0 would pass as "padding".
+        is_valid_padding = ckpt_dim0 == dim0_unpadded or (
+            pad_for_alignment > 1 and ckpt_dim0 % pad_for_alignment == 0
+        )
+        # Padding only ever adds rows, so also require ckpt_dim0 >= dim0_unpadded.
+        sh_ten.allow_shape_mismatch = ckpt_dim0 >= dim0_unpadded and is_valid_padding
 
 
 def make_sharded_tensor_for_checkpoint(tensor, key, prepend_offsets=(), replica_id=None, **kwargs):
@@ -1051,6 +1447,18 @@ def make_sharded_tensor_for_checkpoint(tensor, key, prepend_offsets=(), replica_
             - dp_cp_group: Data parallel + context parallel group
               (default: None, falls back to parallel_state)
     """
+    # Sanity guard.
+    from megatron.core.tensor_parallel.gtp_api import HAVE_GTP
+
+    if HAVE_GTP:
+        from megatron.core.tensor_parallel.gtp_api import is_gtp_param
+
+        assert not is_gtp_param(tensor), (
+            f"GTP weight-remat param '{key}' reached make_sharded_tensor_for_checkpoint (the "
+            "replicated path); route GTP-sharded weights through "
+            "make_tp_sharded_tensor_for_checkpoint or make_sharded_tensors_for_checkpoint instead."
+        )
+
     # Pop group parameters from kwargs
     tp_group = kwargs.pop('tp_group', None)
     dp_cp_group = kwargs.pop('dp_cp_group', None)
@@ -1069,16 +1477,20 @@ def make_sharded_tensor_for_checkpoint(tensor, key, prepend_offsets=(), replica_
     dp_size = get_pg_size(dp_cp_group)
     dp_replica_id = get_pg_rank(dp_cp_group)
 
-    if HAVE_DTENSOR and isinstance(tensor, DTensor):
-        # FSDP2 sharding
+    is_torch_fsdp2_param = (
+        hasattr(tensor, "is_torch_fsdp2_param") and HAVE_DTENSOR and isinstance(tensor, DTensor)
+    )
+    if is_torch_fsdp2_param:
+        # When using FSDP2, every DP shard is a main replica.
         dp_replica_id = 0
         tensor = get_full_tensor_if_necessary(tensor)
+        # Add FSDP sharding rank offsets.
         new_offsets.append((prepend_axis_num, dp_rank, dp_size))
 
     if replica_id is None:
         replica_id = (0, get_pg_rank(tp_group), dp_replica_id)
 
-    return ShardedTensor.from_rank_offsets(
+    sharded_tensor = ShardedTensor.from_rank_offsets(
         key,
         tensor,
         *prepend_offsets,
@@ -1087,10 +1499,19 @@ def make_sharded_tensor_for_checkpoint(tensor, key, prepend_offsets=(), replica_
         prepend_axis_num=prepend_axis_num,
         **kwargs,
     )
+    if is_torch_fsdp2_param:
+        # Marker used downstream for FSDP2-related logic, such as TP-DP
+        # sharding / loading for non-trivial parameters like SwiGLU.
+        sharded_tensor.is_torch_fsdp2_param = is_torch_fsdp2_param
+    return sharded_tensor
 
 
 def get_full_tensor_if_necessary(tensor):
-    """For DTensor gets full tensor if some ranks will not have a local copy"""
+    """
+    Captures an edge case where devices out-number elements in a DTensor,
+    for instance when generating a ShardedTensor. Replicate the DTensor
+    on all ranks to avoid empty DTensors on any rank.
+    """
     need_full_tensor = False
     for i in range(tensor.device_mesh.ndim):
         if (
@@ -1166,8 +1587,6 @@ def drain_embedding_wgrad_compute(
     ), "Length of activation and gradient buffers need to be equal!"
 
     import fused_weight_gradient_mlp_cuda
-
-    from megatron.core.parallel_state import get_global_memory_buffer
 
     input = embedding_activation_buffer.pop(0)
     world_size = tp_group.size()
@@ -2039,7 +2458,7 @@ def is_submodule(module, parent_module, strict=True):
 def get_batch_on_this_tp_rank(
     batch: dict[str, torch.Tensor],
     has_cu_seqlens: bool,
-    is_hybrid_cp: bool,
+    dynamic_cp: bool,
     create_attention_mask_in_dataloader: bool,
     broadcast_src_rank: int,
     broadcast_group: torch.distributed.ProcessGroup,
@@ -2058,14 +2477,17 @@ def get_batch_on_this_tp_rank(
     ``preprocess_sft_batch`` when SFT is enabled). This function broadcasts
     every required tensor to the remaining TP ranks so that all ranks hold
     identical data before the forward pass. The set of tensors broadcast depends
-    on the pipeline stage and whether SFT / hybrid-CP modes are active.
+    on the pipeline stage and whether SFT / dynamic CP modes are active.
 
-    For SFT and hybrid-CP, variable-length metadata (``cu_seqlens``,
+    For SFT and dynamic CP, variable-length metadata (``cu_seqlens``,
     ``cu_seqlens_padded``) is broadcast using a length-prefixed protocol: TP
     rank 0 first sends the numel, then the tensor itself, so receivers can
-    allocate the correct buffer size.
+    allocate the correct buffer size. Padded boundaries are needed even at CP=1
+    when sequence alignment inserts gaps between packed sequences. Packed batches
+    may also carry a boolean ``padding_mask`` of shape (micro_batch_size, sequence
+    length); its presence and contents are broadcast to every TP rank.
 
-    For hybrid-CP, the sequence length may differ per micro-batch (since it
+    For dynamic CP, the sequence length may differ per micro-batch (since it
     depends on `local_cp_size`), so the actual sequence length is broadcast
     before allocating receive buffers on non-zero TP ranks.
 
@@ -2075,7 +2497,7 @@ def get_batch_on_this_tp_rank(
             buffers are allocated internally).
         has_cu_seqlens (bool): Whether the batch contains cu_seqlens and
             max_seqlen metadata (e.g., SFT or --dataloader-inter-document-masking).
-        is_hybrid_cp (bool): Whether hybrid context parallelism is enabled.
+        dynamic_cp (bool): Whether dynamic context parallelism is enabled.
         create_attention_mask_in_dataloader (bool): Whether the dataloader
             creates an explicit attention mask tensor.
         broadcast_src_rank (int): Global rank of the broadcast source (TP rank 0).
@@ -2085,7 +2507,7 @@ def get_batch_on_this_tp_rank(
         tp_rank (int): This rank's position within the TP group.
         micro_batch_size (int): Micro-batch size (number of samples).
         seq_length (int): Sequence length used for allocating receive buffers
-            (ignored under hybrid-CP where it is broadcast dynamically).
+            (ignored under dynamic CP where it is broadcast per micro-batch).
         mtp_on_this_rank (bool): Whether Multi-Token Prediction layers are
             active on this rank (affects which tensors are needed).
         pipeline_model_parallel_size (int): Number of pipeline-parallel stages.
@@ -2096,7 +2518,8 @@ def get_batch_on_this_tp_rank(
         dict[str, torch.Tensor]: The batch dict with all tensors populated on
         every TP rank. Keys include 'tokens', 'labels', 'loss_mask',
         'position_ids', 'attention_mask', 'cu_seqlens', 'cu_seqlens_padded',
-        'max_seqlen', 'local_cp_size', and 'hybrid_cp_group'.
+        'max_seqlen', 'local_cp_size', and 'dynamic_cp_group'. Packed batches also
+        include 'padding_mask' (None when the source has no mask).
     """
 
     def _broadcast(item):
@@ -2120,25 +2543,24 @@ def get_batch_on_this_tp_rank(
                 ), f"Expected cu_seqlens to be of type torch.int32, got {cu_seqlens.dtype}"
                 _broadcast(cu_seqlens)
 
-        if is_hybrid_cp:
-            hybrid_cp_seq_length = torch.tensor(
+        if dynamic_cp:
+            dynamic_cp_seq_length = torch.tensor(
                 batch['tokens'].shape[1], dtype=torch.int32, device=torch.cuda.current_device()
             )
-            _broadcast(hybrid_cp_seq_length)
+            _broadcast(dynamic_cp_seq_length)
 
         if pipeline_model_parallel_size == 1 or mtp_on_this_rank:
             _broadcast(batch['tokens'])
             _broadcast(batch['labels'])
             _broadcast(batch['loss_mask'])
             _broadcast(batch['position_ids'])
-            if has_cu_seqlens or is_hybrid_cp:
+            if has_cu_seqlens or dynamic_cp:
                 _broadcast_cu_seqlens(batch['cu_seqlens'])
                 _broadcast(batch['max_seqlen'])
-                if cp_size > 1:
-                    _broadcast_cu_seqlens(batch['cu_seqlens_padded'])
+                _broadcast_cu_seqlens(batch.get('cu_seqlens_padded'))
             if create_attention_mask_in_dataloader:
                 _broadcast(batch['attention_mask'])
-            if is_hybrid_cp:
+            if dynamic_cp:
                 _broadcast(batch['local_cp_size'])
 
         elif is_pipeline_first_stage:
@@ -2150,8 +2572,7 @@ def get_batch_on_this_tp_rank(
             if has_cu_seqlens:
                 _broadcast_cu_seqlens(batch['cu_seqlens'])
                 _broadcast(batch['max_seqlen'])
-                if cp_size > 1:
-                    _broadcast_cu_seqlens(batch['cu_seqlens_padded'])
+                _broadcast_cu_seqlens(batch.get('cu_seqlens_padded'))
             if create_attention_mask_in_dataloader:
                 _broadcast(batch['attention_mask'])
 
@@ -2164,8 +2585,7 @@ def get_batch_on_this_tp_rank(
             if has_cu_seqlens:
                 _broadcast_cu_seqlens(batch['cu_seqlens'])
                 _broadcast(batch['max_seqlen'])
-                if cp_size > 1:
-                    _broadcast_cu_seqlens(batch['cu_seqlens_padded'])
+                _broadcast_cu_seqlens(batch.get('cu_seqlens_padded'))
             if create_attention_mask_in_dataloader:
                 _broadcast(batch['attention_mask'])
 
@@ -2179,16 +2599,15 @@ def get_batch_on_this_tp_rank(
 
             _broadcast_cu_seqlens(batch['cu_seqlens'])
             _broadcast(batch['max_seqlen'])
-            if cp_size > 1:
-                _broadcast_cu_seqlens(batch['cu_seqlens_padded'])
+            _broadcast_cu_seqlens(batch.get('cu_seqlens_padded'))
 
     else:
-        if is_hybrid_cp:
-            hybrid_cp_seq_length = torch.tensor(
+        if dynamic_cp:
+            dynamic_cp_seq_length = torch.tensor(
                 0, dtype=torch.int32, device=torch.cuda.current_device()
             )
-            _broadcast(hybrid_cp_seq_length)
-            shape = (micro_batch_size, hybrid_cp_seq_length.item())
+            _broadcast(dynamic_cp_seq_length)
+            shape = (micro_batch_size, dynamic_cp_seq_length.item())
         else:
             shape = (micro_batch_size, seq_length)
 
@@ -2202,7 +2621,7 @@ def get_batch_on_this_tp_rank(
         attention_mask = None
         local_cp_size = None
 
-        if has_cu_seqlens or is_hybrid_cp:
+        if has_cu_seqlens or dynamic_cp:
             max_seqlen = torch.empty(
                 micro_batch_size, dtype=torch.int32, device=torch.cuda.current_device()
             )
@@ -2213,7 +2632,7 @@ def get_batch_on_this_tp_rank(
                 device=torch.cuda.current_device(),
             )
 
-        if is_hybrid_cp:
+        if dynamic_cp:
             local_cp_size = torch.empty(1, dtype=torch.int32, device=torch.cuda.current_device())
 
         def _broadcast_cu_seqlens():
@@ -2252,14 +2671,13 @@ def get_batch_on_this_tp_rank(
             _broadcast(labels)
             _broadcast(loss_mask)
             _broadcast(position_ids)
-            if has_cu_seqlens or is_hybrid_cp:
+            if has_cu_seqlens or dynamic_cp:
                 cu_seqlens = _broadcast_cu_seqlens()
                 _broadcast(max_seqlen)
-                if cp_size > 1:
-                    cu_seqlens_padded = _broadcast_cu_seqlens()
+                cu_seqlens_padded = _broadcast_cu_seqlens()
             if create_attention_mask_in_dataloader:
                 _broadcast(attention_mask)
-            if is_hybrid_cp:
+            if dynamic_cp:
                 _broadcast(local_cp_size)
 
         elif is_pipeline_first_stage:
@@ -2271,8 +2689,7 @@ def get_batch_on_this_tp_rank(
             if has_cu_seqlens:
                 cu_seqlens = _broadcast_cu_seqlens()
                 _broadcast(max_seqlen)
-                if cp_size > 1:
-                    cu_seqlens_padded = _broadcast_cu_seqlens()
+                cu_seqlens_padded = _broadcast_cu_seqlens()
             if create_attention_mask_in_dataloader:
                 _broadcast(attention_mask)
 
@@ -2285,8 +2702,7 @@ def get_batch_on_this_tp_rank(
             if has_cu_seqlens:
                 cu_seqlens = _broadcast_cu_seqlens()
                 _broadcast(max_seqlen)
-                if cp_size > 1:
-                    cu_seqlens_padded = _broadcast_cu_seqlens()
+                cu_seqlens_padded = _broadcast_cu_seqlens()
             if create_attention_mask_in_dataloader:
                 _broadcast(attention_mask)
 
@@ -2299,8 +2715,7 @@ def get_batch_on_this_tp_rank(
 
             cu_seqlens = _broadcast_cu_seqlens()
             _broadcast(max_seqlen)
-            if cp_size > 1:
-                cu_seqlens_padded = _broadcast_cu_seqlens()
+            cu_seqlens_padded = _broadcast_cu_seqlens()
 
         batch = {
             'tokens': tokens,
@@ -2312,8 +2727,31 @@ def get_batch_on_this_tp_rank(
             'cu_seqlens_padded': cu_seqlens_padded,
             'max_seqlen': max_seqlen,
             'local_cp_size': local_cp_size,
-            'hybrid_cp_group': None,
+            'dynamic_cp_group': None,
         }
+
+    if has_cu_seqlens or dynamic_cp:
+        # Every TP rank must enter the same collectives, including when the source
+        # has no mask. Send its size first; dynamic CP may change the row width.
+        padding_mask = batch.get('padding_mask') if tp_rank == 0 else None
+        device = torch.cuda.current_device()
+        if padding_mask is not None:
+            assert isinstance(padding_mask, torch.Tensor) and padding_mask.dtype == torch.bool
+            assert padding_mask.ndim == 2 and padding_mask.shape[0] == micro_batch_size
+            # Some callers pass the mask straight from the CPU dataloader.
+            padding_mask = padding_mask.to(device=device, non_blocking=True).contiguous()
+        n = 0 if padding_mask is None else padding_mask.numel()
+        mask_numel = torch.tensor(n, dtype=torch.int64, device=device)
+        _broadcast(mask_numel)
+        if tp_rank != 0:
+            n = int(mask_numel.item())
+        if n > 0:
+            if tp_rank != 0:
+                padding_mask = torch.empty(
+                    (micro_batch_size, n // micro_batch_size), dtype=torch.bool, device=device
+                )
+            _broadcast(padding_mask)
+        batch['padding_mask'] = padding_mask
 
     return batch
 
@@ -2358,15 +2796,23 @@ def _get_batch_on_this_cp_rank_per_document_balancing(
             if batch["cu_seqlens_padded"] is not None
             else batch["cu_seqlens"]
         )[0]
-        index = tex.thd_get_partitioned_indices(
-            cu_seqlens_for_te,
-            (
-                batch["tokens"].size(1) if batch["tokens"] is not None else batch["labels"].size(1)
-            ),  # NOTE(asolergi-nv): Labels to enable PP!
-            cp_size,
-            cp_rank,
+        SEQUENCE_KEYS = (
+            "tokens",
+            "labels",
+            "loss_mask",
+            "position_ids",
+            "decoder_input",
+            "mtp_input_mask",
+            "padding_mask",
         )
-        SEQUENCE_KEYS = ('tokens', 'labels', 'loss_mask', 'position_ids')
+        sequence_tensor = next(
+            (batch.get(key) for key in SEQUENCE_KEYS if batch.get(key) is not None), None
+        )
+        if sequence_tensor is None:
+            return batch
+        index = tex.thd_get_partitioned_indices(
+            cu_seqlens_for_te, sequence_tensor.size(1), cp_size, cp_rank
+        )
         for key in SEQUENCE_KEYS:
             if batch.get(key) is not None:
                 batch[key] = batch[key].index_select(1, index)
@@ -2403,14 +2849,16 @@ def _get_batch_on_this_cp_rank_per_sequence_balancing(
     cp_size = torch.distributed.get_world_size(cp_group)
     cp_rank = torch.distributed.get_rank(cp_group)
 
-    # HybridCP metadata is not partitioned along the sequence dim — skip by key.
+    # Dynamic CP metadata is not partitioned along the sequence dim — skip by key.
     # Intermediate PP stages set non-metadata keys to None, so still skip those.
     METADATA_KEYS = (
         'cu_seqlens',
         'cu_seqlens_padded',
+        'packed_seqlen_stats',
+        'dataset_id',
         'max_seqlen',
         'local_cp_size',
-        'hybrid_cp_group',
+        'dynamic_cp_group',
     )
 
     if cp_size > 1:
@@ -2507,7 +2955,7 @@ def flatten_batch_for_packed_sequences(batch: Dict[str, Any]) -> Dict[str, Any]:
         return batch
 
     seq_length = None
-    for key in ('tokens', 'labels', 'loss_mask', 'position_ids'):
+    for key in ('tokens', 'labels', 'loss_mask', 'position_ids', 'padding_mask'):
         if batch.get(key) is not None:
             seq_length = batch[key].shape[1]
             break
@@ -2522,65 +2970,111 @@ def flatten_batch_for_packed_sequences(batch: Dict[str, Any]) -> Dict[str, Any]:
     if batch.get('max_seqlen') is not None:
         batch['max_seqlen'] = batch['max_seqlen'].max().unsqueeze(0)
 
-    for key in ('tokens', 'labels', 'loss_mask', 'position_ids'):
+    for key in ('tokens', 'labels', 'loss_mask', 'position_ids', 'padding_mask'):
         if batch.get(key) is not None:
             batch[key] = batch[key].reshape(1, -1)
 
     return batch
 
 
+def _resolve_dynamic_cp_group_for_batch(
+    batch: Dict[str, Any],
+    dynamic_cp_group_func: Optional[Callable[[int], torch.distributed.ProcessGroup]],
+) -> torch.distributed.ProcessGroup:
+    """Resolve and validate the runtime CP group recorded by a scheduled batch."""
+    local_cp_size = batch.get('local_cp_size')
+    if local_cp_size is None:
+        raise ValueError("local_cp_size is required for dynamic context parallelism")
+    if isinstance(local_cp_size, torch.Tensor):
+        local_cp_size = int(local_cp_size.item())
+    else:
+        local_cp_size = int(local_cp_size)
+
+    runtime_cp_group = batch.get('dynamic_cp_group')
+    if runtime_cp_group is None:
+        if dynamic_cp_group_func is None:
+            raise ValueError("dynamic_cp_group_func is required to resolve the dynamic CP group")
+        runtime_cp_group = dynamic_cp_group_func(group_size=local_cp_size)
+    if runtime_cp_group is None:
+        raise ValueError(f"No dynamic CP group exists for local_cp_size={local_cp_size}")
+    runtime_cp_size = runtime_cp_group.size()
+    if runtime_cp_size != local_cp_size:
+        raise ValueError(
+            "Dynamic CP group size does not match local_cp_size: "
+            f"group has {runtime_cp_size} ranks, metadata requests {local_cp_size}."
+        )
+    batch['dynamic_cp_group'] = runtime_cp_group
+    return runtime_cp_group
+
+
 def get_batch_on_this_cp_rank(
     batch: Dict[str, Any],
-    is_hybrid_cp: bool,
+    dynamic_cp: bool,
     cp_group: Optional[torch.distributed.ProcessGroup] = None,
-    hybrid_cp_group_func: Optional[Callable[[int], torch.distributed.ProcessGroup]] = None,
+    dynamic_cp_group_func: Optional[Callable[[int], torch.distributed.ProcessGroup]] = None,
     use_per_sequence_balancing: bool = False,
+    use_contiguous_cp: bool = False,
+    cp_partition_mode: Optional[str] = None,
 ):
     """Dispatch batch partitioning across context-parallel ranks.
 
     Routes to the appropriate CP partitioning strategy based on the batch
     contents and parallelism mode:
-      - **Per-sequence zigzag**: When ``cu_seqlens`` is None, or when
-        ``use_per_sequence_balancing`` is True, delegates to
+      - **Dense zigzag**: When ``cu_seqlens`` is None, delegates to
         ``_get_batch_on_this_cp_rank_per_sequence_balancing``.
-      - **Per-document zigzag**: When ``cu_seqlens`` is present and
-        ``is_hybrid_cp`` is False, delegates to
+      - **Packed zigzag**: When ``cu_seqlens`` is present, delegates to
         ``_get_batch_on_this_cp_rank_per_document_balancing``.
-      - **Hybrid CP**: When ``cu_seqlens`` is present and ``is_hybrid_cp`` is
-        True, creates a local hybrid CP group (via ``hybrid_cp_group_func``)
-        and delegates to ``_get_batch_on_this_cp_rank_per_sequence_balancing``.
+      - **Dynamic CP**: Resolves the runtime CP group before selecting either
+        sharding strategy. The singleton group is retained as batch metadata.
+      - **Contiguous CP**: Keeps the dynamic-CP residual stream in causal rank order.
 
     Args:
         batch (Dict[str, Any]): Input batch tensors. Must contain a
             'cu_seqlens' key (may be None for pretraining).
-        is_hybrid_cp (bool): Whether hybrid context parallelism is enabled.
+        dynamic_cp (bool): Whether dynamic context parallelism is enabled.
         cp_group (Optional[torch.distributed.ProcessGroup]): Context-parallel
             process group used for CP partitioning.
-        hybrid_cp_group_func (Optional[Callable[[int], torch.distributed.ProcessGroup]]):
-            Factory function that returns a hybrid CP process group for a given
-            ``group_size``. Required when ``is_hybrid_cp`` is True.
-        use_per_sequence_balancing (bool): When True, use per-sequence zigzag
-            even when ``cu_seqlens`` is present (e.g., for inter-document
-            masking where document lengths are not divisible by
-            ``2 * cp_size``).
+        dynamic_cp_group_func (Optional[Callable[[int], torch.distributed.ProcessGroup]]):
+            Factory function that returns a dynamic CP process group for a given
+            ``group_size``. Required when ``dynamic_cp`` is True.
+        use_per_sequence_balancing (bool): Legacy dense hint. Packed callers using
+            this old override must migrate to ``get_batches_on_this_cp_rank`` so
+            padded tensors and consumer metadata are prepared together.
+        use_contiguous_cp (bool): Use contiguous sequence shards for the linear CP layout.
+        cp_partition_mode (Optional[str]): Concrete layout spelling for adapters. When given,
+            selects the same sharder as use_contiguous_cp; conflicting arguments are rejected.
 
     Returns:
         Dict[str, Any]: The batch with sequence-dimension tensors partitioned
         to this CP rank.
     """
 
-    if use_per_sequence_balancing or batch.get("cu_seqlens") is None:
+    if cp_partition_mode is not None:
+        if cp_partition_mode not in ("zigzag", "contiguous"):
+            raise ValueError(f"Expected a concrete CP partition mode, got {cp_partition_mode!r}")
+        if use_contiguous_cp and cp_partition_mode != "contiguous":
+            raise ValueError("use_contiguous_cp=True conflicts with cp_partition_mode='zigzag'")
+        use_contiguous_cp = cp_partition_mode == "contiguous"
+
+    if dynamic_cp:
+        cp_group = _resolve_dynamic_cp_group_for_batch(batch, dynamic_cp_group_func)
+
+    if (
+        use_per_sequence_balancing
+        and not use_contiguous_cp
+        and batch.get("cu_seqlens") is not None
+        and torch.distributed.get_world_size(cp_group) > 1
+    ):
+        raise ValueError(
+            "Packed CP requires get_batches_on_this_cp_rank and its matching metadata; "
+            "the legacy whole-pack zigzag override is no longer supported."
+        )
+    if use_contiguous_cp:
+        from megatron.core.context_parallel.utils import _get_batch_on_this_cp_rank_contiguous
+
+        batch = _get_batch_on_this_cp_rank_contiguous(batch, cp_group=cp_group)
+    elif batch.get("cu_seqlens") is None:
         batch = _get_batch_on_this_cp_rank_per_sequence_balancing(batch, cp_group=cp_group)
-    elif is_hybrid_cp:
-        assert (
-            batch['local_cp_size'] is not None
-        ), "local_cp_size is required for hybrid context parallel"
-        if batch['local_cp_size'].item() > 1:
-            hybrid_cp_group = hybrid_cp_group_func(group_size=batch['local_cp_size'].item())
-            batch = _get_batch_on_this_cp_rank_per_sequence_balancing(
-                batch, cp_group=hybrid_cp_group
-            )
-            batch["hybrid_cp_group"] = hybrid_cp_group
     else:
         batch = _get_batch_on_this_cp_rank_per_document_balancing(batch, cp_group=cp_group)
     return batch
@@ -2614,12 +3108,12 @@ def _nvtx_range_get_func_path():
     Returns:
         str: Module path and function name joined by a dot
     """
-    # Get the caller's caller frame (go back 2 frames)
+    # Get the caller's caller frame (go back 2 frames). The frame itself holds both names:
+    # inspect.getframeinfo and inspect.getmodule would scan the code's line table and stat
+    # the source file on every call, which a forward pass makes hundreds of times.
     frame = inspect.currentframe().f_back.f_back
-    caller_func = inspect.getframeinfo(frame).function
-    module = inspect.getmodule(frame)
 
-    return f"{module.__name__}.{caller_func}"
+    return f"{frame.f_globals['__name__']}.{frame.f_code.co_name}"
 
 
 def nvtx_range_push(msg=None, suffix=None) -> None:
@@ -2740,11 +3234,18 @@ def unwrap_model(model, module_instances=None):
         from megatron.core.distributed import DistributedDataParallel as DDP
         from megatron.core.distributed import TorchFullyShardedDataParallel as torch_FSDP
         from megatron.core.distributed.fsdp.mcore_fsdp_adapter import (
-            FullyShardedDataParallel as megatron_FSDP,
+            FullyShardedDataParallelV1,
+            FullyShardedDataParallelV2,
         )
         from megatron.core.transformer.module import Float16Module
 
-        module_instances = (DDP, torch_FSDP, megatron_FSDP, Float16Module)
+        module_instances = (
+            DDP,
+            torch_FSDP,
+            FullyShardedDataParallelV1,
+            FullyShardedDataParallelV2,
+            Float16Module,
+        )
 
     return_list = True
     if not isinstance(model, list):
@@ -3031,3 +3532,28 @@ def deprecate_inference_params(inference_context, inference_params):
         )
         return inference_params
     return inference_context
+
+
+#: Attribute a parameter-sharding backend sets on each parameter it publishes asynchronously.
+#: See :func:`ensure_params_ready`.
+PARAM_READY_CALLBACK_ATTR = "_ensure_param_ready_callback"
+
+
+def ensure_params_ready(params: Iterable[Any]) -> None:
+    """Make ``params`` readable now, finishing any outstanding backend publication.
+
+    A parameter-sharding backend (DDP with ``overlap_param_gather``, FSDP, ...) publishes values
+    asynchronously, so only the owning module's forward pre-hook makes ``param.data`` valid. Any
+    consumer reading it earlier -- ahead of that module, or from another stream -- calls this
+    first. Backends mark their params with :data:`PARAM_READY_CALLBACK_ATTR`; unmarked params
+    no-op, so neither side needs to know about the other.
+
+    Callbacks are shared per communication bucket, so each fires once, not once per parameter.
+    """
+    fired = set()
+    for param in params:
+        callback = getattr(param, PARAM_READY_CALLBACK_ATTR, None)
+        if callback is None or id(callback) in fired:
+            continue
+        fired.add(id(callback))
+        callback()

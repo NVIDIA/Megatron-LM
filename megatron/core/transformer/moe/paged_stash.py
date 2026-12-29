@@ -2,23 +2,102 @@
 
 import logging
 from contextlib import nullcontext
-from typing import Any
+from typing import Any, Optional
 
 import torch
 
 from megatron.core._rank_utils import log_single_rank
+from megatron.core.extensions.transformer_engine import is_grouped_tensor_marked
 from megatron.core.full_cuda_graph import FullCudaGraphWrapper
 from megatron.core.optimizer.distrib_optimizer import DistributedOptimizer
+from megatron.core.tensor_parallel.random import is_checkpoint_without_output_tensor
 from megatron.core.transformer.moe.ops.paged_stash import (
     GLOBAL_BLOCK_SIZE,
+    GLOBAL_MAX_BLOCKS,
     paged_stash_copy_kernel,
+    paged_stash_copy_page_kernel,
     paged_stash_pop_kernel,
+    paged_stash_pop_page_kernel,
 )
+from megatron.core.transformer.moe.token_dispatcher import nccl_ep_release_context
 from megatron.core.utils import get_attr_wrapped_model
 
 logger = logging.getLogger(__name__)
 
+# One retry only, and it is enough: prepare_for_rerun clears the capacity factor (dropless, so no
+# receive budget to exceed) and disables paged stashing, so the retry cannot fail either way.
+_MAX_RERUN_ATTEMPTS = 2
+
+# Dtypes the paged-stash Triton copy kernels address natively. Anything else is
+# moved as uint8 bytes; see _stash_buffer_dtype().
+_STASH_NATIVE_DTYPES = (
+    torch.float64,
+    torch.float32,
+    torch.float16,
+    torch.bfloat16,
+    torch.int64,
+    torch.int32,
+    torch.int16,
+    torch.int8,
+    torch.uint8,
+    torch.bool,
+)
+
 SCALE_INV_BLOCK_SIZE = 32
+
+# Launch sizes of the page-copy kernels (see _use_page_copy): target bytes per chunk,
+# maximum programs per launch and warps per program.
+PAGE_COPY_CHUNK_BYTES = 16384
+PAGE_COPY_MAX_PROGRAMS = 4096
+PAGE_COPY_NUM_WARPS = 4
+
+
+def _page_copy_launch(page_size: int, hidden_size: int, element_size: int, max_rows: int):
+    """Chunk size (elements, a power of two dividing a page) and grid of the page kernels."""
+    page_elems = page_size * hidden_size
+    max_chunk = max(PAGE_COPY_CHUNK_BYTES // element_size, 1)
+    chunk = 1
+    while chunk * 2 <= max_chunk and page_elems % (chunk * 2) == 0:
+        chunk *= 2
+    max_pages = (max_rows + page_size - 1) // page_size
+    max_work = max_pages * (page_elems // chunk)
+    return chunk, (max(1, min(max_work, PAGE_COPY_MAX_PROGRAMS)),)
+
+
+# Auto selection (moe_paged_stash_page_copy=None): use the page kernels only if one chunk holds
+# more than this many rows. Measured on VR200 (sm_107, row kernels at 4096/8192) for widths
+# 1..28672, FP32/BF16/uint8 and 4K..128K tokens: with more than 4 rows per chunk the page
+# kernels were never slower (1.0x to 9x faster, the most for the narrowest rows). Rows of 4 KiB
+# or more were up to 9% slower, and so were narrower rows whose width allows only a small
+# chunk (for example 1000 bytes: a 512-byte chunk, 2x slower).
+# Other GPUs were not measured; True/False in the config forces a kernel.
+PAGE_COPY_AUTO_MIN_ROWS_PER_CHUNK = 4
+
+
+def _use_page_copy(
+    page_copy: Optional[bool], page_size: int, hidden_size: int, element_size: int
+) -> bool:
+    """Resolve the kernel choice: True/False force it; None selects it by row width."""
+    if page_copy is not None:
+        return page_copy
+    chunk, _ = _page_copy_launch(page_size, hidden_size, element_size, page_size)
+    return chunk > PAGE_COPY_AUTO_MIN_ROWS_PER_CHUNK * hidden_size
+
+
+def _stash_buffer_dtype(dtype: torch.dtype) -> torch.dtype:
+    """Dtype of the stash buffer that holds tensors of ``dtype``.
+
+    Dtypes the Triton copy kernels address natively are stashed as-is. Anything else (FP8,
+    FP4, ...) is byte-copied as uint8, which only preserves the shape for 1-byte dtypes.
+    """
+    if dtype in _STASH_NATIVE_DTYPES:
+        return dtype
+    if dtype.itemsize != 1:
+        raise ValueError(
+            f"Paged stash cannot byte-copy {dtype} (itemsize {dtype.itemsize}); "
+            "add it to _STASH_NATIVE_DTYPES if Triton supports it."
+        )
+    return torch.uint8
 
 
 class PagedStashBuffer:
@@ -181,7 +260,7 @@ class PagedTensor:
         # Calculate number of pages needed
         self.max_num_pages = (self.max_num_tokens + page_size - 1) // page_size  # Ceiling division
 
-        # Page record / spill flag: allocated here; zeroed in offload_to_stash (pack stream).
+        # Page record / spill flag: allocated here; written by the copy kernel in offload_to_stash.
         self.page_record = torch.empty(self.max_num_pages, dtype=torch.int64, device=self.device)
         self.spilled_to_host = torch.empty(1, dtype=torch.int64, device=self.device)
 
@@ -190,27 +269,35 @@ class PagedTensor:
         """Get the schedule layer."""
         return self.schedule_layer_no
 
-    def offload_to_stash(self, paged_stash_buffer: PagedStashBuffer, max_blocks=2048):
-        """Offload the paged tensor to paged stash buffer (CUDA or host if CUDA full)."""
-        # Zero uninitialized metadata before copy kernel (enqueued on current stream;
-        # stash_paged_tensors runs offload on the pack stream).
-        self.page_record.zero_()
-        self.spilled_to_host.zero_()
+    def offload_to_stash(
+        self,
+        paged_stash_buffer: PagedStashBuffer,
+        block_size: int = GLOBAL_BLOCK_SIZE,
+        max_blocks: int = GLOBAL_MAX_BLOCKS,
+        page_copy: Optional[bool] = None,
+    ):
+        """Offload the paged tensor to paged stash buffer (CUDA or host if CUDA full).
+
+        ``block_size`` is the number of elements each program copies per inner-loop iteration
+        (a power of two) and ``max_blocks`` the maximum number of programs per launch.
+        ``page_copy`` selects the page-contiguous copy kernel (bit-identical results): True or
+        False forces it, None selects it by row width (see _use_page_copy).
+        """
+        # The copy kernels write every page_record slot that the pop kernels read and always
+        # write spilled_to_host, so the metadata needs no zeroing beforehand.
         self._tensor = self._tensor.contiguous()
         if self.num_tokens_tensor.dim() == 0:
             self.num_tokens_tensor = self.num_tokens_tensor.reshape(1)
+        # The kernels divide the token count for columnwise scales themselves.
+        num_tokens_tensor = self.num_tokens_tensor
         if self.is_columnwise_scale_inv:
-            num_tokens_tensor = self.num_tokens_tensor // SCALE_INV_BLOCK_SIZE
+            num_tokens_div = SCALE_INV_BLOCK_SIZE
             max_num_tokens = self.max_num_tokens // SCALE_INV_BLOCK_SIZE
         else:
-            num_tokens_tensor = self.num_tokens_tensor
+            num_tokens_div = 1
             max_num_tokens = self.max_num_tokens
 
         tensor_to_copy = self._tensor
-        BLOCK_SIZE = GLOBAL_BLOCK_SIZE
-        num_blocks = min(max_num_tokens, max_blocks)
-        grid = (num_blocks,)
-
         new_free_list_head = torch.empty(2, dtype=torch.int64, device=self.device)
         has_host = 1 if paged_stash_buffer.host_buffer is not None else 0
         host_dst = (
@@ -218,9 +305,7 @@ class PagedTensor:
             if paged_stash_buffer.host_buffer is not None
             else paged_stash_buffer.cuda_buffer
         )
-
-        paged_stash_copy_kernel[grid](
-            tensor_to_copy.view(paged_stash_buffer.cuda_buffer.dtype),
+        common_args = (
             paged_stash_buffer.cuda_buffer,
             host_dst,
             num_tokens_tensor,
@@ -234,17 +319,49 @@ class PagedTensor:
             paged_stash_buffer.host_spill,
             self.spilled_to_host,
             new_free_list_head,
-            PAGE_SIZE=self.page_size,
-            HIDDEN_SIZE=self.hidden_size,
-            BLOCK_SIZE=BLOCK_SIZE,
-            HAS_HOST_BUFFER=has_host,
         )
+
+        element_size = paged_stash_buffer.cuda_buffer.element_size()
+        if _use_page_copy(page_copy, self.page_size, self.hidden_size, element_size):
+            chunk, grid = _page_copy_launch(
+                self.page_size, self.hidden_size, element_size, max_num_tokens
+            )
+            paged_stash_copy_page_kernel[grid](
+                tensor_to_copy.view(paged_stash_buffer.cuda_buffer.dtype),
+                *common_args,
+                PAGE_SIZE=self.page_size,
+                HIDDEN_SIZE=self.hidden_size,
+                CHUNK=chunk,
+                HAS_HOST_BUFFER=has_host,
+                NUM_TOKENS_DIV=num_tokens_div,
+                num_warps=PAGE_COPY_NUM_WARPS,
+            )
+        else:
+            grid = (min(max_num_tokens, max_blocks),)
+            paged_stash_copy_kernel[grid](
+                tensor_to_copy.view(paged_stash_buffer.cuda_buffer.dtype),
+                *common_args,
+                PAGE_SIZE=self.page_size,
+                HIDDEN_SIZE=self.hidden_size,
+                BLOCK_SIZE=block_size,
+                HAS_HOST_BUFFER=has_host,
+                NUM_TOKENS_DIV=num_tokens_div,
+            )
         paged_stash_buffer.free_list_head.copy_(new_free_list_head)
         self._original_tensor = self._tensor
         self._tensor = None
 
-    def reload_from_stash(self, paged_stash_buffer: PagedStashBuffer, max_blocks=2048):
+    def reload_from_stash(
+        self,
+        paged_stash_buffer: PagedStashBuffer,
+        block_size: int = GLOBAL_BLOCK_SIZE,
+        max_blocks: int = GLOBAL_MAX_BLOCKS,
+        page_copy: Optional[bool] = None,
+    ):
         """Reload the paged tensor from paged stash buffer (CUDA or host from spilled_to_host).
+
+        ``block_size`` / ``max_blocks`` / ``page_copy``: kernel selection and launch
+        configuration, as in offload_to_stash.
 
         ``_tensor`` must already be allocated on the main (default) stream by the caller;
         this method only enqueues unpack-stream kernels that fill it from the stash.
@@ -256,15 +373,13 @@ class PagedTensor:
         )
         assert self._tensor.dtype == self.dtype and self._tensor.device == self.device
 
+        num_tokens_tensor = self.num_tokens_tensor
         if self.is_columnwise_scale_inv:
-            num_tokens_tensor = self.num_tokens_tensor // SCALE_INV_BLOCK_SIZE
+            num_tokens_div = SCALE_INV_BLOCK_SIZE
             max_num_tokens = self.max_num_tokens // SCALE_INV_BLOCK_SIZE
         else:
-            num_tokens_tensor = self.num_tokens_tensor
+            num_tokens_div = 1
             max_num_tokens = self.max_num_tokens
-        BLOCK_SIZE = GLOBAL_BLOCK_SIZE
-        num_blocks = min(max_num_tokens, max_blocks)
-        grid = (num_blocks,)
 
         new_free_list_tail = torch.empty(2, dtype=torch.int64, device=self.device)
         host_src = (
@@ -272,10 +387,7 @@ class PagedTensor:
             if paged_stash_buffer.host_buffer is not None
             else paged_stash_buffer.cuda_buffer
         )
-        paged_stash_pop_kernel[grid](
-            paged_stash_buffer.cuda_buffer,
-            host_src,
-            self._tensor.view(paged_stash_buffer.cuda_buffer.dtype),
+        meta_args = (
             num_tokens_tensor,
             self.page_record,
             self.spilled_to_host,
@@ -285,10 +397,35 @@ class PagedTensor:
             paged_stash_buffer.free_list_tail,
             paged_stash_buffer.free_list_capacity,
             new_free_list_tail,
-            PAGE_SIZE=self.page_size,
-            HIDDEN_SIZE=self.hidden_size,
-            BLOCK_SIZE=BLOCK_SIZE,
         )
+        element_size = paged_stash_buffer.cuda_buffer.element_size()
+        if _use_page_copy(page_copy, self.page_size, self.hidden_size, element_size):
+            chunk, grid = _page_copy_launch(
+                self.page_size, self.hidden_size, element_size, max_num_tokens
+            )
+            paged_stash_pop_page_kernel[grid](
+                paged_stash_buffer.cuda_buffer,
+                host_src,
+                self._tensor.view(paged_stash_buffer.cuda_buffer.dtype),
+                *meta_args,
+                PAGE_SIZE=self.page_size,
+                HIDDEN_SIZE=self.hidden_size,
+                CHUNK=chunk,
+                NUM_TOKENS_DIV=num_tokens_div,
+                num_warps=PAGE_COPY_NUM_WARPS,
+            )
+        else:
+            grid = (min(max_num_tokens, max_blocks),)
+            paged_stash_pop_kernel[grid](
+                paged_stash_buffer.cuda_buffer,
+                host_src,
+                self._tensor.view(paged_stash_buffer.cuda_buffer.dtype),
+                *meta_args,
+                PAGE_SIZE=self.page_size,
+                HIDDEN_SIZE=self.hidden_size,
+                BLOCK_SIZE=block_size,
+                NUM_TOKENS_DIV=num_tokens_div,
+            )
 
         paged_stash_buffer.free_list_tail.copy_(new_free_list_tail)
 
@@ -436,6 +573,13 @@ class PagedStashManager:
 
         # Page size for paged memory (default; overwritten from config in paged_stash_reset)
         self.page_size = 64
+        # Copy/pop kernel launch sizes (defaults; selected for the current device in
+        # paged_stash_reset)
+        self.copy_block_size = GLOBAL_BLOCK_SIZE
+        self.copy_max_blocks = GLOBAL_MAX_BLOCKS
+        # Kernel selection: None = by row width (default; overwritten from config in
+        # paged_stash_reset)
+        self.page_copy = None
 
     @property
     def pack_stream(self):
@@ -487,7 +631,12 @@ class PagedStashManager:
                 while len(self.paged_tensors_to_stash) > 0:
                     paged_tensor = self.paged_tensors_to_stash.pop(0)
                     stash_buffer = self.stash_buffers[paged_tensor.dtype][paged_tensor.hidden_size]
-                    paged_tensor.offload_to_stash(stash_buffer)
+                    paged_tensor.offload_to_stash(
+                        stash_buffer,
+                        block_size=self.copy_block_size,
+                        max_blocks=self.copy_max_blocks,
+                        page_copy=self.page_copy,
+                    )
                     self.paged_tensors_to_reload[pp_schedule_layer].append(paged_tensor)
                     self.paged_tensors_stash_in_progress.append(paged_tensor)
             else:
@@ -535,7 +684,12 @@ class PagedStashManager:
                 self._unpack_stream_status = 'reloading'
                 for paged_tensor in reload_batch:
                     stash_buffer = self.stash_buffers[paged_tensor.dtype][paged_tensor.hidden_size]
-                    paged_tensor.reload_from_stash(stash_buffer)
+                    paged_tensor.reload_from_stash(
+                        stash_buffer,
+                        block_size=self.copy_block_size,
+                        max_blocks=self.copy_max_blocks,
+                        page_copy=self.page_copy,
+                    )
             else:
                 pass
             assert len(self.paged_tensors_to_reload[pp_schedule_layer]) == 0, (
@@ -606,9 +760,6 @@ class PagedStashManager:
                 if host_tokens_dict is not None and (dtype, hidden_size) in host_tokens_dict
                 else 0
             )
-            buf_dtype = (
-                torch.uint8 if dtype in [torch.float8_e4m3fn, torch.float8_e8m0fnu] else dtype
-            )
             self.stash_buffers[dtype][hidden_size] = PagedStashBuffer(
                 num_tokens,
                 hidden_size,
@@ -616,7 +767,7 @@ class PagedStashManager:
                 self.device,
                 self.overflow,
                 self.host_spill,
-                buf_dtype,
+                _stash_buffer_dtype(dtype),
                 num_tokens_host=num_tokens_host,
             )
             sb = self.stash_buffers[dtype][hidden_size]
@@ -681,12 +832,16 @@ class PagedStashManager:
         Hook called when autograd saves a tensor for backward pass.
         Returns a tag to identify the tensor later.
         """
+        # CheckpointWithoutOutput intentionally releases the storage of its output after the
+        # following module has saved it, then restores that same StorageImpl during backward
+        # recomputation. Paged stashing must not take ownership of such a tensor in between.
+        # This check is storage-level because TE GroupedLinear saves reshape/split views of
+        # activation inputs, and Python tensor attributes do not survive those view operations.
+        if is_checkpoint_without_output_tensor(tensor):
+            return tensor
+
         # Handle 0-dim tensors (torch.Size([])) - they have no size(0)
-        if (
-            self.max_num_tokens is None
-            or tensor.dim() == 0
-            or not hasattr(tensor, 'grouped_tensor_scale_inv')
-        ):
+        if self.max_num_tokens is None or tensor.dim() == 0 or not is_grouped_tensor_marked(tensor):
             return tensor
 
         assert isinstance(tensor, torch.Tensor), f"tensor is not a torch.Tensor {type(tensor)}"
@@ -853,17 +1008,25 @@ def paged_stash_group_start(tensor):
 
 
 def get_paged_stash_context(
-    name=None, max_num_tokens=None, num_tokens_tensor=None, avg_num_tokens=None
+    name=None,
+    max_num_tokens=None,
+    num_tokens_tensor=None,
+    avg_num_tokens=None,
+    clone_num_tokens=True,
 ):
-    """Get the paged stash context"""
+    """Get the paged stash context, snapshotting token counts by default.
+    We would want to not clone num_tokens_tensor for megamoe backend which
+    creates the context before dispatch populates the num_tokens_tensor
+    """
     stash_manager = PagedStashManager.get_instance()
     if not stash_manager.enabled:
         return nullcontext()
     stash_manager.max_num_tokens = max_num_tokens
     stash_manager.avg_num_tokens = avg_num_tokens
     assert num_tokens_tensor is not None and isinstance(num_tokens_tensor, torch.Tensor)
-    # One clone per context; PagedTensor reuses this tensor (no per-instance clone).
-    stash_manager.num_tokens_tensor = num_tokens_tensor.clone()
+    stash_manager.num_tokens_tensor = (
+        num_tokens_tensor.clone() if clone_num_tokens else num_tokens_tensor
+    )
     stash_manager.set_current_layer_name(name) if name is not None else None
     pack_unpack_context = PagedStashContext(stash_manager)
     return pack_unpack_context
@@ -889,23 +1052,37 @@ def paged_stash_init_chunk_handler(vp_size, vp_stage):
 def paged_stash_reset(enabled=True, config=None):
     """Reset the chunk handler, called at the start of a training iteration.
 
-    config: optional TransformerConfig; if provided, moe_paged_stash_buffer_size_factor_cuda/cpu and
-    moe_paged_stash_page_size are read from it. Otherwise defaults to 1.10 (CUDA), 0.0 (CPU).
+    config: optional TransformerConfig; if provided, moe_paged_stash_buffer_size_factor_cuda/cpu,
+    moe_paged_stash_page_size and moe_paged_stash_page_copy are read from it. Otherwise defaults
+    to 1.10 (CUDA), 0.0 (CPU) and page_copy=None (kernels selected by row width).
+    Copy launch sizes are fixed for the current device: 4096/8192 on Rubin (SM107),
+    1024/2048 elsewhere.
     """
     stash_manager = PagedStashManager.get_instance()
     stash_manager.enabled = enabled
     stash_manager.iteration += 1
     if config is not None:
         stash_manager.page_size = config.moe_paged_stash_page_size
+        stash_manager.page_copy = config.moe_paged_stash_page_copy
     # current layer and microbatch for each vp stage for forward pass
     stash_manager.current_schedule_index = 0
 
     if not enabled:
         return
 
+    is_rubin = torch.cuda.get_device_capability() == (10, 7)
+    stash_manager.copy_block_size = 4096 if is_rubin else GLOBAL_BLOCK_SIZE
+    stash_manager.copy_max_blocks = 8192 if is_rubin else GLOBAL_MAX_BLOCKS
+
     if stash_manager.status == 'begin':
         stash_manager.status = 'capture'
     elif stash_manager.status == 'capture':
+        # The first eager iteration records the stash sizes while using transient activations.
+        # Release its unused allocator cache before allocating the persistent stash, so both
+        # footprints do not inflate the warmup reservation. Never flush during graph capture.
+        if not torch.cuda.is_current_stream_capturing():
+            torch.cuda.synchronize()
+            torch.cuda.empty_cache()
         stash_manager.status = 'captured'
         cuda_factor = config.moe_paged_stash_buffer_size_factor_cuda if config is not None else 1.10
         cpu_factor = config.moe_paged_stash_buffer_size_factor_cpu if config is not None else 0.0
@@ -976,15 +1153,21 @@ class PagedStashRunner:
         self.optimizer = optimizer
         self.forward_backward_func = forward_backward_func
         self.moe_layers = []
-        # TransformerConfig objects that must stay in sync for moe_paged_stash: the training
-        # loop `config` (schedules / paged_stash_reset) plus each VP chunk's GPT root config
-        # (GPTModel.forward). MoE mlps use the same config reference as that root, so we do
-        # not track mlp.config separately.
+        self.megakernel_moe_layers = []
+        # Peak per-rank receive capacity the last over-budget step needed, and the
+        # moe_expert_rank_capacity_factor that would have covered it, if the backend reports
+        # them (NCCL EP only). Both set by check_moe_overflow.
+        self._required_recv_capacity = None
+        self._required_capacity_factor = None
+        # Config objects that must stay in sync for moe_paged_stash: the training loop config
+        # (schedules / paged_stash_reset), each model chunk's root config (model forward), and
+        # every MoE layer config (expert forward). Some models may use a distinct config for
+        # each layer.
         seen_cfg_ids = set()
         self._configs_to_sync_moe_paged_stash = []
 
         def _track_cfg(c):
-            if c is None:
+            if c is None or not hasattr(c, 'moe_paged_stash'):
                 return
             cid = id(c)
             if cid not in seen_cfg_ids:
@@ -993,45 +1176,37 @@ class PagedStashRunner:
 
         _track_cfg(config)
 
-        # Local import avoids circular import: schedules -> paged_stash -> multi_token_prediction
-        # -> megatron.core (still loading).
-        from megatron.core.transformer.multi_token_prediction import MultiTokenPredictionLayer
-
         for model_chunk in self.model:
             model_with_decoder = get_attr_wrapped_model(
                 model_chunk, "decoder", allow_none=False, return_model_obj=True
             )
             _track_cfg(model_with_decoder.config)
-            for layer in model_with_decoder.decoder.layers:
-                transformer_layer = (
-                    layer.mtp_model_layer if isinstance(layer, MultiTokenPredictionLayer) else layer
-                )
-                mlp = getattr(transformer_layer, "mlp", None)
-                if (
-                    mlp is not None
-                    and hasattr(mlp, 'token_dispatcher')
-                    and hasattr(mlp.token_dispatcher, 'check_over_budget')
-                ):
-                    self.moe_layers.append(mlp)
-            if model_with_decoder.mtp_process:
-                for layer in model_with_decoder.mtp.layers:
-                    transformer_layer = (
-                        layer.mtp_model_layer
-                        if isinstance(layer, MultiTokenPredictionLayer)
-                        else layer
-                    )
-                    mlp = getattr(transformer_layer, "mlp", None)
-                    if (
-                        mlp is not None
-                        and hasattr(mlp, 'token_dispatcher')
-                        and hasattr(mlp.token_dispatcher, 'check_over_budget')
-                    ):
-                        self.moe_layers.append(mlp)
+
+            # Includes the decoder and local MTP depths, visiting each physical module once.
+            for module in model_with_decoder.modules():
+                megakernel = getattr(module, 'megakernel_experts', None)
+                if callable(getattr(megakernel, 'invalidate_ep_bootstrap', None)):
+                    if module not in self.megakernel_moe_layers:
+                        self.megakernel_moe_layers.append(module)
+                    _track_cfg(getattr(module, 'config', None))
+                token_dispatcher = getattr(module, 'token_dispatcher', None)
+                if hasattr(token_dispatcher, 'check_over_budget'):
+                    self.moe_layers.append(module)
+                    _track_cfg(getattr(module, 'config', None))
 
     def _set_moe_paged_stash_all(self, value: bool) -> None:
-        """Set moe_paged_stash on every tracked config (train + per VP chunk root)."""
+        """Set moe_paged_stash on every tracked training, model, and MoE config."""
         for c in self._configs_to_sync_moe_paged_stash:
             c.moe_paged_stash = value
+
+    def _reset_qb_statistics(self) -> None:
+        """Discard failed attempts from both micro- and global-batch quantile estimates."""
+        for mlp in self.moe_layers + self.megakernel_moe_layers:
+            router = getattr(mlp, 'router', None)
+            for name in ('qb_histogram', 'qb_logit_span', 'qb_beta_accum', 'qb_beta_count'):
+                buffer = getattr(router, name, None)
+                if buffer is not None:
+                    buffer.zero_()
 
     def data_read(self, data_iterator, model, training, num_microbatches):
         """Read all microbatch inputs from Dataloader and copy to static buffers."""
@@ -1082,10 +1257,41 @@ class PagedStashRunner:
             dim=0,
         )
         torch.distributed.all_reduce(flags, op=torch.distributed.ReduceOp.SUM)
-        return flags[0].item(), flags[1].item(), flags[2].item()
+        stash_overflow_ranks, overbudget_ranks, host_spill_ranks = (
+            flags[0].item(),
+            flags[1].item(),
+            flags[2].item(),
+        )
+
+        # Second all_reduce only on the failure path, which has already synced: the happy path
+        # keeps its single collective. Backends that do not report a required capacity (HybridEP)
+        # leave this None.
+        self._required_recv_capacity = None
+        self._required_capacity_factor = None
+        if overbudget_ranks > 0:
+            per_layer = [mlp.token_dispatcher.check_required_capacity() for mlp in self.moe_layers]
+            per_layer = [r for r in per_layer if r is not None]
+            if per_layer:
+                required = torch.cat(per_layer).max().reshape(1)
+                torch.distributed.all_reduce(required, op=torch.distributed.ReduceOp.MAX)
+                self._required_recv_capacity = int(required.item())
+                comm_manager = self.moe_layers[0].token_dispatcher._comm_manager
+                denominator = getattr(comm_manager, '_max_tokens_per_rank', 0) * getattr(
+                    comm_manager, 'router_topk', 0
+                )
+                # Track the updated cap factor to log for user
+                if denominator:
+                    self._required_capacity_factor = self._required_recv_capacity / denominator
+
+        return stash_overflow_ranks, overbudget_ranks, host_spill_ranks
 
     def prepare_for_rerun(self, is_training=True):
-        """Prepare for rerun"""
+        """Prepare for rerun: go dropless, disable paged stashing, and reset grads/graph.
+
+        One path for both overflow kinds. Clearing the capacity factor sends HybridEP dropless
+        and ncclEP into eager mode, neither of which can overflow a receive budget, and paged
+        stashing is off, so the retry cannot fail the same way twice.
+        """
         log_single_rank(
             logger,
             logging.INFO,
@@ -1099,11 +1305,28 @@ class PagedStashRunner:
             ):
                 mlp.token_dispatcher._comm_manager.moe_expert_rank_capacity_factor = None
                 mlp.token_dispatcher.reset_over_budget()
+                mlp.token_dispatcher.invalidate_ep_bootstrap()
+        # Record the peak the dropped step needed while it is still valid
+        if self._required_recv_capacity is not None:
+            for mlp in self.moe_layers:
+                mlp.token_dispatcher.grow_ep_recv_capacity(self._required_recv_capacity)
+            log_single_rank(
+                logger,
+                logging.INFO,
+                f"NCCL EP: grew the receive capacity to {self._required_recv_capacity} tokens "
+                "per rank after the token drop; set moe_expert_rank_capacity_factor accordingly "
+                "to avoid the rerun cost.",
+            )
         if self.stash_manager.overflow is not None:
             self.stash_manager.overflow.zero_()
         if self.stash_manager.host_spill is not None:
             self.stash_manager.host_spill.zero_()
         self._set_moe_paged_stash_all(False)
+
+        # The dropless retry replays every microbatch. Preserve CUDA addresses while
+        # discarding the failed attempt so each token contributes exactly once.
+        if is_training:
+            self._reset_qb_statistics()
 
         # Set grad to zero.
         for model_chunk in self.model:
@@ -1115,8 +1338,11 @@ class PagedStashRunner:
         if self.copy_main_params:
 
             def _try_copy_main_params(opt):
-                if isinstance(opt, DistributedOptimizer) and hasattr(
-                    opt, 'shard_fp32_from_float16_groups'
+                if (
+                    isinstance(opt, DistributedOptimizer)
+                    and hasattr(opt, 'shard_fp32_from_float16_groups')
+                    and opt.ddp_config.reuse_grad_buf_for_mxfp8_param_ag
+                    and opt.ddp_config.overlap_param_gather
                 ):
                     opt._copy_main_params_to_param_buffer()
 
@@ -1135,6 +1361,10 @@ class PagedStashRunner:
             self.forward_backward_func.reset_cuda_graph(
                 stage='training' if is_training else 'validation'
             )
+
+        for mlp in self.megakernel_moe_layers:
+            mlp.megakernel_experts.invalidate_ep_bootstrap()
+        nccl_ep_release_context()
 
         # Only drop page buffers on training fallback. Validation uses forward_only=True, so
         # paged_stash_reset disables the stash manager and eval forward never reads/writes the
@@ -1179,12 +1409,11 @@ class PagedStashRunner:
 
         training = not kwargs['forward_only']
         data_iterator = kwargs['data_iterator']
-        saved_moe_paged_stash = self.config.moe_paged_stash
+        saved_moe_paged_stash_values = [
+            (config, config.moe_paged_stash) for config in self._configs_to_sync_moe_paged_stash
+        ]
         num_tries = 0
         while True:
-            assert (
-                num_tries < 2
-            ), f"PagedStashRunner: num_tries {num_tries} exceeded max attempts!!!"
             num_tries += 1
             data_iterator, data_list = self.data_read(
                 data_iterator, model, training, num_microbatches
@@ -1214,17 +1443,37 @@ class PagedStashRunner:
                         mlp.token_dispatcher._comm_manager.moe_expert_rank_capacity_factor = (
                             mlp.token_dispatcher.config.moe_expert_rank_capacity_factor
                         )
-                self._set_moe_paged_stash_all(saved_moe_paged_stash)
+                # Only after an actual rerun: rebootstrap NCCL EP
+                if num_tries > 1:
+                    for mlp in self.moe_layers:
+                        mlp.token_dispatcher.invalidate_ep_bootstrap()
+                    for mlp in self.megakernel_moe_layers:
+                        mlp.megakernel_experts.invalidate_ep_bootstrap()
+                    nccl_ep_release_context()
+                for config, value in saved_moe_paged_stash_values:
+                    config.moe_paged_stash = value
                 break
 
             # Overflow or over-budget: prepare_for_rerun clears capacity factor and paged stash.
             if overbudget_ranks > 0:
+                needed = (
+                    f" Peak receive capacity needed was {self._required_recv_capacity} tokens "
+                    "per rank."
+                    if self._required_recv_capacity is not None
+                    else ""
+                )
+                factor = (
+                    f" Set moe_expert_rank_capacity_factor >= "
+                    f"{self._required_capacity_factor:.2f} to avoid the rerun; it is not "
+                    "carried across a restart."
+                    if self._required_capacity_factor is not None
+                    else " Consider increasing moe_expert_rank_capacity_factor."
+                )
                 log_single_rank(
                     logger,
                     logging.INFO,
                     "Paged stash: token drop during MoE token dispatch (over budget) "
-                    f"on {overbudget_ranks} rank(s). "
-                    "Consider increasing moe_expert_rank_capacity_factor.",
+                    f"on {overbudget_ranks} rank(s).{needed}{factor}",
                 )
             if stash_overflow_ranks > 0:
                 log_single_rank(
@@ -1235,5 +1484,10 @@ class PagedStashRunner:
                     "Consider increasing moe_paged_stash_buffer_size_factor_cuda or "
                     "moe_paged_stash_buffer_size_factor_cpu.",
                 )
+            # Give up before rebuilding anything: the retry has already run, so another
+            # prepare_for_rerun would tear down and regrow the EP context on the way out.
+            assert (
+                num_tries < _MAX_RERUN_ATTEMPTS
+            ), f"PagedStashRunner: num_tries {num_tries} exceeded max attempts!!!"
             self.prepare_for_rerun(is_training=training)
         return result
