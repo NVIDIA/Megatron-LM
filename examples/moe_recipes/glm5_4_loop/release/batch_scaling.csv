@@ -1,0 +1,6 @@
+run,schedule,command,mtp_lifetime,gbs,microbatches,peak_active_ids,median_s,median_tf,pooled_tf,tokens_per_s_per_gpu,cv_pct,allocated_gib,reserved_gib,device_gib,pinned_peak_gib
+1134058,Loop GTP (PP1),pp1 1m epco --r2-live 16 --gbs 8,unsplit,8,2,1,25.65025,703.78,701.18,1237.57,1.39,242.43,245.67,273.97,31.92
+1134058,Loop GTP (PP1),pp1 1m epco --r2-live 16 --gbs 16,unsplit,16,4,1,48.83985,739.23,736.50,1299.92,0.79,242.48,245.37,273.76,31.92
+1134058,Loop GTP (PP1),pp1 1m epco --r2-live 16 --gbs 32,unsplit,32,8,1,96.53215,748.02,746.05,1315.38,0.70,242.59,245.65,273.85,31.92
+1134041,Ring PP4,pp4 1m epco --gtp 8 --live 21 --kv-prefetch --gbs 8,original,8,8,8,28.94790,623.60,622.38,1096.59,0.63,193.13,245.34,271.49,47.88
+1134044,Ring PP4,pp4 1m epco --gtp 8 --live 21 --kv-prefetch --gbs 8,original,8,8,8,28.84080,625.92,624.99,1100.66,0.44,193.13,245.55,271.71,47.88

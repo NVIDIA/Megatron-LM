@@ -23,6 +23,24 @@ The two schedules run the same 26 + 28 × 2 + 24 trunk visits, with a trained in
 
 Each measurement includes all 20 updates from 13 through 32, including GC and slow steps. Compute useful rates from valid-token forward and backward work. Exclude padding and replay from the numerator and include the whole optimizer update in the denominator. Median TF is the median of the individual rates. Pooled TF is total work over total time. U33 profiles are separate. The measured runs used the experiment snapshots from which these implementations were integrated. The launcher reproduces their model options without the instrumentation that collected the original counters.
 
+## Scaling the global batch at 1M
+
+[Commands and memory](batch_scaling.csv) · [All timed updates](batch_steps.csv) · [PP4 stage data](batch_stages.csv) · [PP4 schedule model](batch_bubble.csv)
+
+Loop GTP (PP1, GTP32, EPCO, 16 retained R2 blocks) used the same 256 GPUs for all three arms in run 1134058. The order was 8, 32, 16. Each replica runs a forward and a backward before moving on to the next microbatch. The maximum number of unfinished microbatches was one per replica at every batch size.
+
+| GBS | MB per replica | Median s | Useful TF/GPU | Pooled TF/GPU | Valid tokens/s/GPU | Device GiB | Pinned GiB |
+|---:|---:|---:|---:|---:|---:|---:|---:|
+| 8 | 2 | 25.65025 | 703.78 | 701.18 | 1,237.57 | 273.97 | 31.92 |
+| 16 | 4 | 48.83985 | 739.23 | 736.50 | 1,299.92 | 273.76 | 31.92 |
+| 32 | 8 | 96.53215 | 748.02 | 746.05 | 1,315.38 | 273.85 | 31.92 |
+
+Relative to GBS8, the median increased 5.04% and 6.29% at GBS16 and GBS32. Both larger batches used less time per sample in all 20 matching update positions. Each update processes more tokens, so this measures throughput under different optimizer batch sizes. We scale useful work with GBS. No pipeline bubble is present in this schedule.
+
+In the separate U33 profiles the four sampled ranks averaged 0.727, 0.725 and 0.732 seconds in the longest FP32 gradient AllReduce. The interval from the first optimizer kernel through the last update kernel was about 0.65 seconds at each GBS. These costs occur once per update. The total device span after the final backward kernel averaged 1.868, 1.524 and 1.530 seconds respectively. The intervals overlap and should not be added. Each of the twelve traces independently verified sequential forward and backward order.
+
+Ring PP4 used two allocations with the same 21-visit layout as 1127107. The GBS8 controls reached 623.60 and 625.92 TF. The original GBS16 and GBS32 arms both failed at U4 graph capture on stages 2 and 3. Those arms have no timed result or U33 report. Each additional microbatch increased end-of-update allocation on S2 and S3 by approximately 1,849 and 2,489 MiB. The original split MTP implementation attached KV and selection data to cached packed input metadata. The new implementation gives each MTP invocation and its checkpoint closures a private view while retaining the CP layout tables. The two original controls in the CSV predate this lifetime change.
+
 ## Capacity and time at 1M
 
 | Run | Schedule and backend | Retained / 106 | Full replays | Median TF | Median s | Peak device GiB |
