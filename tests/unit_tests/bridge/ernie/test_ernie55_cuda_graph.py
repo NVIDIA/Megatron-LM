@@ -24,7 +24,6 @@ from types import SimpleNamespace
 import pytest
 import torch
 
-from megatron.bridge.models.ernie.ernie55_config import Ernie55TransformerConfig
 from megatron.bridge.models.ernie.modeling_ernie55 import (
     Ernie55HCAHyperConnectionHybridLayer,
     Ernie55HCASelfAttention,
@@ -554,25 +553,6 @@ class TestReplayChecks:
             )
         with pytest.raises(ValueError, match=message):
             wrapper._te_cuda_graph_replay(*args, **kwargs)
-
-
-class TestTrainingLoopHelperClass:
-    @pytest.fixture
-    def train_module(self):
-        from megatron.training import training
-
-        return training
-
-    def test_ernie_config_class_names_the_ernie_helper(self, train_module):
-        config = Ernie55TransformerConfig.__new__(Ernie55TransformerConfig)
-        assert train_module._te_cuda_graph_helper_class(config) is Ernie55TECudaGraphHelper
-
-    def test_a_target_that_is_not_a_class_raises(self, train_module):
-        class Config:
-            te_cuda_graph_helper = "megatron.bridge.models.ernie.modeling_ernie55.cuda_graph.use_ernie55_attention_cuda_graphs"
-
-        with pytest.raises(TypeError, match="is not a class"):
-            train_module._te_cuda_graph_helper_class(Config())
 
 
 class TestNcclGraphRegister:

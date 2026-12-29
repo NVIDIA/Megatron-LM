@@ -118,17 +118,9 @@ class Ernie55TransformerConfig(MLATransformerConfig):
     (``cuda_graph_impl="transformer_engine"``, ``cuda_graph_modules=["attn"]``, with hyper-connections, an H layer in
     the decoder, ``use_te_rng_tracker``, ``max_seqlen_per_dp_cp_rank`` and ``thd_max_packed_sequences``; see
     :mod:`~megatron.bridge.models.ernie.modeling_ernie55.cuda_graph`), plus, opt-in, of the D layers
-    (:attr:`ernie_graph_d_layers`, :attr:`ernie_graph_mtp_layers`). The training loop captures them with
-    :attr:`te_cuda_graph_helper`.
+    (:attr:`ernie_graph_d_layers`, :attr:`ernie_graph_mtp_layers`). The ERNIE training adapter selects
+    :class:`~megatron.bridge.models.ernie.modeling_ernie55.cuda_graph.Ernie55TECudaGraphHelper`.
     """
-
-    te_cuda_graph_helper: ClassVar[str] = (
-        "megatron.bridge.models.ernie.modeling_ernie55.cuda_graph.Ernie55TECudaGraphHelper"
-    )
-    """Dotted path of the Transformer Engine CUDA graph helper that Bridge's training loop builds for models with
-    this config (``cuda_graph_impl="transformer_engine"``) instead of Megatron-Core's ``TECudaGraphHelper``: it
-    graphs the H attention layers, and the D layers with :attr:`ernie_graph_d_layers` and
-    :attr:`ernie_graph_mtp_layers`. A class attribute, not a config field."""
 
     ernie_graph_d_layers: bool = False
     """With the H-layer Transformer Engine CUDA graphs (``cuda_graph_impl="transformer_engine"``,
@@ -768,17 +760,12 @@ class Ernie55ModelConfig(BridgeHybridModelConfig):
             raise ValueError("ERNIE 5.5 needs hybrid_layer_pattern (e.g. 'H-DEHEDE/DE').")
         return parse_ernie55_hybrid_pattern(self.hybrid_layer_pattern)
 
-    def hybrid_layer_flops(
+    def d_layer_flops(
         self, *, total_real_tokens_in_batch: float, seqlen_squared_sum_in_batch: float
-    ) -> dict[str, float]:
-        """Count one D layer at its own widths. Each D has an independent indexer."""
+    ) -> float:
+        """Count one D layer at its own widths, including its independent indexer."""
         from megatron.training.logging.dsa_flops import dsa_indexer_flops, dsa_layer_flops
 
-        if (
-            self.transformer.experimental_attention_variant != "dsv4_hybrid"
-            or Symbols.DS_ATTENTION not in self.hybrid_layer_pattern
-        ):
-            return {}
         d = ernie55_d_layer_config(self.transformer)
         common = dict(
             total_tokens=total_real_tokens_in_batch,
@@ -804,11 +791,7 @@ class Ernie55ModelConfig(BridgeHybridModelConfig):
             dsa_indexer_use_sparse_loss=d.dsa_indexer_use_sparse_loss,
         )
         # Indexer FLOPs already include the loss-dependent backward pass.
-        return {Symbols.DS_ATTENTION: 3 * attention + indexer}
-
-    def metric_layer_count(self, name: str, default: int | None) -> int | None:
-        """Use the reference denominator for the logged indexer loss and its raw value."""
-        return self.dsa_indexer_metric_num_layers() if name == "indexer loss" else default
+        return 3 * attention + indexer
 
     def dsa_indexer_metric_num_layers(self) -> int:
         """Divisor of the logged indexer loss: ERNIE layers plus MTP depths (the reference convention).

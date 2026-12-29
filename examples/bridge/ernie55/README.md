@@ -89,7 +89,10 @@ maps legacy model fields to the typed model or its transformer configuration,
 and maps dataset options to `data.ernie55` and `data.dataloader`.
 It calls [the training adapter](../../../megatron/bridge/models/ernie/training/)
 to register ERNIE's forward step and gradient finalization with
-`megatron.training`.
+`megatron.training`. Use this entry point for mixed H/D training. During
+`pretrain()`, the adapter temporarily binds the native loop's FLOPs estimator,
+indexer logger and, when enabled, TE graph helper. It restores the original
+references on return or exception. Run one training job per process.
 
 ## Implementation and validation
 

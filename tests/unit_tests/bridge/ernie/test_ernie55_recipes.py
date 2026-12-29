@@ -16,7 +16,12 @@ from megatron.bridge.models.ernie.recipes import (
     ernie55_sft_64gpu_gb300_bf16_config,
     ernie55_sft_128gpu_h100_bf16_config,
 )
-from megatron.bridge.models.ernie.training import _Ernie55Training, apply_overrides, pretrain
+from megatron.bridge.models.ernie.training import (
+    _Ernie55Training,
+    _training_bindings,
+    apply_overrides,
+    pretrain,
+)
 from tests.unit_tests.bridge.ernie.ernie55_hf_configs import full_size_config
 
 pytestmark = pytest.mark.unit
@@ -184,16 +189,42 @@ def test_gradient_callback_preserves_existing_finalizer(cp, enabled):
     assert config.finalize_model_grads_func(context.model, 17) == 17
 
 
-def test_indexer_metric_uses_logical_layers_and_mtp(recipe):
-    """The 43-layer model and one shared MTP depth contribute to the reference average."""
-    assert recipe.model.metric_layer_count("indexer loss", 0) == 44
-    assert recipe.model.metric_layer_count("other", 7) == 7
+def test_training_bindings_are_scoped_to_the_recipe(recipe, monkeypatch):
+    """Apply the divisor after dense CSA accounting and restore the loop even on failure."""
+    from megatron.bridge.models.ernie.modeling_ernie55 import Ernie55TECudaGraphHelper
+    from megatron.training import training
+
+    def bindings():
+        return (
+            training.num_floating_point_operations,
+            training.DSAIndexerLossLoggingHelper,
+            training.TECudaGraphHelper,
+        )
+
+    original = bindings()
+    monkeypatch.setattr(training, "get_run_config", lambda: recipe)
+    monkeypatch.setattr(original[1], "track_indexer_metrics", staticmethod(lambda **kw: kw))
+    monkeypatch.setattr(Ernie55TECudaGraphHelper, "__init__", lambda self, *args, **kwargs: None)
+    recipe.model.transformer.cuda_graph_impl = "transformer_engine"
+    with pytest.raises(RuntimeError, match="already active"):
+        with _training_bindings(recipe.model):
+            _, logger, graph = bindings()
+            assert logger.track_indexer_metrics(num_layers=88, num_indexer_layers=0) == {
+                "num_layers": 88,
+                "num_indexer_layers": 44,
+            }
+            assert (
+                type(graph(model=[], config=recipe.model.transformer)) is Ernie55TECudaGraphHelper
+            )
+            with _training_bindings(recipe.model):
+                pytest.fail("A nested run must not replace the active bindings")
+    assert bindings() == original
 
 
 @pytest.mark.parametrize("packed", [False, True])
 def test_mixed_attention_flops_include_decoder_and_mtp_d_layers(recipe, packed):
     """Changing D's value width affects its V up-projection and output GEMMs only."""
-    from megatron.training.training import num_floating_point_operations
+    from megatron.training import training
 
     model = recipe.model
     cfg = model.transformer
@@ -205,9 +236,14 @@ def test_mixed_attention_flops_include_decoder_and_mtp_d_layers(recipe, packed):
     count = model.hybrid_layer_pattern.count("D")
     assert "H" in model.hybrid_layer_pattern and model.hybrid_layer_pattern.endswith("/DE")
     h_width = cfg.v_head_dim
-    before = num_floating_point_operations(model, 2, sequence_length=256, **stats)
-    cfg.ernie_d_v_head_dim += 32
-    after = num_floating_point_operations(model, 2, sequence_length=256, **stats)
+    original = training.num_floating_point_operations
+    pattern = model.hybrid_layer_pattern
+    with _training_bindings(model):
+        before = training.num_floating_point_operations(model, 2, sequence_length=256, **stats)
+        cfg.ernie_d_v_head_dim += 32
+        after = training.num_floating_point_operations(model, 2, sequence_length=256, **stats)
+    assert training.num_floating_point_operations is original
+    assert model.hybrid_layer_pattern == pattern
     # One forward and two backward GEMMs, two FLOPs per multiply-add, 512 real tokens.
     assert after - before == 6 * 512 * count * cfg.ernie_d_num_attention_heads * 32 * (
         cfg.ernie_d_kv_lora_rank + cfg.hidden_size

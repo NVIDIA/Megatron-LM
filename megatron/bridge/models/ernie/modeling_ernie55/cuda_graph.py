@@ -44,9 +44,8 @@ Three Megatron-Core behaviors do not fit ERNIE 5.5; this module changes them for
   in replay, so the graph's output and input gradient keep the stream dtype, as in eager execution.
 * Discovery. Megatron-Core marks every attention wrapper graphable, the D layers and the nested MTP stack's included.
   :class:`Ernie55TECudaGraphHelper` keeps the decoder's H wrappers, plus the D wrappers the switches turn on. Bridge's
-  training loop builds it instead of Megatron-Core's ``TECudaGraphHelper`` because
-  :class:`~megatron.bridge.models.ernie.ernie55_config.Ernie55TransformerConfig` names it in its
-  ``te_cuda_graph_helper`` class attribute. A pipeline stage without graphed layers captures nothing, as
+  ERNIE training entry point selects the helper for the duration of the run.
+  A pipeline stage without graphed layers captures nothing, as
   Megatron-Core's helper does for stages without graphable layers.
 * RoPE tables. The attention layers read their RoPE table from their rotary embeddings, whose ``forward``
   Megatron-Core caches in one 32-entry ``functools.lru_cache`` shared by every rotary embedding of the process. A

@@ -2822,19 +2822,6 @@ def num_floating_point_operations(
         )
 
         layer_counts = get_hybrid_layer_counts(model_config.hybrid_layer_pattern)
-        # A model can replace the training cost of specific symbols. Counts include
-        # all MTP depths. Leave the pattern intact for shared MTP and logit costs.
-        custom_flops = 0
-        layer_flops = getattr(type(model_config), "hybrid_layer_flops", None)
-        if callable(layer_flops):
-            costs = layer_flops(
-                model_config,
-                total_real_tokens_in_batch=total_real_tokens_in_batch,
-                seqlen_squared_sum_in_batch=seqlen_squared_sum_in_batch,
-            )
-            for symbol, cost in costs.items():
-                custom_flops += layer_counts[symbol] * cost
-                layer_counts[symbol] = 0
         num_mamba_layers = layer_counts[Symbols.MAMBA]
         num_gdn_layers = layer_counts[Symbols.GDN]
         num_kda_layers = layer_counts[Symbols.KDA]
@@ -3024,7 +3011,6 @@ def num_floating_point_operations(
                 transformer_cfg, "dsa_indexer_kpool_always_select_tail", True
             ),
         )
-        total_floating_point_operations += custom_flops
     else:
         # Compute standard Transformer model FLOPs.
         total_floating_point_operations = transformer_flops()
@@ -5920,9 +5906,6 @@ def training_log(
             tracked_layers, num_indexer_layers = _get_indexer_logging_layer_counts(cfg.model)
         if dsa_transformer_cfg.csa_dense_mode:
             num_indexer_layers = 0
-        metric_layer_count = getattr(type(cfg.model), "metric_layer_count", None)
-        if callable(metric_layer_count):
-            num_indexer_layers = metric_layer_count(cfg.model, "indexer loss", num_indexer_layers)
         DSAIndexerLossLoggingHelper.track_indexer_metrics(
             loss_scale=indexer_loss_scale,
             iteration=iteration,
@@ -6727,21 +6710,6 @@ def _skips_batch_size_transition_checkpoint(
     )
 
 
-def _te_cuda_graph_helper_class(config: object) -> type[TECudaGraphHelper]:
-    """Resolve a model class's optional TE graph specialization through the config allowlist."""
-    from megatron.training.config.instantiate_utils import _resolve_target
-
-    target = getattr(type(config), "te_cuda_graph_helper", None)
-    if target is None:
-        return TECudaGraphHelper
-    helper = _resolve_target(target, full_key="te_cuda_graph_helper")
-    if not isinstance(helper, type):
-        raise TypeError(f"te_cuda_graph_helper {target!r} is not a class.")
-    if not issubclass(helper, TECudaGraphHelper):
-        raise TypeError(f"te_cuda_graph_helper {target!r} must be a TECudaGraphHelper subclass.")
-    return helper
-
-
 def train(
     forward_step_func,
     model,
@@ -7074,7 +7042,7 @@ def train(
 
     # Initialize CUDA Graphs helper.
     if cfg.model.transformer.cuda_graph_impl in ("transformer_engine", "chunk_wise"):
-        cuda_graph_helper = _te_cuda_graph_helper_class(config)(
+        cuda_graph_helper = TECudaGraphHelper(
             model=model,
             config=config,
             seq_length=sequence_length,

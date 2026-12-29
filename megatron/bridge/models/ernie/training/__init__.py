@@ -3,13 +3,17 @@
 """Run ERNIE 5.5 with Megatron-LM's native training loop and data-parallel sampler."""
 
 import argparse
+from contextlib import contextmanager
+from copy import copy
 from dataclasses import fields, is_dataclass
 from enum import Enum
 from functools import partial
+from threading import Lock, current_thread
 from typing import Any
 
 import torch
 
+from megatron.bridge.models.ernie.ernie55_config import Ernie55ModelConfig, Ernie55TransformerConfig
 from megatron.bridge.models.ernie.ernie55_data import Ernie55DataConfig
 from megatron.bridge.models.ernie.ernie55_step import forward_step
 from megatron.bridge.models.ernie.modeling_ernie55.expert_load import flush_expert_load
@@ -18,6 +22,7 @@ from megatron.bridge.models.ernie.modeling_ernie55.router_bias_counts import (
 )
 from megatron.core._rank_utils import safe_get_rank, safe_get_world_size
 from megatron.core.enums import ModelType
+from megatron.core.models.hybrid.hybrid_layer_allocation import Symbols
 from megatron.core.utils import get_model_config
 from megatron.training.callbacks import Callback, CallbackContext
 from megatron.training.config import DataloaderConfig, PretrainConfigContainer
@@ -158,6 +163,85 @@ def _runtime_args(cfg: PretrainConfigContainer) -> argparse.Namespace:
     return project_checkpoint_policy(args, cfg.checkpoint)
 
 
+_training_lock = Lock()
+
+
+def _mixed_attention_flops(native, model, batch_size, *, sequence_length, **stats):
+    """Use the native hybrid estimate for everything except ERNIE's D attention."""
+    pattern = model.hybrid_layer_pattern
+    num_d = pattern.count(Symbols.DS_ATTENTION)
+    if not num_d:
+        return native(model, batch_size, sequence_length=sequence_length, **stats)
+
+    # Each D is paired with an MLP or MoE, including in every MTP depth. Removing
+    # just the D symbols leaves all shared MTP projections and logit costs intact.
+    shared = copy(model)
+    shared.hybrid_layer_pattern = pattern.replace(Symbols.DS_ATTENTION, "")
+    base = native(shared, batch_size, sequence_length=sequence_length, **stats)
+    tokens = stats.get("total_real_tokens_in_batch")
+    squares = stats.get("seqlen_squared_sum_in_batch")
+    d_flops = model.d_layer_flops(
+        total_real_tokens_in_batch=batch_size * sequence_length if tokens is None else tokens,
+        seqlen_squared_sum_in_batch=(
+            batch_size * sequence_length**2 if squares is None else squares
+        ),
+    )
+    return int(base + num_d * d_flops)
+
+
+@contextmanager
+def _training_bindings(model: Ernie55ModelConfig):
+    """Scope the native loop's three module lookups to one ERNIE run per process.
+
+    Training callbacks cannot supply the per-step FLOPs or construct the graph
+    helper. Keep the native loop and the shared tracker intact. Only its local
+    references change, and unrelated calls delegate to the original objects.
+    """
+    from megatron.bridge.models.ernie.modeling_ernie55.cuda_graph import Ernie55TECudaGraphHelper
+    from megatron.training import training
+
+    if not _training_lock.acquire(blocking=False):
+        raise RuntimeError("An ERNIE training run is already active in this process")
+    try:
+        owner = current_thread()
+        native_flops = training.num_floating_point_operations
+        native_logger = training.DSAIndexerLossLoggingHelper
+        native_graph = training.TECudaGraphHelper
+
+        def flops(model_config, batch_size, **kwargs):
+            if current_thread() is owner and model_config is model:
+                return _mixed_attention_flops(native_flops, model_config, batch_size, **kwargs)
+            return native_flops(model_config, batch_size, **kwargs)
+
+        class IndexerLogger(native_logger):
+            @staticmethod
+            def track_indexer_metrics(*args, **kwargs):
+                # The loop sets the CSA count to zero in dense mode. D indexers
+                # still contribute. Keep the physical tracker size and reductions.
+                if current_thread() is owner and training.get_run_config().model is model:
+                    kwargs["num_indexer_layers"] = model.dsa_indexer_metric_num_layers()
+                return native_logger.track_indexer_metrics(*args, **kwargs)
+
+        def graph_helper(model, config, *args, **kwargs):
+            helper = native_graph
+            if current_thread() is owner and isinstance(config, Ernie55TransformerConfig):
+                helper = Ernie55TECudaGraphHelper
+            return helper(model, config, *args, **kwargs)
+
+        try:
+            training.num_floating_point_operations = flops
+            training.DSAIndexerLossLoggingHelper = IndexerLogger
+            if model.transformer.cuda_graph_impl == "transformer_engine":
+                training.TECudaGraphHelper = graph_helper
+            yield
+        finally:
+            training.TECudaGraphHelper = native_graph
+            training.DSAIndexerLossLoggingHelper = native_logger
+            training.num_floating_point_operations = native_flops
+    finally:
+        _training_lock.release()
+
+
 def pretrain(cfg: PretrainConfigContainer, *, callbacks: list[Callback] | None = None) -> None:
     """Run a native recipe with a model-owned data provider on every TP/PP/CP rank.
 
@@ -187,14 +271,15 @@ def pretrain(cfg: PretrainConfigContainer, *, callbacks: list[Callback] | None =
         torch.cuda.set_device(0 if cfg.dist.external_gpu_device_mapping else cfg.dist.local_rank)
     cfg.finalize()
     args = _runtime_args(cfg)
-    set_run_config(cfg)
-    set_args(args)
-    provider = partial(cfg.data.build_datasets)
-    setattr(provider, "is_distributed", True)
-    pretrain_loop(
-        cfg,
-        provider,
-        ModelType.encoder_or_decoder,
-        forward_step,
-        callbacks=[_Ernie55Training(), *(callbacks or [])],
-    )
+    with _training_bindings(cfg.model):
+        set_run_config(cfg)
+        set_args(args)
+        provider = partial(cfg.data.build_datasets)
+        setattr(provider, "is_distributed", True)
+        pretrain_loop(
+            cfg,
+            provider,
+            ModelType.encoder_or_decoder,
+            forward_step,
+            callbacks=[_Ernie55Training(), *(callbacks or [])],
+        )
