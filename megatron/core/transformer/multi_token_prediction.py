@@ -3910,6 +3910,14 @@ class MultiTokenPredictionBlock(MegatronModule):
             hidden_states = hidden_states_list[offset]
 
         split_depth = getattr(self.config, "loop_ring_mtp_split_depth", 0)
+        if split_depth and packed_seq_params is not None:
+            from megatron.core.transformer.experimental_attention_variant.dsa import (
+                split_mtp_forward_params,
+            )
+
+            packed_seq_params, packed_seq_params_by_layout = split_mtp_forward_params(
+                packed_seq_params, packed_seq_params_by_layout
+            )
         depth_start = split_depth if prefix_packet is not None else 0
         depth_end = (
             split_depth if split_depth and prefix_packet is None else self.config.mtp_num_layers

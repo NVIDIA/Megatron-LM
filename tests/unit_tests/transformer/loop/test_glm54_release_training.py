@@ -2,16 +2,77 @@
 
 """Tests for retained decoder visits and their communication lifetimes."""
 
+import weakref
 from types import SimpleNamespace
 
 import pytest
 import torch
+from torch.utils.checkpoint import checkpoint
 
+from megatron.core.packed_seq_params import PackedSeqParams
 from megatron.core.tensor_parallel import generalized_tensor_parallelism as gtp
 from megatron.core.tensor_parallel.gtp_visits import VisitSchedule, active_schedule
 from megatron.core.transformer.experimental_attention_variant import dsa_kv_prefetch as kv
+from megatron.core.transformer.experimental_attention_variant.dsa import (
+    get_dsa_index_sharing_payload,
+    get_dsa_mtp_sharing_payload,
+    split_mtp_forward_params,
+)
+from megatron.core.transformer.experimental_attention_variant.dsa_layout import (
+    PACKED_CP_LAYOUT_MEMO_ATTR,
+)
 from megatron.core.transformer.loop.hybrid_stack import LoopResidualGate
 from megatron.core.transformer.loop.live_recompute import dp_ranges, is_live, live_range, requested
+
+
+def test_split_mtp_static_geometry_does_not_keep_activations():
+    slot = PackedSeqParams(qkv_format="thd")
+    slot.cp_partition_route = object()
+    geometry = {"zigzag": slot, "contiguous": None}
+    parent = get_dsa_index_sharing_payload(slot, None, None)
+    parent.topk_by_layer[12] = torch.tensor([4, 3])
+    live, layouts = split_mtp_forward_params(slot, geometry)
+    assert live is layouts["zigzag"] and live is not slot
+    assert layouts["contiguous"] is None and geometry["zigzag"] is slot
+    assert live.cp_partition_route is slot.cp_partition_route
+    sentinel = object()
+    getattr(live, PACKED_CP_LAYOUT_MEMO_ATTR)["route"] = sentinel
+    shared = get_dsa_mtp_sharing_payload(live, None, None, create=True)
+    shared.latent_kv_by_layer[79] = torch.ones(8)
+    old = weakref.ref(shared.latent_kv_by_layer[79])
+    state = get_dsa_index_sharing_payload(live, None, None)
+    assert state.topk_by_layer[12] is parent.topk_by_layer[12]
+    state.topk_by_layer[79] = torch.tensor([1, 2])
+    assert 79 not in parent.topk_by_layer
+    second, _ = split_mtp_forward_params(slot, None)
+    assert getattr(second, PACKED_CP_LAYOUT_MEMO_ATTR)["route"] is sentinel
+    assert get_dsa_mtp_sharing_payload(second, None, None) is None
+    assert get_dsa_mtp_sharing_payload(slot, None, None) is None
+    del live, layouts, shared, state
+    assert old() is None
+
+
+def test_split_mtp_checkpoint_reads_its_own_forward():
+    slot = PackedSeqParams(qkv_format="thd")
+
+    def run(x, selected):
+        params, _ = split_mtp_forward_params(slot, None)
+        payload = get_dsa_mtp_sharing_payload(params, None, None, create=True)
+        payload.topk_by_layer[79] = torch.tensor(selected)
+
+        def checkpointed(y):
+            current = get_dsa_mtp_sharing_payload(params, None, None)
+            return y.index_select(0, current.topk_by_layer[79]).square().sum()
+
+        return checkpoint(checkpointed, x, use_reentrant=True)
+
+    x = torch.arange(1.0, 6.0, requires_grad=True)
+    a = run(x, [1, 3])
+    b = run(x, [2, 4])
+    b.backward()
+    torch.testing.assert_close(x.grad, torch.tensor([0.0, 0.0, 6.0, 0.0, 10.0]))
+    a.backward()
+    torch.testing.assert_close(x.grad, torch.tensor([0.0, 4.0, 6.0, 8.0, 10.0]))
 
 
 def test_released_gate_and_gradient():

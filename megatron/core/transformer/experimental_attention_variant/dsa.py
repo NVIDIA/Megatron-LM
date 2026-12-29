@@ -4238,6 +4238,43 @@ def dsa_nonreentrant_checkpoint_scope(owner, *, replay):
 _MTP_SHARING_ATTR = "_dsa_mtp_repeated_sharing"
 
 
+def split_mtp_forward_params(packed_seq_params, packed_seq_params_by_layout):
+    """Give one split MTP invocation its own DSA payload, including checkpoint replay.
+
+    Static THD slots own CP geometry across iterations. Attaching a repeated
+    layer's KV, selected scores or replay owners to such a slot keeps activation
+    storage alive for every microbatch, even after the matching backward.
+    Share only the layout memos and shallow-copy the incoming selector maps.
+    The checkpoint closures and both sides of each local layout alias must
+    use the same invocation-local object.
+    """
+    views = {}
+
+    def fork(params):
+        if params is None:
+            return None
+        if id(params) in views:
+            return views[id(params)]
+        for attr in (dsa_layout.PACKED_CP_LAYOUT_MEMO_ATTR, "_dsa_cp_balance_layout_cache"):
+            if getattr(params, attr, None) is None:
+                setattr(params, attr, {})
+        view = copy.copy(params)
+        for attr in _INDEX_SHARING_HOLDER_ATTRS.values():
+            holder = getattr(params, attr, None)
+            if holder is not None:
+                setattr(view, attr, dict(holder))
+        if hasattr(view, _MTP_SHARING_ATTR):
+            delattr(view, _MTP_SHARING_ATTR)
+        views[id(params)] = view
+        return view
+
+    primary = fork(packed_seq_params)
+    by_layout = None
+    if packed_seq_params_by_layout is not None:
+        by_layout = {key: fork(value) for key, value in packed_seq_params_by_layout.items()}
+    return primary, by_layout
+
+
 def get_index_share_carrier(
     packed_seq_params: Optional[PackedSeqParams],
     attention_mask: Optional[torch.Tensor],
