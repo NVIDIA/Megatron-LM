@@ -1386,8 +1386,8 @@ class ColumnParallelMapping(MegatronParamMapping[torch.Tensor]):
                 hf_weights = hf_weights.to(target_param.dtype)
 
             actual_dim0_size = hf_weights.shape[0]
-            # Only MFSDP v1 folds TP into the DTensor shape. A v2 DTensor
-            # describes the TP-local tensor before data-parallel sharding.
+            # Only MFSDP v1 folds TP into the logical shape. For v2, the
+            # mapping sees the TP-local tensor before data-parallel sharding.
             expect_dim0_size = _get_mapping_shape(target_param)[0]
             if _megatron_fsdp_version(target_param) != 1:
                 expect_dim0_size *= self.tp_size

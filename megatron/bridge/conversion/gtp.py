@@ -28,11 +28,18 @@ def _is_gtp_param(param: torch.Tensor | None) -> bool:
 
 
 def _get_mapping_shape(param: torch.Tensor) -> torch.Size:
-    """Return the logical TP-local shape, excluding GTP padding and sharding."""
+    """Return the TP-local shape before GTP or Megatron-FSDP storage sharding."""
     if _is_gtp_param(param):
         shape = list(param.shape)
         shape[0] = shape[0] * param.group.size() - param.pad_length
         return torch.Size(shape)
+    # MFSDP v2 local tensors carry the pre-DP shape in their checkpoint coordinates.
+    # A DTensor already reports that shape, as do unsharded compute parameters.
+    if hasattr(param, "global_shape"):
+        from megatron.bridge.conversion.utils import _get_v2_parameter_group
+
+        if _get_v2_parameter_group(param) is not None:
+            return torch.Size(param.global_shape)
     return param.shape
 
 

@@ -2564,11 +2564,7 @@ class MegatronModelBridge(
         if refresh_module_caches is None:
             return
         models = megatron_model if isinstance(megatron_model, list) else [megatron_model]
-        if any(
-            isinstance(param, DTensor) and _megatron_fsdp_version(param) == 2
-            for model in models
-            for param in model.parameters()
-        ):
+        if any(_megatron_fsdp_version(p) == 2 for model in models for p in model.parameters()):
             _refresh_fsdp_v2_caches(models)
         else:
             refresh_module_caches(megatron_model)

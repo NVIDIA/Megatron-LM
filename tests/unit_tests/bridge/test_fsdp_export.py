@@ -123,11 +123,11 @@ def test_raw_fp8_detection_rejects_v2_without_scale_metadata(monkeypatch, remote
         )
 
 
-@pytest.mark.parametrize("version", [1, 2])
+@pytest.mark.parametrize("version,local_rows", [(1, None), (2, None), (2, 1), (2, 0)])
 @pytest.mark.parametrize(
     "mapping_type", [ColumnParallelMapping, RowParallelMapping, GatedMLPMapping]
 )
-def test_tp_mapping_reconstructs_v1_and_v2_layouts(monkeypatch, version, mapping_type):
+def test_tp_mapping_reconstructs_v1_and_v2_layouts(monkeypatch, version, local_rows, mapping_type):
     module = torch.nn.Module()
     module.weight = torch.nn.Parameter(torch.zeros(4, 2))
     monkeypatch.setattr(utils, "_megatron_fsdp_version", lambda p: version)
@@ -158,10 +158,18 @@ def test_tp_mapping_reconstructs_v1_and_v2_layouts(monkeypatch, version, mapping
     assert mapping.gather_from_tp_ranks.call_count == (version == 2)
 
     # Import must reverse the TP layout before the FSDP buffer takes its DP slice.
-    target = Mock(spec=DTensor, dtype=full.dtype, device=full.device)
-    target.shape = full.shape if version == 1 else shards[0].shape
-    if version == 1:
-        target.orig_param = shards[0]
+    if local_rows is None:
+        target = Mock(spec=DTensor, dtype=full.dtype, device=full.device)
+        target.shape = full.shape if version == 1 else shards[0].shape
+        if version == 1:
+            target.orig_param = shards[0]
+    else:
+        target = torch.nn.Parameter(shards[0][:local_rows])
+        target.global_shape = tuple(shards[0].shape)
+        group = object()
+        monkeypatch.setattr(
+            utils, "_get_v2_parameter_group", lambda p: group if p is target else None
+        )
     module._parameters["weight"] = target
 
     def scatter(splits, shape, dtype, device):

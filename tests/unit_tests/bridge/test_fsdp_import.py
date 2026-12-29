@@ -9,11 +9,12 @@ import pytest
 import torch
 from torch import nn
 from torch.distributed.device_mesh import init_device_mesh
-from torch.distributed.tensor import DTensor, Shard
+from torch.distributed.tensor import Shard
 
 from megatron.bridge.conversion.mapping_registry import MegatronMappingRegistry
 from megatron.bridge.conversion.model_bridge import MegatronModelBridge
 from megatron.bridge.conversion.param_mapping import DirectMapping
+from megatron.bridge.conversion.utils import _fsdp_v2_import_targets
 from megatron.core.distributed.fsdp.src.megatron_fsdp import experimental as fsdp
 from megatron.core.ssm.mamba_mixer import MambaInferenceParamCache, MambaMixer
 from tests.unit_tests.test_utilities import Utils
@@ -53,7 +54,7 @@ def _import(model, mesh, weights, *, tied=False):
     source = SimpleNamespace(model_name_or_path="tiny", state=state)
     _Bridge().load_weights_hf_to_megatron(source, model)
     for name, param in sharded.items():
-        assert isinstance(param, DTensor) and model.get_parameter(name) is param
+        assert model.get_parameter(name) is param
 
 
 def test_v2_import_refreshes_mamba_cache(mesh):
@@ -101,8 +102,10 @@ def test_v2_import_tied_embeddings_across_pipeline_stages(mesh):
         layer = nn.Linear(8, 16, bias=False, device="cuda", dtype=torch.bfloat16)
         model.output_layer = layer
     _import(model, mesh, weights, tied=True)
-    actual = fsdp.uneven_dtensor_to_full_tensor(layer.weight)
-    torch.testing.assert_close(actual, embedding, rtol=0, atol=0)
+    group, index = _fsdp_v2_import_targets([layer])[layer.weight]
+    rows = group.main_weight.get_owned_rows(index)
+    actual = group.main_weight.get_tensor_view(index)
+    torch.testing.assert_close(actual, embedding[rows.start : rows.end], rtol=0, atol=0)
 
     model.context.allgather_stream.wait_stream(model.context.current_stream())
     model.unshard()

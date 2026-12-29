@@ -583,12 +583,15 @@ def _reject_meta_parameters(
         )
 
 
-def _materialize_full_weight(param: torch.Tensor | None) -> torch.Tensor | None:
+def _materialize_full_weight(
+    param: torch.Tensor | None, *, use_main_dtype: bool = False
+) -> torch.Tensor | None:
     """Gather storage shards; v2 and GTP results retain their TP/EP-local shape.
 
     All ranks in the parameter's data-parallel mesh must call in the same order.
     Always read v2 main weights so repeated exports observe optimizer updates,
     including when a conversion task captured an unsharded compute parameter.
+    Set use_main_dtype to skip the cast to compute precision when copying v2 main weights.
     """
     _reject_meta_parameters((param,))
     group = _get_v2_parameter_group(param)
@@ -614,7 +617,12 @@ def _materialize_full_weight(param: torch.Tensor | None) -> torch.Tensor | None:
             )
         # Quantized groups use storage dtypes (e.g. uint8 for MXFP8), not a
         # floating compute dtype. Keep main-weight precision for those groups.
-        if group.dtype in (torch.float16, torch.bfloat16, torch.float32, torch.float64):
+        if not use_main_dtype and group.dtype in (
+            torch.float16,
+            torch.bfloat16,
+            torch.float32,
+            torch.float64,
+        ):
             full_weight = full_weight.to(group.dtype)
         return full_weight
     if isinstance(param, DTensor):
@@ -656,21 +664,20 @@ def _broadcast_fsdp_v2_embedding(
     layer: torch.nn.Module, group: torch.distributed.ProcessGroup, src: int
 ) -> None:
     """Copy tied main weights between stages whose flat buffers can partition rows differently."""
-    from megatron.core.distributed.fsdp.src.megatron_fsdp.experimental import (
-        uneven_dtensor_to_full_tensor,
-    )
-
     weight = layer.weight
     is_source = torch.distributed.get_rank() == src
     if is_source:
-        # Keep main-weight precision. The compute weights may already be rounded to BF16.
-        full_weight = uneven_dtensor_to_full_tensor(weight)
+        full_weight = _materialize_full_weight(weight, use_main_dtype=True)
     else:
-        full_weight = torch.empty(weight.shape, dtype=weight.dtype, device=weight.device)
+        # The local shard may have fewer rows than the source, or no rows at all.
+        parameter_group, index = _fsdp_v2_import_targets([layer])[weight]
+        buffer = parameter_group.main_weight
+        full_weight = torch.empty(
+            buffer.layout.tensor_shapes[index], dtype=buffer.dtype, device=buffer.device
+        )
     torch.distributed.broadcast(full_weight, src=src, group=group)
     if not is_source:
-        parameter_group, index = _fsdp_v2_import_targets([layer])[weight]
-        parameter_group.main_weight.copy_from(index, full_weight)
+        buffer.copy_from(index, full_weight)
 
 
 @torch.no_grad()
