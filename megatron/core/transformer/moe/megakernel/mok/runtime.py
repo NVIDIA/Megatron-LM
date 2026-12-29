@@ -182,6 +182,8 @@ class _MoKAutograd(torch.autograd.Function):
         physical_experts = top_experts
         num_local_experts = module.num_local_experts
         if layout is not None:
+            # CuTe selects the backward dtype during forward. Inference can omit main_grad.
+            layout.validate_main_grad_dtypes(getattr(p, "main_grad", None) for p in parameters)
             # Each autograd context keeps its own route plan across GA, recompute and tied MTP.
             # The rank/slot IDs only affect execution. Router probabilities and their original
             # logical top-k positions are unchanged.

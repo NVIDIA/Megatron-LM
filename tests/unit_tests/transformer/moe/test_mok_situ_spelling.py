@@ -97,6 +97,37 @@ def test_mok_selects_backend_for_requested_options(
         assert module.mok_config.max_local_tokens == options["max_local_tokens"]
 
 
+@pytest.mark.parametrize("backend", ["mok", "cutemok"])
+def test_replica_gradient_dtype_checked_before_planning_and_table_creation(monkeypatch, backend):
+    """An FP32 FC1 does not guarantee matching FC2 storage, even after a valid forward."""
+    from megatron.core.transformer.moe.megakernel.mok.runtime import _MoKAutograd
+
+    module = _backend(monkeypatch, backend, True, {})
+    layout = module.virtual_layout
+    for param in module.autograd_routed_parameters:
+        param.main_grad = torch.zeros_like(param, dtype=torch.float32)
+    last = module.routed_fc2_parameters[-1]
+    last.main_grad = torch.zeros_like(last, dtype=torch.bfloat16)
+    layout.transport.plan = Mock()
+    layout._make_grad_table = Mock()
+    with pytest.raises(ValueError, match="FP32 main gradients"):
+        _MoKAutograd.forward(
+            SimpleNamespace(),
+            module,
+            None,
+            None,
+            None,
+            None,
+            *module.autograd_routed_parameters,
+            None,
+            None,
+        )
+    layout.transport.plan.assert_not_called()
+    with pytest.raises(ValueError, match="FP32 main gradients"):
+        layout.main_grad_arguments(module)
+    layout._make_grad_table.assert_not_called()
+
+
 @pytest.mark.parametrize("capacity", [None, 1024])
 def test_owner_only_capacity_does_not_override_backend_resolution(monkeypatch, capacity):
     """Forward options unchanged to the resolved backend, including unsupported options."""
