@@ -76,11 +76,17 @@ does not support full recompute inside TE partial graphs.
 
 ## Document-local zigzag attention
 
-For `dsv4_cp_zigzag=True`, both attention and linear layers consume the
-same document-local mirrored partition in THD format. Align each document
-to `2 * context_parallel_size` before partitioning it. The attention layer
-constructs RoPE positions, left-window halo rows and compressed-KV ownership
-from the padded per-document boundaries. The causal length of each document
+For static THD packs with window-only or ratio-128 layers, set
+`dsv4_cp_zigzag=True`, `cp_partition_mode="zigzag"` and
+`attention_cp_layout="zigzag"`. An unset `linear_cp_layout` inherits the
+attention layout. Keep `dsa_cp_balance_indexer` off. The ratio-4 indexer
+above returns its results to contiguous owners. Here all layers keep the
+same mirrored ownership throughout the forward and backward passes.
+
+Pad each document to a multiple of `2 * context_parallel_size`. At CP4,
+rank 0 owns chunks 0 and 7 of each document and rank 1 owns chunks 1 and 6.
+The attention layer derives RoPE positions, left-window halo rows and
+compressed-KV ownership from the padded boundaries. Each causal length
 still uses its actual token count. With CP16 a row may contain several documents
 of different sizes, including a final document with right padding.
 
