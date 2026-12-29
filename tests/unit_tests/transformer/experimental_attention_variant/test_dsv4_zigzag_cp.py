@@ -845,7 +845,9 @@ def _distributed_cp_size():
     return int(os.environ.get("WORLD_SIZE", "1"))
 
 
-def _attention_modules(pg, layer_number, *, seed, packed_rows=None, apply_rope_fusion=True):
+def _attention_modules(
+    pg, layer_number, *, seed, packed_rows=None, apply_rope_fusion=True, replay=False
+):
     """Build zigzag, contiguous and CP1 layers with the same weights."""
     from megatron.core.process_groups_config import ProcessGroupCollection
     from megatron.core.tensor_parallel.random import model_parallel_cuda_manual_seed
@@ -876,6 +878,7 @@ def _attention_modules(pg, layer_number, *, seed, packed_rows=None, apply_rope_f
         "zigzag": _make_dsv4_cp_config(
             **sharded,
             **_ZIGZAG,
+            deterministic_mode=replay,
             sequence_packing_scheduler="dp_balanced" if packed_rows is not None else None,
         ),
         "contiguous": _make_dsv4_cp_config(**sharded),
@@ -1044,6 +1047,31 @@ def _packed_h_error(actual, reference, label, limit, group, sharded):
     assert relative <= limit, f"{label}: relative L2 {relative}, max absolute {absolute.item()}"
 
 
+def _replay_packed_attention(model, sample, grad, packed, group):
+    """Check the local output and all gradients before the CP sum can hide a mismatch."""
+    from tests.unit_tests.transformer.experimental_attention_variant.test_dsv4_hybrid_attention_cp import (
+        _deterministic_torch_algorithms,
+        _run_dsv4_attention_forward_backward,
+    )
+
+    def run():
+        with torch.random.fork_rng(devices=[sample.device]), _deterministic_torch_algorithms():
+            y, dx, grads = _run_dsv4_attention_forward_backward(model, sample, grad, packed)
+        return {"output": y, "input_grad": dx, **grads}
+
+    first, second = run(), run()
+    assert first.keys() == second.keys()
+    mismatches = torch.stack(
+        [
+            (value.reshape(-1).view(torch.uint8) != second[key].reshape(-1).view(torch.uint8)).any()
+            for key, value in first.items()
+        ]
+    ).int()
+    dist.all_reduce(mismatches, group=group)
+    assert not mismatches.any(), [key for key, bad in zip(first, mismatches.tolist()) if bad]
+    return second["output"]
+
+
 @pytest.mark.skipif(_distributed_cp_size() < 2, reason="needs torchrun with >= 2 CUDA ranks")
 class TestPackedDSv4ZigzagCPDistributed:
     """Real H attention against independent one-document CP1 forwards and backwards."""
@@ -1132,7 +1160,11 @@ class TestPackedDSv4ZigzagCPDistributed:
             assert tensor is not None and torch.isfinite(tensor).all()
             assert tensor.count_nonzero() > 0
 
-    @pytest.mark.parametrize("layer_number", [1, 2], ids=["window_only", "ratio_128"])
+    @pytest.mark.parametrize(
+        "layer_number",
+        [1, pytest.param(2, marks=pytest.mark.launch_on_gb200)],
+        ids=["window_only", "ratio_128"],
+    )
     def test_multi_document_forward_backward_and_isolation(self, packed_cp, layer_number):
         from megatron.core.extensions.transformer_engine import HAVE_TE
         from megatron.core.process_groups_config import ProcessGroupCollection
@@ -1156,8 +1188,11 @@ class TestPackedDSv4ZigzagCPDistributed:
         total = sum(padded)
         local = total // cp_size
         seed = 1234 + layer_number + leader
+        # cuDNN's deterministic sparse backward requires SM10x. Keep the ordinary
+        # parity and document isolation checks on every platform.
+        replay = layer_number == 2 and torch.cuda.get_device_capability()[0] == 10
         modules, fused, hidden_size = _attention_modules(
-            pg, layer_number, seed=seed, packed_rows=local
+            pg, layer_number, seed=seed, packed_rows=local, replay=replay
         )
         generator = torch.Generator(device="cuda").manual_seed(seed + 53)
         shape = (total, 1, hidden_size)
@@ -1209,8 +1244,11 @@ class TestPackedDSv4ZigzagCPDistributed:
             is_valid = valid[indices]
             model = modules[name]
             sample = x[indices].detach().requires_grad_(True)
-            out = model(hidden_states=sample, attention_mask=None, packed_seq_params=packed)[0]
-            out.backward(dy[indices])
+            if replay and name == "zigzag":
+                out = _replay_packed_attention(model, sample, dy[indices], packed, group)
+            else:
+                out = model(hidden_states=sample, attention_mask=None, packed_seq_params=packed)[0]
+                out.backward(dy[indices])
             label = f"cp={cp_size} layer={layer_number} fused={fused} {name}"
             _packed_h_error(
                 out[is_valid], oracle_y[indices][is_valid], label + "/y", 0.01, group, True
