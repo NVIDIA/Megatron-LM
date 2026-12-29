@@ -595,75 +595,55 @@ def _dsv4_config(**overrides):
     return _make_config(**(defaults | overrides))
 
 
-_ZIGZAG = dict(cp_partition_mode="zigzag", dsv4_cp_zigzag=True)
-
-
 @pytest.mark.parametrize(
     "overrides,error",
     [
         (dict(cp_partition_mode="contiguous"), None),
-        (dict(cp_partition_mode="zigzag"), "requires cp_partition_mode='contiguous'"),
-        (_ZIGZAG | dict(thd_max_packed_sequences=1), None),
-        (dict(cp_partition_mode="contiguous", dsv4_cp_zigzag=True), "to be 'zigzag'"),
-        (_ZIGZAG | dict(csa_compress_ratios=[0, 4, 128, 4]), "compress ratio 4"),
-        (_ZIGZAG | dict(dsa_cp_balance_indexer=True), "dsa_cp_balance_indexer"),
-        (_ZIGZAG | dict(delay_wgrad_compute=True), "delay_wgrad_compute"),
-        (
-            _ZIGZAG | dict(thd_max_packed_sequences=2, sequence_packing_scheduler="dp_balanced"),
-            None,
-        ),
-        (_ZIGZAG | dict(cuda_graph_impl="local"), "CUDA graphs"),
-        (_ZIGZAG | dict(cuda_graph_modules="full_iteration"), "CUDA graphs"),
-        (_ZIGZAG | dict(cuda_graph_scope="full_iteration"), "CUDA graphs"),
-        (_ZIGZAG | dict(context_parallel_size=1), None),
+        (dict(attention_cp_layout="zigzag"), None),
+        (dict(thd_max_packed_sequences=1), None),
+        (dict(csa_compress_ratios=[0, 4, 128, 4]), "compress ratio 4"),
+        (dict(dsa_cp_balance_indexer=True), "dsa_cp_balance_indexer"),
+        (dict(delay_wgrad_compute=True), "delay_wgrad_compute"),
+        (dict(thd_max_packed_sequences=2, sequence_packing_scheduler="dp_balanced"), None),
+        (dict(cuda_graph_impl="local"), "CUDA graphs"),
+        (dict(cuda_graph_modules="full_iteration"), "CUDA graphs"),
+        (dict(cuda_graph_scope="full_iteration"), "CUDA graphs"),
+        (dict(context_parallel_size=1), None),
     ],
 )
-def test_dsv4_cp_zigzag_config_guards(overrides, error):
-    context = pytest.raises(ValueError, match=error) if error else nullcontext()
-    with context:
+def test_dsv4_zigzag_layout_guards(overrides, error):
+    with pytest.raises(ValueError, match=error) if error else nullcontext():
         config = _dsv4_config(**overrides)
     if error is None:
-        assert config.dsv4_cp_zigzag is overrides.get("dsv4_cp_zigzag", False)
-        if config.dsv4_cp_zigzag:
-            assert config.attention_cp_layout == config.linear_cp_layout == "zigzag"
+        expected = overrides.get("cp_partition_mode", "zigzag")
+        assert (
+            config.attention_cp_layout
+            == config.linear_cp_layout
+            == config.cp_partition_mode
+            == expected
+        )
 
 
-def test_dsv4_cp_zigzag_flag_requires_dsv4():
-    from megatron.core.transformer.transformer_config import TransformerConfig
-
-    with pytest.raises(ValueError, match="experimental_attention_variant='dsv4_hybrid'"):
-        TransformerConfig(num_layers=2, hidden_size=64, num_attention_heads=4, dsv4_cp_zigzag=True)
-
-
-def test_dsv4_attention_rejects_mismatched_partition_metadata():
-    from megatron.core.transformer.experimental_attention_variant import (
-        deepseek_v4_hybrid_attention as dsv4,
-    )
-
-    zigzag_packed = SimpleNamespace(cp_partition_mode="zigzag")
-    contiguous_packed = SimpleNamespace(cp_partition_mode="contiguous")
-    on, off = SimpleNamespace(dsv4_cp_zigzag=True), SimpleNamespace(dsv4_cp_zigzag=False)
-    assert dsv4._uses_dsv4_zigzag_cp(on, zigzag_packed)
-    assert not dsv4._uses_dsv4_zigzag_cp(off, contiguous_packed)
-    with pytest.raises(ValueError, match="requires a contiguous CP partition"):
-        dsv4._uses_dsv4_zigzag_cp(off, zigzag_packed)
-    with pytest.raises(ValueError, match="dsv4_cp_zigzag"):
-        dsv4._uses_dsv4_zigzag_cp(on, contiguous_packed)
-
-
-def test_validate_packed_inputs_accepts_opted_in_zigzag():
+@pytest.mark.parametrize("layout", ["contiguous", "zigzag"])
+def test_packed_inputs_require_matching_partition_metadata(layout):
     cu = _cu(1024)
     packed = PackedSeqParams(
-        qkv_format="thd", cu_seqlens_q=cu, cu_seqlens_kv=cu, max_seqlen_q=1024, max_seqlen_kv=1024
+        qkv_format="thd",
+        cu_seqlens_q=cu,
+        cu_seqlens_kv=cu,
+        max_seqlen_q=1024,
+        max_seqlen_kv=1024,
+        cp_partition_mode=layout,
     )
     group = SimpleNamespace(size=lambda: 2)
     config = SimpleNamespace(
-        attention_cp_layout="zigzag", dsa_kernel_backend="cudnn", deterministic_mode=False
+        attention_cp_layout=layout, dsa_kernel_backend="cudnn", deterministic_mode=False
     )
-    with pytest.raises(ValueError, match="attention_cp_layout='contiguous'"):
-        cp_utils.validate_packed_inputs(packed, config, group)
-    config.dsv4_cp_zigzag = True
+    assert cp_utils.uses_zigzag_cp(config, packed) == (layout == "zigzag")
     cp_utils.validate_packed_inputs(packed, config, group)
+    packed.cp_partition_mode = "contiguous" if layout == "zigzag" else "zigzag"
+    with pytest.raises(ValueError, match="must match"):
+        cp_utils.validate_packed_inputs(packed, config, group)
 
 
 def _require_cute_cuda():
@@ -879,7 +859,8 @@ def _attention_modules(
     configs = {
         "zigzag": _make_dsv4_cp_config(
             **sharded,
-            **_ZIGZAG,
+            cp_partition_mode="zigzag",
+            attention_cp_layout="zigzag",
             deterministic_mode=replay,
             sequence_packing_scheduler="dp_balanced" if packed_rows is not None else None,
         ),
@@ -1128,7 +1109,7 @@ class TestPackedDSv4ZigzagCPDistributed:
             max_seqlen_per_dp_cp_rank=rows,
             cp_partition_mode="zigzag",
             sequence_packing_scheduler="dp_balanced",
-            dsv4_cp_zigzag=True,
+            attention_cp_layout="zigzag",
             csa_compress_ratios=[0, 128, 0, 128],
             csa_window_size=128,
             csa_dense_mode=True,

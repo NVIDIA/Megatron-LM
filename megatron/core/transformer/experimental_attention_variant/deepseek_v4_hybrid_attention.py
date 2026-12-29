@@ -132,22 +132,6 @@ def _thd_physical_cu_seqlens(packed_seq_params) -> torch.Tensor:
     return packed_seq_params.cu_seqlens_q
 
 
-def _uses_dsv4_zigzag_cp(config, packed_seq_params) -> bool:
-    """Whether a THD CP microbatch takes the zigzag DSv4 path; reject mismatched metadata.
-
-    The contiguous partition is the default. The zigzag partition needs the
-    ``dsv4_cp_zigzag`` opt-in, and an opted-in config must receive zigzag rows.
-    """
-    mode = packed_seq_params.cp_partition_mode
-    if not getattr(config, "dsv4_cp_zigzag", False):
-        if mode != "contiguous":
-            raise ValueError("DSv4 THD CP requires a contiguous CP partition.")
-        return False
-    if mode != "zigzag":
-        raise ValueError("dsv4_cp_zigzag=True requires cp_partition_mode='zigzag'.")
-    return True
-
-
 class _GroupedOutputProjectionContext(Protocol):
     """State supplied by autograd and saved by the grouped projection."""
 
@@ -656,7 +640,7 @@ class DSv4HybridAttention(Attention):
         if cp_size > 1 and qkv_format != 'thd':
             raise ValueError("DSv4 Hybrid with CP requires qkv_format='thd'.")
         use_thd_cp = cp_size > 1 and qkv_format == 'thd'
-        use_zigzag_cp = use_thd_cp and _uses_dsv4_zigzag_cp(self.config, packed_seq_params)
+        use_zigzag_cp = use_thd_cp and cp_utils.uses_zigzag_cp(self.config, packed_seq_params)
         self.pg_collection.cp = cp_group
 
         boundary_hidden = None

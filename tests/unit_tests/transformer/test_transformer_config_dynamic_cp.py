@@ -109,9 +109,13 @@ def cp_config(request):
             id="gdn2-contiguous",
         ),
         pytest.param(
-            dict(cp_partition_mode="zigzag", experimental_attention_variant="dsv4_hybrid"),
-            "requires cp_partition_mode='contiguous'",
-            id="dsv4-zigzag",
+            dict(
+                attention_cp_layout="zigzag",
+                experimental_attention_variant="dsv4_hybrid",
+                csa_compress_ratios=[0, 4],
+            ),
+            "compress ratio 4|dynamic_context_parallel",
+            id="dsv4-zigzag-indexer",
         ),
     ],
 )
