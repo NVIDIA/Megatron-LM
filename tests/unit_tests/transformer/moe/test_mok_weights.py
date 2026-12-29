@@ -275,8 +275,15 @@ def test_mok_virtual_expert_config_supports_eager_native_routing():
     )
     with pytest.raises(ValueError, match="2<=expert_model_parallel_size<=64"):
         _mok_transformer_config(**kwargs, expert_model_parallel_size=1)
-    with pytest.raises(ValueError, match="cuda_graph_impl='none'"):
-        _mok_transformer_config(**kwargs, cuda_graph_impl="local")
+    for graph in (
+        {"cuda_graph_impl": "local"},
+        {"enable_cuda_graph": True},
+        {"external_cuda_graph": True},
+        {"cuda_graph_modules": "full_iteration"},
+        {"cuda_graph_scope": "full_iteration"},
+    ):
+        with pytest.raises(ValueError, match="cuda_graph_impl='none'"):
+            _mok_transformer_config(**kwargs, **graph)
 
 
 def test_mok_rejects_incompatible_situ_clamps():

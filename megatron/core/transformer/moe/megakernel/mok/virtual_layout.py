@@ -99,12 +99,24 @@ class MoKVirtualLayout:
             )
         return self.weight_descriptors
 
+    @staticmethod
+    def validate_main_grad_dtypes(grads):
+        """The replica arena and the backend's shared and routed FCs use one FP32 dtype."""
+        if any(grad is not None and grad.dtype != torch.float32 for grad in grads):
+            raise ValueError("MoK virtual experts require FP32 main gradients for all FC weights.")
+
     def main_grad_arguments(self, module):
         """Use optimizer gradients for native slots and clearable arena gradients for replicas."""
         owners = tuple(
             tuple(main_grad_buffer(p) for p in params)
             for params in (module.routed_fc1_parameters, module.routed_fc2_parameters)
         )
+        shared = tuple(
+            main_grad_buffer(p) if p is not None else None
+            for p in (module.shared_fc1_weight, module.shared_fc2_weight)
+        )
+        # DDP may have rebound a buffer since forward. Never construct a mixed address table.
+        self.validate_main_grad_dtypes((*owners[0], *owners[1], *shared))
         if module.native_single_grouped_weights:
             owners = tuple(group[0].unbind() for group in owners)
         physical = tuple(
@@ -115,12 +127,5 @@ class MoKVirtualLayout:
         if fingerprint != self.grad_fingerprint:
             self.grad_tables = tuple(self._make_grad_table(list(group)) for group in physical)
             self.grad_fingerprint = fingerprint
-        shared_fc1 = module.shared_fc1_weight
-        shared_fc2 = module.shared_fc2_weight
-        grads = (
-            main_grad_buffer(shared_fc1) if shared_fc1 is not None else None,
-            owners[0][0],
-            main_grad_buffer(shared_fc2) if shared_fc2 is not None else None,
-            owners[1][0],
-        )
+        grads = (shared[0], owners[0][0], shared[1], owners[1][0])
         return grads, self.grad_tables, owners

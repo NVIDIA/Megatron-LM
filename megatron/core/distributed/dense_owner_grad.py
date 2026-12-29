@@ -28,7 +28,7 @@ class _OwnerParameter(torch.nn.Parameter):
 
 
 class _OwnerGradient:
-    def __init__(self, reducer, param, bucket, distributed_adam):
+    def __init__(self, reducer, param, bucket, distributed_adam) -> None:
         self.reducer = reducer
         self.param = param
         self.metadata = param.main_grad
@@ -85,7 +85,7 @@ class DenseOwnerGradients:
     the results while the default stream runs the next backward operators.
     """
 
-    def __init__(self, buffers, group, average, check_for_nan=False, coalesce_window=0):
+    def __init__(self, buffers, group, average, check_for_nan=False, coalesce_window=0) -> None:
         self.check_for_nan = check_for_nan
         self.coalesce_window = coalesce_window
         self.small_writes = None

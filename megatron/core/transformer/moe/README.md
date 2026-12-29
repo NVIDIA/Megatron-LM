@@ -835,7 +835,9 @@ which provides `mok.functional.split_grouped_routed_weight` and
 For BF16 replicas with `moe_megakernel_backend="cutemok"`, install
 [CuTe MoK](#cute-mok) and omit `max_local_tokens`. The adapter supplies physical
 weight and gradient addresses to cuDNN. Both backends use the same placement
-and gradient reduction code. Set `moe_virtual_expert_load_balance=False` for
+and gradient reduction code. Replica training requires contiguous FP32 `main_grad`
+buffers for every routed and fused shared FC weight, matching the FP32 replica
+arena. The separate shared output gate retains its own gradient dtype. Set `moe_virtual_expert_load_balance=False` for
 owner-only execution.
 
 Wgrad GEMMs accumulate in FP32. The destination `main_grad` dtype selects the reduction-store
