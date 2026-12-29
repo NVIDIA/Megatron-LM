@@ -73,8 +73,8 @@ def parser() -> argparse.ArgumentParser:
     )
     cli.add_argument(
         "--layout",
-        choices=recipe.CODA,
-        help="PP4 partition. Defaults to Balance at 4K, Margin otherwise",
+        choices=[*recipe.CODA, "even"],
+        help="PP4 Balance or Margin, or PP7 even core with a 6+1 draft split",
     )
     cli.add_argument(
         "--live",
@@ -86,7 +86,7 @@ def parser() -> argparse.ArgumentParser:
     cli.add_argument(
         "--selective",
         action="store_true",
-        help="Recompute LayerNorm and MLA up-projection in live PP4 blocks",
+        help="Recompute LayerNorm and MLA up-projection in live PP4 or PP7 blocks",
     )
     cli.add_argument(
         "--kv-prefetch",

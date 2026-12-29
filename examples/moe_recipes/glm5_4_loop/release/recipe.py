@@ -71,7 +71,7 @@ def _pattern(layout: str | None) -> str:
     if layout:
         chunks = []
         start = 0
-        counts = PP7_SPLIT if layout == "pp7" else PRELUDE + CORE + CODA[layout]
+        counts = PP7_SPLIT[layout] if layout in PP7_SPLIT else PRELUDE + CORE + CODA[layout]
         for count in counts:
             end = start + 2 * count
             chunks.append(trunk[start:end])
@@ -156,12 +156,16 @@ def _pp1(args: dict, opts: Namespace) -> None:
 
 # Four logical visits share three physical partitions. Leave the final
 # stage room for the loss and the last four shared MTP applications.
-PP7_SPLIT = (2, 4, 4, 4, 4, 4, 4) + (5, 3, 4, 5, 5, 5, 1) + (4, 6, 5, 4, 4, 1, 0)
+PP7_PRELUDE = (2, 4, 4, 4, 4, 4, 4)
+PP7_SPLIT = {
+    "pp7": PP7_PRELUDE + (5, 3, 4, 5, 5, 5, 1) + (4, 6, 5, 4, 4, 1, 0),
+    "even": PP7_PRELUDE + (4,) * 7 + (4, 3, 4, 4, 6, 3, 0),
+}
 
 
 def _ring(args: dict, opts: Namespace, gtp: int) -> None:
     pp7 = opts.schedule == "pp7"
-    layout = "pp7" if pp7 else opts.layout or ("balance" if opts.sequence == "4k" else "margin")
+    layout = opts.layout or ("pp7" if pp7 else "balance" if opts.sequence == "4k" else "margin")
     args.update(
         hybrid_layer_pattern=_pattern(layout),
         loop_schedule="ring",
@@ -170,7 +174,7 @@ def _ring(args: dict, opts: Namespace, gtp: int) -> None:
         microbatch_group_size_per_virtual_pipeline_stage=8 if pp7 else 4,
         pipeline_model_parallel_prewarm=True,
         loop_ring_split_heads=True,
-        loop_ring_mtp_split_depth=3 if pp7 else 5,
+        loop_ring_mtp_split_depth=6 if layout == "even" else 3 if pp7 else 5,
         no_deallocate_pipeline_outputs=True,
         mtp_tv_head_chunk_size=2048,
     )
@@ -195,7 +199,7 @@ def _ring(args: dict, opts: Namespace, gtp: int) -> None:
         args.update(
             loop_ring_recompute_plan="/".join(["nnnn"] * (7 if pp7 else 4)),
             recompute_granularity="selective",
-            recompute_modules=["layernorm"],
+            recompute_modules=["layernorm", "mla_up_proj"] if opts.selective else ["layernorm"],
         )
         _offload(args, 96)
 
@@ -204,16 +208,20 @@ def _validate(opts: Namespace, gtp: int) -> None:
     pp1 = opts.schedule == "pp1"
     long_context = opts.sequence == "1m"
     if opts.schedule == "pp7" and (
-        opts.sequence != "128k" or opts.backend != "epco" or opts.layout is not None
+        opts.sequence != "128k" or opts.backend != "epco" or opts.layout not in (None, "even")
     ):
         raise ValueError("PP7 uses the fixed 128K EPCO layout")
     if pp1 and gtp != (32 if long_context else 8):
         raise ValueError("PP1 requires GTP32 at 1M and GTP8 at 4K or 128K")
     if not pp1 and (gtp not in (1, 4, 8) or (not long_context and gtp != 1)):
         raise ValueError("PP4 supports GTP1 at short contexts and GTP1/4/8 at 1M")
-    if opts.layout and (pp1 or (long_context and opts.layout != "margin")):
-        raise ValueError("Only PP4 has a pipeline layout. The 1M recipe uses Margin")
-    if opts.live is not None or opts.selective or opts.kv_prefetch:
+    if opts.layout and (
+        pp1
+        or (long_context and opts.layout != "margin")
+        or (opts.schedule == "pp4" and opts.layout not in CODA)
+    ):
+        raise ValueError("Unsupported stage layout for this pipeline and context")
+    if opts.live is not None or (opts.selective and opts.schedule != "pp7") or opts.kv_prefetch:
         if pp1 or not long_context:
             raise ValueError("--live, --selective and --kv-prefetch are PP4 1M options")
         if gtp == 1 and (opts.selective or opts.kv_prefetch):

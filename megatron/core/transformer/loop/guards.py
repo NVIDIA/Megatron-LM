@@ -309,7 +309,18 @@ def fixed_packed_kernel_ring(config: Any) -> bool:
         and not config.loop_recompute_ring_gates
         and not config.loop_ring_recompute_group_sizes
         and config.recompute_granularity == "selective"
-        and set(config.recompute_modules or ()) == {"layernorm"}
+        and (
+            set(config.recompute_modules or ()) == {"layernorm"}
+            or (
+                config.pipeline_model_parallel_size == 7
+                and set(config.recompute_modules or ()) == {"layernorm", "mla_up_proj"}
+                and config.multi_latent_attention
+                and config.dsa_kernel_backend == "cudnn"
+                and config.dsa_indexer_kpool == 1
+                and config.loop_compact_packed_window
+                and config.loop_shard_packed_sparse_kv
+            )
+        )
         and config.dynamic_context_parallel
         and config.context_parallel_size > 1
         and config.attention_cp_layout == "zigzag"

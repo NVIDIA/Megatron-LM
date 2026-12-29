@@ -75,10 +75,12 @@ export WANDB_MODE=offline
 R=examples/moe_recipes/glm5_4_loop/release
 torchrun --nnodes=56 --nproc-per-node=4 --node-rank="$NODE_RANK" \
   --master-addr="$MASTER_ADDR" --master-port="$MASTER_PORT" \
-  "$R/run.py" pp7 128k epco --profile \
+  "$R/run.py" pp7 128k epco --layout even --selective --profile \
   --wandb-entity "$WANDB_ENTITY" --wandb-project "$WANDB_PROJECT" \
   --wandb-exp-name "$RUN_ID"
 ```
+
+The command above uses [the successful 1143281 configuration](RESULTS.md#128k-ring-pp7-on-224-gb300-gpus). The initial partition described above failed during capture. The `even` layout keeps the prelude and uses four blocks per stage in both core passes, coda 4/3/4/4/6/3/0 and MTP 6+1. The `--selective` switch adds MLA up-projection replay. Both layouts keep the full-block replay plan off.
 
 The three tracking arguments also work with PP1 and PP4. The launcher uses the experiment name as the run ID and saves W&B files beneath `$GLM_RUN_DIR/wandb`. After the writer finishes, sync the corresponding offline run from an authenticated host. Check the uploaded loss, gradient norm, iteration times and step count against the training log. Keep credentials outside command arguments and recorded environment files.
 

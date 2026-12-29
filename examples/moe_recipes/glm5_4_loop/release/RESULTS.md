@@ -1,10 +1,10 @@
-# GLM-5.4 text training on 256 GB300 GPUs
+# GLM-5.4 text training on GB300 GPUs
 
 [Setup and launch](README.md) · [43 measured commands](measurements.csv) · [1M stage data](pp4_stages.csv) · [Load across nine EPCO configurations](pp4_balance.csv)
 
 **At GBS8, PP1 with four replicas was faster than the measured PP4 runs.** PP1 reached 715.83 useful TFLOP/s/GPU at 1M with 17 retained R2 blocks. For more memory headroom, 16 retained blocks gave 713.99 against a same-allocation 700.30 control. The highest PP4 result was 625.67. The two schedules have different dense sharding, graph mode and activation policies.
 
-## Matched backend comparisons
+## Matched backend comparisons on 256 GB300 GPUs
 
 Each row ran MoK and then EPCO on the same placement. Other rows used separate allocations. All values are per GPU. The last three numeric columns give MoK and EPCO in that order.
 
@@ -82,6 +82,30 @@ S2 is 0.996 s above the four-stage average and 2.022 s above S3 before gradient 
 - **EPCO reservation (1118589).** At PP1 GTP32, reserving 0/8/16/32 SMs gave 701.75/695.41/693.12/686.96 TF with a common 234.42 GiB peak. Transport retained 32 CTAs in each direction, while reservation also changed reduction and GEMM launch geometry. The GTP overlap with EPCO averaged about 18 ms at both endpoints. The EPCO kernel union grew by 590 ms, close to the 554 ms change in median step time.
 - **Selective checkpoints (1113107).** At PP4 GTP8 with 16 retained visits and MoK, selective recomputation reduced peak usage from 260.35 to 234.84 GiB and changed median throughput from 533.53 to 538.73 TF. Adding local KV prefetch reduced the peak to 220.10 GiB and throughput to 531.85 TF.
 - **EPCO KV prefetch (1113632).** With the same live counts, the median went from 624.08 to 623.97 TF while the peak fell from 264.98 to 251.23 GiB. In both KV experiments the original differentiable gather still owns the single dKV reduction.
+
+## 128K Ring PP7 on 224 GB300 GPUs
+
+[1143281 on W&B](https://wandb.ai/megatron-core-moe-dev/jingqiny-glm54-loop-gb300/runs/glm54-pp7-128k-epco-1143281-t2) · [All updates](pp7_128k_updates.csv) · [Stage measurements](pp7_128k_stages.csv) · [Launch](README.md#128k-ring-pp7)
+
+With 64 samples per update, Ring PP7 reached **782.37 useful TFLOP/s/GPU** (779.09 pooled), 22.62395 s median, 22.71935 s mean and 359,200 valid tokens/s across the allocation (357,692 pooled). The step-time CV was 1.46%. The 20 timed updates include GC. U33 was profiled separately. The 256-GPU PP4 reference, 1018600, measured 916.69 TF and a 16.89530 s median. These schedules differ in GPU count, expert ownership, topology, checkpointing and draft placement.
+
+The initial nonuniform core partition with MTP 3+4 and LayerNorm recomputation failed at U4 during CUDA graph capture. Seventy-seven ranks reported memory allocation errors on stages 1, 2 and 3. The [first run](https://wandb.ai/megatron-core-moe-dev/jingqiny-glm54-loop-gb300/runs/glm54-pp7-128k-epco-1140843-t1) logged three completed updates to stdout. Two reached W&B before the crash. The successful run changed both placement and selective recomputation. It cannot isolate the effect of either change.
+
+**No whole-block replay was needed.** The final layout uses four core blocks on every stage, coda 4/3/4/4/6/3/0 and MTP 6+1, with selective LayerNorm and MLA query recomputation. The seven lane-zero traces contain 7,232 DSA forwards and 7,232 backwards, matching 64 × (106 trunk + 7 MTP). Direct query RoPE runs twice per forward and its gradient once. The traces show 7,040 EPCO calls in each direction. The backend checks that the EP group is bootstrapped with dropping disabled. No overflow or fallback was observed. This run did not record every routing histogram.
+
+| Stage | Rank | Peak MB IDs | Peak open visits | Device GiB | Service s | Exposed P2P s | Early s | Critical share |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| S0 | 0 | 16 | 37 | 230.09 | 15.304 | 7.063 | 6.928 | 0.82% |
+| S1 | 32 | 16 | 35 | 254.08 | 15.674 | 6.079 | 5.759 | 0.74% |
+| S2 | 64 | 16 | 33 | 262.51 | 16.765 | 4.640 | 4.388 | 0.95% |
+| S3 | 96 | 16 | 31 | 252.62 | 16.721 | 5.100 | 3.713 | 0.58% |
+| S4 | 128 | 16 | 29 | 246.07 | 18.527 | 3.076 | 1.843 | 1.10% |
+| S5 | 160 | 16 | 27 | 237.23 | 21.016 | 0.572 | 0.460 | 67.79% |
+| S6 | 192 | 16 | 25 | 228.36 | 21.148 | 0.761 | 0.685 | 27.78% |
+
+In the U33 model, 3,584 tasks and 3,456 matched primary messages span 21.679 s before final gradient synchronization. Mean task service was 17.879 s. Estimated bubble was **3.800 s (17.53%)**, including 3.268 s of maximum stage service above the mean and another 0.531 s above the busiest stage. The same calculation on 1018600 gave 5.64%. The per-stage service estimates include work and gaps inside a task. P2P exposure is an interval measurement and can overlap the service estimate. They should not be summed.
+
+S5 and S6 accounted for 95.57% of the observed critical path. S0 had the most exposed SendRecv time. Approximately 6.93 of its 7.06 s occurred before the matching peer had entered its primary operation. The slow end of the pipeline explains the long waits better than a bandwidth estimate based on the S0 kernel durations. The projected median was 22.431 s, within 0.193 s of the measurement. The model placed too much critical work on S5 and too little on S6. Maximum allocated, reserved and total device memory were 178.39, 248.71 and 262.51 GiB respectively. They need not peak on the same GPU.
 
 ## Validation and limitations
 

@@ -59,6 +59,13 @@ class TestReleaseRecipes(unittest.TestCase):
         self.assertEqual(len(trunk), 21)
         self.assertEqual([sum(map(len, trunk[i : i + 7])) for i in (0, 7, 14)], [52, 56, 48])
         self.assertEqual(trunk[-1], "")
+        even = _flags("pp7 128k epco --layout even --selective")
+        chunks = even["hybrid-layer-pattern"][0].split("/")[0].split("|")
+        self.assertEqual(chunks[7:14], ["DE" * 4] * 7)
+        self.assertEqual([len(c) // 2 for c in chunks[14:]], [4, 3, 4, 4, 6, 3, 0])
+        self.assertEqual(even["loop-ring-mtp-split-depth"], ["6"])
+        self.assertEqual(even["recompute-modules"], ["layernorm", "mla_up_proj"])
+        self.assertEqual(flags["loop-ring-recompute-plan"], even["loop-ring-recompute-plan"])
         for args in ("pp7 4k epco", "pp7 128k mok", "pp7 128k epco --rank 224"):
             with self.assertRaises(ValueError):
                 _worker(args + " --dry-run")
