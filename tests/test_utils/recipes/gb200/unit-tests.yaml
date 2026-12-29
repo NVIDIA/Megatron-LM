@@ -59,6 +59,7 @@ spec:
       --tag $TAG \
       --environment $ENVIRONMENT \
       --bucket $BUCKET \
+      --scope {scope} \
       --platform gb200 \
       --unit-test-repeat $UNIT_TEST_REPEAT \
       --log-dir {assets_dir}/logs/1/

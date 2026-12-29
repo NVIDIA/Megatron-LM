@@ -213,6 +213,7 @@ def test_expert_grad_sync_uses_expert_data_parallel_group(
             num_moe_experts=2,
             moe_ffn_hidden_size=16,
             moe_router_topk=2,
+            moe_token_dispatcher_type="alltoall",
             tensor_model_parallel_size=tensor_model_parallel_size,
             expert_model_parallel_size=1,
             expert_tensor_parallel_size=expert_tensor_parallel_size,

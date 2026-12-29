@@ -34,7 +34,7 @@ def preserve_gtp_prefetch_state(params: Iterable[torch.nn.Parameter]):
     A local graph's first GTP weight can be prefetched and drained by the preceding forward or
     backward graph. Runner-local warmup consumes that readiness without rerunning the producer,
     and can create outgoing readiness of its own. Capture must therefore see the same forward and
-    recompute-forward handoff state that existed before each warmup pass. Completed Work handles
+    recompute-forward handoff state that existed before each warmup pass. Retired host handles
     are intentionally not restored; the producer's external event carries the device dependency.
     """
     prefetch_state = tuple(
@@ -62,7 +62,7 @@ def preserve_gtp_prefetch_state(params: Iterable[torch.nn.Parameter]):
             param._recompute_already_drained = recompute_already_drained
 
         # Do not replace an exception from the warmup body with a cleanup failure. On successful
-        # warmup, however, a live Work handle would make the restored host handoff state invalid.
+        # warmup, however, a live prefetch handle would make the restored handoff state invalid.
         if completed and leaked_params:
             raise RuntimeError("GTP warmup left undrained AG work for: " + ", ".join(leaked_params))
 

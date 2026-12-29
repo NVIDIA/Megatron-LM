@@ -99,6 +99,30 @@ def test_repository_gb200_mapping_respects_recipe_and_marker_filtering(monkeypat
     ]
 
 
+@pytest.mark.parametrize("platform", ["h100", "gb200"])
+def test_bridge_flops_mapping_survives_platform_filtering(platform, monkeypatch, capsys):
+    monkeypatch.chdir(ROOT)
+    recipe = yaml.safe_load(
+        (ROOT / f"tests/test_utils/recipes/{platform}/unit-tests.yaml").read_text()
+    )
+    buckets = [case for product in recipe["products"] for case in product["test_case"]]
+    bucket = "tests/unit_tests/**/*.py"
+    assert bucket in buckets
+    finder = sys.modules["find_test_cases"]
+    monkeypatch.setattr(finder, "get_test_cases", lambda _: buckets)
+    monkeypatch.setattr(sys, "argv", ["find_test_cases.py", bucket, platform])
+    finder.main()
+    ignored = {line.removeprefix("--ignore=") for line in capsys.readouterr().out.splitlines()}
+    _, patterns = mandatory.triggered_patterns(
+        mandatory.load_mappings(CONFIG_PATH),
+        ["megatron/bridge/models/kimi/kimi_k3/modeling/layers.py"],
+        f"dgx_{platform}",
+    )
+    assert "tests/unit_tests/bridge/test_layer_flops.py" in mandatory.mandatory_files(
+        patterns, bucket, ignored
+    )
+
+
 @pytest.mark.parametrize(
     "document",
     [
@@ -214,6 +238,49 @@ def test_merge_selection_replaces_node_ids_of_mandatory_files(tmp_path):
     ]
     assert merged == expected
     assert selection.read_text().splitlines() == expected
+
+
+def test_merge_selection_preserves_order(tmp_path):
+    selection = tmp_path / "selected-tests"
+    selection.write_text(
+        "tests/unit_tests/z/test_z.py::test_second\n"
+        "tests/unit_tests/a/test_a.py::test_first\n"
+        "tests/unit_tests/z/test_z.py::test_second\n"
+        "tests/unit_tests/m/test_m.py::TestSecond::test_beta\n"
+        "tests/unit_tests/m/test_m.py::TestFirst::test_alpha\n"
+    )
+    expected_no_mandatory = [
+        "tests/unit_tests/z/test_z.py::test_second",
+        "tests/unit_tests/a/test_a.py::test_first",
+        "tests/unit_tests/m/test_m.py::TestSecond::test_beta",
+        "tests/unit_tests/m/test_m.py::TestFirst::test_alpha",
+    ]
+    assert mandatory.merge_selection(selection, []) == expected_no_mandatory
+    assert selection.read_text().splitlines() == expected_no_mandatory
+
+    selection.write_text(
+        "tests/unit_tests/z/test_z.py::test_second single_rank\n"
+        "tests/unit_tests/m/test_m.py::test_two\n"
+        "tests/unit_tests/a/test_a.py::test_first\n"
+        "tests/unit_tests/m/test_m.py::test_one single_rank\n"
+    )
+    expected_with_mandatory = [
+        "tests/unit_tests/z/test_z.py::test_second single_rank",
+        "tests/unit_tests/m/test_m.py",
+        "tests/unit_tests/a/test_a.py::test_first",
+        "tests/unit_tests/c/test_c.py",
+        "tests/unit_tests/b/test_b.py",
+    ]
+    merged = mandatory.merge_selection(
+        selection,
+        [
+            "tests/unit_tests/c/test_c.py",
+            "tests/unit_tests/m/test_m.py",
+            "tests/unit_tests/b/test_b.py",
+        ],
+    )
+    assert merged == expected_with_mandatory
+    assert selection.read_text().splitlines() == expected_with_mandatory
 
 
 def _invoke(project, changed, bucket, platform="dgx_h100", *extra):

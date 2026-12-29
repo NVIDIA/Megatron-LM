@@ -106,7 +106,7 @@ def test_runtime_cp_gdn_module_replays(variant):
             with deterministic_algorithms(True):
                 result = assert_module_replays_bit_exact(
                     module,
-                    {"hidden_states": hidden, "attention_mask": None, "packed_seq_params": packed},
+                    {"hidden_states": hidden, "packed_seq_params": packed},
                     replays=3,
                     contention=True,
                     what=f"{variant} runtime CP{size}",
@@ -137,6 +137,7 @@ def test_gdp_chunkwise_runtime_cp_full_head_gating_replays():
     mixer.config = SimpleNamespace(
         linear_cp_mode="chunkwise",
         linear_cp_layout="contiguous",
+        linear_attention_cp_layout="contiguous",
         gdp_backend="fla",
         gdp_g_clamp_value=None,
     )

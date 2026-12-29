@@ -34,8 +34,11 @@ def test_grouped_rs_releases_inputs_after_wait(monkeypatch, async_op):
         outputs, handle, release_bufs = weight._reduce_scatter(
             list(packed.unbind()), async_op=async_op
         )
-        if handle is not None:
-            handle.wait()
+        assert handle is None
+        if async_op:
+            # Join rs_stream back to the caller stream (matches wait_for_gtp_grad_reduction /
+            # CudaGraphRunner._wait_side_streams; weight.rs_event defaults to external=True).
+            torch.cuda.current_stream().wait_stream(gtp.get_rs_stream(weight.chain_id, group))
         # Match the caller dropping its input references once the RS has completed.
         del release_bufs
         return outputs

@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import logging
 import os
+from collections.abc import Callable
 from dataclasses import dataclass
 from itertools import groupby
 from math import prod
@@ -26,7 +27,7 @@ from .base import CopyService
 logger = logging.getLogger(__name__)
 
 # nccl-extensions' public M2N header requires NCCL 2.30.5 or newer.
-# _validate_nccl_version checks the loaded libnccl before M2N is initialized.
+# validate_nccl_version checks the loaded libnccl before M2N is initialized.
 _MINIMUM_NCCL_VERSION = (2, 30, 5)
 
 # M2N's grouped PACK path amortizes fixed per-call work across tensors. Bound
@@ -120,7 +121,7 @@ def _validate_role_roster(roles: list[tuple[bool, bool]]) -> _M2NTopology:
     return _M2NTopology(src_ranks=src_ranks, dst_ranks=dst_ranks)
 
 
-def _validate_nccl_version(nccl_module: Any) -> None:
+def validate_nccl_version(nccl_module: Any) -> None:
     """Ensure the loaded NCCL library supports the current M2N API."""
     try:
         version_info = nccl_module.get_version()
@@ -162,10 +163,6 @@ def _stage_pairs(specs: list[TensorReshardSpec]) -> tuple[_StagePair, ...]:
     return tuple(sorted({(spec.src_ranks, spec.dst_ranks) for spec in specs}))
 
 
-def _parameter_spec_key(spec: TensorReshardSpec) -> str:
-    return spec.resolved_name
-
-
 def _max_group_bytes_from_env() -> int:
     value = os.environ.get(_MAX_GROUP_BYTES_ENV)
     if value is None:
@@ -184,13 +181,16 @@ def _default_split_comm() -> None:
     os.environ.setdefault(_SPLIT_COMM_ENV, _SPLIT_COMM_DEFAULT)
 
 
-def _parameter_groups(
-    specs: list[TensorReshardSpec], max_group_bytes: int
+def group_tensor_reshard_specs(
+    specs: list[TensorReshardSpec],
+    max_group_bytes: int,
+    *,
+    group_boundary_key: Callable[[TensorReshardSpec], Any] | None = None,
 ) -> list[list[list[TensorReshardSpec]]]:
     """Batch complete parameters without exceeding the soft byte limit."""
     parameters: list[list[TensorReshardSpec]] = []
     seen: set[str] = set()
-    for key, grouped_specs in groupby(specs, key=_parameter_spec_key):
+    for key, grouped_specs in groupby(specs, key=lambda spec: spec.resolved_name):
         if key in seen:
             raise RuntimeError(f"NCCL M2N plan contains non-contiguous specs for {key}")
         seen.add(key)
@@ -199,16 +199,29 @@ def _parameter_groups(
     batches: list[list[list[TensorReshardSpec]]] = []
     batch: list[list[TensorReshardSpec]] = []
     batch_bytes = 0
+    batch_boundary = None
     for parameter_specs in parameters:
         parameter_bytes = sum(
             prod(spec.dst_local_shape) * spec.dtype.itemsize for spec in parameter_specs
         )
-        if batch and batch_bytes + parameter_bytes > max_group_bytes:
+        if group_boundary_key is not None:
+            boundaries = {group_boundary_key(spec) for spec in parameter_specs}
+            if len(boundaries) > 1:
+                raise ValueError(
+                    f"NCCL M2N group_boundary_key returned multiple values for "
+                    f"{parameter_specs[0].resolved_name}: {sorted(boundaries, key=repr)}"
+                )
+            boundary = next(iter(boundaries))
+        else:
+            boundary = None
+        boundary_changed = group_boundary_key is not None and boundary != batch_boundary
+        if batch and (batch_bytes + parameter_bytes > max_group_bytes or boundary_changed):
             batches.append(batch)
             batch = []
             batch_bytes = 0
         batch.append(parameter_specs)
         batch_bytes += parameter_bytes
+        batch_boundary = boundary
     if batch:
         batches.append(batch)
     return batches
@@ -273,7 +286,7 @@ class NCCLM2NCopyService(CopyService):
         if not _has_nccl_cuda_backend(group):
             raise RuntimeError("NCCLM2NCopyService requires an NCCL process group")
 
-        _validate_nccl_version(nccl_core)
+        validate_nccl_version(nccl_core)
         if not callable(getattr(m2n, "group", None)):
             raise RuntimeError("NCCL M2N refit requires the grouped submission API")
         if max_group_bytes is None:
@@ -380,6 +393,11 @@ class NCCLM2NCopyService(CopyService):
                 )
             if set(spec.src_ranks) & set(spec.dst_ranks):
                 raise RuntimeError(f"NCCL M2N meshes overlap for {spec.resolved_name}")
+            if spec.dst_mesh is not None and spec.dst_mesh != (spec.dst_ranks,):
+                raise RuntimeError(
+                    f"NCCLM2NCopyService does not support custom dst_mesh {spec.dst_mesh} "
+                    f"for {spec.resolved_name} (expected {(spec.dst_ranks,)})"
+                )
 
     def _broadcast_unique_id(self, root_rank: int) -> Any:
         unique_id = bytes(nccl_core.get_unique_id(empty=self.rank != root_rank))
@@ -768,7 +786,7 @@ class NCCLM2NCopyService(CopyService):
                 channel.stream.wait_event(ready)
                 pair_specs = [spec for spec in specs if (spec.src_ranks, spec.dst_ranks) == pair]
                 with torch.cuda.stream(channel.stream):
-                    for batch in _parameter_groups(pair_specs, self._max_group_bytes):
+                    for batch in group_tensor_reshard_specs(pair_specs, self._max_group_bytes):
                         pending_parameters = []
                         with m2n.group():
                             for parameter_specs in batch:

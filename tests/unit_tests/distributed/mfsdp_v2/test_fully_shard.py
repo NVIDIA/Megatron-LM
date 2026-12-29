@@ -21,7 +21,6 @@ from megatron.core.distributed.fsdp.src.megatron_fsdp.experimental import (
     FsdpContext,
     GradientFinalizationMode,
     Placements,
-    PrefetchOrder,
     RuntimePolicy,
     fully_shard,
     fully_shard_context,
@@ -234,7 +233,7 @@ def test_fully_shard_sgd_losses_match_baseline(
                     mode=(
                         GradientFinalizationMode.REDUCE_OUTER_AND_WAIT
                         if microbatch_index == num_microbatches - 1
-                        else GradientFinalizationMode.SKIP_OUTER
+                        else GradientFinalizationMode.REDUCE_INNER_ONLY
                     )
                 ):
                     loss = torch.nn.functional.mse_loss(model(microbatch_x), microbatch_target)
@@ -303,12 +302,7 @@ def test_shared_mtp_backward_matches_baseline(distributed_setup):
 
     torch.manual_seed(1234)
     model = TinySharedMTP(width, vocab_size).to(device)
-    # Registration order contains the shared block once; execution calls it twice.
-    with fully_shard_context(
-        FsdpContext(
-            device=device, runtime_policy=RuntimePolicy(prefetch_order=PrefetchOrder.RECORDED)
-        )
-    ):
+    with fully_shard_context(FsdpContext(device=device)):
         fully_shard(model.shared_block, mesh=mesh, placements=_default_placements())
         fully_shard(model, mesh=mesh, placements=_default_placements())
     optimizer = torch.optim.SGD(model.parameters(), lr=0.05)
@@ -499,7 +493,7 @@ def test_hsdp_defers_dp_outer_allreduce_to_last_microbatch(distributed_setup):
                 mode=(
                     GradientFinalizationMode.REDUCE_OUTER_AND_WAIT
                     if is_last
-                    else GradientFinalizationMode.SKIP_OUTER
+                    else GradientFinalizationMode.REDUCE_INNER_ONLY
                 )
             ):
                 loss = torch.nn.functional.mse_loss(model(microbatch_x), microbatch_target)
@@ -569,7 +563,7 @@ def test_hfsdp_reduce_scatters_dp_outer_on_last_microbatch(distributed_setup):
                 mode=(
                     GradientFinalizationMode.REDUCE_OUTER_AND_WAIT
                     if is_last
-                    else GradientFinalizationMode.SKIP_OUTER
+                    else GradientFinalizationMode.REDUCE_INNER_ONLY
                 )
             ):
                 loss = torch.nn.functional.mse_loss(model(microbatch_x), microbatch_target)
@@ -612,7 +606,7 @@ def test_backward_averages_across_dp_and_accumulates_across_calls(distributed_se
         fully_shard(model, mesh=mesh, placements=_default_placements())
 
     x = torch.full((1, 1), float(rank + 1), device=device)
-    with context.finalize_gradients(mode=GradientFinalizationMode.SKIP_OUTER):
+    with context.finalize_gradients(mode=GradientFinalizationMode.REDUCE_INNER_ONLY):
         model(x).sum().backward()
     model(x).sum().backward()
 

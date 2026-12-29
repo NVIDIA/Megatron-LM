@@ -24,25 +24,50 @@ ONCALL_MANAGER_PATH = REPO_ROOT / ".github" / "scripts" / "oncall_manager.py"
 
 
 class FakeResponse:
-    def __init__(self, status_code, json_data=None, text=""):
+    def __init__(self, status_code, json_data=None, text="", links=None):
         self.status_code = status_code
         self._json_data = json_data
         self.text = text
+        self.links = links or {}
 
     def json(self):
         return self._json_data
 
+    def raise_for_status(self):
+        assert self.status_code < 400, self.text
 
-class FakeRequests:
-    def __init__(self, pr_data):
-        self.pr_data = {"state": "open", "draft": False, **pr_data}
+
+class FakeAssignmentRequests:
+    def __init__(self, item_data, ready_event_id="ready-1", assigned=True):
+        self.item_data = {
+            "state": "open",
+            "draft": False,
+            "base": {"ref": "main"},
+            "assignees": [],
+            **item_data,
+        }
+        self.ready_event_id = ready_event_id
+        self.assigned = assigned
         self.posts = []
 
-    def get(self, url, headers=None):
-        return FakeResponse(200, self.pr_data)
+    def get(self, url, headers=None, timeout=None):
+        return FakeResponse(200, self.item_data)
 
-    def post(self, url, headers=None, json=None):
+    def post(self, url, headers=None, json=None, timeout=None):
+        if url.endswith("/graphql"):
+            pr = {
+                "state": "OPEN",
+                "isDraft": False,
+                "baseRefName": "main",
+                "timelineItems": {"nodes": [{"id": self.ready_event_id}]},
+            }
+            return FakeResponse(200, {"data": {"repository": {"pullRequest": pr}}})
         self.posts.append({"url": url, "headers": headers, "json": json})
+        if url.endswith("/assignees"):
+            assignees = self.item_data["assignees"][:]
+            if self.assigned:
+                assignees.extend({"login": login} for login in json["assignees"])
+            return FakeResponse(201, {"assignees": assignees})
         return FakeResponse(201)
 
 
@@ -60,10 +85,13 @@ def oncall_manager(monkeypatch):
     monkeypatch.setitem(sys.modules, "slack_sdk.errors", slack_errors_module)
     monkeypatch.setenv("GITHUB_REPOSITORY", "NVIDIA/Megatron-LM")
     monkeypatch.setenv("GH_TOKEN", "token")
+    monkeypatch.setenv("ASSIGNMENT_TOKEN", "assignment-token")
+    monkeypatch.syspath_prepend(str(ONCALL_MANAGER_PATH.parent))
 
     spec = importlib.util.spec_from_file_location("oncall_manager", ONCALL_MANAGER_PATH)
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
+    monkeypatch.setattr(module, "get_issue_assignment_events", lambda url, headers: [])
     return module
 
 
@@ -72,6 +100,7 @@ def oncall_manager(monkeypatch):
     [
         {"draft": True},
         {"state": "closed"},
+        {"base": {"ref": "dev"}},
         {
             "user": {"login": "maintainer"},
             "requested_reviewers": [{"login": "alice"}],
@@ -82,41 +111,22 @@ def oncall_manager(monkeypatch):
             "requested_reviewers": [],
             "requested_teams": [{"slug": "mcore"}],
         },
-        {
-            "requested_reviewers": [{"login": "alice"}],
-            "requested_teams": [{"slug": "mcore-oncall"}],
-            "labels": [{"name": "community-request"}],
-        },
     ],
 )
-def test_assign_reviewer_skips_when_oncall_is_not_needed(
-    oncall_manager, monkeypatch, capsys, pr_data
-):
-    fake_requests = FakeRequests(pr_data)
+def test_pr_skips_oncall_when_ineligible(oncall_manager, monkeypatch, pr_data):
+    fake_requests = FakeAssignmentRequests(pr_data)
     monkeypatch.setattr(oncall_manager, "requests", fake_requests)
 
-    oncall_manager.assign_reviewer(123)
+    oncall_manager.assign_item(123, pr_action="ready_for_review", ready_event_id="ready-1")
 
     assert fake_requests.posts == []
-    assert "Skipping reviewer request" in capsys.readouterr().out
 
 
-@pytest.mark.parametrize(
-    "pr_data",
-    [
-        {"user": {"login": "maintainer"}, "requested_reviewers": [], "requested_teams": []},
-        {
-            "requested_reviewers": [{"login": "alice"}],
-            "requested_teams": [{"slug": "mcore"}],
-            "labels": [{"name": "community-request"}],
-        },
-    ],
-)
-def test_assign_reviewer_requests_oncall_when_needed(oncall_manager, monkeypatch, pr_data):
-    fake_requests = FakeRequests(pr_data)
+def test_ready_non_community_pr_requests_team_when_no_reviewers(oncall_manager, monkeypatch):
+    fake_requests = FakeAssignmentRequests({})
     monkeypatch.setattr(oncall_manager, "requests", fake_requests)
 
-    oncall_manager.assign_reviewer(123)
+    oncall_manager.assign_item(123, pr_action="ready_for_review", ready_event_id="ready-1")
 
     assert fake_requests.posts == [
         {
@@ -125,6 +135,134 @@ def test_assign_reviewer_requests_oncall_when_needed(oncall_manager, monkeypatch
             "json": {"team_reviewers": ["mcore-oncall"]},
         }
     ]
+
+
+@pytest.mark.parametrize("pr_action", [None, "ready_for_review", "labeled"])
+def test_community_request_adds_human_alongside_existing_assignees(
+    oncall_manager, monkeypatch, pr_action
+):
+    fake_requests = FakeAssignmentRequests(
+        {
+            "labels": [{"name": "community-request"}],
+            "assignees": [{"login": "existing-owner"}],
+            "requested_reviewers": [{"login": "reviewer"}],
+        }
+    )
+    monkeypatch.setattr(oncall_manager, "requests", fake_requests)
+    monkeypatch.setattr(
+        oncall_manager, "get_team_members", lambda org, team: {"svcnvidia-nemo-ci", "alice"}
+    )
+
+    oncall_manager.assign_item(123, pr_action=pr_action, ready_event_id="ready-1")
+
+    assert len(fake_requests.posts) == 1
+    assignment = fake_requests.posts[0]
+    assert (
+        assignment["url"] == "https://api.github.com/repos/NVIDIA/Megatron-LM/issues/123/assignees"
+    )
+    assert assignment["headers"]["Authorization"] == "Bearer assignment-token"
+    assert assignment["json"] == {"assignees": ["alice"]}
+
+
+@pytest.mark.parametrize("ready_id", [None, "stale-ready"])
+def test_community_pr_requires_current_accepted_transition(oncall_manager, monkeypatch, ready_id):
+    fake_requests = FakeAssignmentRequests({"labels": [{"name": "community-request"}]})
+    monkeypatch.setattr(oncall_manager, "requests", fake_requests)
+    monkeypatch.setattr(oncall_manager, "get_team_members", lambda org, team: {"alice"})
+
+    oncall_manager.assign_item(123, pr_action="labeled", ready_event_id=ready_id)
+
+    assert fake_requests.posts == []
+
+
+@pytest.mark.parametrize(
+    "item", [{}, {"state": "closed", "labels": [{"name": "community-request"}]}]
+)
+def test_issue_requires_live_open_state_and_label(oncall_manager, monkeypatch, item):
+    fake_requests = FakeAssignmentRequests(item)
+    monkeypatch.setattr(oncall_manager, "requests", fake_requests)
+
+    oncall_manager.assign_item(123)
+
+    assert fake_requests.posts == []
+
+
+def test_rerun_does_not_reassign_after_rotation_or_handoff(oncall_manager, monkeypatch):
+    fake_requests = FakeAssignmentRequests(
+        {"labels": [{"name": "community-request"}], "assignees": [{"login": "new-owner"}]}
+    )
+    monkeypatch.setattr(oncall_manager, "requests", fake_requests)
+    monkeypatch.setattr(
+        oncall_manager,
+        "get_issue_assignment_events",
+        lambda url, headers: [{"event": "assigned", "assigner": {"login": "github-actions[bot]"}}],
+    )
+
+    oncall_manager.assign_item(123)
+
+    assert fake_requests.posts == []
+
+
+def test_get_active_oncall_retries_during_rotation(oncall_manager, monkeypatch):
+    roster = iter([{"alice", "bob", "svcnvidia-nemo-ci"}, {"bob", "svcnvidia-nemo-ci"}])
+    monkeypatch.setattr(oncall_manager, "get_team_members", lambda org, team: next(roster))
+    monkeypatch.setattr(oncall_manager.time, "sleep", lambda delay: None)
+
+    assert oncall_manager.get_active_oncall("NVIDIA") == "bob"
+
+
+@pytest.mark.parametrize("members", [{"svcnvidia-nemo-ci"}, {"alice", "bob", "svcnvidia-nemo-ci"}])
+def test_get_active_oncall_requires_unique_human(oncall_manager, monkeypatch, members):
+    monkeypatch.setattr(oncall_manager, "get_team_members", lambda org, team: members)
+    monkeypatch.setattr(oncall_manager.time, "sleep", lambda delay: None)
+
+    with pytest.raises(RuntimeError, match="Expected one on-call engineer"):
+        oncall_manager.get_active_oncall("NVIDIA")
+
+
+def test_github_ignored_assignment_fails(oncall_manager, monkeypatch):
+    fake_requests = FakeAssignmentRequests(
+        {"labels": [{"name": "community-request"}]}, assigned=False
+    )
+    monkeypatch.setattr(oncall_manager, "requests", fake_requests)
+    monkeypatch.setattr(oncall_manager, "get_team_members", lambda org, team: {"alice"})
+
+    with pytest.raises(RuntimeError, match="GitHub did not assign alice"):
+        oncall_manager.assign_item(123)
+
+
+def test_assignment_provenance_uses_latest_event_for_the_live_owner(monkeypatch, oncall_manager):
+    import github_issue_assignment
+
+    issue_url = "https://api.github.com/repos/NVIDIA/Megatron-LM/issues/123"
+    auto_assignment = {
+        "event": "assigned",
+        "assignee": {"id": 42},
+        "assigner": {"login": "github-actions[bot]"},
+        "actor": {"login": "alice"},
+        "created_at": "2026-12-09T20:00:00Z",
+        "id": 1000,
+    }
+    manual_assignment = {**auto_assignment, "assigner": {"login": "maintainer"}, "id": 1002}
+    first_page = FakeResponse(
+        200, [auto_assignment], links={"next": {"url": f"{issue_url}/events?page=2"}}
+    )
+    responses = {
+        issue_url: FakeResponse(
+            200, {"state": "open", "assignees": [{"id": 42, "login": "alice"}]}
+        ),
+        f"{issue_url}/events?per_page=100": first_page,
+        f"{issue_url}/events?page=2": FakeResponse(200, []),
+    }
+    monkeypatch.setattr(
+        github_issue_assignment,
+        "requests",
+        types.SimpleNamespace(get=lambda url, headers, timeout: responses[url]),
+    )
+
+    assert github_issue_assignment.get_assignment_snapshot(issue_url, {}) == "oncall:alice:1000"
+    responses[f"{issue_url}/events?page=2"] = FakeResponse(200, [manual_assignment])
+    assert github_issue_assignment.get_assignment_snapshot(issue_url, {}) == "blocked"
 
 
 def test_get_headers_rejects_invalid_token(oncall_manager, monkeypatch, capsys):

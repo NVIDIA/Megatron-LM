@@ -110,6 +110,8 @@ from megatron.training.distillation.utils import (
     sorted_batched_tars,
     storage_basename,
     storage_glob_with_caching,
+    unflatten_logit_samples,
+    uses_logical_idm_cache,
     v2_iter_logprobs_tar_entries,
     v2_sorted_batched_tars,
 )
@@ -133,6 +135,7 @@ class StudentLogitsCapture:
 
     def __init__(self):
         self._logits: Optional[torch.Tensor] = None
+        self._packed_layout = None
         self._hook_handles: List[Any] = []
 
     def attach_hooks(self, model: LanguageModule) -> None:
@@ -168,12 +171,22 @@ class StudentLogitsCapture:
         self._logits = None
         return logits
 
+    def set_packed_layout(self, layout) -> None:
+        """Bind the current producer mapping before the microbatch forward."""
+        self._packed_layout = layout
+
+    def pop_packed_layout(self):
+        """Consume the mapping paired with the captured main-head logits."""
+        layout, self._packed_layout = self._packed_layout, None
+        return layout
+
     def remove_hooks(self) -> None:
         """Remove all registered hooks and clear captured state."""
         for handle in self._hook_handles:
             handle.remove()
         self._hook_handles.clear()
         self._logits = None
+        self._packed_layout = None
 
 
 # ---------------------------------------------------------------------------
@@ -242,8 +255,15 @@ class TeacherTarDataset(torch.utils.data.IterableDataset):
         msc_prefetch_depth: int = 2,
         ignore_hash: bool = False,
         meta: Optional[Dict[str, Any]] = None,
+        cp_layout: str = "zigzag",
     ):
         self.logprobs_dir = logprobs_dir
+        self.cp_layout = cp_layout
+        if cp_size > 1 and uses_logical_idm_cache():
+            raise ValueError(
+                "Load logical IDM caches with cp_size=1; CachedLogitsKDLoss applies "
+                "the current producer's per-sequence CP mapping."
+            )
         self.cp_rank = cp_rank
         self.cp_size = cp_size
         self.dp_rank = dp_rank
@@ -292,7 +312,7 @@ class TeacherTarDataset(torch.utils.data.IterableDataset):
         # 2*cp_size_load, surfacing later as an opaque per-document
         # ValueError deep in slice_tensor_for_cp_rank. Check it once, up
         # front, with an explanation instead.
-        if self._requires_cu_seqlens:
+        if self._requires_cu_seqlens and self.cp_layout == "zigzag":
             cp_size_save = meta.get("saver", {}).get("cp_size_save")
             if cp_size_save is not None and cp_size_save % self.cp_size != 0:
                 raise ValueError(
@@ -309,11 +329,7 @@ class TeacherTarDataset(torch.utils.data.IterableDataset):
                     f"multiple of {self.cp_size}, or load at a CP size that "
                     f"evenly divides {cp_size_save}."
                 )
-            if (
-                cp_size_save is not None
-                and cp_size_save > self.cp_size
-                and safe_get_rank() == 0
-            ):
+            if cp_size_save is not None and cp_size_save > self.cp_size and safe_get_rank() == 0:
                 warnings.warn(
                     "Cached-logits CP resharding from a larger saved "
                     f"context-parallel size ({cp_size_save}) down to this "
@@ -452,6 +468,17 @@ class TeacherTarDataset(torch.utils.data.IterableDataset):
                 "regenerate the teacher cache."
             )
         i_save = entry.start_sample // self._plan.gbs_save
+        if uses_logical_idm_cache():
+            # Older IDM writers could persist one flattened column per microbatch.
+            # Recover logical sample columns before the existing DP/MBS resharder.
+            from megatron.training.datasets.utils import get_dataset_input_length
+
+            length = get_dataset_input_length(get_run_config().data.dataset)
+            values = unflatten_logit_samples(values, length)
+            indices = unflatten_logit_samples(indices, length)
+            # Source token positions now come from the live producer, including old
+            # v1 caches without boundaries. Sample identity/range checks remain active.
+            cu_seqlens_padded = None
         return i_save, values, indices, cu_seqlens_padded
 
     def _iter_entries_parallel(
@@ -600,11 +627,23 @@ class TeacherTarDataset(torch.utils.data.IterableDataset):
             cu_seqlens_list = [None] * len(values_list)
         return (
             [
-                slice_tensor_for_cp_rank(values, self.cp_rank, self.cp_size, cu_seqlens=cu_seqlens)
+                slice_tensor_for_cp_rank(
+                    values,
+                    self.cp_rank,
+                    self.cp_size,
+                    cu_seqlens=cu_seqlens,
+                    cp_layout=self.cp_layout,
+                )
                 for values, cu_seqlens in zip(values_list, cu_seqlens_list)
             ],
             [
-                slice_tensor_for_cp_rank(indices, self.cp_rank, self.cp_size, cu_seqlens=cu_seqlens)
+                slice_tensor_for_cp_rank(
+                    indices,
+                    self.cp_rank,
+                    self.cp_size,
+                    cu_seqlens=cu_seqlens,
+                    cp_layout=self.cp_layout,
+                )
                 for indices, cu_seqlens in zip(indices_list, cu_seqlens_list)
             ],
         )
@@ -654,7 +693,9 @@ class TeacherTarDataset(torch.utils.data.IterableDataset):
                 _, v_mon, i_mon, cu_mon = entry
                 slices_v.append(v_mon[:, src.row_start : src.row_end])
                 slices_i.append(i_mon[:, src.row_start : src.row_end])
-                slices_cu.append(cu_mon[src.row_start : src.row_end] if cu_mon is not None else None)
+                slices_cu.append(
+                    cu_mon[src.row_start : src.row_end] if cu_mon is not None else None
+                )
 
             # The saver guarantees a single uniform K across all saved
             # microbatches / iterations (= effective_k), so the slices
@@ -775,11 +816,13 @@ class LegacyTeacherTarDataset(TeacherTarDataset):
         msc_prefetch_depth: int = 2,
         ignore_hash: bool = False,
         meta: Optional[Dict[str, Any]] = None,
+        cp_layout: str = "zigzag",
     ):
         # NOTE: intentionally bypass the v2 base ``__init__`` because it
         # demands v2 metadata fields and constructs a LogprobsReshardPlan
         # that the v1 path does not use.
         self.logprobs_dir = logprobs_dir
+        self.cp_layout = cp_layout
         self.cp_rank = cp_rank
         self.cp_size = cp_size
         self.dp_rank = dp_rank
@@ -910,6 +953,12 @@ class LegacyTeacherTarDataset(TeacherTarDataset):
         # tars this dataset handles, it returns lists and no cu_seqlens
         # (v1 never carries it -- see the class docstring).
         values_list, indices_list, _ = decode_logprobs_payload(entry.data)
+        if uses_logical_idm_cache():
+            from megatron.training.datasets.utils import get_dataset_input_length
+
+            length = get_dataset_input_length(get_run_config().data.dataset)
+            values_list = [unflatten_logit_samples(v, length) for v in values_list]
+            indices_list = [unflatten_logit_samples(v, length) for v in indices_list]
         return entry.iteration, values_list, indices_list
 
     def _discover_shards(self, already_processed: set, dp_save: int) -> List[str]:
@@ -1044,6 +1093,7 @@ def make_teacher_tar_dataset(
     decode_lookahead: Optional[int] = None,
     msc_prefetch_depth: int = 2,
     ignore_hash: bool = False,
+    cp_layout: str = "zigzag",
 ) -> TeacherTarDataset:
     """Build the right :class:`TeacherTarDataset` for the on-disk format.
 
@@ -1068,6 +1118,7 @@ def make_teacher_tar_dataset(
         msc_prefetch_depth=msc_prefetch_depth,
         ignore_hash=ignore_hash,
         meta=meta,
+        cp_layout=cp_layout,
     )
 
 
@@ -1189,8 +1240,10 @@ class CachedLogitsKDLoss:
         decode_threads: int = 1,
         msc_prefetch_depth: int = 2,
         ignore_hash: bool = False,
+        cp_layout: str = "zigzag",
     ):
         self.logprobs_dir = logprobs_dir
+        self.cp_layout = cp_layout
         self._decode_threads = decode_threads
         self._msc_prefetch_depth = msc_prefetch_depth
         self._ignore_hash = ignore_hash
@@ -1211,6 +1264,7 @@ class CachedLogitsKDLoss:
         # is a non-contiguous zigzag half-chunk -- neither is a meaningful
         # "drop the trailing tokens" operation for packed data. See __call__.
         self._is_packed = is_packed_sequence_run()
+        self._logical_idm_cache = uses_logical_idm_cache()
 
         # ---- DataLoader (lazy-initialised on first call) ----
         self._dataloader_iter: Optional[Iterator] = None
@@ -1246,14 +1300,15 @@ class CachedLogitsKDLoss:
         # v2 (monolith + resharding) or v1 (legacy list-of-microbatches) reader.
         dataset = make_teacher_tar_dataset(
             self.logprobs_dir,
-            self.cp_rank,
-            self.cp_size,
+            0 if self._logical_idm_cache else self.cp_rank,
+            1 if self._logical_idm_cache else self.cp_size,
             self.dp_rank,
             self.dp_size,
             start_iteration=start_iteration,
             decode_threads=self._decode_threads,
             msc_prefetch_depth=self._msc_prefetch_depth,
             ignore_hash=self._ignore_hash,
+            cp_layout=self.cp_layout,
         )
         # Remote shard discovery uses a per-PP-stage collective, so keep the
         # iterable in the main training process (all last-PP ranks participate).
@@ -1282,6 +1337,8 @@ class CachedLogitsKDLoss:
         student_logits: torch.Tensor,
         sample_start: Optional[int] = None,
         microbatch_idx: Optional[int] = None,
+        *,
+        packed_layout=None,
     ) -> torch.Tensor:
         """Compute KL-divergence loss for one microbatch.
 
@@ -1355,12 +1412,15 @@ class CachedLogitsKDLoss:
             )
 
         # ---- move teacher data to GPU (non-blocking: tensors are pinned) ----
-        teacher_values = self._current_values[microbatch_idx].to(
-            student_logits.device, non_blocking=True
-        )
-        teacher_indices = self._current_indices[microbatch_idx].to(
-            student_logits.device, non_blocking=True
-        )
+        teacher_values = self._current_values[microbatch_idx]
+        teacher_indices = self._current_indices[microbatch_idx]
+        if self._logical_idm_cache:
+            if packed_layout is None:
+                raise ValueError("Cached IDM loss requires the current producer's source mapping")
+            teacher_values = packed_layout.select(teacher_values)
+            teacher_indices = packed_layout.select(teacher_indices)
+        teacher_values = teacher_values.to(student_logits.device, non_blocking=True)
+        teacher_indices = teacher_indices.to(student_logits.device, non_blocking=True)
 
         # ---- trim teacher logits to match student sequence length ----
         if teacher_values.size(0) > student_logits.size(0):
@@ -1414,8 +1474,10 @@ class LossFuncCallable:
         ignore_errors: bool = False,
         msc_prefetch_depth: int = 2,
         ignore_hash: bool = False,
+        cp_layout: str = "zigzag",
     ):
         self.logprobs_dir = logprobs_dir
+        self.cp_layout = cp_layout
         self.decode_threads = decode_threads
         self.msc_prefetch_depth = msc_prefetch_depth
         self.kd_func = None
@@ -1445,6 +1507,7 @@ class LossFuncCallable:
                 decode_threads=self.decode_threads,
                 msc_prefetch_depth=self.msc_prefetch_depth,
                 ignore_hash=self.ignore_hash,
+                cp_layout=self.cp_layout,
             )
 
         # LM loss
@@ -1467,7 +1530,7 @@ class LossFuncCallable:
                 )
             logits = logits_capture.pop()
 
-            loss_kd = self.kd_func(logits)
+            loss_kd = self.kd_func(logits, packed_layout=logits_capture.pop_packed_layout())
             loss_kd = self._mask_loss(loss_kd, loss_mask)
             # Requires extra TP reduction
             dist.all_reduce(loss_kd, group=parallel_state.get_tensor_model_parallel_group())

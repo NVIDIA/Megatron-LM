@@ -17,6 +17,7 @@ def _build_hash_router(tp_size, vocab_size):
         hidden_size=16,
         num_attention_heads=8,
         num_moe_experts=4,
+        moe_token_dispatcher_type="alltoall",
         moe_router_topk=2,
         moe_router_load_balancing_type='none',
         moe_num_hash_layers=1,
@@ -37,8 +38,9 @@ class TestHashRouterReconfiguration:
     @pytest.mark.parametrize('src_tp,dest_tp', [(1, 8), (8, 1)])
     def test_tid2eid_checkpoint_loads_across_tp_sizes(self, tmp_path_dist_ckpt, src_tp, dest_tp):
         vocab_size = 100003
+        # TempNamedDir runs a barrier, so the process group must exist first.
+        Utils.initialize_model_parallel(src_tp, 1)
         with TempNamedDir(tmp_path_dist_ckpt / 'hash_router_tp_resize') as checkpoint_dir:
-            Utils.initialize_model_parallel(src_tp, 1)
             source = _build_hash_router(src_tp, vocab_size)
             expected = source.tid2eid.clone()
             save(source.sharded_state_dict(), checkpoint_dir)

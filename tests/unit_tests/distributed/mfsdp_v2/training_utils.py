@@ -35,7 +35,7 @@ def train_model(
     def microbatch_context(*, is_last: bool) -> AbstractContextManager:
         if fsdp_context is None:
             return nullcontext()
-        mode = finalization_mode if is_last else GradientFinalizationMode.SKIP_OUTER
+        mode = finalization_mode if is_last else GradientFinalizationMode.REDUCE_INNER_ONLY
         return fsdp_context.finalize_gradients(mode=mode)
 
     losses = []

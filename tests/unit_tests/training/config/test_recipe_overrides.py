@@ -41,17 +41,19 @@ def test_invalid_typed_overrides_fail_before_assignment(run_config, override):
 def test_llama_recipe_preserves_bridge_effective_weight_decay(monkeypatch):
     from transformers import LlamaConfig
 
-    from megatron.bridge.recipes.llama import llama3_8b_pretrain_config
+    from megatron.bridge.models.llama.recipes.h100.llama import llama3_8b_pretrain_config
 
     # Keep the scheduler test offline while exercising real Bridge config conversion.
     monkeypatch.setattr(
-        "megatron.bridge.models.conversion.auto_bridge.safe_load_config_with_retry",
+        "megatron.bridge.conversion.auto_bridge.safe_load_config_with_retry",
         lambda *args, **kwargs: LlamaConfig(architectures=["LlamaForCausalLM"]),
     )
     cfg = llama3_8b_pretrain_config()
     cfg.scheduler.finalize_scheduler_config(cfg.optimizer.weight_decay)
     assert cfg.optimizer.weight_decay == 0.033
     assert cfg.scheduler.start_weight_decay == cfg.scheduler.end_weight_decay == 0.033
+    # The recipe also names the step it trains with.
+    assert cfg.forward_step == "megatron.training.forward_steps.llm_step:forward_step"
 
 
 def test_overrides_preserve_native_objects_and_leave_finalization_to_startup(run_config):
@@ -85,7 +87,7 @@ def test_overrides_preserve_native_objects_and_leave_finalization_to_startup(run
     "layout", ["Et*2|t*2L", "[[embedding,decoder,decoder],[decoder,decoder,loss]]", "null"]
 )
 def test_pipeline_layout_override_is_normalized_at_finalization(run_config, layout):
-    from megatron.bridge.models.transformer_config import TransformerConfig
+    from megatron.bridge.models.common.transformer_config import TransformerConfig
 
     transformer = TransformerConfig(num_layers=4, hidden_size=128, num_attention_heads=4)
     run_config.model.transformer = transformer
@@ -127,8 +129,9 @@ def test_invalid_override_cannot_create_phantom_fields(run_config, override):
 
 
 def test_rank_local_failure_reaches_launcher_without_collective_teardown(run_config, monkeypatch):
+    from examples.bridge.recipes import run_recipe
+    from megatron.core import parallel_state
     from megatron.training import api
-    from scripts import run_recipe
 
     def fail_training(*args, **kwargs):
         raise RuntimeError("rank-local dataset failure")
@@ -136,9 +139,139 @@ def test_rank_local_failure_reaches_launcher_without_collective_teardown(run_con
     def fail_teardown():
         pytest.fail("Collective teardown can hide the rank-local exception")
 
+    run_config.forward_step = LLM_STEP
     monkeypatch.setattr(run_recipe, "_load_callable", lambda path: lambda: run_config)
     monkeypatch.setattr(api, "pretrain", fail_training)
+    monkeypatch.setattr(parallel_state, "destroy_model_parallel", fail_teardown)
     monkeypatch.setattr("torch.distributed.is_initialized", lambda: True)
     monkeypatch.setattr("torch.distributed.destroy_process_group", fail_teardown)
     with pytest.raises(RuntimeError, match="rank-local dataset failure"):
-        run_recipe.main(["--recipe", "test:recipe", "--forward-step", "test:step"])
+        run_recipe.main(["--recipe", "test:recipe"])
+
+
+LLM_STEP = "megatron.training.forward_steps.llm_step:forward_step"
+VLM_STEP = "megatron.training.forward_steps.vlm_step:forward_step"
+
+
+@pytest.fixture
+def launch_recipe(run_config, monkeypatch):
+    """Run run_recipe.py on ``run_config`` through MLM's pretrain, up to the training loop.
+
+    The returned function takes the arguments after ``--recipe`` and returns the forward steps
+    that reached the training loop.
+    """
+    from examples.bridge.recipes import run_recipe
+    from megatron.core.datasets.gpt_dataset import GPTDatasetConfig, MockGPTDataset
+    from megatron.training import api, global_vars
+    from megatron.training.config import DataConfig
+
+    run_config.data = DataConfig(
+        dataset=GPTDatasetConfig(
+            random_seed=1234,
+            sequence_length=16,
+            reset_position_ids=False,
+            reset_attention_mask=False,
+            eod_mask_loss=False,
+        ),
+        dataset_type=MockGPTDataset,
+    )
+    # pretrain registers the run config itself.
+    monkeypatch.setattr(global_vars, "_GLOBAL_RUN_CONFIG", None)
+    steps = []
+    monkeypatch.setattr(api, "pretrain_loop", lambda *args, **kwargs: steps.append(args[3]))
+    monkeypatch.setattr(run_recipe, "_load_callable", lambda path: lambda: run_config)
+    monkeypatch.setattr("torch.distributed.is_initialized", lambda: False)
+
+    def launch(*args):
+        run_recipe.main(["--recipe", "test:recipe", *args])
+        return steps
+
+    return launch
+
+
+def test_run_recipe_trains_with_the_recipe_forward_step(run_config, launch_recipe):
+    from megatron.training.forward_steps.vlm_step import forward_step
+
+    # The recipe's step, not one chosen from the model config type (GPT here).
+    run_config.forward_step = VLM_STEP
+    assert launch_recipe() == [forward_step]
+    assert run_config.forward_step == VLM_STEP
+
+
+def test_forward_step_override_replaces_the_recipe_step(run_config, launch_recipe):
+    from megatron.training.forward_steps.vlm_step import forward_step
+
+    run_config.forward_step = LLM_STEP
+    assert launch_recipe(f"forward_step={VLM_STEP}") == [forward_step]
+
+
+def test_run_recipe_without_a_forward_step_says_how_to_set_one(launch_recipe):
+    with pytest.raises(ValueError, match=r"cfg\.forward_step.*forward_step=module:function"):
+        launch_recipe()
+
+
+def test_forward_step_outside_the_config_target_allowlist_is_rejected(launch_recipe):
+    from megatron.training.config.instantiate_utils import InstantiationException
+
+    # Overrides and saved configs can set the field, so it loads only allowlisted targets.
+    with pytest.raises(InstantiationException, match="not in the allowlist"):
+        launch_recipe("forward_step=os:system")
+
+
+def test_a_recipe_can_allow_its_own_forward_step(run_config, launch_recipe):
+    import json
+
+    from megatron.training.config.instantiate_utils import InstantiationException, target_allowlist
+
+    # json.dumps stands in for a step in the user's own module.
+    run_config.forward_step = "json:dumps"
+    with pytest.raises(InstantiationException, match="not in the allowlist"):
+        launch_recipe()
+    target_allowlist.add_exact("json.dumps")
+    try:
+        assert launch_recipe() == [json.dumps]
+    finally:
+        target_allowlist.remove_exact("json.dumps")
+
+
+def test_successful_run_releases_model_parallel_state_before_process_group(run_config, monkeypatch):
+    from examples.bridge.recipes import run_recipe
+    from megatron.core import parallel_state
+    from megatron.training import api
+
+    run_config.forward_step = LLM_STEP
+    calls = []
+    monkeypatch.setattr(run_recipe, "_load_callable", lambda path: lambda: run_config)
+    monkeypatch.setattr(api, "pretrain", lambda *args, **kwargs: calls.append("pretrain"))
+    # Model-parallel teardown finalizes NCCL EP, which borrows a communicator that
+    # destroying the process group first would leave dangling, hanging the exit.
+    monkeypatch.setattr(
+        parallel_state, "destroy_model_parallel", lambda: calls.append("model parallel")
+    )
+    monkeypatch.setattr("torch.distributed.is_initialized", lambda: True)
+    monkeypatch.setattr(
+        "torch.distributed.destroy_process_group", lambda: calls.append("process group")
+    )
+    run_recipe.main(["--recipe", "test:recipe"])
+    assert calls == ["pretrain", "model parallel", "process group"]
+
+
+@pytest.mark.parametrize(
+    "reference",
+    ["megatron.training.forward_steps.llm_step.forward_step", f"{LLM_STEP}:extra", ":forward_step"],
+)
+def test_malformed_forward_step_is_rejected(run_config, launch_recipe, reference):
+    run_config.forward_step = reference
+    with pytest.raises(ValueError, match="module:function reference"):
+        launch_recipe()
+
+
+def test_dry_run_resolves_the_forward_step(run_config, launch_recipe, monkeypatch, capsys):
+    from megatron.training.config.instantiate_utils import InstantiationException
+
+    monkeypatch.setattr("megatron.core._rank_utils.safe_get_rank", lambda: 0)
+    run_config.forward_step = "megatron.training.forward_steps.llm_step:missing_step"
+    with pytest.raises(InstantiationException, match="missing_step"):
+        launch_recipe("--dry-run")
+    assert launch_recipe("--dry-run", f"forward_step={VLM_STEP}") == []
+    assert repr(VLM_STEP) in capsys.readouterr().out
