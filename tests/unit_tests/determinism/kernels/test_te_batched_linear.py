@@ -14,6 +14,8 @@ from megatron.core.transformer.experimental_attention_variant.deepseek_v4_hybrid
 )
 from tests.unit_tests.determinism.kernels.harness import assert_replays_bit_exact
 
+pytestmark = pytest.mark.single_rank
+
 
 @pytest.mark.skipif(
     TEBatchedLinear is None, reason="Transformer Engine BatchedLinear is unavailable"

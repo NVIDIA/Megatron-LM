@@ -3105,12 +3105,13 @@ def preprocess_common_state_dict(common_state_dict):
 
     # Convert args key of type namespace to dictionary
     preprocessed_common_state_dict = copy.deepcopy(common_state_dict)
-    preprocessed_common_state_dict['args'] = vars(preprocessed_common_state_dict['args'])
-    # Remove rank and local rank from state dict if it exists, since they are expected to be different
-    preprocessed_common_state_dict['args'].pop('local_rank', None)
-    preprocessed_common_state_dict['args'].pop('rank', None)
+    if 'args' in preprocessed_common_state_dict:
+        preprocessed_common_state_dict['args'] = vars(preprocessed_common_state_dict['args'])
+        # CLI launch metadata differs by rank and is absent in config-only runs.
+        preprocessed_common_state_dict['args'].pop('local_rank', None)
+        preprocessed_common_state_dict['args'].pop('rank', None)
     if (
-        preprocessed_common_state_dict['args']['use_distributed_optimizer']
+        get_run_config().optimizer.use_distributed_optimizer
         and "optimizer" in preprocessed_common_state_dict
     ):
 
@@ -3247,8 +3248,8 @@ def pretrain(
             to set already parse arguments.
         get_embedding_ranks: a function that takes a list of ranks for a pipeline
             group and returns those ranks that should have word embeddings.
-            For most models, these are the first and last pipeline stages.
-            If None, defaults to returning the first and last pipeline stages.
+            If None, GPT/Hybrid configs select input, tied-output, and MTP stages
+            automatically; other models default to the first and last stages.
         get_position_embedding_ranks: a function that takes a list of ranks for
             a pipeline group and returns those ranks that should have position
             embeddings. For most models, this is only the first pipeline stage.
@@ -3619,7 +3620,7 @@ def pretrain(
     callback_manager.callback_context.checkpointing_context = checkpointing_context
     callback_manager.trigger("on_setup_start")
 
-    if args.train_full_dataset:
+    if getattr(args, 'train_full_dataset', False):
         # The scheduler must know the training horizon before model and optimizer setup.
         cfg_container.train.train_samples = _get_train_full_dataset_sample_count(
             args, train_valid_test_dataset_provider
@@ -3783,7 +3784,6 @@ def pretrain(
             print_rank_0('training ...')
 
         iteration = 0
-        args.curr_iteration = iteration
         # Mirrors train()'s own loop-entry condition, so the "misaligned save_interval"
         # fallback below can skip when there was nothing left to train this invocation
         # (e.g. resubmitting an already-finished job) instead of redoing a redundant save.
@@ -4150,7 +4150,8 @@ def get_model(
     args = get_args()
     if config is None:
         config = cfg.model.transformer
-    args.model_type = model_type
+    if args is not None:
+        args.model_type = model_type
     if pg_collection is None:
         if wrap_with_ddp and cfg.dist.create_separate_param_all_gather_groups:
             raise RuntimeError("Attach the returned AG handles to pg_collection before get_model")
@@ -4345,7 +4346,6 @@ def get_model(
 def get_optimizer_param_scheduler(optimizer):
     """Build the learning rate scheduler."""
     cfg = get_run_config()
-    args = get_args()
 
     if cfg.train.train_iters is None and cfg.train.train_samples is None:
         raise Exception('either train-iters or train-samples should be provided.')
@@ -4582,7 +4582,7 @@ def setup_model_and_optimizer(
             model,
             config_overrides=optim_cfg_overrides,
             use_gloo_process_groups=cfg.dist.use_gloo_process_groups,
-            dump_param_to_param_group_map=args.dump_param_to_param_group_map,
+            dump_param_to_param_group_map=cfg.logger.dump_param_to_param_group_map,
         )
         opt_param_scheduler = get_optimizer_param_scheduler(optimizer)
 
@@ -4595,7 +4595,7 @@ def setup_model_and_optimizer(
     setup_dp_group = _get_memory_report_dp_group(_get_model_pg_collection(model[0]))
     report_memory("(after model and optimizer build)", process_group=setup_dp_group)
 
-    if args.moe_use_upcycling:
+    if getattr(args, 'moe_use_upcycling', False):
         torch.distributed.barrier()
         assert not checkpoint_exists(cfg.checkpoint.save), (
             "The upcycling destination directory already exists. "
@@ -4671,7 +4671,7 @@ def setup_model_and_optimizer(
 
     if (
         cfg.checkpoint.load is not None or cfg.checkpoint.pretrained_checkpoint is not None
-    ) and not args.moe_use_upcycling:
+    ) and not getattr(args, 'moe_use_upcycling', False):
         one_logger and one_logger.log_metrics(
             {'load_checkpoint_start_time': one_logger_utils.get_timestamp_in_ms()}
         )
@@ -5074,10 +5074,13 @@ def train_step(
         chunked_optimizer_state_offload
         and optimizer.optimizer_state_offload_requires_pre_forward_param_sync()
     )
-    delay_master_offload_for_param_buffer = (
-        chunked_optimizer_state_offload
-        and args.reuse_grad_buf_for_mxfp8_param_ag
-        and args.overlap_param_gather
+    # Read the MXFP8 buffer-reuse settings from the DistributedOptimizer DDP configs, which
+    # own the shared buffers: config-only training runs with get_args() returning None.
+    delay_master_offload_for_param_buffer = chunked_optimizer_state_offload and any(
+        isinstance(optim_instance, DistributedOptimizer)
+        and optim_instance.ddp_config.reuse_grad_buf_for_mxfp8_param_ag
+        and optim_instance.ddp_config.overlap_param_gather
+        for optim_instance in getattr(optimizer, 'chained_optimizers', [optimizer])
     )
     if chunked_optimizer_state_offload:
         # Prefetch masters and the first state chunk as late as possible so H2D overlaps
@@ -5245,8 +5248,15 @@ def train_step(
             forward_backward_data_iterator = packed_data_iterator
         else:
             num_microbatches = get_num_microbatches()
-            seqlen_sum_this_global_batch = args.seq_length * cfg.train.global_batch_size
-            seqlen_squared_sum_this_global_batch = args.seq_length**2 * cfg.train.global_batch_size
+            # Read the data width from cfg: config-only training runs with get_args() is None.
+            # A config that records no data width keeps dev's args.seq_length.
+            data_sequence_length = get_training_data_sequence_length(cfg)
+            if data_sequence_length is None and args is not None:
+                data_sequence_length = args.seq_length
+            seqlen_sum_this_global_batch = data_sequence_length * cfg.train.global_batch_size
+            seqlen_squared_sum_this_global_batch = (
+                data_sequence_length**2 * cfg.train.global_batch_size
+            )
             forward_backward_data_iterator = data_iterator
 
         scheduled_num_microbatches = num_microbatches
@@ -6561,7 +6571,6 @@ def checkpoint_and_decide_exit(
     --exit-duration-in-mins is set). Actual exit happens in main training loop
     based on the return value of this function."""
     cfg = get_run_config()
-    args = get_args()
     timers = get_timers()
 
     # Exit based on signal handler.
@@ -6650,7 +6659,8 @@ def checkpoint_and_decide_exit(
 
     # Exit based on iterations.
     if (cfg.train.exit_interval and iteration % cfg.train.exit_interval == 0) or (
-        args.phase_transition_iterations and iteration in args.phase_transition_iterations
+        cfg.train.phase_transition_iterations
+        and iteration in cfg.train.phase_transition_iterations
     ):
         if cfg.checkpoint.save and not saved_checkpoint:
             save_checkpoint_and_time(
@@ -6684,6 +6694,20 @@ def is_batch_size_transition(
     if get_num_microbatches() != num_microbatches:
         return True
     return has_step_batch_size_schedule and get_current_global_batch_size() != global_batch_size
+
+
+def _skips_batch_size_transition_checkpoint(
+    config, suppress_microbatch_rampup_handling: bool
+) -> bool:
+    """Whether a batch-size transition skips the automatic checkpoint and exit.
+
+    The sequence-packing scheduler reconfigures microbatches every step. Read it from the
+    model config: config-only training runs with get_args() returning None.
+    """
+    return (
+        suppress_microbatch_rampup_handling
+        or getattr(config, "sequence_packing_scheduler", None) is not None
+    )
 
 
 def train(
@@ -7120,7 +7144,7 @@ def train(
         if iteration != 0 and is_batch_size_transition(
             num_microbatches, global_batch_size, cfg.train.step_batch_size_schedule is not None
         ):
-            if suppress_microbatch_rampup_handling or args.sequence_packing_scheduler is not None:
+            if _skips_batch_size_transition_checkpoint(config, suppress_microbatch_rampup_handling):
                 print_rank_0(
                     f"Skipping automatic checkpoint at iteration {iteration} "
                     f"(microbatch change: {num_microbatches} -> {get_num_microbatches()})"
@@ -7469,7 +7493,7 @@ def train(
             embedding_min_norm_metrics = None
 
             if (
-                getattr(args, "embedding_min_norm", None) is not None
+                cfg.optimizer.embedding_min_norm is not None
                 and iteration % cfg.logger.log_interval == 0
             ):
                 embedding_min_norm_metrics = _consume_embedding_min_norm_metrics(optimizer)
@@ -7970,7 +7994,6 @@ def evaluate_and_print_results(
     """Helper function to evaluate and dump results on screen."""
     cfg = get_run_config()
     callback_manager = normalize_callbacks(callback_manager)
-    args = get_args()
     train_state = get_train_state()
     if write_to_tensorboard:
         writer = get_tensorboard_writer()
@@ -8103,13 +8126,11 @@ def get_train_valid_test_num_samples():
     """Train/valid/test num samples."""
 
     cfg = get_run_config()
-    args = get_args()
     train_state = get_train_state()
 
     return calculate_train_valid_test_num_samples(
         cfg.train,
         cfg.validation,
-        phase_transition_iterations=args.phase_transition_iterations,
         iteration=train_state.iteration if train_state is not None else 0,
     )
 
@@ -8118,7 +8139,6 @@ def calculate_train_valid_test_num_samples(
     train: TrainingConfig,
     validation: ValidationConfig,
     *,
-    phase_transition_iterations: list[int] | None,
     iteration: int,
 ) -> tuple[int, int | None, int]:
     """Calculate dataset sample counts without model or runtime initialization."""
@@ -8150,10 +8170,10 @@ def calculate_train_valid_test_num_samples(
     test_samples = validation.eval_iters * eval_global_batch_size
 
     # Get train_samples in current phase.
-    if phase_transition_iterations:
+    if train.phase_transition_iterations:
         phase_transition_samples = (
             [0]
-            + [t * train.global_batch_size for t in phase_transition_iterations]
+            + [t * train.global_batch_size for t in train.phase_transition_iterations]
             + [train.train_samples]
         )
         current_sample = iteration * train.global_batch_size
@@ -8184,7 +8204,6 @@ def build_train_valid_test_data_loaders(
 ):
     """Build pretraining data loaders."""
 
-    args = get_args()
     train_state = get_train_state()
     # Temporary args/config duplication during the training-loop refactor:
     # migrated settings use config; remaining settings still use legacy args.
@@ -8197,10 +8216,10 @@ def build_train_valid_test_data_loaders(
     backfill_consumed_samples_from_iteration()
 
     # Get consumed train samples in this phase.
-    if args.phase_transition_iterations:
+    if cfg.train.phase_transition_iterations:
         last_transition = max(
             iteration
-            for iteration in (0, *args.phase_transition_iterations)
+            for iteration in (0, *cfg.train.phase_transition_iterations)
             if iteration <= train_state.iteration
         )
         consumed_train_samples_in_current_phase = (
@@ -8307,7 +8326,6 @@ def build_train_valid_test_data_iterators(
     """Build pretraining data iterators."""
 
     cfg = get_run_config()
-    args = get_args()
 
     # Build loaders.
     train_dataloader, valid_dataloaders, test_dataloader = build_train_valid_test_data_loaders(

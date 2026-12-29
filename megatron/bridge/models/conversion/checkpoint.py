@@ -195,6 +195,10 @@ def load_megatron_model(
     """
     checkpoint = resolve_checkpoint_path(path)
     config, _ = load_model_config(checkpoint)
+    if hasattr(config, "trust_remote_code"):
+        # Whether checkpoint code may run is the caller's decision, as in
+        # AutoBridge.get_model_config, not the value saved with the checkpoint.
+        config.trust_remote_code = getattr(bridge, "trust_remote_code", False)
     if config.restore_modelopt_state:
         raise NotImplementedError("ModelOpt checkpoint conversion is not included in this port")
     from megatron.bridge.models.conversion.runtime import (

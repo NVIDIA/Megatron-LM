@@ -17,6 +17,8 @@ from megatron.core.transformer.experimental_attention_variant.csa_utils import (
     fused_sparse_attention as dk,
 )
 
+pytestmark = pytest.mark.single_rank
+
 
 def _indexer_case(batch, dtype, device):
     generator = torch.Generator(device=device).manual_seed(193)
@@ -557,6 +559,42 @@ def test_deterministic_dense_indexer_loss_fails_before_launch(monkeypatch):
             sparse_loss=False,
             deterministic=True,
         )
+
+
+@pytest.mark.parametrize(
+    "deterministic,loss_coeff,sparse_loss,requires_grad,rejected",
+    [
+        (True, 0.01, False, True, True),
+        (True, 0.01, True, True, False),
+        (True, 0.0, False, True, False),
+        (True, 0.01, False, False, False),
+        (False, 0.01, False, True, False),
+    ],
+)
+def test_deterministic_dense_indexer_loss_from_topk_fails_before_launch(
+    monkeypatch, deterministic, loss_coeff, sparse_loss, requires_grad, rejected
+):
+    """The packed CP Function rejects only positive dense loss with consumed indexer grads."""
+
+    class _Reached(Exception):
+        pass
+
+    def reached():
+        raise _Reached()
+
+    # The guard runs before the cuDNN namespace is loaded; reaching it proves acceptance.
+    monkeypatch.setattr(dk, "_ensure_dsa_namespace", reached)
+    tensor = torch.empty(0, requires_grad=requires_grad)
+    # query through compressed_kv, then the scalar and layout arguments.
+    args = [tensor] * 9 + [1.0, 1.0, loss_coeff, 1.0, sparse_loss, 4, 4, (None, None, None)]
+    # q_padding_mask through out_rope are unused before the guard; then deterministic.
+    args += [None] * 12 + [deterministic]
+    if rejected:
+        with pytest.raises(RuntimeError, match="requires dsa_indexer_use_sparse_loss=True"):
+            dk.FusedCSAIndexerSparseAttnFromTopkFunc.apply(*args)
+    else:
+        with pytest.raises(_Reached):
+            dk.FusedCSAIndexerSparseAttnFromTopkFunc.apply(*args)
 
 
 def test_torch_flag_alone_preserves_external_kernel_dispatch(monkeypatch):

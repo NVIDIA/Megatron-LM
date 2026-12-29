@@ -9,6 +9,20 @@ from torch.utils.checkpoint import checkpoint
 from megatron.core.transformer.hyper_connection import HyperConnectionModule, _proj_rms_impl
 from megatron.core.transformer.transformer_config import TransformerConfig
 
+pytestmark = pytest.mark.single_rank
+
+
+@pytest.fixture(autouse=True)
+def fresh_mhc_compile_cache():
+    """Keep the bitwise grad/no-grad checks independent of earlier tests."""
+    # compute_mappings runs mHC's torch.compile'd compute_h and Sinkhorn helpers, and the
+    # grad and no-grad (checkpoint forward) passes compile separate variants. If earlier
+    # tests in this process exhausted the default recompile budget, one pass falls back
+    # to eager kernels that round differently. Keep the default budget.
+    torch.compiler.reset()
+    yield
+    torch.compiler.reset()
+
 
 @pytest.mark.parametrize("device", ["cpu", "cuda"])
 @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])

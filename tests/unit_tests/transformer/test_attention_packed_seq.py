@@ -28,6 +28,7 @@ class _MockCPGroup:
         return self._size
 
 
+@pytest.mark.single_rank
 @pytest.mark.parametrize("runtime_cp_size", [1, 2, 4])
 def test_resolve_runtime_cp_group(runtime_cp_size):
     static_group = _MockCPGroup(8)
@@ -37,6 +38,7 @@ def test_resolve_runtime_cp_group(runtime_cp_size):
     assert resolve_cp_group(static_group, packed_seq_params) is runtime_group
 
 
+@pytest.mark.single_rank
 def test_resolve_runtime_cp_group_requires_matching_group():
     with pytest.raises(AssertionError, match="must be set"):
         resolve_cp_group(_MockCPGroup(4), PackedSeqParams(local_cp_size=1))
@@ -78,6 +80,7 @@ def make_test_packed_padded_seq_params(sequence_length):
     return packed_seq_params
 
 
+@pytest.mark.single_rank
 class TestParallelAttentionWithPackedSequence:
 
     def setup_method(self, method):
@@ -210,6 +213,7 @@ class TestParallelAttentionWithPackedSequence:
 
 
 # Note: this test requires TE >= 1.8 as well as cuDNN FusedAttention to run
+@pytest.mark.single_rank
 class TestParallelAttentionWithPackedPaddedSequence(TestParallelAttentionWithPackedSequence):
 
     def test_gpu_forward(self):
@@ -406,6 +410,7 @@ class TestAttentionDynamicContextParallel:
         assert captured[-1] == (None, None, None)
         assert isinstance(TEDotProductAttention.cp_stream, torch.cuda.Stream)
 
+    @pytest.mark.single_rank
     @pytest.mark.parametrize("attention_type", ["self", "cross"])
     def test_te_contiguous_cp1_without_load_balancing_support(self, monkeypatch, attention_type):
         import transformer_engine.pytorch as te_pytorch
@@ -441,6 +446,7 @@ class TestAttentionDynamicContextParallel:
         module.set_context_parallel_group(singleton, ranks, None, "all_gather")
         assert calls[-1] == (singleton, ranks, None, "all_gather")
 
+    @pytest.mark.single_rank
     def test_te_explicit_load_balancing_strategy(self):
         import transformer_engine.pytorch as te_pytorch
 
@@ -453,6 +459,7 @@ class TestAttentionDynamicContextParallel:
         module.set_context_parallel_group(None, None, None, load_balancing_strategy=strategy)
         assert module.load_balancing_strategy is strategy
 
+    @pytest.mark.single_rank
     def test_te_disables_cp_communication_for_singleton_runtime_group(self, monkeypatch):
         import transformer_engine.pytorch as te_pytorch
 

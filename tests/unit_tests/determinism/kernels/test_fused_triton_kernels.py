@@ -79,9 +79,12 @@ except ImportError:
     fused_mla_rope_concat = fused_mla_rope_inplace = fused_mla_rope_kv_split = None
     fused_mla_rope_kv_split_emb_grad = fused_mla_rope_out_of_place = None
 
-pytestmark = pytest.mark.skipif(
-    not (torch.cuda.is_available() and HAVE_TRITON), reason="needs a GPU and Triton"
-)
+pytestmark = [
+    pytest.mark.skipif(
+        not (torch.cuda.is_available() and HAVE_TRITON), reason="needs a GPU and Triton"
+    ),
+    pytest.mark.single_rank,
+]
 
 
 def test_teacher_lse_reports_unsupported_cpu_inputs():
