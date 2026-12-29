@@ -41,6 +41,19 @@ In the separate U33 profiles the four sampled ranks averaged 0.727, 0.725 and 0.
 
 Ring PP4 used two allocations with the same 21-visit layout as 1127107. The GBS8 controls reached 623.60 and 625.92 TF. The original GBS16 and GBS32 arms both failed at U4 graph capture on stages 2 and 3. Those arms have no timed result or U33 report. Each additional microbatch increased end-of-update allocation on S2 and S3 by approximately 1,849 and 2,489 MiB. The original split MTP implementation attached KV and selection data to cached packed input metadata. The new implementation gives each MTP invocation and its checkpoint closures a private view while retaining the CP layout tables. The two original controls in the CSV predate this lifetime change.
 
+### Ring PP4 after the split MTP fix
+
+Both arms of 1135616 used the same allocation and retained 21 of 106 trunk visits. Each link contains a W&B mirror of the original training log. These commands had been sealed before native tracking was added. All 33 logged updates were checked against stdout. U33 is excluded from throughput.
+
+| GBS | Median s | Median useful TF/GPU | Pooled TF/GPU | Device GiB | Peak in-flight IDs | U33 bubble s | Bubble % | Bubble ms/MB |
+|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| [8](https://wandb.ai/megatron-core-moe-dev/jingqiny-glm54-loop-gb300/runs/glm54-pp4-1m-epco-g8-live21-mtpscope-1135616-b8) | 30.14080 | 598.92 | 598.87 | 271.71 | 8 | 4.585 | 15.55 | 573.1 |
+| [16](https://wandb.ai/megatron-core-moe-dev/jingqiny-glm54-loop-gb300/runs/glm54-pp4-1m-epco-g8-live21-mtpscope-1135616-b16) | 57.02605 | 633.12 | 632.07 | 274.06 | 8 | 5.564 | 9.91 | 347.7 |
+
+Doubling the batch improved median throughput by 5.71%. Absolute bubble time grew with the longer step, while bubble per microbatch fell 39.3%. Here bubble is the elapsed schedule window through the final stage entering gradient synchronization minus mean stage task service. The peak number of simultaneous logical visits on S0–S3 stayed 19/17/15/13. The peak number of retained decoder applications stayed 24/20/20/16. The pinned activation peak stayed 47.88 GiB per rank.
+
+The original S2 and S3 end-of-update allocations grew by about 1,849 and 2,489 MiB per additional microbatch. Both slopes fell to about 57 MiB. At GBS16 the observed reduction was 28 and 38 GiB respectively. S0 became the limiting stage. The GBS8 control here was slower than the two earlier controls. Its U33 trace includes long dispatch and CP reduction events on S1. Placement also changed. The cross-allocation comparison cannot isolate a performance effect of the fix.
+
 ## Capacity and time at 1M
 
 | Run | Schedule and backend | Retained / 106 | Full replays | Median TF | Median s | Peak device GiB |
