@@ -412,6 +412,7 @@ def _native_split_weight_view(
         _swizzle_mxfp8_scale(scale.unsqueeze(0), rows=columns, columns=rows)
         for scale in column_scales
     ]
+    row_fields = {}
     if rowwise:
         row_fields = dict(
             data=row_payloads[0],  # Representative rowwise payload tensor.
