@@ -132,6 +132,30 @@ def get_forward_backward_func(
         Transformer Engine modules to only update their fp8 weights only on the first validation
         step.
 
+    is_first_fwd_bwd_per_step (bool, optional, default = True): Whether this is the first
+        forward/backward call since the last optimizer step. If false, no microbatch of this call
+        is treated as the first one. Set this to false for every call after the first when
+        gradients are accumulated over several calls before one optimizer step, and leave it true
+        for the first call after each optimizer step.
+
+        On a first microbatch, a Transformer Engine module that is passed the flag rebuilds the
+        weights it caches (for example their quantized copies) and, with
+        ``gradient_accumulation_fusion``, writes the weight gradient over ``main_grad`` instead
+        of adding to it. This holds for every such module, quantized or not. Megatron passes the
+        flag when the config keeps it up to date (FP8, FP4, Kitchen or a quantization recipe, see
+        ``is_first_microbatch_tracked``) and ``disable_parameter_transpose_cache`` is off. Other
+        configs do not pass it: their modules always accumulate and cache nothing, and this
+        argument has no effect on them.
+
+        Passing false for the first call after an optimizer step is a mistake the schedule cannot
+        detect: the modules keep the weights they cached before the update, so the forward pass
+        silently runs on stale weights.
+
+        False takes precedence over ``first_val_step``: a forward-only call with
+        ``first_val_step=True`` and this argument false has no first microbatch. A weight with
+        ``overwrite_main_grad`` set overwrites ``main_grad`` on every backward pass, whatever
+        this argument is.
+
     adjust_tensor_shapes_fn (Callable, optional): A function that adjusts the receive and send
         tensor shapes. Only applicable in forward_backward_pipelining_without_interleaving for now.
         Takes in a list of receive shapes and a list of send shapes and returns the adjusted
@@ -681,8 +705,15 @@ def backward_step_multimodule(
     return input_tensor_grad
 
 
-def check_first_val_step(first_val_step, forward_only, cond):
-    """Check if it is the first validation step."""
+def check_first_val_step(first_val_step, forward_only, cond, is_first_fwd_bwd_per_step=True):
+    """Whether a microbatch counts as the first one since the weights last changed.
+
+    ``cond`` says whether it is the first microbatch of its call. A false
+    ``is_first_fwd_bwd_per_step`` overrides everything else, ``first_val_step=True`` included;
+    otherwise ``first_val_step`` decides for forward-only calls.
+    """
+    if not is_first_fwd_bwd_per_step:
+        return False
     if (first_val_step is not None) and forward_only:
         return first_val_step and cond
     else:
@@ -745,6 +776,7 @@ def forward_backward_no_pipelining(
     forward_only: bool = False,
     collect_non_loss_data: bool = False,
     first_val_step: Optional[bool] = None,
+    is_first_fwd_bwd_per_step: bool = True,
     adjust_tensor_shapes_fn: Optional[Callable] = None,  # unused
     p2p_communicator: Optional[P2PCommunicator] = None,  # unused
     pg_collection: Optional[ProcessGroupCollection] = None,
@@ -803,7 +835,12 @@ def forward_backward_no_pipelining(
             forward_only,
             no_sync_func,
             total_num_tokens,
-            partial(check_first_val_step, first_val_step, forward_only),
+            partial(
+                check_first_val_step,
+                first_val_step,
+                forward_only,
+                is_first_fwd_bwd_per_step=is_first_fwd_bwd_per_step,
+            ),
         )
     else:
         with no_sync_func():
@@ -818,7 +855,9 @@ def forward_backward_no_pipelining(
                     config,
                     pg_collection.cp.size(),
                     collect_non_loss_data,
-                    is_first_microbatch=check_first_val_step(first_val_step, forward_only, i == 0),
+                    is_first_microbatch=check_first_val_step(
+                        first_val_step, forward_only, i == 0, is_first_fwd_bwd_per_step
+                    ),
                     current_microbatch=i,
                 )
                 total_num_tokens += num_tokens
@@ -844,7 +883,7 @@ def forward_backward_no_pipelining(
             pg_collection.cp.size(),
             collect_non_loss_data,
             is_first_microbatch=check_first_val_step(
-                first_val_step, forward_only, num_microbatches == 1
+                first_val_step, forward_only, num_microbatches == 1, is_first_fwd_bwd_per_step
             ),
             current_microbatch=num_microbatches - 1,
         )
@@ -1027,6 +1066,7 @@ def forward_backward_pipelining_with_interleaving(
     forward_only: bool = False,
     collect_non_loss_data: bool = False,
     first_val_step: Optional[bool] = None,
+    is_first_fwd_bwd_per_step: bool = True,
     adjust_tensor_shapes_fn: Optional[Callable] = None,  # unused
     p2p_communicator: Optional[P2PCommunicator] = None,
     pg_collection: Optional[ProcessGroupCollection] = None,
@@ -1405,6 +1445,7 @@ def forward_backward_pipelining_with_interleaving(
                 first_val_step,
                 forward_only,
                 is_first_microbatch_for_model_chunk(virtual_microbatch_id),
+                is_first_fwd_bwd_per_step,
             ),
             current_microbatch=microbatch_id,
             vp_stage=model_chunk_id,
@@ -1495,7 +1536,12 @@ def forward_backward_pipelining_with_interleaving(
                 backward_step_helper_postprocess,
                 get_microbatch_id_in_model_chunk,
                 get_model_chunk_id,
-                partial(check_first_val_step, first_val_step, forward_only),
+                partial(
+                    check_first_val_step,
+                    first_val_step,
+                    forward_only,
+                    is_first_fwd_bwd_per_step=is_first_fwd_bwd_per_step,
+                ),
                 is_first_microbatch_for_model_chunk,
                 collect_non_loss_data,
                 f_virtual_microbatch_id=f_virtual_microbatch_id,
@@ -2183,6 +2229,7 @@ def forward_backward_pipelining_without_interleaving(
     forward_only: bool = False,
     collect_non_loss_data: bool = False,
     first_val_step: Optional[bool] = None,
+    is_first_fwd_bwd_per_step: bool = True,
     adjust_tensor_shapes_fn: Optional[Callable] = None,
     p2p_communicator: Optional[P2PCommunicator] = None,
     pg_collection: Optional[
@@ -2387,7 +2434,9 @@ def forward_backward_pipelining_without_interleaving(
             cp_group_size=cp_size,
             collect_non_loss_data=collect_non_loss_data,
             checkpoint_activations_microbatch=checkpoint_activations_microbatch,
-            is_first_microbatch=check_first_val_step(first_val_step, forward_only, i == 0),
+            is_first_microbatch=check_first_val_step(
+                first_val_step, forward_only, i == 0, is_first_fwd_bwd_per_step
+            ),
             current_microbatch=i,
             is_last_stage=p2p_communicator.is_pp_last_stage,
         )
@@ -2434,7 +2483,10 @@ def forward_backward_pipelining_without_interleaving(
             collect_non_loss_data=collect_non_loss_data,
             checkpoint_activations_microbatch=checkpoint_activations_microbatch,
             is_first_microbatch=check_first_val_step(
-                first_val_step, forward_only, (i == 0) and (num_warmup_microbatches == 0)
+                first_val_step,
+                forward_only,
+                (i == 0) and (num_warmup_microbatches == 0),
+                is_first_fwd_bwd_per_step,
             ),
             current_microbatch=i + num_warmup_microbatches,
             is_last_stage=p2p_communicator.is_pp_last_stage,

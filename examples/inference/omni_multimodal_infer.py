@@ -29,7 +29,6 @@ import logging
 import time
 import urllib.error
 import urllib.request
-from typing import Any
 
 import torch
 import torch.distributed as dist
@@ -48,6 +47,7 @@ from megatron.core.inference.model_inference_wrappers.multimodal.nemotron_omni_i
     NemotronOmniInferenceWrapper,
 )
 from megatron.core.inference.sampling_params import SamplingParams
+from megatron.core.tensor_parallel.random import initialize_rng_tracker
 from megatron.core.tokenizers.text.text_tokenizer import MegatronTokenizerText
 
 
@@ -78,7 +78,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--cuda-graph-scope",
         choices=("layer", "block", "none"),
-        default="none",
+        default="layer",
         help="Megatron local CUDA-graph capture granularity.",
     )
     parser.add_argument("--num-cuda-graphs", type=int, default=-1)
@@ -156,28 +156,8 @@ def make_mock_mp4(num_frames: int) -> bytes:
     return output.getvalue()
 
 
-def configure_provider(provider: Any, args: argparse.Namespace) -> None:
-    """Use TP2/EP2 across both ranks and apply the requested graph mode."""
-    provider.tensor_model_parallel_size = 2
-    provider.pipeline_model_parallel_size = 1
-    provider.expert_model_parallel_size = 2
-    provider.expert_tensor_parallel_size = 1
-    provider.sequence_parallel = True
-    provider.pipeline_dtype = torch.bfloat16
-    provider.dynamic_resolution = True
-    provider.temporal_patch_dim = 1
-    provider.separate_video_embedder = False
-    provider.temporal_ckpt_compat = False
-    provider.vision_class_token_len = 10
-    provider.cuda_graph_impl = "none" if args.graph_mode == "off" else "local"
-    provider.inference_cuda_graph_scope = (
-        "none" if args.graph_mode == "off" else args.cuda_graph_scope
-    )
-    provider.moe_pad_experts_for_cuda_graph_inference = args.graph_mode != "off"
-
-
 def model_overrides(args: argparse.Namespace) -> dict:
-    """Return overrides needed when loading an already converted checkpoint."""
+    """Return parallelism and graph settings for both checkpoint formats."""
     return {
         "tensor_model_parallel_size": 2,
         "pipeline_model_parallel_size": 1,
@@ -185,11 +165,7 @@ def model_overrides(args: argparse.Namespace) -> dict:
         "expert_tensor_parallel_size": 1,
         "sequence_parallel": True,
         "pipeline_dtype": torch.bfloat16,
-        "dynamic_resolution": True,
-        "temporal_patch_dim": 1,
-        "separate_video_embedder": False,
-        "temporal_ckpt_compat": False,
-        "vision_class_token_len": 10,
+        "moe_pad_experts_for_cuda_graph_inference": args.graph_mode != "off",
         "cuda_graph_impl": "none" if args.graph_mode == "off" else "local",
         "inference_cuda_graph_scope": (
             "none" if args.graph_mode == "off" else args.cuda_graph_scope
@@ -199,13 +175,8 @@ def model_overrides(args: argparse.Namespace) -> dict:
 
 def load_model(args: argparse.Namespace):
     """Load/convert and return the canonical Bridge NemotronOmniModel."""
-    bridge = AutoBridge.from_hf_pretrained(args.hf_model, trust_remote_code=True)
-    provider = bridge.to_megatron_provider(load_weights=args.megatron_checkpoint is None)
-    configure_provider(provider, args)
-    provider.initialize_model_parallel(
-        seed=1234,
-        seed_kwargs={"inference_rng_tracker": True},
-    )
+    bridge = AutoBridge.from_hf_pretrained(args.hf_model, trust_remote_code=False)
+    initialize_rng_tracker(inference_rng_tracker=True)
 
     if args.megatron_checkpoint:
         distributed_models = bridge.load_megatron_model(
@@ -214,15 +185,17 @@ def load_model(args: argparse.Namespace):
             wrap_with_ddp=False,
         )
     else:
-        provider.finalize()
-        distributed_models = provider.provide_distributed_model(wrap_with_ddp=False)
+        config = bridge.get_model_config()
+        for name, value in model_overrides(args).items():
+            setattr(config, name, value)
+        distributed_models = bridge.get_model(config, wrap_with_ddp=False)
 
     if len(distributed_models) != 1:
         raise RuntimeError(
             "This example requires pipeline_model_parallel_size=1 and one local model chunk."
         )
 
-    model = distributed_models[0].cuda().bfloat16().eval()
+    model = distributed_models[0].eval()
     model = model.module if hasattr(model, "module") else model
 
     # Training checkpoints may retain a bound optimizer loss scaler.
@@ -235,7 +208,7 @@ def build_tokenizer(model_path: str) -> MegatronTokenizerText:
     return MegatronTokenizerText(
         model_path,
         {"library": "huggingface"},
-        trust_remote_code=True,
+        trust_remote_code=False,
         use_fast=True,
         include_special_tokens=True,
     )

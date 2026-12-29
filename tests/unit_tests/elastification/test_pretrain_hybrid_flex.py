@@ -39,6 +39,7 @@ def test_missing_modelopt_plugin_uses_stock_hybrid_builder(monkeypatch, request)
     )
     model = Mock(decoder=SimpleNamespace(num_layers_per_pipeline_rank=0))
     stock_spec = object()
+    pg_collection = object()
     run_config = SimpleNamespace(tokenizer=SimpleNamespace(padded_vocab_size=128))
 
     with (
@@ -51,11 +52,12 @@ def test_missing_modelopt_plugin_uses_stock_hybrid_builder(monkeypatch, request)
         patch("megatron.elastification.flextron_utils.setup_flextron_model"),
         patch("megatron.elastification.flextron_utils.inject_flextron_forward_logic"),
     ):
-        assert module.model_provider() is model
+        assert module.model_provider(pg_collection=pg_collection) is model
 
     import_spec.assert_called_once_with(args.spec)
     assert build_stock.call_args.kwargs["hybrid_stack_spec"] is stock_spec
     assert build_stock.call_args.kwargs["vocab_size"] == 128
+    assert build_stock.call_args.kwargs["pg_collection"] is pg_collection
     build_modelopt.assert_not_called()
 
 

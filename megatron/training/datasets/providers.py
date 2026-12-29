@@ -19,6 +19,7 @@ from typing import Any, Callable, Optional
 from megatron.core import mpu
 from megatron.core.datasets.blended_megatron_dataset_builder import BlendedMegatronDatasetBuilder
 from megatron.core.transformer.multi_token_prediction import mtp_on_this_rank
+from megatron.training.datasets.base import DatasetBuildContext
 
 
 def is_dataset_built_on_rank_explicit(
@@ -28,13 +29,16 @@ def is_dataset_built_on_rank_explicit(
     sequence_packing_scheduler: Optional[str],
     pipeline_model_parallel_layout: Any,
     mtp_num_layers: Optional[int],
+    vp_size: Optional[int] = None,
 ) -> bool:
     """Whether the dataset should be built on the current rank: the GPT and hybrid rule, with the
     run's inputs given explicitly (``is_dataset_built_on_rank`` reads them from the model config).
 
     Only tensor-parallel rank 0 builds. A sequence-packing scheduler or packed dataset builds
     on every pipeline stage; the others on the first and last stages and on the
-    multi-token-prediction ranks.
+    multi-token-prediction ranks. ``vp_size`` is the model's number of virtual pipeline stages
+    for ``mtp_on_this_rank``, 1 without a virtual pipeline; omitting it falls back to the global
+    size there.
     """
     from megatron.training.utils import is_first_or_last_pipeline_stage
 
@@ -49,6 +53,7 @@ def is_dataset_built_on_rank_explicit(
         ignore_virtual=False,
         vp_stage=vp_stage,
         pp_group=mpu.get_pipeline_model_parallel_group(),
+        vp_size=vp_size,
     )
 
 
@@ -68,6 +73,7 @@ def is_dataset_built_on_rank(
         sequence_packing_scheduler=config.sequence_packing_scheduler,
         pipeline_model_parallel_layout=config.pipeline_model_parallel_layout,
         mtp_num_layers=config.mtp_num_layers,
+        vp_size=config.virtual_pipeline_model_parallel_size or 1,
     )
 
 
@@ -78,7 +84,7 @@ def build_gpt_datasets(
     data_config: Any = None,
     built_on_rank: Optional[Callable[..., bool]] = None,
 ):
-    """Build the train, validation and test datasets from ``cfg.data``.
+    """Build GPT-family datasets from ``cfg.data`` with the blended dataset builder.
 
     Args:
         train_val_test_num_samples: the number of samples for the train, validation and test
@@ -96,6 +102,7 @@ def build_gpt_datasets(
         data_config = get_run_config().data
     if built_on_rank is None:
         built_on_rank = is_dataset_built_on_rank
+
     dataset_type, config, is_packed_sequence = data_config.builder_inputs()
 
     print_rank_0("> building train, validation, and test datasets for GPT ...")
@@ -110,3 +117,72 @@ def build_gpt_datasets(
     print_rank_0("> finished creating GPT datasets ...")
 
     return train_ds, valid_ds, test_ds
+
+
+def is_vlm_dataset_rank(*, vp_stage: int | None = None, is_packed_sequence: bool = False) -> bool:
+    """Every pipeline stage needs visual metadata; one TP rank reads it."""
+    return mpu.get_tensor_model_parallel_rank() == 0
+
+
+def uses_vlm_batch_reader(forward_step):
+    """Whether this step reads VLM batches on TP rank zero of each pipeline stage."""
+    from megatron.training.forward_steps.vlm_step import forward_step as vlm_step
+
+    while isinstance(forward_step, partial):
+        forward_step = forward_step.func
+    return forward_step is vlm_step
+
+
+def call_dataset_provider(
+    train_val_test_num_samples,
+    vp_stage=None,
+    *,
+    data_config,
+    built_on_rank,
+    provider,
+):
+    """Adapt a custom provider to the training loop's sample counts and virtual pipeline stage."""
+    from megatron.core.datasets.utils import Split
+    from megatron.core.process_groups_config import ProcessGroupCollection
+    from megatron.training.global_vars import get_run_config, get_tokenizer
+
+    dataset = data_config.dataset
+    external_loader = data_config.dataloader.dataloader_type == "external"
+    requires_fixed_sequence_length = True
+    if built_on_rank is is_vlm_dataset_rank and not external_loader:
+        # vlm_step broadcasts the actual tensor shapes before the payloads.
+        transformer = get_run_config().model.transformer
+        requires_fixed_sequence_length = (
+            (transformer.pipeline_model_parallel_size > 1 and not transformer.variable_seq_lengths)
+            or transformer.expert_model_parallel_size > 1
+            # TP is the innermost axis in both layouts. An expert TP group that
+            # does not fit within one attention TP group spans dataset readers.
+            or (
+                transformer.num_moe_experts is not None
+                and transformer.tensor_model_parallel_size % transformer.expert_tensor_parallel_size
+                != 0
+            )
+            or transformer.cuda_graph_impl != "none"
+        )
+    # Source materialization contains collectives: every rank must enter the builder.
+    context = DatasetBuildContext(
+        *train_val_test_num_samples,
+        tokenizer=get_tokenizer(),
+        pg_collection=ProcessGroupCollection.use_mpu_process_groups(),
+        dataloader=data_config.dataloader,
+        requires_fixed_sequence_length=requires_fixed_sequence_length,
+        micro_batch_size=get_run_config().train.micro_batch_size if external_loader else None,
+    )
+    datasets = provider(context.sample_counts, dataset, native_context=context)
+    if external_loader:
+        # External providers may prepare sources collectively. Only TP readers keep
+        # their VLM loader; other forward steps retain the provider's own rank layout.
+        if built_on_rank is is_vlm_dataset_rank and not built_on_rank():
+            return None, None, None
+        return datasets
+    if not built_on_rank(vp_stage=vp_stage, is_packed_sequence=data_config.has_cu_seqlens()):
+        return None, None, None
+    for dataset, split in zip(datasets, (Split.train, Split.valid, Split.test)):
+        if dataset is not None:
+            dataset.index_split = split
+    return datasets

@@ -34,12 +34,18 @@ jobs:
           ref: v0.1
           path: codeowner-multi-approval-action
 
-      - name: Check Codeowners Approval
-        uses: ./codeowner-multi-approval-action
+      - name: Install uv
+        uses: astral-sh/setup-uv@08807647e7069bb48b6ef5acd8ec9567f424441b # v8.1.0
         with:
-          pr-number: ${{ fromJSON(steps.get-pr-info.outputs.pr-info || '{}').number }}
-          repo-name: ${{ github.repository }}
-          github-token: ${{ secrets.PAT }}
+          version: 0.7.2
+          enable-cache: false
+
+      - name: Check Codeowners Approval
+        env:
+          GITHUB_TOKEN: ${{ secrets.PAT }}
+          PR_NUMBER: ${{ fromJSON(steps.get-pr-info.outputs.pr-info || '{}').number }}
+          REPO_NAME: ${{ github.repository }}
+        run: uv run codeowner-multi-approval-action/check_code_owners_approval.py --pr-number "$PR_NUMBER" --repo-name "$REPO_NAME"
 
   multi-approval-bot-summary:
     needs: [pre-flight, codeowners-approval]

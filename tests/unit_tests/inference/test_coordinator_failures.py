@@ -17,6 +17,8 @@ from megatron.core.inference.inference_request import DynamicInferenceRequest, S
 from megatron.core.inference.sampling_params import SamplingParams
 from tests.unit_tests.inference.coordinator_pairwise_utils import CoordinatorThread, until
 
+pytestmark = pytest.mark.single_rank
+
 REPLY_TIMEOUT = 30.0
 
 
@@ -57,16 +59,9 @@ class _CoordinatorRuntime(CoordinatorThread):
         assert self.thread.is_alive(), "coordinator loop exited unexpectedly"
 
     def shutdown(self):
-        if self.thread.is_alive():
-            context = zmq.Context()
-            socket = context.socket(zmq.DEALER)
-            socket.connect(self.address)
-            socket.send(msgpack.packb([Headers.CONNECT.value], use_bin_type=True))
-            if socket.poll(5000) & zmq.POLLIN:
-                socket.recv_multipart()
-                socket.send(msgpack.packb([Headers.SHUTDOWN.value], use_bin_type=True))
-            socket.close(linger=100)
-            context.term()
+        self.pipe.close()  # tells the coordinator to exit
+        # disable_monitor() blocks without a live peer; context.term() blocks until it is closed.
+        assert self.monitor_released.wait(5.0), "coordinator loop did not exit"
         self.monitor.close(linger=0)
         self.thread.join(timeout=5.0)
         assert not self.thread.is_alive(), "coordinator thread did not stop"
