@@ -191,6 +191,7 @@ class DenseOwnerGradients:
             )
         self.counts[idx] += 1
         if self.buckets is None:
+            # Order reused parameters by their last gradient hook.
             self.order.pop(idx, None)
             self.order[idx] = None
         else:
