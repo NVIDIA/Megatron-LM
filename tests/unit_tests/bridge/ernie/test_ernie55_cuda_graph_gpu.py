@@ -35,8 +35,7 @@ from tests.unit_tests.bridge.ernie.ernie55_test_utils import (
     GraphRecord,
     assert_all_ranks,
     capture_graphs,
-    compare_graph_tensors,
-    compare_mhc_gate_samples,
+    compare_mhc_graph_tensors,
     eager_wrappers,
     graph_model_config,
     graph_row,
@@ -239,19 +238,17 @@ def _graph_against_eager(
         return result
 
     graph, eager, rerun = run(True), run(False), run(False)
-    gate_failures, gates = compare_mhc_gate_samples(
+    return failures + compare_mhc_graph_tensors(
         graph,
         eager,
+        rerun,
         run_candidate=lambda: run(True),
         run_reference=lambda: run(False),
         cp_group=setup.cp_group,
         label=label,
         report=_report,
+        bitwise=(),
     )
-    others = [
-        {k: v for k, v in sample.items() if k not in gates} for sample in (graph, eager, rerun)
-    ]
-    return failures + gate_failures + compare_graph_tensors(*others, label, bitwise=())
 
 
 @pytest.mark.parametrize("documents", [1, 2])
@@ -341,17 +338,26 @@ def test_batched_vha_graph_matches_eager(cp_setup, monkeypatch):
         mixes.clear()
         forwards.clear()
 
-    try:
-        batched = run_graph_wrapper(wrapper, hidden, grad_output, params)
-        check_mixes("eager run", batched=True)
-        core.vha_batched_mix = False
+    def run(batched):
+        core.vha_batched_mix = batched
         try:
-            matmul = run_graph_wrapper(wrapper, hidden, grad_output, params)
-            rerun = run_graph_wrapper(wrapper, hidden, grad_output, params)
+            result = run_graph_wrapper(wrapper, hidden, grad_output, params)
+            check_mixes("eager", batched=batched)
+            return result
         finally:
             core.vha_batched_mix = True
-        check_mixes("eager runs with the flag cleared", batched=False)
-        failures += compare_graph_tensors(batched, matmul, rerun, f"{label} batched vs matmul")
+
+    try:
+        failures += compare_mhc_graph_tensors(
+            run(True),
+            run(False),
+            run(False),
+            run_candidate=lambda: run(True),
+            run_reference=lambda: run(False),
+            cp_group=cp_setup.cp_group,
+            label=f"{label} batched vs matmul",
+            report=_report,
+        )
         (captured,) = capture_graphs(cp_setup, [wrapper])
         try:
             check_mixes("capture", batched=True)

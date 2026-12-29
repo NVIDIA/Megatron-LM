@@ -442,10 +442,19 @@ def assert_lazy_triton_import(module_path: str) -> None:
     assert result.returncode == 0, result.stderr[-4000:]
 
 
-def compare_mhc_gate_samples(
-    candidate, reference, *, run_candidate, run_reference, cp_group, label, report
+def compare_mhc_graph_tensors(
+    candidate,
+    reference,
+    rerun,
+    *,
+    run_candidate,
+    run_reference,
+    cp_group,
+    label,
+    report,
+    bitwise=("output",),
 ):
-    """Measure local mHC scalar means and the actual CP sum of each paired backward.
+    """Check every tensor, comparing scalar mHC gates locally and after CP reduction.
 
     The sparse backward uses atomic reductions on Hopper. A nearly cancelled
     one-element gradient can cross the relative gate even for two eager runs.
@@ -495,7 +504,10 @@ def compare_mhc_gate_samples(
             failures.append(f"{name} CP sums differ: {gx.tolist()} vs {gy.tolist()}")
         if (x.mean() - y.mean()).abs() > 1e-2 * y.mean().abs():
             failures.append(f"{name} local means differ: {x.mean().item()} vs {y.mean().item()}")
-    return failures, names
+    for sample in (candidate, reference, rerun):
+        for name in names:
+            sample.pop(name)
+    return failures + compare_graph_tensors(candidate, reference, rerun, label, bitwise=bitwise)
 
 
 def graph_row(setup, wrapper, *, seed: int) -> tuple[torch.Tensor, torch.Tensor]:

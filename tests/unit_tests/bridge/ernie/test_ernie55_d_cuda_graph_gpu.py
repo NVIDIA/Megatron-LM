@@ -36,7 +36,7 @@ from tests.unit_tests.bridge.ernie.ernie55_test_utils import (
     assert_all_ranks,
     capture_graphs,
     compare_graph_tensors,
-    compare_mhc_gate_samples,
+    compare_mhc_graph_tensors,
     eager_wrappers,
     graph_model_config,
     graph_row,
@@ -316,19 +316,16 @@ def _graph_against_eager(
 
     # Hopper's atomic sparse backward can nearly cancel a local scalar gradient.
     # Use the same paired local and CP-sum checks for replay and fallback.
-    gate_failures, gates = compare_mhc_gate_samples(
+    return failures + compare_mhc_graph_tensors(
         graph,
         eager,
+        rerun,
         run_candidate=lambda: run(True),
         run_reference=lambda: run(False),
         cp_group=setup.cp_group,
         label=label,
         report=_report,
     )
-    for sample in (graph, eager, rerun):
-        for name in gates:
-            sample.pop(name)
-    return failures + gate_failures + compare_graph_tensors(graph, eager, rerun, label)
 
 
 def _set_indexer_loss_scale(*, cp_size: int, num_microbatches: int) -> None:
