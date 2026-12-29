@@ -22,7 +22,8 @@ except ImportError as error:
     ) from error
 
 from emerging_optimizers import utils as eo_utils
-from emerging_optimizers.orthogonalized_optimizers.muon import Muon
+from emerging_optimizers.orthogonalized_optimizers import muon_utils
+from emerging_optimizers.orthogonalized_optimizers.muon import Muon, get_muon_scale_factor
 
 from .dbuffer import DBuffer
 from .gather_scatter import gather, scatter
@@ -171,7 +172,7 @@ class _GroupPipeline:
         self._full_updates = optimizer._orthogonalize_updates(self.assignment, self._full_inputs)
         self._stage = _PipelineStage.ORTHO_POSTED
 
-    def scatter(self) -> None:
+    def scatter(self, optimizer: "FsdpMuon") -> None:
         """Scatter full updates into local update shards; retain owner-local sources.
 
         A group without communication has nothing to scatter: its owners hold all its updates.
@@ -180,7 +181,11 @@ class _GroupPipeline:
         if self.assignment.requires_communication:
             buffer = self.assignment.fsdp_group.main_weight
             self._local_updates = DBuffer(
-                buffer.mesh, buffer.placements, buffer.layout, torch.float32, buffer.device
+                buffer.mesh,
+                buffer.placements,
+                buffer.layout,
+                optimizer._update_dtype(self.assignment),
+                buffer.device,
             )
             self._scatter_works = scatter(
                 self._full_updates, self._local_updates, tensor_to_owner=self._active_owners()
@@ -330,7 +335,7 @@ class FsdpMuon(Muon):
             if i + self.num_groups_in_flight < len(pipelines):
                 pipelines[i + self.num_groups_in_flight].gather(self)
             pipeline.orthogonalize(self)
-            pipeline.scatter()
+            pipeline.scatter(self)
             if i >= self.num_groups_in_flight:
                 pipelines[i - self.num_groups_in_flight].apply_updates(self)
         for pipeline in pipelines[max(0, len(pipelines) - self.num_groups_in_flight) :]:
@@ -390,16 +395,45 @@ class FsdpMuon(Muon):
                 torch._foreach_copy_(local_inputs, momenta)
         return momentum_inputs
 
+    def _update_dtype(self, assignment: _FsdpGroupAssignment) -> torch.dtype:
+        """Return BF16 when Newton-Schulz outputs exact BF16 values before final scaling."""
+        fsdp_group = assignment.fsdp_group
+        if (
+            self.fp32_matmul_prec != "medium"
+            or getattr(self.orthogonalize, "__func__", None) is not Muon.orthogonalize
+            or not hasattr(self, "_num_ns_steps")
+        ):
+            return torch.float32
+        for i, group_index in assignment.tensor_to_optimizer_group_index.items():
+            if getattr(fsdp_group.fsdp_parameters[i].sharded, "is_qkv", False) or (
+                self.param_groups[group_index].get("is_qkv", False)
+            ):
+                return torch.float32
+        return torch.bfloat16
+
     def _orthogonalize_updates(
         self, assignment: _FsdpGroupAssignment, full_inputs: dict[int, torch.Tensor]
     ) -> dict[int, torch.Tensor]:
         """Consume this rank's gathered inputs and produce its full updates."""
         fsdp_group = assignment.fsdp_group
         full_updates = {}
+        unscaled = self._update_dtype(assignment) == torch.bfloat16
+        ns_kwargs = {"use_syrk": True} if getattr(self, "_use_syrk", False) else {}
         with eo_utils.fp32_matmul_precision(self.fp32_matmul_prec):
             for i in tuple(full_inputs):
                 update = full_inputs.pop(i)
                 param: torch.nn.Parameter = fsdp_group.fsdp_parameters[i].sharded
+                if unscaled:
+                    # EO's Newton-Schulz without final scaling, deferred to _apply_local_updates()
+                    # so updates scatter in BF16 (halving P2P bytes) with identical FP32 math.
+                    orthogonalized = muon_utils.newton_schulz(
+                        update.float(),
+                        steps=self._num_ns_steps,
+                        coefficient_type=self._coefficient_type,
+                        **ns_kwargs,
+                    )
+                    full_updates[i] = orthogonalized.to(torch.bfloat16).contiguous()
+                    continue
                 group: dict[str, Any] = self.param_groups[
                     assignment.tensor_to_optimizer_group_index[i]
                 ]
@@ -416,6 +450,7 @@ class FsdpMuon(Muon):
         """Apply owned result slices and received updates to local parameter shards."""
         fsdp_group = assignment.fsdp_group
         buffer: DBuffer = fsdp_group.main_weight
+        unscaled = self._update_dtype(assignment) == torch.bfloat16
         for i, group_index in assignment.tensor_to_optimizer_group_index.items():
             param: DTensor = cast(DTensor, fsdp_group.fsdp_parameters[i].sharded)
             if param.grad is None:
@@ -432,7 +467,11 @@ class FsdpMuon(Muon):
             else:
                 # In a group without communication, only the owner holds the tensor.
                 continue
-            update = update.to(weight.dtype)
+            if unscaled:
+                rows, cols = buffer.layout.tensor_shapes[i][-2:]
+                scale = get_muon_scale_factor(rows, cols, mode=self._scale_mode)
+                update = update.float() * scale * self._extra_scale_factor
+            update = update.reshape(weight.shape).to(weight.dtype)
             # These hooks are inherited from EO's OrthogonalizedOptimizer, via Muon.
             self.pre_weight_update_fn_inplace(weight, update)
             weight.add_(update, alpha=-self.param_groups[group_index]["lr"])
