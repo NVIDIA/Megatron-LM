@@ -160,10 +160,17 @@ def test_fp32_optimizer_source_prefers_main_grad_over_grad():
     assert views[0].storage_relations[0].placement == Replica()
 
 
-def test_distributed_optimizer_source_uses_only_valid_local_ranges():
+@pytest.mark.parametrize("owner_sharded", [False, True])
+def test_distributed_optimizer_source_uses_only_valid_local_ranges(owner_sharded):
+    """The second shard uses its global offset only for a full gradient buffer."""
     model_parameter = torch.nn.Parameter(torch.tensor([[1.0, 2.0], [3.0, 4.0]]))
     main_parameter = torch.nn.Parameter(torch.tensor([30.0, 40.0]))
     model_parameter.main_grad = torch.tensor([[10.0, 20.0], [30.0, 40.0]])
+    if owner_sharded:
+        model_parameter.main_grad = model_parameter.main_grad[1].clone()
+        model_parameter._dense_owner_grad = SimpleNamespace(
+            local_gradient=model_parameter.main_grad
+        )
     optimizer = _distributed_optimizer(model_parameter, main_parameter, 2, 4)
 
     views = _local_optimizer_tensor_views(optimizer, _pg_collection(dp_size=2, dp_rank=1))
