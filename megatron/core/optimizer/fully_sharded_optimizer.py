@@ -422,6 +422,9 @@ class FullyShardedOptimizer(MixedPrecisionOptimizer):
         """
         total_zeros = torch.zeros((), dtype=torch.float32, device=torch.cuda.current_device())
         for parameter in self.get_parameters():
+            # Match _get_grad_norm so pipeline-shared weights are not counted more than once.
+            if not param_is_not_shared(parameter):
+                continue
             grad = parameter.grad
             if grad is None:
                 continue
