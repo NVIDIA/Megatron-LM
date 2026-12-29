@@ -1457,6 +1457,59 @@ class TestWaitAsyncCommsFallback:
         ), "_already_finalized must stay False — no finalize happened for a pure-AG param"
 
 
+def _worker_finalize_depth_invariance(rank, world_size, port):
+    """Verify wgrad_finalize_depth accumulates once per backward and is bitwise invariant."""
+    torch.manual_seed(0)
+    in_f, out_f, dtype = 32, 64, torch.bfloat16
+    group = dist.new_group(list(range(world_size)))
+    layers = [_make_gtp_linear(in_f, out_f, group, dtype) for _ in range(6)]
+    inp = torch.randn(8, in_f, dtype=dtype, device="cuda", requires_grad=True)
+    dist.broadcast(inp, src=0)
+    for lyr in layers:
+        lyr.weight.main_grad = torch.zeros(lyr.weight.shape, dtype=dtype, device="cuda")
+
+    def _run_bwd(is_first=True):
+        out = sum(
+            (lyr(inp, is_first_microbatch=is_first) for lyr in layers[1:]),
+            layers[0](inp, is_first_microbatch=is_first),
+        )
+        out.sum().backward()
+        gtp_module.wait_for_gtp_grad_reduction_on_current_stream()
+        torch.cuda.synchronize()
+        assert all(not q for q in gtp_module._INFLIGHT_WGRAD_RS.values())
+        return [lyr.weight.main_grad.detach().clone() for lyr in layers]
+
+    # Two identical backwards at default depth must double main_grad (no dropped/double adds).
+    g1 = _run_bwd(True)
+    g2 = _run_bwd(False)
+    for idx, (a, b) in enumerate(zip(g1, g2)):
+        assert torch.isfinite(a).all() and a.abs().max() > 0, f"layer{idx} invalid grad"
+        torch.testing.assert_close(b.float(), 2.0 * a.float(), rtol=2e-2, atol=1e-3)
+
+    # Bitwise invariance across depths 1, 2, 4.
+    saved = gtp_module.GTP_CONFIG.wgrad_finalize_depth
+    try:
+
+        def _at_depth(d):
+            gtp_module.GTP_CONFIG.wgrad_finalize_depth = d
+            for lyr in layers:
+                lyr.weight.main_grad.zero_()
+            return _run_bwd(True)
+
+        ref = _at_depth(1)
+        for depth in (2, 4):
+            for idx, (r, cur) in enumerate(zip(ref, _at_depth(depth))):
+                assert torch.equal(r, cur), f"depth={depth} diverged on layer{idx}"
+    finally:
+        gtp_module.GTP_CONFIG.wgrad_finalize_depth = saved
+
+
+class TestGTPWgradFinalizeDepth:
+    def test_finalize_depth_invariance(self):
+        _requires_multi_gpu(4)
+        _run_distributed(_worker_finalize_depth_invariance, 4)
+
+
 # ---------------------------------------------------------------------------
 # GTP_remat DDP bucket alignment: distributed optimizer bucket-end assertion
 # ---------------------------------------------------------------------------
@@ -2671,3 +2724,154 @@ class TestWgradAccumBatchSchedule:
     )
     def test_accumulation_enabled(self, monkeypatch, schedule, pipeline_size, enabled):
         assert self._tag_output_layer(monkeypatch, schedule, pipeline_size) is enabled
+
+
+def test_overlapping_backwards_drain_independently_per_chain(monkeypatch):
+    """Nested/overlapping eager backwards on different chains drain independently."""
+    from collections import defaultdict
+    from types import SimpleNamespace
+
+    staged = {}
+    monkeypatch.setattr(gtp_module.GTP_CONFIG, "async_reduction", True)
+    monkeypatch.setattr(gtp_module.GTP_CONFIG, "wgrad_finalize_depth", 2)
+    monkeypatch.setattr(gtp_module, "_INFLIGHT_WGRAD_RS", defaultdict(list))
+    monkeypatch.setattr(gtp_module, "_INFLIGHT_WGRAD_RS_AT_FENCE", [])
+    monkeypatch.setattr(gtp_module, "_inflight_comm_params", set())
+    monkeypatch.setattr(gtp_module, "_chain_is_graphed", lambda _cid: False)
+    monkeypatch.setattr(gtp_module, "_chain_is_grouped", lambda _cid: False)
+    monkeypatch.setattr(gtp_module, "get_rs_stream", lambda _cid, _g: None)
+    monkeypatch.setattr(gtp_module, "register_capture_comm", lambda *a, **kw: None)
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
+    monkeypatch.setattr(
+        gtp_module,
+        "get_global_GTP_cache",
+        lambda: SimpleNamespace(get=staged.__getitem__, release=lambda t: staged.pop(t, None)),
+    )
+
+    class _Stub(SimpleNamespace):
+        __hash__ = object.__hash__
+
+    def _make_stub(name, chain_id):
+        s = _Stub(
+            _debug_name=name,
+            chain_id=chain_id,
+            group=None,
+            prev_w=object(),
+            _wgrad_accum_buf=None,
+            _wgrad_input_bufs=None,
+            _wgrad_rs_handle=None,
+            _rs_ticket=f"t_{name}",
+            main_grad=torch.zeros(4),
+            rs_event=SimpleNamespace(record=lambda: None, wait=lambda: None),
+            _wait_reduce_scatter=lambda: True,
+            _handle_megatron_grad_accum=lambda _p: None,
+        )
+        s._weights = [s]
+        for attr in (
+            "_drain_own_reduce_scatter",
+            "_max_inflight_wgrad_rs",
+            "_finalize_pending_wgrad_rs",
+        ):
+            setattr(s, attr, lambda fn=getattr(gtp_module.GTPShardedParam, attr): fn(s))
+
+        def _fake_rs(grads, **_kw):
+            staged[s._rs_ticket] = grads[0].clone()
+            return [staged[s._rs_ticket]], object(), None
+
+        s._reduce_scatter = _fake_rs
+        return s
+
+    param_a, param_b = _make_stub("w_a", "chain_a"), _make_stub("w_b", "chain_b")
+    obs = {}
+
+    class _Inner(torch.autograd.Function):
+        @staticmethod
+        def forward(ctx, x):
+            return x.clone()
+
+        @staticmethod
+        def backward(ctx, g):
+            gtp_module.GTPShardedParam.wgrad_reduce_scatter(param_b, torch.ones(4))
+            return g
+
+    class _Outer(torch.autograd.Function):
+        @staticmethod
+        def forward(ctx, x):
+            return x.clone()
+
+        @staticmethod
+        def backward(ctx, g):
+            gtp_module.GTPShardedParam.wgrad_reduce_scatter(param_a, torch.full((4,), 2.0))
+            with torch.enable_grad():
+                _Inner.apply(torch.ones(4, requires_grad=True)).sum().backward()
+            obs["b"], obs["a"] = param_b.main_grad.clone(), param_a.main_grad.clone()
+            obs["qb"] = list(gtp_module._INFLIGHT_WGRAD_RS["chain_b"])
+            obs["qa"] = list(gtp_module._INFLIGHT_WGRAD_RS["chain_a"])
+            return g
+
+    _Outer.apply(torch.ones(4, requires_grad=True)).sum().backward()
+    torch.testing.assert_close(obs["b"], torch.ones(4))
+    torch.testing.assert_close(obs["a"], torch.zeros(4))
+    assert obs["qb"] == [] and obs["qa"] == [param_a]
+    torch.testing.assert_close(param_a.main_grad, torch.full((4,), 2.0))
+    assert gtp_module._INFLIGHT_WGRAD_RS["chain_a"] == []
+
+
+def test_recycle_inflight_symm_wgrad_buf_order_and_full_iteration_depth(monkeypatch):
+    """Verify send-buffer recycling ordering (stops behind larger RS) and chain depth policy."""
+    from collections import defaultdict
+    from types import SimpleNamespace
+
+    group, chain_id, released = object(), gtp_module.GTPChain.GRAPHED.value, []
+    monkeypatch.setattr(gtp_module.GTP_CONFIG, "wgrad_finalize_depth", 3)
+    monkeypatch.setattr(gtp_module, "_INFLIGHT_WGRAD_RS", defaultdict(list))
+
+    def _entry(shape):
+        e = SimpleNamespace(
+            chain_id=chain_id,
+            _unsharded_shape_padded=shape,
+            main_grad=torch.zeros(1, dtype=torch.bfloat16),
+            group=group,
+            _rs_completion_recorded=True,
+            rs_event=object(),
+            _wgrad_input_bufs=[object()],
+        )
+        e._weights = [e]
+
+        def _release(attrs, ready_event=None):
+            released.append((e, attrs, ready_event))
+            e._wgrad_input_bufs = None
+
+        e._release_wgrad_scratch = _release
+        return e
+
+    big, small = _entry((64, 64)), _entry((16, 16))
+    gtp_module._INFLIGHT_WGRAD_RS[chain_id] = [big, small]
+
+    # Smaller shape behind larger unrecycled RS is skipped; larger recycles; then smaller recycles.
+    gtp_module.GTPShardedParam._recycle_inflight_symm_wgrad_buf(_entry((16, 16)))
+    assert released == []
+    gtp_module.GTPShardedParam._recycle_inflight_symm_wgrad_buf(_entry((64, 64)))
+    assert released == [(big, ("_wgrad_input_bufs",), big.rs_event)]
+    gtp_module.GTPShardedParam._recycle_inflight_symm_wgrad_buf(_entry((16, 16)))
+    assert released[-1] == (small, ("_wgrad_input_bufs",), small.rs_event)
+    assert gtp_module._INFLIGHT_WGRAD_RS[chain_id] == [big, small]
+
+    # Depth policy: dense eager/full-CG, grouped eager (default 1, opt-in > 1), graphed grouped (1).
+    def _depth_of(cid):
+        return gtp_module.GTPShardedParam._max_inflight_wgrad_rs(SimpleNamespace(chain_id=cid))
+
+    dense_u, dense_g = gtp_module.GTPChain.UNGRAPHED.value, gtp_module.GTPChain.GRAPHED.value
+    grp_u = f"{gtp_module._GTP_REMAT_GROUPED_FC1}_ungraphed"
+    grp_g = f"{gtp_module._GTP_REMAT_GROUPED_FC1}_graphed"
+    monkeypatch.setattr(gtp_module, "_FULL_ITERATION", False)
+    assert (_depth_of(dense_u), _depth_of(grp_u), _depth_of(dense_g), _depth_of(grp_g)) == (
+        3,
+        1,
+        1,
+        1,
+    )
+    monkeypatch.setattr(gtp_module.GTP_CONFIG, "grouped_wgrad_finalize_depth", 2)
+    assert (_depth_of(grp_u), _depth_of(grp_g)) == (2, 1)
+    monkeypatch.setattr(gtp_module, "_FULL_ITERATION", True)
+    assert (_depth_of(dense_g), _depth_of(grp_g)) == (3, 1)
