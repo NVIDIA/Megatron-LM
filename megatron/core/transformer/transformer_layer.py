@@ -31,6 +31,7 @@ from megatron.core import parallel_state, tensor_parallel
 from megatron.core.dist_checkpointing.mapping import ShardedStateDict
 from megatron.core.dist_checkpointing.utils import apply_prefix_mapping
 from megatron.core.enums import Fp8Recipe
+from megatron.core.fusions.fused_bias_dropout import get_bias_dropout_add
 from megatron.core.inference.utils import InferenceMode
 from megatron.core.ops.norm.torch_norm import LayerNormBuilder
 from megatron.core.packed_seq_params import PackedSeqParams
@@ -1695,6 +1696,11 @@ class _TransformerLayer(GraphableMegatronModule, BaseTransformerLayer, TwoStageA
             )
         )
 
+        # moe_hybridep_ep1_fused_residual_add: the MoE combine kernel adds the residual, and the
+        # bias-dropout-add below is skipped.
+        fused_residual_add = self._mlp_residual_add_fused_into_moe(
+            mlp_state, moe_unflatten_mbs, inference_context
+        )
         mlp_output_with_bias = self._run_mlp(
             pre_mlp_layernorm_output,
             residual,
@@ -1703,6 +1709,7 @@ class _TransformerLayer(GraphableMegatronModule, BaseTransformerLayer, TwoStageA
             input_ids=input_ids,
             packed_seq_params=packed_seq_params,
             moe_reads=moe_reads,
+            **({"moe_residual": residual} if fused_residual_add else {}),
         )
 
         if moe_unflatten_mbs is not None:
@@ -1712,6 +1719,10 @@ class _TransformerLayer(GraphableMegatronModule, BaseTransformerLayer, TwoStageA
             )
             mlp_output_with_bias = (mlp_output, mlp_bias)
 
+        if fused_residual_add:
+            return self._apply_mlp_bda_step(
+                mlp_output_with_bias, residual, mlp_state, mlp_residual_fused=True
+            )
         if self.config.cuda_graph_impl == "transformer_engine":
             cuda_graph_output = self._te_cuda_graph_mlp_capture_output(
                 mlp_output_with_bias, residual, mlp_state
@@ -1737,6 +1748,7 @@ class _TransformerLayer(GraphableMegatronModule, BaseTransformerLayer, TwoStageA
         replay_topk_idx=None,
         router_input=None,
         shared_expert_input=None,
+        mlp_residual=None,
     ):
         """Build AuxInputs for the current MLP call, chunk, or checkpoint replay."""
         # Transitional glue while TransformerLayer passes flat tensors through checkpointing
@@ -1751,7 +1763,42 @@ class _TransformerLayer(GraphableMegatronModule, BaseTransformerLayer, TwoStageA
                 replay_topk_idx=replay_topk_idx,
                 router_input=router_input,
                 shared_expert_input=shared_expert_input,
+                mlp_residual=mlp_residual,
             ),
+        )
+
+    def _mlp_residual_add_fused_into_moe(
+        self, mlp_state: tuple, moe_unflatten_mbs, inference_context
+    ) -> bool:
+        """Whether the MoE layer adds the MLP residual inside its combine kernel
+        (moe_hybridep_ep1_fused_residual_add) and the bias-dropout-add is skipped.
+
+        Only where the bias-dropout-add is the plain residual add that the fused kernel
+        reproduces bit for bit: this class's ``_apply_mlp_bda_step`` with the standard
+        bias-dropout-add and no dropout (the MoE layer has no bias), no residual connection module,
+        a directly called MoE layer (no MLP recompute or chunking, no recompute or offload of the
+        pre-MLP layernorm, no packed-sequence reshape, no inference, no Transformer Engine CUDA
+        graphs of the layer), and a MoE layer whose combine supports it
+        (``MoELayer.supports_fused_residual_add``).
+        """
+        if not (self.config.moe_hybridep_ep1_fused_residual_add and self.is_moe_layer):
+            return False
+        return (
+            type(self)._apply_mlp_bda_step is TransformerLayer._apply_mlp_bda_step
+            and self._legacy_forward_post_mlp is None
+            and self.mlp_bda is get_bias_dropout_add
+            and not mlp_state
+            and self._get_residual_connection_for_mlp(operation="write") is None
+            and (self.hidden_dropout == 0.0 or not self.training)
+            and not self.recompute_mlp
+            and not self.recompute_pre_mlp_layernorm
+            and not getattr(self, "offload_mlp_norm", False)
+            and not (self.training and self.config.mlp_chunks_for_training > 1)
+            and moe_unflatten_mbs is None
+            and inference_context is None
+            and not InferenceMode.is_active()
+            and self.config.cuda_graph_impl != "transformer_engine"
+            and self.mlp.supports_fused_residual_add()
         )
 
     def _run_mlp(
@@ -1763,6 +1810,7 @@ class _TransformerLayer(GraphableMegatronModule, BaseTransformerLayer, TwoStageA
         input_ids: Optional[Tensor] = None,
         packed_seq_params: Optional[PackedSeqParams] = None,
         moe_reads: Optional[tuple[Tensor, Optional[Tensor]]] = None,
+        moe_residual: Optional[Tensor] = None,
     ):
         """Execute the MLP submodule with the appropriate variant.
 
@@ -1774,6 +1822,10 @@ class _TransformerLayer(GraphableMegatronModule, BaseTransformerLayer, TwoStageA
         chunked-prefill, and direct-call paths. Shared by both
         :class:`TransformerLayer` and :class:`HyperConnectionTransformerLayer` so
         the MLP-call branching stays in one place.
+
+        ``moe_residual`` (direct call of a MoE layer only, see
+        ``_mlp_residual_add_fused_into_moe``) is passed to the MoE layer, which returns
+        ``residual + MoE output``.
 
         Returns:
             ``mlp_output_with_bias``: tuple of (mlp_output, mlp_bias).
@@ -1804,6 +1856,11 @@ class _TransformerLayer(GraphableMegatronModule, BaseTransformerLayer, TwoStageA
             moe_kwargs["packed_seq_params"] = packed_seq_params
         if moe_reads is not None:
             moe_kwargs["router_input"], moe_kwargs["shared_expert_input"] = moe_reads
+        if moe_residual is not None:
+            assert self.is_moe_layer and not (
+                self.recompute_mlp or should_chunk_mlp_for_prefill or should_chunk_mlp_for_training
+            ), "the MLP residual is fused only into a directly called MoE layer"
+            moe_kwargs["mlp_residual"] = moe_residual
 
         if self.recompute_mlp:
             mlp_output_with_bias = precision_aware_checkpoint(
@@ -1938,6 +1995,8 @@ class _TransformerLayer(GraphableMegatronModule, BaseTransformerLayer, TwoStageA
         residual: Tensor,
         mlp_state: tuple = (),
         residual_stream_recompute_context: ResidualStreamRecomputeContext | None = None,
+        *,
+        mlp_residual_fused: bool = False,
     ) -> Tensor:
         """
         Perform operations after the MLP computation: bias-dropout-add for
@@ -1951,6 +2010,9 @@ class _TransformerLayer(GraphableMegatronModule, BaseTransformerLayer, TwoStageA
             mlp_output_with_bias (Tensor): Output tensor of the MLP layer with bias.
             residual (Tensor): Residual tensor.
             mlp_state: Opaque payload from ``_pre_mlp_layernorm_and_residual``. Default ``()``.
+            mlp_residual_fused (bool): The MoE layer already added ``residual`` to its output
+                (moe_hybridep_ep1_fused_residual_add, see ``_mlp_residual_add_fused_into_moe``):
+                skip the bias-dropout-add.
 
         Returns:
             output (Tensor): Transformed hidden states of shape [s, b, h].
@@ -1990,7 +2052,11 @@ class _TransformerLayer(GraphableMegatronModule, BaseTransformerLayer, TwoStageA
         # TODO: could we move `bias_dropout_add_exec_handler` itself
         # inside the module provided in the `bias_dropout_add_spec` module?
         nvtx_range_push(suffix="mlp_bda")
-        if using_fused_tp_inference_kernel:
+        if mlp_residual_fused:
+            # The MoE combine kernel returned residual + MoE output, bitwise what the
+            # bias-dropout-add below computes without bias and dropout.
+            hidden_states = mlp_output_with_bias[0]
+        elif using_fused_tp_inference_kernel:
             # In inference optimized transformer layer, there is no bias and dropout
             # The remaining residual add is already handled inside the
             # MLP module.

@@ -81,6 +81,9 @@ class AuxInputs:
     replay_topk_idx: Tensor | None = None
     router_input: Tensor | None = None
     shared_expert_input: Tensor | None = None
+    # The layer's MLP residual, which a MoE layer that supports it adds to its output
+    # (moe_hybridep_ep1_fused_residual_add); the caller then skips its bias-dropout-add.
+    mlp_residual: Tensor | None = None
     padding_mask: Tensor | None = None
     packed_seq_params: PackedSeqParams | None = None
     packed_sequence_cp_metadata: PackedSequenceCPMetadata | None = None

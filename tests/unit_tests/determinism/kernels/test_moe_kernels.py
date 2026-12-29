@@ -2397,6 +2397,62 @@ class TestMoEModules:
             finally:
                 torch.utils.deterministic.fill_uninitialized_memory = prev_fill
 
+    @pytest.mark.skipif(not HAVE_TE, reason="the HybridEP layer builds TE grouped experts")
+    @pytest.mark.parametrize(
+        "fused_residual", [False, True], ids=["local_combine", "fused_residual"]
+    )
+    @pytest.mark.single_rank
+    def test_moe_layer_hybridep_ep1_local_combine_replays(self, fused_residual):
+        """A MoELayer on the EP=1 HybridEP flex dispatcher with moe_hybridep_ep1_local_combine
+        (and moe_hybridep_ep1_fused_residual_add, the residual passed to ``forward``) replays its
+        output, input, residual and parameter gradients bit-exactly under contention."""
+        from megatron.core.transformer.moe import fused_a2a
+
+        if not fused_a2a.HAVE_HYBRIDEP or not fused_a2a.HAVE_TE_MOE_UNPERMUTE_RESIDUAL:
+            pytest.skip("needs HybridEP and TE's moe_unpermute with a residual")
+        if not te_ext._TE_GROUPED_LINEAR_SUPPORTS_GROUPED_TENSOR:
+            pytest.skip("the HybridEP rank capacity needs TE GroupedLinear's use_grouped_tensor")
+        self._init()
+        seeded()
+        config = _moe_config(
+            moe_token_dispatcher_type="flex",
+            moe_flex_dispatcher_backend="hybridep",
+            moe_hybridep_routing_map_mode="indices",
+            # HybridEP's static rank capacity needs the grouped-tensor (or op-fuser) experts.
+            moe_expert_rank_capacity_factor=1.2,
+            moe_use_grouped_tensor=True,
+            moe_hybridep_ep1_local_combine=True,
+            moe_hybridep_ep1_fused_residual_add=fused_residual,
+            hidden_dropout=0.0,
+        )
+        mlp_spec = get_gpt_layer_with_transformer_engine_spec(
+            num_experts=8, moe_grouped_gemm=True
+        ).submodules.mlp
+        layer = MoELayer(config, get_submodules(mlp_spec)).cuda()
+        layer.set_layer_number(0)
+        hidden = torch.randn(2048, 2, 1024, device="cuda", dtype=torch.bfloat16, requires_grad=True)
+        inputs = {"hidden_states": hidden}
+        if fused_residual:
+            residual = torch.randn(2048, 2, 1024, device="cuda", dtype=torch.bfloat16)
+            inputs["residual"] = residual.requires_grad_(True)
+        prev_fill = torch.utils.deterministic.fill_uninitialized_memory
+        try:
+            with deterministic_algorithms(True):
+                # PyTorch memory-fill kernels can race with HybridEP's kernels.
+                torch.utils.deterministic.fill_uninitialized_memory = False
+                assert_module_replays_bit_exact(
+                    layer,
+                    inputs,
+                    replays=3,
+                    contention=True,
+                    what=f"MoELayer[flex-hybridep EP=1 local combine, {fused_residual=}]",
+                )
+            assert layer.token_dispatcher._comm_manager.local_combine
+            assert layer.supports_fused_residual_add() == fused_residual
+        finally:
+            torch.utils.deterministic.fill_uninitialized_memory = prev_fill
+            fused_a2a.reset_hybrid_ep_buffer()
+
     @pytest.mark.parametrize("recompute", [False, True], ids=["no_recompute", "moe_recompute"])
     @pytest.mark.single_rank
     def test_moe_layer_replay_topk_idx_replays(self, recompute):
@@ -2709,4 +2765,250 @@ def test_ep_invariant_tree_replays(weighted):
         fn, inputs = (lambda r: eic.tree_combine(r, slot_rows, cols, experts)), (rows,)
     assert_replays_bit_exact(
         fn, inputs, replays=3, contention=True, what=f"EP-invariant tree, weighted={weighted}"
+    )
+
+
+def _ep1_hybridep_handle_maps(num_tokens, num_experts, topk, budget, pad_multiple=128):
+    """Maps of a single-rank HybridEP dispatch: token ``t`` is dense row ``t``, routed tokens are
+    flagged in ``rdma_to_attn_map``, and ``dense_to_expert_map[t, e]`` is the permuted row of the
+    route (expert segments padded to ``pad_multiple``; -1 if not routed or over the budget). One
+    token in 64 is routed nowhere and one route in 16 is dropped."""
+    scores = torch.rand(num_tokens, num_experts, device="cuda")
+    routing_map = torch.zeros(num_tokens, num_experts, dtype=torch.bool, device="cuda")
+    routing_map.scatter_(1, scores.argsort(dim=1)[:, :topk], True)
+    routing_map &= torch.rand(num_tokens, num_experts, device="cuda") >= 1 / 16
+    routing_map[::64] = False
+    position = routing_map.int().cumsum(0) - 1
+    counts = routing_map.sum(0)
+    padded = (counts + pad_multiple - 1) // pad_multiple * pad_multiple
+    offsets = padded.cumsum(0) - padded
+    rows = offsets[None, :] + position
+    dense_to_expert = torch.where(routing_map & (rows < budget), rows, -1).int()
+    routed = routing_map.any(1)
+    tokens = torch.arange(num_tokens, device="cuda", dtype=torch.int32)
+    sparse_to_dense = torch.where(routed, tokens, -1).view(num_tokens, 1)
+    # int64, like HybridEP's padded_tokens_per_expert (TE splits_to_offsets requires it).
+    tokens_per_expert = (padded.cumsum(0).clamp(max=budget) - offsets.clamp(max=budget)).long()
+    return sparse_to_dense, routed, dense_to_expert.contiguous(), tokens_per_expert
+
+
+def _defined_row_id_map(row_id_map, num_experts):
+    """``row_id_map`` with the entries the kernel leaves unset (past each token's count) at -1."""
+    count = row_id_map[:, 2 * num_experts : 2 * num_experts + 1]
+    slot = torch.arange(num_experts, device=row_id_map.device)[None, :]
+    defined = torch.cat([slot < count, slot < count, torch.ones_like(count, dtype=torch.bool)], 1)
+    return torch.where(defined, row_id_map, -1)
+
+
+@pytest.mark.single_rank
+def test_hybridep_local_row_id_map_and_combine_probs_replay():
+    """The EP=1 local HybridEP combine's Triton kernels (``fused_hybridep_local_combine.py``):
+    the TE ``row_id_map`` and the gathered combine probabilities replay bit-exactly under
+    contention and match a torch reference (ascending local expert order, +0 for -0)."""
+    from megatron.core.fusions.fused_hybridep_local_combine import (
+        fused_hybridep_local_combine_probs,
+        fused_hybridep_local_row_id_map,
+    )
+
+    seeded()
+    num_tokens, num_experts, topk, budget = 16384, 32, 4, 16384 * 4
+    sparse_to_dense, routed, dense_to_expert, _ = _ep1_hybridep_handle_maps(
+        num_tokens, num_experts, topk, budget
+    )
+    permuted_probs = torch.rand(budget, device="cuda")
+    permuted_probs[::3] = -0.0
+
+    def kernels(permuted_probs):
+        row_id_map = fused_hybridep_local_row_id_map(
+            sparse_to_dense, routed, dense_to_expert, num_tokens
+        )
+        probs = fused_hybridep_local_combine_probs(
+            permuted_probs, sparse_to_dense, routed, dense_to_expert, num_tokens
+        )
+        return _defined_row_id_map(row_id_map, num_experts), probs
+
+    out, _ = assert_replays_bit_exact(
+        kernels,
+        (permuted_probs,),
+        replays=3,
+        backward=False,
+        contention=True,
+        what="HybridEP EP=1 local row_id_map / combine probs",
+    )
+    sources = torch.where(routed[:, None], dense_to_expert, -1)
+    active = sources >= 0
+    # Stable sort: the routed experts first, in ascending expert order.
+    order = torch.sort((~active).int(), dim=1, stable=True).indices.int()
+    count = active.sum(1, keepdim=True).int()
+    expected_map = torch.cat([sources.gather(1, order.long()), order, count], 1)
+    expected_probs = torch.where(
+        active, permuted_probs[sources.clamp(min=0).long()] + 0.0, torch.zeros(())
+    )
+    assert bytes_equal(out["out[0]"], _defined_row_id_map(expected_map, num_experts))
+    assert bytes_equal(out["out[1]"], expected_probs)
+
+
+@pytest.mark.single_rank
+def test_hybridep_local_row_to_token_replay():
+    """The EP=1 quantized dispatch's row-to-token kernel (``fused_hybridep_row_to_token.py``)
+    replays bit-exactly under contention and matches its torch reference, with padding rows and
+    routes dropped over the budget."""
+    from megatron.core.fusions.fused_hybridep_row_to_token import (
+        _row_to_token_torch,
+        hybridep_local_row_to_token,
+    )
+
+    seeded()
+    num_tokens, num_experts, topk = 16384, 32, 4
+    budget = num_tokens * topk * 9 // 10
+    sparse_to_dense, _, dense_to_expert, _ = _ep1_hybridep_handle_maps(
+        num_tokens, num_experts, topk, budget
+    )
+    probs = torch.rand(num_tokens, num_experts, device="cuda")
+
+    def row_to_token(probs):
+        return hybridep_local_row_to_token(
+            sparse_to_dense, dense_to_expert, probs, num_tokens, budget
+        )
+
+    out, _ = assert_replays_bit_exact(
+        row_to_token,
+        (probs,),
+        replays=3,
+        backward=False,
+        contention=True,
+        what="HybridEP EP=1 row_to_token",
+    )
+    with deterministic_algorithms(True):
+        rows_ref, probs_ref = _row_to_token_torch(
+            sparse_to_dense, dense_to_expert, probs, num_tokens, budget
+        )
+    assert bytes_equal(out["out[0]"], rows_ref)
+    assert bytes_equal(out["out[1]"], probs_ref)
+
+
+@pytest.mark.parametrize("residual", [False, True], ids=["combine", "combine_residual"])
+@pytest.mark.single_rank
+def test_hybridep_local_combine_replays(residual):
+    """``fused_a2a.hybrid_ep_local_combine`` (TE's mask-map unpermute in HybridEP's order, with
+    the MLP residual added in the same kernel for moe_hybridep_ep1_fused_residual_add): the
+    combined rows and probabilities and the gradients of the rows and of the residual replay
+    bit-exactly under contention.
+
+    The replayed input is the routed rows only, placed into a fresh zero-filled permuted buffer:
+    TE's mask-map unpermute backward (``torch.empty``, no ``pad_offsets``) writes only the rows a
+    token maps to, so the padding and over-budget rows of a gradient taken through it are
+    undefined. Megatron never takes that gradient: ``HybridEPCombine.backward`` runs HybridEP's
+    dispatch (which zeroes the padding rows) or the ``row_to_token`` quantize instead."""
+    from megatron.core.fusions.fused_hybridep_local_combine import fused_hybridep_local_row_id_map
+    from megatron.core.transformer.moe import fused_a2a
+
+    if not fused_a2a.HAVE_TE_MOE_UNPERMUTE:
+        pytest.skip("TE's moe_unpermute is not available")
+    if residual and not fused_a2a.HAVE_TE_MOE_UNPERMUTE_RESIDUAL:
+        pytest.skip("TE's moe_unpermute with a residual is not available")
+    seeded()
+    num_tokens, num_experts, topk, hidden = 8192, 32, 4, 2048
+    budget = num_tokens * topk + num_experts * 128
+    sparse_to_dense, routed, dense_to_expert, _ = _ep1_hybridep_handle_maps(
+        num_tokens, num_experts, topk, budget
+    )
+    # The handle entries the local combine reads: maps 0, 1 and 6, token slots 8, valid tokens 10.
+    handle = [None] * 12
+    handle[0], handle[1], handle[6] = sparse_to_dense, routed, dense_to_expert
+    handle[8] = handle[10] = num_tokens
+    handle = tuple(handle)
+    row_id_map = fused_hybridep_local_row_id_map(
+        sparse_to_dense, routed, dense_to_expert, num_tokens
+    )
+    routed_rows = dense_to_expert[dense_to_expert >= 0].long().unique()
+    rows = torch.randn(
+        routed_rows.numel(), hidden, device="cuda", dtype=torch.bfloat16, requires_grad=True
+    )
+
+    def permuted(r):
+        return r.new_zeros(budget, hidden).index_copy(0, routed_rows, r)
+
+    if residual:
+        res = torch.randn(num_tokens, hidden, device="cuda", dtype=torch.bfloat16)
+        res.requires_grad_(True)
+        fn = lambda r, s: fused_a2a.hybrid_ep_local_combine(
+            permuted(r), None, handle, row_id_map, s
+        )[0]
+        inputs = (rows, res)
+    else:
+        probs = torch.rand(budget, device="cuda")
+        fn = lambda r: fused_a2a.hybrid_ep_local_combine(permuted(r), probs, handle, row_id_map)
+        inputs = (rows,)
+    grad = torch.randn(num_tokens, hidden, device="cuda", dtype=torch.bfloat16)
+    assert_replays_bit_exact(
+        fn,
+        inputs,
+        replays=3,
+        contention=True,
+        grad_outputs={"out" if residual else "out[0]": grad},
+        what=f"HybridEP EP=1 local combine, residual={residual}",
+    )
+
+
+def _te_row_gather_group_quantize_available():
+    try:
+        import transformer_engine.pytorch as te
+        import transformer_engine_torch as tex
+    except ImportError:
+        return False
+    return "row_index" in (tex.group_quantize.__doc__ or "") and te.is_mxfp8_available()
+
+
+@pytest.mark.skipif(
+    not _te_row_gather_group_quantize_available(),
+    reason="needs TE's row-gather group_quantize and MXFP8 hardware",
+)
+@pytest.mark.parametrize("columnwise", [False, True], ids=["rowwise", "rowwise_columnwise"])
+@pytest.mark.launch_on_gb200
+@pytest.mark.single_rank
+def test_hybridep_group_quantize_rows_replays(columnwise):
+    """The EP=1 quantized dispatch's row gather into the MXFP8 GroupedTensor of the grouped
+    expert GEMMs (``fused_a2a._group_quantize_rows``): the data and the GEMM-swizzled scales of
+    the expert segments replay bit-exactly under contention."""
+    from megatron.core.fusions.fused_hybridep_row_to_token import hybridep_local_row_to_token
+    from megatron.core.transformer.moe import fused_a2a
+
+    seeded()
+    num_tokens, num_experts, topk, hidden = 8192, 32, 4, 2048
+    budget = num_tokens * topk + num_experts * 128
+    sparse_to_dense, _, dense_to_expert, tokens_per_expert = _ep1_hybridep_handle_maps(
+        num_tokens, num_experts, topk, budget
+    )
+    row_to_token, _ = hybridep_local_row_to_token(
+        sparse_to_dense,
+        dense_to_expert,
+        torch.ones(num_tokens, num_experts, device="cuda"),
+        num_tokens,
+        budget,
+    )
+    x = torch.randn(num_tokens, hidden, device="cuda", dtype=torch.bfloat16)
+    num_used = int(tokens_per_expert.sum())
+    parts = [("rowwise_data", num_used * hidden), ("scale_inv", num_used * hidden // 32)]
+    if columnwise:
+        parts += [
+            ("columnwise_data", num_used * hidden),
+            ("columnwise_scale_inv", num_used * hidden // 32),
+        ]
+
+    def quantize(x):
+        grouped = fused_a2a._group_quantize_rows(x, row_to_token, tokens_per_expert, columnwise)
+        # Only the expert segments are defined (and read by the GEMMs): a prefix of each buffer.
+        return {
+            name: getattr(grouped, name).reshape(-1).view(torch.uint8)[:numel].clone()
+            for name, numel in parts
+        }
+
+    assert_replays_bit_exact(
+        quantize,
+        (x,),
+        replays=3,
+        backward=False,
+        contention=True,
+        what=f"HybridEP EP=1 MXFP8 row-gather quantize, columnwise={columnwise}",
     )
