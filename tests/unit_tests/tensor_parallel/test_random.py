@@ -256,6 +256,42 @@ def test_checkpoint():
     Utils.destroy_model_parallel()
 
 
+@pytest.mark.parametrize("distribute_saved_activations", [False, True])
+def test_checkpoint_after_frozen_embedding(distribute_saved_activations):
+    """A trainable layer still needs weight gradients when its input is frozen."""
+    Utils.initialize_model_parallel(tensor_model_parallel_size=2)
+    try:
+        x = torch.arange(12.0, device="cuda").reshape(4, 3).clone()
+        layer = torch.nn.Linear(3, 2, bias=False, device="cuda")
+        # The trainable head lets backward succeed even if the layer is disconnected.
+        head = torch.nn.Parameter(torch.randn(4, 2, device="cuda"))
+        expected = head.detach().t() @ x
+
+        hidden = checkpoint(layer, distribute_saved_activations, x)
+        (hidden * head).sum().backward()
+
+        torch.testing.assert_close(layer.weight.grad, expected)
+        assert x.shape == (4, 3)
+        assert not x.requires_grad and x.grad is None
+    finally:
+        Utils.destroy_model_parallel()
+
+
+def test_checkpoint_with_later_differentiable_input():
+    """A frozen first input alone must not disable recomputation."""
+    calls = []
+
+    def forward(x, scale):
+        calls.append(is_activation_recomputing())
+        return x * scale
+
+    x = torch.arange(4.0, device="cuda")
+    scale = torch.ones_like(x, requires_grad=True)
+    checkpoint(forward, False, x, scale).sum().backward()
+    torch.testing.assert_close(scale.grad, x)
+    assert calls == [False, True]
+
+
 def test_checkpoint_distributes_saved_input_over_the_given_tp_group():
     """``distribute_saved_activations`` splits and regathers the saved input over ``tp_group``,
     not over the global tensor-parallel group."""

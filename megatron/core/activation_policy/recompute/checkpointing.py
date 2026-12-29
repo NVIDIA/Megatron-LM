@@ -290,7 +290,8 @@ def checkpoint(
 ) -> _R:
     """Checkpoint a model or part of the model.
 
-    This has been directly copied from torch.utils.checkpoint.
+    If no tensor input requires gradients, run the function directly so that
+    trainable parameters inside it still participate in backward.
 
     Args:
         function: Callable to checkpoint.
@@ -310,6 +311,10 @@ def checkpoint(
     # CheckpointWithoutOutput. The graph captures all ops directly; recomputation cannot
     # run inside a captured graph.
     if is_graph_warmup() or is_graph_capturing():
+        return function(*args)
+    # Without a differentiable input, autograd never schedules CheckpointFunction.backward
+    # to recompute parameter gradients or restore a sharded input.
+    if not any(isinstance(arg, torch.Tensor) and arg.requires_grad for arg in args):
         return function(*args)
     return CheckpointFunction.apply(function, distribute_saved_activations, tp_group, *args)
 
