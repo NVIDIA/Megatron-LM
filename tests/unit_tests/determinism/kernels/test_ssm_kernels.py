@@ -904,6 +904,111 @@ def test_cudnn_gdp_forward_backward_replays(cp_size):
         Utils.destroy_model_parallel()
 
 
+@pytest.mark.launch_on_gb200
+@pytest.mark.parametrize("packed", [False, True], ids=["dense", "packed"])
+@pytest.mark.parametrize("conv_bias", [False, True], ids=["no-bias", "bias"])
+@pytest.mark.single_rank
+def test_cudnn_gdp_prepare_qkv_causal_conv1d_replays(monkeypatch, packed, conv_bias):
+    """Replay cuDNN GDP's ``_prepare_qkv`` dispatch to ``cudnn.ops.causal_conv1d``."""
+    from megatron.core.ssm import gated_delta_product as gdp
+
+    if not gdp.HAVE_EINOPS:
+        pytest.skip("einops is unavailable")
+    if gdp.cudnn_causal_conv1d is None or gdp.cudnn_causal_conv1d_is_supported is None:
+        pytest.skip("cudnn.ops.causal_conv1d is unavailable")
+
+    seeded()
+    B, T = (1, 4096) if packed else (2, 4096)
+    H, K, V, R, W = 8, 128, 64, 3, 4
+    d_inner = H * V
+    conv_dim = d_inner * R + (R + 1) * H * K
+    z_dim = d_inner
+    ba_dim = H * (R + 1)
+
+    zVKQba = torch.randn(B, T, z_dim + conv_dim + ba_dim, device="cuda", dtype=torch.bfloat16)
+    conv_weight = (0.5 * torch.randn(conv_dim, 1, W, device="cuda")).to(torch.bfloat16)
+    bias = (0.1 * torch.randn(conv_dim, device="cuda")).to(torch.bfloat16) if conv_bias else None
+
+    if packed:
+        cu_seqlens = torch.tensor([0, 512, 3072, T], dtype=torch.int32, device="cuda")
+        seq_idx = torch.repeat_interleave(
+            torch.arange(3, dtype=torch.int32, device="cuda"), cu_seqlens.diff()
+        ).unsqueeze(0)
+    else:
+        cu_seqlens = None
+        seq_idx = None
+
+    sample_x = zVKQba[:, :, z_dim : z_dim + conv_dim].transpose(1, 2)
+    if not gdp.cudnn_causal_conv1d_is_supported(
+        x=sample_x,
+        weight=conv_weight.squeeze(1),
+        bias=bias,
+        activation="silu",
+        cu_seqlens=cu_seqlens,
+    ):
+        pytest.skip("cudnn.ops.causal_conv1d is not supported on this device/configuration")
+
+    mixer = gdp.GatedDeltaProductMixer.__new__(gdp.GatedDeltaProductMixer)
+    torch.nn.Module.__init__(mixer)
+    mixer.gdp_backend = "cudnn"
+    mixer.activation = "silu"
+    mixer.d_conv = W
+    mixer.num_householder = R
+    mixer.headdim = V
+    mixer.d_state = K
+
+    calls = []
+    orig_cudnn_conv = gdp.cudnn_causal_conv1d
+
+    def _spy_cudnn_conv(*args, **kwargs):
+        x_arg = kwargs["x"] if "x" in kwargs else args[0]
+        calls.append(x_arg.transpose(1, 2).is_contiguous())
+        return orig_cudnn_conv(*args, **kwargs)
+
+    monkeypatch.setattr(gdp, "cudnn_causal_conv1d", _spy_cudnn_conv)
+
+    inputs = {"zVKQba": zVKQba.requires_grad_(), "conv_weight": conv_weight.requires_grad_()}
+    if bias is not None:
+        inputs["conv_bias"] = bias.requires_grad_()
+
+    def forward(zVKQba, conv_weight, conv_bias=None):
+        helper = SimpleNamespace(
+            get_conv1d_weight=lambda: conv_weight, get_conv1d_bias=lambda: conv_bias
+        )
+        runtime_cp = gdp._GDPRuntimeCP(
+            group=None, helper=helper, chunkwise=False, d_inner=d_inner, nheads=H, ngroups=H
+        )
+        vkq = zVKQba[:, :, z_dim : z_dim + conv_dim]
+        return mixer._prepare_qkv(
+            vkq,
+            seq_idx=seq_idx,
+            cu_seqlens=cu_seqlens,
+            l2_norm_in_kernel=True,
+            backend="cudnn",
+            runtime_cp=runtime_cp,
+        )
+
+    grad_outputs = {
+        "out[0]": torch.randn(B * T, H, K, device="cuda", dtype=torch.bfloat16),
+        "out[1]": torch.randn(B * T, R, H, K, device="cuda", dtype=torch.bfloat16),
+        "out[2]": torch.randn(B * T, R, H, V, device="cuda", dtype=torch.bfloat16),
+    }
+    with deterministic_algorithms(True):
+        _, grads = assert_replays_bit_exact(
+            forward,
+            inputs,
+            replays=3,
+            backward=True,
+            grad_outputs=grad_outputs,
+            contention=True,
+            what=f"cuDNN GDP _prepare_qkv causal_conv1d ({'packed' if packed else 'dense'}, {'bias' if conv_bias else 'no-bias'})",
+        )
+    expected_grads = {"in.zVKQba", "in.conv_weight"} | ({"in.conv_bias"} if conv_bias else set())
+    assert set(grads) == expected_grads
+    assert len(calls) == 3
+    assert all(is_contig is False for is_contig in calls)
+
+
 def _gdp_case(M=2):
     from megatron.core.ssm.ops.gdp.chunk import chunk_gated_delta_product_varlen
 
