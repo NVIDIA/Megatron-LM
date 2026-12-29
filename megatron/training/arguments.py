@@ -2738,8 +2738,9 @@ def _add_regularization_args(parser):
                        '--muon-scale-mode unit_rms_norm to use unit_rms_norm scaling, '
                        'or set --muon-scale-mode spectral to keep spectral scaling.')
     group.add_argument('--muon-fp32-matmul-prec', type=str, default='medium',
-                       choices=['low', 'medium', 'high'],
-                       help='FP32 matmul precision for Newton-Schulz iteration')
+                       choices=['medium', 'high', 'highest'],
+                       help='PyTorch FP32 matmul precision for Newton-Schulz iteration. '
+                       'Use highest to retain full FP32 arithmetic.')
     group.add_argument('--muon-coefficient-type', type=str, default='quintic',
                        help='Newton-Schulz coefficient type for the Muon optimizer. '
                        'Valid types are discovered from the installed emerging_optimizers '
