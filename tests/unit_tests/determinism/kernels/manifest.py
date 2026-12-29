@@ -712,12 +712,15 @@ KERNELS: Tuple[KernelEntry, ...] = (
             "megatron/core/transformer/moe/megakernel/mok/package.py",
             "megatron/core/transformer/moe/megakernel/mok/runtime.py",
             "megatron/core/transformer/moe/megakernel/mok/weights.py",
+            "megatron/core/transformer/moe/megakernel/mok/virtual_layout.py",
+            "megatron/core/transformer/moe/mok_virtual_experts.py",
         ),
         tests=(K + "test_moe_kernels.py",),
         kind="dispatch",
         notes="Real BF16/MXFP8 routed-only SiTU with dP/main-grad replay, native shared/latent "
         "TP/SP, and legacy BF16 fused shared with output gate off/on; requires supported MOK/TE "
-        "on SM100/SM103 with EP4.",
+        "on SM100/SM103 with EP4. BF16 MoonEP replica replay uses a separate CUDA "
+        "symmetric-memory process group for both standalone and CuTe MoK.",
     ),
     KernelEntry(
         name="te_fused_moe_op",

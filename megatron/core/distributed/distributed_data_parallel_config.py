@@ -354,7 +354,10 @@ class DistributedDataParallelConfig:
     """
 
     shard_dense_gradients_to_optimizer_owners: bool = field(default=False, kw_only=True)
-    """Accumulate dense FP32 gradients on their compact Muon or distributed Adam owners."""
+    """Accumulate dense FP32 gradients on compact or padded LayerWise matrix owners
+    and distributed Adam shard owners. Reducing each microbatch, including under
+    no_sync(), saves persistent gradient storage at the cost of extra communication
+    with gradient accumulation. Requires eager execution without CUDA graphs."""
 
     dense_owner_reduce_coalesce_window: int = field(default=0, kw_only=True)
     """Coalesce Reduce inputs up to 1 MiB for each owner across this many ready buckets.

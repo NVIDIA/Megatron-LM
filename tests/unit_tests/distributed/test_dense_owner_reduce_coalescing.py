@@ -39,6 +39,19 @@ def test_owner_options_leave_subclass_positional_arguments_intact():
     assert config.dense_owner_reduce_coalesce_window == 0
 
 
+@pytest.mark.parametrize("impl", ["local", "transformer_engine", "full_iteration", "chunk_wise"])
+def test_dense_owner_rejects_cuda_graphs_before_buffer_setup(impl):
+    """Graph replay would retain a stale address after the first microbatch."""
+    model = TransformerConfig(
+        num_layers=1, hidden_size=8, num_attention_heads=1, cuda_graph_impl=impl
+    )
+    ddp = DistributedDataParallelConfig()
+    DistributedDataParallel._validate_config(model, ddp)
+    ddp.shard_dense_gradients_to_optimizer_owners = True
+    with pytest.raises(ValueError, match="do not support CUDA graphs"):
+        DistributedDataParallel._validate_config(model, ddp)
+
+
 def test_small_reduces_follow_original_owners_and_reuse_window_storage(monkeypatch):
     reducer = object.__new__(DenseOwnerGradients)
     reducer.world, reducer.rank, reducer.coalesce_window = 8, 1, 5
@@ -102,10 +115,11 @@ def test_dense_owner_buffer_preserves_padded_fp32_views():
     params = {param: name for name, param in model.named_parameters()}
     pointers = {p: p.data_ptr() for p in params}
     group = dist.ProcessGroup(0, 1)
-    buffer = _ParamAndGradBuffer(
-        ddp_config=DistributedDataParallelConfig(
-            grad_reduce_in_fp32=True, shard_dense_gradients_to_optimizer_owners=True
-        ),
+    ddp = DistributedDataParallelConfig(
+        grad_reduce_in_fp32=True, shard_dense_gradients_to_optimizer_owners=True
+    )
+    kwargs = dict(
+        ddp_config=ddp,
         param_dtype=torch.bfloat16,
         grad_dtype=torch.float32,
         params_with_names=list(params.items()),
@@ -118,6 +132,12 @@ def test_dense_owner_buffer_preserves_padded_fp32_views():
         pg_collection=ProcessGroupCollection(tp=group, dp_cp=group),
         owner_sharded_grads=True,
     )
+    # Compact gathers borrow the gradient buffer even for ordinary BF16 weights.
+    ddp.fp8_param_gather = ddp.reuse_grad_buf_for_mxfp8_param_ag = True
+    with pytest.raises(ValueError, match="Compact LayerWise parameter gather"):
+        _ParamAndGradBuffer(**kwargs)
+    ddp.fp8_param_gather = ddp.reuse_grad_buf_for_mxfp8_param_ag = False
+    buffer = _ParamAndGradBuffer(**kwargs)
     # Reverse order, 64-element parameter alignment and unpadded bucket ends.
     assert buffer.bucket_indices == [(0, 97), (97, 269)]
     assert buffer.grad_data.is_meta and buffer.grad_data.dtype == torch.float32
@@ -199,6 +219,10 @@ def test_dense_owner_linear_replays_native_fp32_gradients(separate_bias):
                     if separate_bias:
                         out = bda((out, bias), torch.zeros_like(out), 0.0)
                     if wrapped is owner:
+                        if mb == 1:
+                            # The no_sync() microbatch has already published every dense bucket.
+                            assert reducer.microbatches == 1
+                            assert reducer.launched_buckets == len(reducer.buckets) > 0
                         assert all(p.main_grad.is_meta for p in wrapped.module.parameters())
                         assert all(s.working is None for s in reducer.states)
                     out.backward(dy)

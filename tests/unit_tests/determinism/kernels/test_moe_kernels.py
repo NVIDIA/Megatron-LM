@@ -16,6 +16,9 @@ FlashInfer per-token NVFP4 experts on Blackwell.
 """
 
 import inspect
+import os
+import subprocess
+import sys
 
 import pytest
 import torch
@@ -1164,6 +1167,39 @@ def _megakernel_moe_layer(monkeypatch):
     return layer, backend
 
 
+def _replay_mok_replicas_isolated(request):
+    """Run this EP4 case with fresh CUDA symmetric memory after the NCCL planner cases."""
+    Utils.initialize_distributed()
+    # Leave the GPUs idle for the child while every parent rank waits for its result.
+    group = dist.new_group(backend="gloo")
+    result = [None]
+    try:
+        if dist.get_rank() == 0:
+            env = dict(os.environ, MCORE_MOK_REPLICA_CHILD="1")
+            # The parent already selected this exact node, including its bucket shard.
+            for name in (
+                "UNIT_TEST_SHARD",
+                "UNIT_TEST_BUCKET_SHARD",
+                "UNIT_TEST_BUCKET_SHARD_RECORDS",
+            ):
+                env.pop(name, None)
+            launch = [sys.executable, "-m", "torch.distributed.run", "--standalone"]
+            launch += ["--local-addr=127.0.0.1", "--nproc-per-node=4", "-m", "pytest", "-q"]
+            try:
+                result[0] = subprocess.run(
+                    [*launch, request.node.nodeid],
+                    cwd=request.config.rootpath,
+                    env=env,
+                    timeout=600,
+                ).returncode
+            except (OSError, subprocess.TimeoutExpired) as exc:
+                result[0] = str(exc)
+        dist.broadcast_object_list(result, src=0, group=group)
+    finally:
+        dist.destroy_process_group(group)
+    assert result[0] == 0, f"isolated MoK replica replay failed: {result[0]}"
+
+
 class TestMoEModules:
     def teardown_method(self, method):
         Utils.destroy_model_parallel()
@@ -1181,11 +1217,13 @@ class TestMoEModules:
             (1, None, None, True, False, False),
             (1, None, 256, False, False, False),
             (1, None, 256, False, True, False),
-            (1, None, None, False, False, True),
+            pytest.param(
+                1, None, None, False, False, True, marks=pytest.mark.launch_on_gb200, id="replicas"
+            ),
         ],
     )
     def test_mok_moe_layer_replays(
-        self, tp, latent, shared, mxfp8, gated, replicas, backend, monkeypatch
+        self, tp, latent, shared, mxfp8, gated, replicas, backend, monkeypatch, request
     ):
         """Replay real routed-only SiTU and legacy fused SwiGLU, including MXFP8 and dP."""
         if not HAVE_TE or torch.cuda.get_device_capability() not in ((10, 0), (10, 3)):
@@ -1205,6 +1243,9 @@ class TestMoEModules:
                 pytest.skip("MOK build with routed-only and SiTU support is required")
         if mxfp8 and te_post_all_gather_processing is None:
             pytest.skip("MOK MXFP8 requires TE post_all_gather_processing support")
+        if replicas and os.environ.get("MCORE_MOK_REPLICA_CHILD") != "1":
+            _replay_mok_replicas_isolated(request)
+            return
         Utils.initialize_model_parallel(
             tensor_model_parallel_size=tp,
             expert_model_parallel_size=4,

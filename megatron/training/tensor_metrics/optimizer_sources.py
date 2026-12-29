@@ -445,12 +445,13 @@ def _distributed_optimizer_tensor_view(
     optimizer: DistributedOptimizer, model_parameter: torch.nn.Parameter, parameter: torch.Tensor
 ) -> _OptimizerTensorView:
     param_range = optimizer._get_model_param_range_map(model_parameter)["param"]
-    model_wgrad = _model_parameter_wgrad(model_parameter)
-    local_wgrad = (
-        None
-        if model_wgrad is None
-        else model_wgrad.detach().view(-1)[param_range.start : param_range.end]
-    )
+    if getattr(model_parameter, "_dense_owner_grad", None) is not None:
+        # The reducer has already applied the optimizer's range to the full gradient.
+        local_wgrad = optimizer._model_grad_shard(model_parameter).detach()
+    else:
+        local_wgrad = _model_parameter_wgrad(model_parameter)
+        if local_wgrad is not None:
+            local_wgrad = local_wgrad.view(-1)[param_range.start : param_range.end]
     local_numel = param_range.end - param_range.start
     if parameter.numel() != local_numel:
         raise ValueError("Distributed optimizer parameter shard length does not match its range.")

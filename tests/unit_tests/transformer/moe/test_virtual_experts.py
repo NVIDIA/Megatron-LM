@@ -197,7 +197,16 @@ def test_virtual_expert_transport_allocator_replay(monkeypatch, caller_allocator
             w, sources=sources, scale_sources=scale_sources, experts_to_copy=plan
         )
 
+    uniform = torch.empty_like(native)
+
     def reduce():
+        # Replay the CUDA direct-load path on the same peer addresses and initial gradients.
+        initial = native.clone()
+        w.uniform_grad_stride = True
+        vt.launch_virtual_expert_grad_reduce(w, native_grads=grads, experts_to_copy=plan)
+        uniform.copy_(native)
+        native.copy_(initial)
+        w.uniform_grad_stride = False
         vt.launch_virtual_expert_grad_reduce(w, native_grads=grads, experts_to_copy=plan)
 
     graphs = []
@@ -255,6 +264,7 @@ def test_virtual_expert_transport_allocator_replay(monkeypatch, caller_allocator
                             rtol=0,
                             atol=0,
                         )
+                torch.testing.assert_close(native, uniform, rtol=0, atol=0)
                 torch.testing.assert_close(
                     native, torch.full_like(native, rank + following + 2 + 2 * step), rtol=0, atol=0
                 )
