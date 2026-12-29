@@ -99,11 +99,14 @@ Pass the following arguments after `run.py`. Omit `--profile` for 32 unprofiled 
 | Isolate PP4 selective recomputation | `pp4 1m mok --gtp 8 --live 16`, add `--selective`, then add `--kv-prefetch` |
 | MoK macrobatches | `pp4 1m mok --gtp 4 --live 12 --macrobatch-size 16384` and `131072` |
 | Reserve SMs for other streams | `pp1 1m epco --reserved-sms 0`, then 8, 16 or 32 with identical options |
-| GBS sweep | Append `--gbs 8`, `--gbs 16` or `--gbs 32` to the PP1 R2-16 and PP4 21-visit commands |
+| GTP batch sweep | Append `--gbs 8`, `--gbs 16` or `--gbs 32` to `pp1 1m epco --r2-live 16` |
+| Ring PP4 batch sweep | Use `pp4 1m epco --gtp 8 --live 21 --kv-prefetch` for GBS8/16. Use `pp4 1m epco --gtp 8 --live 20 --kv-prefetch` for GBS8/32. Add the corresponding `--gbs` and `--profile` arguments. |
 
 In PP4, `--live` chooses a preset or a slash-separated matrix with one row per stage. Each row counts complete retained blocks in Prelude, R1, R2 and Coda order. The Coda uses a prefix, while R1 and R2 use suffixes. For instance, `--live 21` resolves to `0,0,2,4/0,0,1,4/0,2,0,4/0,0,4,0`. The architecture has 78 physical blocks and 106 visits. MTP and gates have their own checkpoint rules. A retained block avoids full-block replay. The selective policy may still recompute its LayerNorms and absorbed query projection.
 
 At 1M, PP1 uses eager execution, GTP32 and two microbatches per replica at GBS8. `--r2-live` combines MoE activation offload with per-range KV prefetch. PP4 uses full-iteration CUDA graphs, GTP1 by default, a four-microbatch group and eight microbatches at GBS8. Dense GTP4 and GTP8 enable MoE activation offload in the PP4 recipes. Each schedule uses a separate weight group and the native CP group. Packed KV sharding for cross-pass sharing is distinct from the backward KV gather option.
+
+The [paired 1M batch measurements](RESULTS.md#ring-pp4-at-gbs32) include a separate GBS8 control per allocation. The 21-visit GBS32 trial failed at optimizer capture. The 20-visit layout retains one fewer R2 block on stage 0 and keeps all other stage counts unchanged.
 
 ## Summarize and profile
 

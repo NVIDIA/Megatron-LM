@@ -54,7 +54,22 @@ Doubling the batch improved median throughput by 5.71%. Absolute bubble time gre
 
 The original S2 and S3 end-of-update allocations grew by about 1,849 and 2,489 MiB per additional microbatch. Both slopes fell to about 57 MiB. At GBS16 the observed reduction was 28 and 38 GiB respectively. S0 became the limiting stage. The GBS8 control here was slower than the two earlier controls. Its U33 trace includes long dispatch and CP reduction events on S1. Placement also changed. The cross-allocation comparison cannot isolate a performance effect of the fix.
 
-## Capacity and time at 1M
+### Ring PP4 at GBS32
+
+With 21 retained trunk visits, the [GBS8 control](https://wandb.ai/megatron-core-moe-dev/jingqiny-glm54-loop-gb300/runs/glm54-pp4-1m-epco-g8-live21-mtpscope-1135618-b8) in run 1135618 measured 620.20 TF. The [GBS32 arm](https://wandb.ai/megatron-core-moe-dev/jingqiny-glm54-loop-gb300/runs/glm54-pp4-1m-epco-g8-live21-mtpscope-1135618-b32) failed on S0 at U4. Backward had completed. The optimizer needed another 192 or 384 MiB for a Muon Newton–Schulz update. This failure was on a different stage from the two original MTP allocation failures. The two W&B histories for 1135618 are training-log mirrors.
+
+Run 1148600 retained one fewer R2 block on S0, moving from 21 to 20 retained visits and from 85 to 86 full replays. Both arms used the same 256 GPUs, GTP8, CP64, EP64, MoE offload, selective LayerNorm and MLA recomputation, backward KV prefetch and native W&B. All 33 updates per arm were checked against the uploaded history. The throughput window remains U13–32.
+
+| GBS | Median s | Median useful TF/GPU | Pooled TF/GPU | Device GiB | Peak in-flight IDs | U33 bubble s | Bubble % | Bubble ms/MB |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| [8](https://wandb.ai/megatron-core-moe-dev/jingqiny-glm54-loop-gb300/runs/glm54-1m-pp4-gtp8-live20-s0r2x1-epco-gbs8-1148600-2ad8bbfd7a30) | 29.07250 | 620.93 | 619.28 | 261.76 | 8 | 4.024 | 14.13 | 503.0 |
+| [32](https://wandb.ai/megatron-core-moe-dev/jingqiny-glm54-loop-gb300/runs/glm54-1m-pp4-gtp8-live20-s0r2x1-epco-gbs32-1148600-f34090e3017b) | 106.30830 | **679.23** | 678.94 | 269.56 | 8 | 6.171 | 5.87 | 192.8 |
+
+Median throughput increased **9.39%** and the PP4 gap to the separately measured Loop GTP runs narrowed from **11.77% to 9.20%**. The earlier GBS16 arm used a different retention policy and allocation. Compare each larger batch with its own control. The maximum allocated memory rose from 191.82 to 196.53 GiB. Pinned storage peaked at 39.90 GiB per rank at both sizes. All four stages reached eight distinct outstanding microbatch IDs. Peak concurrent visits stayed at 19/17/15/13, with 20/20/20/16 retained block applications.
+
+In the U33 traces, the time above the busiest stage stayed nearly constant at 2.900 and 2.925 s. The average bubble per microbatch fell 61.7%. S2 service per microbatch was 3.197 and 3.194 s. S2 accounted for 90.7% of the critical path at GBS32. It had 2.298 s of exposed SendRecv, of which 2.043 s was estimated to precede peer readiness. The previous GBS8 trace predicted 105.797 s for GBS32. The unprofiled median was 0.511 s slower. These trace estimates use one CP lane on each stage and do not represent all GPUs.
+
+## Capacity and time at 1M with GBS8
 
 | Run | Schedule and backend | Retained / 106 | Full replays | Median TF | Median s | Peak device GiB |
 |---|---|---:|---:|---:|---:|---:|

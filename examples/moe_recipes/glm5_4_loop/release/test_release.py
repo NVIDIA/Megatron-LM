@@ -183,6 +183,7 @@ class TestReleaseRecipes(unittest.TestCase):
             (1, "mok", 11, "", [3, 3, 3, 2]),
             (4, "mok", 12, "--macrobatch-size 131072", [3, 3, 4, 2]),
             (8, "epco", 16, "--selective", [4, 4, 5, 3]),
+            (8, "epco", 20, "--kv-prefetch", [5, 5, 6, 4]),
             (8, "epco", 21, "--kv-prefetch", [6, 5, 6, 4]),
             (8, "epco", 24, "--kv-prefetch", [6, 5, 6, 7]),
             (8, "mok", 49, "--kv-prefetch", [13, 13, 13, 10]),
@@ -207,7 +208,11 @@ class TestReleaseRecipes(unittest.TestCase):
                 self.assertEqual((config["fwd_num_comm_sms"], config["bwd_num_comm_sms"]), (48, 36))
 
     def test_gbs_sweep_changes_only_batch_size(self):
-        for cli in ("pp1 1m epco --r2-live 16", "pp4 1m epco --gtp 8 --live 21 --kv-prefetch"):
+        for cli in (
+            "pp1 1m epco --r2-live 16",
+            "pp4 1m epco --gtp 8 --live 21 --kv-prefetch",
+            "pp4 1m epco --gtp 8 --live 20 --kv-prefetch",
+        ):
             control = _flags(cli + " --profile")
             for gbs in (8, 16, 32):
                 variant = _flags(f"{cli} --gbs {gbs} --profile")
