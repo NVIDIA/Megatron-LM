@@ -483,6 +483,7 @@ class _PoolCompressorValuesForOffload(torch.autograd.Function):
 
     @staticmethod
     def forward(ctx, values, scores, output_dtype):
+        """Pool values with softmax weights and save minimal tensors for backward."""
         weights = torch.softmax(scores, dim=1, dtype=torch.float32)
         output = (values.float() * weights).sum(dim=1).to(output_dtype)
         ctx.set_materialize_grads(False)
@@ -494,6 +495,7 @@ class _PoolCompressorValuesForOffload(torch.autograd.Function):
 
     @staticmethod
     def backward(ctx, output_gradient, weight_gradient):
+        """Compute gradients for values and pooling scores."""
         weights, values = ctx.saved_tensors
         value_gradient = score_gradient = None
         if output_gradient is not None:

@@ -466,6 +466,7 @@ class _SharedSavedTensor:
         self.lock = threading.Lock()
 
     def unpack(self, chunk):
+        """Return the restored or rebuilt tensor, synchronizing across CUDA streams."""
         with self.lock:
             stream = torch.cuda.current_stream()
             if self.value is None:
@@ -492,6 +493,7 @@ class _ReadOnlyInput:
         self.rebuild = rebuild
 
     def matches(self, tensor):
+        """Check whether tensor is the same unmodified view as the recorded source."""
         source = self.tensor
         return (
             source.dtype == tensor.dtype

@@ -437,6 +437,7 @@ class _RestoredInputs:
         self._events = {}
 
     def capture(self, leaves):
+        """Snapshot the watched leaf tensors and record producer CUDA stream events."""
         values = tuple(leaves[i].detach() for i in self._indices)
         for device in {tensor.device for tensor in values if tensor.is_cuda}:
             producer = torch.cuda.current_stream(device)
