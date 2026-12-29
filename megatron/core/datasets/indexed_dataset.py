@@ -7,6 +7,7 @@
 
 import gc
 import logging
+import operator
 import os
 import shutil
 import struct
@@ -851,13 +852,22 @@ class IndexedDataset(torch.utils.data.Dataset):
 
             length (int): The number of tokens to grab from the sequence
 
+        Raises:
+            ValueError: If the requested range falls outside the selected sequence.
+
         Returns:
             Union[numpy.ndarray, Tuple[numpy.ndarray, numpy.number]]: The sequence tokens and mode
                 at the index
         """
         sequence_pointer, sequence_length, sequence_mode = self.index[idx]
-        if length is None:
-            length = sequence_length - offset
+        offset = operator.index(offset)
+        remaining = int(sequence_length) - offset
+        length = remaining if length is None else operator.index(length)
+        if offset < 0 or not 0 <= length <= remaining:
+            raise ValueError(
+                f"Requested offset {offset} and length {length} exceed the bounds of "
+                f"sequence {idx} (length {sequence_length})"
+            )
         sequence_pointer += offset * DType.size(self.index.dtype)
         sequence = self.bin_reader.read(
             dtype=self.index.dtype, count=length, offset=sequence_pointer
