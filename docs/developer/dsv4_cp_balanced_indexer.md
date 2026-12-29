@@ -76,11 +76,16 @@ does not support full recompute inside TE partial graphs.
 
 ## Document-local zigzag attention
 
-For static THD packs with window-only or ratio-128 layers, set
-`dsv4_cp_zigzag=True`, `cp_partition_mode="zigzag"` and
-`attention_cp_layout="zigzag"`. An unset `linear_cp_layout` inherits the
-attention layout. Keep `dsa_cp_balance_indexer` off. The ratio-4 indexer
-above returns its results to contiguous owners. Here all layers keep the
+For static THD packs with window-only or ratio-128 layers, use
+`attention_cp_layout="zigzag"` (the default). An unset `linear_cp_layout`
+inherits the attention layout. The legacy `cp_partition_mode="contiguous"`
+still selects contiguous ownership. Keep `dsa_cp_balance_indexer` off.
+Use the packing scheduler in `pretrain_gpt.py`. Custom data providers must
+partition each document independently and supply matching THD metadata.
+Zigzag CP requires eager execution without delayed weight gradients.
+
+The ratio-4 indexer above returns its results to contiguous owners.
+With zigzag CP all layers keep the
 same mirrored ownership throughout the forward and backward passes.
 
 Pad each document to a multiple of `2 * context_parallel_size`. At CP4,

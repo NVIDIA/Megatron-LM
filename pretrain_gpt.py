@@ -146,6 +146,15 @@ def get_batch(
     # The data section's predicates and the dataset's fields; the packing path above needs
     # neither them nor the length.
     cp_size = cfg.model.transformer.context_parallel_size
+    if (
+        cp_size > 1
+        and getattr(cfg.model.transformer, "experimental_attention_variant", None) == "dsv4_hybrid"
+        and cfg.model.transformer.attention_cp_layout == "zigzag"
+    ):
+        raise ValueError(
+            "DSv4 zigzag CP in pretrain_gpt.py requires sequence_packing_scheduler "
+            "to partition each packed document independently."
+        )
     tp_rank = mpu.get_tensor_model_parallel_rank()
     has_cu_seqlens = cfg.data.has_cu_seqlens()
     # NOTE(nightly-sync 26_10_2026): restored dev-only plumbing, the same feature already

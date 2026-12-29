@@ -2929,15 +2929,7 @@ class CompressedSparseAttention(MegatronModule):
         if cp_size > 1 and qkv_format != 'thd':
             raise ValueError("CompressedSparseAttention with CP requires qkv_format='thd'.")
         if cp_size > 1:
-            zigzag_opt_in = bool(getattr(self.config, "dsv4_cp_zigzag", False))
-            partition_mode = packed_seq_params.cp_partition_mode
-            if not zigzag_opt_in and partition_mode != "contiguous":
-                raise ValueError(
-                    "CompressedSparseAttention requires cp_partition_mode='contiguous'. "
-                    "CP partition conversion must be handled before entering CSA."
-                )
-            if zigzag_opt_in and partition_mode != "zigzag":
-                raise ValueError("dsv4_cp_zigzag=True requires cp_partition_mode='zigzag'.")
+            cp_utils.uses_zigzag_cp(self.config, packed_seq_params)
 
         if packed_seq_params is not None and packed_seq_params.qkv_format == 'thd':
             if self.pg_collection.cp is not None and self.pg_collection.cp.size() > 1:
@@ -3512,7 +3504,7 @@ class CompressedSparseAttention(MegatronModule):
         # Both zigzag layouts place all halo rows ahead of local KV rows.
         zigzag_layout = None
         zigzag_index_kwargs = {}
-        if getattr(self.config, "dsv4_cp_zigzag", False):
+        if self.config.attention_cp_layout == "zigzag":
             zigzag_layout = cp_utils.get_dsv4_zigzag_cp_layout(
                 packed_seq_params,
                 cu_seqlens,
@@ -3606,7 +3598,7 @@ class CompressedSparseAttention(MegatronModule):
                     raise NotImplementedError(
                         "DSv4 zigzag CP needs the split compressor projection; "
                         "delay_wgrad_compute and FSDP-wrapped compressor weights are not "
-                        "supported with dsv4_cp_zigzag yet."
+                        "supported with DSv4 zigzag CP yet."
                     )
                 compressor_layout = zigzag_layout.compressor_layout
             cu_seqlens_compressed = compressor_layout.cu_seqlens_compressed

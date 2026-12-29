@@ -920,6 +920,17 @@ def compute_cp_indexer_topk(
     return topk, logical_indexer_layout, compact_predict
 
 
+def uses_zigzag_cp(config, packed_seq_params) -> bool:
+    """Validate DSv4 row ownership before CP communication and select the layout."""
+    layout = config.attention_cp_layout
+    if layout not in ("contiguous", "zigzag") or packed_seq_params.cp_partition_mode != layout:
+        raise ValueError(
+            f"DSv4 attention_cp_layout={layout!r} must match the packed "
+            f"cp_partition_mode={packed_seq_params.cp_partition_mode!r}."
+        )
+    return layout == "zigzag"
+
+
 def validate_packed_inputs(packed_seq_params, config, cp_group):
     """Validate the static packed contract without modifying any process group.
 
@@ -949,11 +960,7 @@ def validate_packed_inputs(packed_seq_params, config, cp_group):
                 "DSv4 currently supports static CP; runtime group transitions are unsupported."
             )
     if cp_group.size() > 1:
-        if getattr(config, "dsv4_cp_zigzag", False):
-            if config.attention_cp_layout != "zigzag":
-                raise ValueError("dsv4_cp_zigzag=True requires attention_cp_layout='zigzag'.")
-        elif config.attention_cp_layout != "contiguous":
-            raise ValueError("DSv4 packed CP requires attention_cp_layout='contiguous'.")
+        uses_zigzag_cp(config, packed_seq_params)
     if packed_seq_params.max_seqlen_q is None or packed_seq_params.max_seqlen_kv is None:
         raise ValueError("Packed DSv4 requires host-known maximum query and KV sequence lengths.")
     q = packed_seq_params.cu_seqlens_q
