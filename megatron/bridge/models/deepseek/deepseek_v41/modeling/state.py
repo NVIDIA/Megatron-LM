@@ -59,7 +59,7 @@ class V41State(NamedTuple):
     """``[rows, length, slots]`` int64 selection of the last index source."""
 
     candidates: Tensor
-    """``[rows, length, positions]`` bool candidate mask of the candidate source."""
+    """``[rows, length, blocks]`` sorted block IDs of the candidate source."""
 
     token_ids: Tensor
     """``[rows, length]`` int64 token IDs, or ``[rows, 0]`` when no layer needs them."""
@@ -100,7 +100,7 @@ def initial_state(
         compressed_kv=streams.new_empty(documents, 0, head_dim),
         index_keys=streams.new_empty(documents, 0, index_head_dim),
         topk_indices=torch.empty(documents, length, 0, dtype=torch.long, device=device),
-        candidates=torch.empty(documents, length, 0, dtype=torch.bool, device=device),
+        candidates=torch.empty(documents, length, 0, dtype=torch.long, device=device),
         token_ids=token_ids,
         meta=torch.zeros(5, dtype=torch.long),
         indexer_loss=torch.zeros((), dtype=torch.float32, device=device),
@@ -214,23 +214,6 @@ class _ReceiveExact(torch.autograd.Function):
         return _float_bytes(grad_values, ctx.dtype)
 
 
-def _block_indices(candidates: Tensor, block_size: int, capacity: int) -> Tensor:
-    """Candidate mask ``[documents, length, positions]`` to kept block IDs, -1 padded."""
-    blocks = candidates[..., ::block_size]
-    num_blocks = blocks.size(-1)
-    ids = torch.arange(num_blocks, device=candidates.device).expand_as(blocks)
-    ordered = torch.where(blocks, ids, num_blocks).sort(dim=-1).values[..., :capacity]
-    return torch.where(ordered < num_blocks, ordered, -1)
-
-
-def _block_mask(indices: Tensor, block_size: int, positions: int) -> Tensor:
-    """Inverse of :func:`_block_indices`."""
-    num_blocks = -(-positions // block_size)
-    mask = torch.zeros(*indices.shape[:-1], num_blocks + 1, dtype=torch.bool, device=indices.device)
-    mask.scatter_(-1, torch.where(indices < 0, num_blocks, indices), True)
-    return mask[..., :num_blocks].repeat_interleave(block_size, dim=-1)[..., :positions]
-
-
 def pack_boundary(
     streams: Tensor,
     state: V41State,
@@ -275,7 +258,9 @@ def pack_boundary(
         per_token(encode_integers(state.topk_indices, _INDEX_BYTES, dtype).flatten(-2)),
     ]
     if bool(state.meta[4]):
-        kept = _block_indices(state.candidates, candidate_block_size, candidate_capacity)
+        kept = state.candidates
+        if kept.size(-1) != min(candidate_capacity, -(-positions // candidate_block_size)):
+            raise ValueError("CSA2 candidate width must match the pipeline packing configuration.")
         parts.append(per_token(encode_integers(kept, _INDEX_BYTES, dtype).flatten(-2)))
     if state.token_ids.size(1):
         parts.append(per_token(encode_integers(state.token_ids, _INDEX_BYTES, dtype)))
@@ -337,12 +322,11 @@ def unpack_boundary(
     documents, length = layout.shape
     if meta[4]:
         capacity = min(candidate_capacity, -(-positions // candidate_block_size))
-        kept = decode_integers(
+        candidates = decode_integers(
             layout.documents(take(capacity * _INDEX_BYTES)).unflatten(-1, (capacity, _INDEX_BYTES))
         )
-        candidates = _block_mask(kept, candidate_block_size, positions)
     else:
-        candidates = torch.empty(documents, length, 0, dtype=torch.bool, device=packed.device)
+        candidates = torch.empty(documents, length, 0, dtype=torch.long, device=packed.device)
     if cursor < packed.size(-1):
         token_ids = layout.document_ids(decode_integers(take(_INDEX_BYTES)).transpose(0, 1))
     else:

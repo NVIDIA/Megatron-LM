@@ -417,3 +417,80 @@ def test_mhc_recompute_blocks_reproduce_the_gradients():
     assert torch.equal(mixed, expected) and torch.equal(next_pre, expected_pre)
     for grad, expected_grad in zip(grads, expected_grads):
         assert _relative_error(grad, expected_grad) < 1e-4
+
+
+def test_sparse_teacher_survives_a_dominant_sink():
+    """Equal compressed logits must give equal teacher weights even at tiny mass."""
+    query = torch.zeros(1, 128, 64, 512, device="cuda", dtype=torch.bfloat16)
+    kv = query[:, :, 0].contiguous()
+    iq = query.new_ones(1, 128, 32, 128, requires_grad=True)
+    ik = query.new_zeros(1, 128, 128)
+    ik[:, 0, 0] = 2.75
+    ik.requires_grad_()
+    weights = query.new_full((1, 128, 32), 1 / 64, requires_grad=True)
+    scores = torch.tensor([1.375, 0.0], device="cuda").expand(1, 128, 2)
+    selected = torch.arange(2, device="cuda").expand(1, 128, 2).clone()
+    selected[:, 0] = -1
+    lse = torch.full(query.shape[:-1], 5.0, device="cuda")
+    sink = torch.full((64,), 200.0, device="cuda")
+    loss = kernels.sparse_indexer_loss(
+        iq, ik, weights, scores, selected, query, kv, sink, lse, 512**-0.5
+    )
+    expected = -(scores[0, 0].log_softmax(0) + torch.log(scores.new_tensor(2.0))).mean()
+    torch.testing.assert_close(loss / 127, expected)
+    loss.backward()
+    assert weights.grad[:, 0].count_nonzero() == 0
+    grad = (scores[0, 0].softmax(0)[0] - 0.5) * 2.75
+    torch.testing.assert_close(
+        weights.grad[:, 1:].float(), grad.expand_as(weights[:, 1:]), rtol=0.01, atol=0
+    )
+
+
+@pytest.mark.parametrize("mxfp8", [False, True])
+def test_compact_indexer_matches_visible_candidates(mxfp8):
+    """Exercise both selections on two document rows with a partial final block."""
+    if mxfp8 and torch.cuda.get_device_capability()[0] < 10:
+        pytest.skip("MXFP8 needs Blackwell")
+    query = torch.ones(2, 33, 32, 128, device="cuda", dtype=torch.bfloat16)
+    keys = query.new_zeros(2, 131, 128)
+    # Exactly representable values across several quantization scales.
+    keys[:, :, 0] = torch.arange(131, device="cuda").remainder(8) + 1
+    keys[:, :, 32] = (torch.arange(131, device="cuda") // 8) * 8
+    keys[1] = keys[1].flip(0)
+    weights = query.new_full(query.shape[:-1], 1 / 64)
+    visible = torch.arange(33, device="cuda").view(1, 33, 1) * 4
+    visible = visible + torch.tensor([0, 3], device="cuda").view(2, 1, 1)
+    selected, blocks, prediction = kernels.select_indexer_keys(
+        query,
+        keys,
+        weights,
+        visible,
+        8,
+        candidates=None,
+        block_size=8,
+        publish_blocks=4,
+        mxfp8=mxfp8,
+        supervised=True,
+    )
+    reference = ops.indexer_scores(query, keys, weights, visible)
+    assert torch.equal(selected, ops.select_topk_positions(reference, visible, 8, 0))
+    assert torch.equal(blocks, ops.select_candidate_blocks(reference, visible, 4, 8))
+    gathered = reference.gather(-1, selected.clamp_min(0))
+    torch.testing.assert_close(prediction[selected >= 0], gathered[selected >= 0].float())
+    selected, _, prediction = kernels.select_indexer_keys(
+        query,
+        keys,
+        -weights,
+        visible,
+        8,
+        candidates=blocks,
+        block_size=8,
+        publish_blocks=0,
+        mxfp8=mxfp8,
+        supervised=True,
+    )
+    ranking = ops.indexer_scores(query, keys, -weights, visible)
+    ranking.masked_fill_(~ops.candidate_mask(blocks, 8, keys.size(1)), -torch.inf)
+    assert torch.equal(selected, ops.select_topk_positions(ranking, visible, 8, 0))
+    gathered = ranking.gather(-1, selected.clamp_min(0))
+    torch.testing.assert_close(prediction[selected >= 0], gathered[selected >= 0].float())

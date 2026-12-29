@@ -83,12 +83,21 @@ class DeepSeekV41Stack(HybridStack):
                     group, keep_buffers=captured
                 )
         ngram = config.engram_max_ngram_size if config.engram_layers else 1
+        alignment = math.lcm(*(r for r in config.csa_compress_ratios if r))
+        graph_alignment = None
+        if config.cuda_graph_impl == "full_iteration" and packed_seq_params is not None:
+            graph_alignment = alignment
+            source = config.csa2_candidate_source_layer
+            if source is not None:
+                block = config.csa_compress_ratios[source] * config.csa2_candidate_block_size
+                graph_alignment = math.lcm(alignment, block)
         return DocumentLayout(
             hidden_states,
             packed_seq_params,
             link=link,
             reach=max(config.csa_window_size, ngram) - 1,
-            alignment=math.lcm(*(ratio for ratio in config.csa_compress_ratios if ratio)),
+            alignment=alignment,
+            graph_alignment=graph_alignment,
         )
 
     def _token_ids_needed_from(self, layer_index: int) -> bool:
@@ -247,8 +256,20 @@ class DeepSeekV41Stack(HybridStack):
         if state.indexer_loss.requires_grad:
             # The indexer objective rides on the activations: identity in forward, and in
             # backward it starts the loss's own gradient with the scale of the main loss.
+            # Log the mean per real token. Backward still needs the local sum; the
+            # training schedule scales it once across all microbatches and CP ranks.
+            logged = state.indexer_loss.detach()
+            if config.calculate_per_token_loss:
+                if packed_seq_params is not None and packed_seq_params.qkv_format == "thd":
+                    tokens = packed_seq_params.cu_seqlens_q[-1].clamp_min(1)
+                else:
+                    tokens = streams.size(0) * streams.size(1) * config.context_parallel_size
+                logged = logged / tokens
             DSAIndexerLossLoggingHelper.save_loss_to_tracker(
-                state.indexer_loss, first_layer + len(self.layers), config.num_layers
+                logged,
+                first_layer + len(self.layers),
+                config.num_layers,
+                reduce_group=self.cp_group if config.calculate_per_token_loss else None,
             )
             # One element, the shape of the loss scale that the schedule publishes.
             streams = DSAIndexerLossAutoScaler.apply(streams, state.indexer_loss.reshape(1))

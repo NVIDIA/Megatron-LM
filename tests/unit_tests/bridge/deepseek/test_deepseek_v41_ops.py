@@ -191,7 +191,8 @@ def test_indexer_scores_candidates_and_topk_match_reference_loops(ratio):
         scores, _reference_scores(query, keys, weights, ratio), rtol=1e-5, atol=1e-5
     )
 
-    candidates = ops.select_candidate_blocks(scores, visible, topk_blocks, block_size)
+    blocks = ops.select_candidate_blocks(scores, visible, topk_blocks, block_size)
+    candidates = ops.candidate_mask(blocks, block_size, positions)
     picked = ops.select_topk_positions(scores, visible, topk, offset)
     assert picked.shape == (batch, seq_len, min(topk, positions))
 

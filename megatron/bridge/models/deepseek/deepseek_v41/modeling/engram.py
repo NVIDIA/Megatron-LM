@@ -665,7 +665,15 @@ class V41Engram(nn.Module):
             The updated streams, in the same shape and dtype.
         """
         rows = ops.ngram_hash_rows(
-            self.token_map[input_ids], self.multipliers, self.primes, self.pad_id
+            self.token_map[input_ids],
+            self.multipliers,
+            self.primes,
+            self.pad_id,
+            positions_in_document=(
+                layout.token_positions
+                if getattr(layout, "document_starts", None) is not None
+                else None
+            ),
         )
         if layout is not None:
             rows = layout.sequence(rows)

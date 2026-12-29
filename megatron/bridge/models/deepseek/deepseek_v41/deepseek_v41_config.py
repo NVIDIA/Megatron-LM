@@ -75,6 +75,9 @@ class DeepSeekV41TransformerConfig(TransformerConfig):
     beta_slow: float = 1.0
     """YaRN rotation count above which a dimension is fully rescaled."""
 
+    dsa_indexer_precision: str = "bf16"
+    """Use BF16 or MXFP8 for discrete CSA2 selection. Supervision uses BF16 projections."""
+
     csa2_kv_source_layers: list[int] | None = None
     """Attention layers that compress their own input into the shared keys/values."""
 
@@ -252,13 +255,13 @@ class DeepSeekV41ModelConfig(BridgeHybridModelConfig):
                 f"cuda_graph_impl={self.cuda_graph_impl!r}."
             )
         if self.cuda_graph_impl == "full_iteration":
-            # A captured step replays fixed shapes and reads nothing back from the device.
-            # Where packed documents sit decides the shapes of the layers, and a pipeline
-            # stage reads the layout of the state it receives.
-            if self.sequence_packing_scheduler is not None:
-                raise NotImplementedError(
-                    "A DeepSeek-V4.1 full-iteration CUDA graph needs ordinary [sequence, batch] "
-                    "inputs; leave sequence_packing_scheduler unset."
+            if (
+                self.sequence_packing_scheduler is not None
+                and self.cuda_graph_thd_max_packed_sequences is None
+            ):
+                raise ValueError(
+                    "Packed DeepSeek-V4.1 graph replay requires fixed-size packs, "
+                    "cuda_graph_thd_max_packed_sequences and the Bridge packed_forward_step."
                 )
             if stages > 1:
                 raise NotImplementedError(
