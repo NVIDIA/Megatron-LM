@@ -207,7 +207,8 @@ def test_requested_assignee_rejection_does_not_fallback_to_oncall(monkeypatch):
     )
 
 
-def test_run_comments_and_exits_for_invalid_requested_assignee(monkeypatch):
+@pytest.mark.parametrize("assignment", ["unassigned", "oncall:bob:10"])
+def test_run_comments_and_exits_for_invalid_requested_assignee(monkeypatch, assignment):
     module = load_assignee_module()
     comments = []
 
@@ -218,6 +219,9 @@ def test_run_comments_and_exits_for_invalid_requested_assignee(monkeypatch):
     monkeypatch.setenv("ISSUE_AUTHOR", "external-user")
     monkeypatch.setenv("REQUESTED_ASSIGNEE", "@mallory")
     monkeypatch.setenv("ANALYSIS_JSON", json.dumps(make_analysis(assignee=None)))
+    monkeypatch.setenv("GH_TOKEN", "test-token")
+    monkeypatch.setenv("EXPECTED_ASSIGNMENT", assignment)
+    monkeypatch.setattr(module, "get_assignment_snapshot", lambda *_: assignment)
     monkeypatch.setattr(
         module,
         "get_team_members",
@@ -251,6 +255,120 @@ def test_run_comments_and_exits_for_invalid_requested_assignee(monkeypatch):
     assert comments == [
         (136, "User @mallory does not exist or is not part of mcore-engineers", False)
     ]
+
+
+def configure_assignment_run(monkeypatch, module, live_assignment, **analysis_overrides):
+    issue = make_issue(module)
+    monkeypatch.setattr(module, "get_issue_context", lambda: issue)
+    monkeypatch.setenv("ANALYSIS_JSON", json.dumps(make_analysis(**analysis_overrides)))
+    monkeypatch.setenv("GH_TOKEN", "test-token")
+    monkeypatch.setenv("EXPECTED_ASSIGNMENT", "oncall:previous-oncall:10")
+    monkeypatch.setattr(module, "get_assignment_snapshot", lambda *_: live_assignment)
+    monkeypatch.setattr(
+        module,
+        "get_team_members",
+        lambda org, team: (
+            {"alice", "current-oncall"}
+            if team == module.ASSIGNEE_ALLOWED_TEAM_SLUG
+            else {"svcnvidia-nemo-ci", "current-oncall"}
+        ),
+    )
+    monkeypatch.setattr(module, "check_assignable", lambda *_: True)
+    return issue
+
+
+@pytest.mark.parametrize(
+    ("scenario", "should_remove", "should_notify"),
+    [
+        ("success", True, True),
+        ("add-ignored", False, False),
+        ("manual-reassignment", False, False),
+        ("third-assignee", False, False),
+        ("removal-ignored", True, False),
+    ],
+)
+def test_handoff_removes_only_proven_automatic_assignee_after_candidate_added(
+    monkeypatch, scenario, should_remove, should_notify
+):
+    module = load_assignee_module()
+    issue = configure_assignment_run(monkeypatch, module, "oncall:previous-oncall:10")
+    old_owner = {"login": "previous-oncall", "id": 1}
+    new_owner = {"login": "alice", "id": 2}
+    live = {"state": "open", "assignees": [old_owner]}
+    changes = []
+    notified = []
+
+    def mock_request(method, url, **kwargs):
+        if method == "GET":
+            return live
+        assert url.endswith(f"/issues/{issue.number}/assignees")
+        changes.append((method, kwargs["json"]["assignees"]))
+        if method == "POST" and scenario != "add-ignored":
+            live["assignees"].append(new_owner)
+            if scenario == "third-assignee":
+                live["assignees"].append({"login": "other-maintainer", "id": 3})
+        if method == "DELETE" and scenario != "removal-ignored":
+            live["assignees"].remove(old_owner)
+        return live
+
+    last_event = {"id": 10, "event": "assigned", "assigner": {"login": "github-actions[bot]"}}
+    if scenario == "manual-reassignment":
+        last_event = {"id": 11, "event": "assigned", "assigner": {"login": "maintainer"}}
+
+    monkeypatch.setattr(module, "request_json", mock_request)
+    monkeypatch.setattr(module, "get_latest_assignment_event", lambda *_: last_event)
+    monkeypatch.setattr(
+        module,
+        "send_slack_notifications",
+        lambda issue, plan, **_: notified.extend(plan.notify_users),
+    )
+
+    if scenario in {"add-ignored", "removal-ignored"}:
+        with pytest.raises(SystemExit):
+            module.run()
+    else:
+        module.run()
+
+    assert changes == [("POST", ["alice"])] + (
+        [("DELETE", ["previous-oncall"])] if should_remove else []
+    )
+    assert (old_owner not in live["assignees"]) == (scenario == "success")
+    assert notified == (["alice"] if should_notify else [])
+
+
+def test_handoff_preserves_automatic_assignee_on_claude_fallback(monkeypatch):
+    module = load_assignee_module()
+    configure_assignment_run(
+        monkeypatch, module, "oncall:previous-oncall:10", fallback_to_oncall=True
+    )
+    notified = []
+
+    def unexpected_write(*args, **kwargs):
+        pytest.fail("Fallback must preserve the existing assignee")
+
+    monkeypatch.setattr(module, "request_json", unexpected_write)
+    monkeypatch.setattr(
+        module,
+        "send_slack_notifications",
+        lambda issue, plan, **_: notified.extend(plan.notify_users),
+    )
+
+    assert module.run().mode == "oncall"
+    assert notified == ["current-oncall"]
+
+
+@pytest.mark.parametrize("live_assignment", ["blocked", "oncall:previous-oncall:11", "unassigned"])
+def test_handoff_aborts_when_assignment_changed_during_analysis(monkeypatch, live_assignment):
+    module = load_assignee_module()
+    configure_assignment_run(monkeypatch, module, live_assignment)
+
+    def unexpected_write(*args, **kwargs):
+        pytest.fail("A stale handoff must not write to GitHub or Slack")
+
+    monkeypatch.setattr(module, "request_json", unexpected_write)
+    monkeypatch.setattr(module, "send_slack_notifications", unexpected_write)
+
+    assert module.run() is None
 
 
 def test_create_assignment_plan_rejects_non_engineer_candidate(monkeypatch):

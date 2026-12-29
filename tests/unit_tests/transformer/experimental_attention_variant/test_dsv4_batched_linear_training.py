@@ -31,6 +31,7 @@ def _initialize(weight):
         )
 
 
+@pytest.mark.single_rank
 @pytest.mark.parametrize(
     "mfsdp,mxfp8,missing_plane,requires_grad,rejected",
     [

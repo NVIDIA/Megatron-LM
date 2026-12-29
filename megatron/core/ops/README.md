@@ -43,7 +43,9 @@ megatron/core/ops/
 │   ├── csa/               modules.py
 │   ├── mla.py             absorbed MLA
 │   └── dsv4.py            DeepSeek-v4 hybrid attention
-├── loss/                  vocab-parallel cross entropy and select_cross_entropy()
+├── collectives/           ordered rank/shard folds and symmetric-memory pulls
+├── linear/                ordered row-parallel GEMMs, scratch ownership, and autograd
+├── loss/                  vocab-parallel cross entropy, fixed-order sums, and selectors
 └── norm/                  norm builder protocols, Torch and Apex norm modules
 ```
 
@@ -241,6 +243,12 @@ Say DSA gains a third fused backend, `flashinfer`, next to `tilelang` and `cudnn
    `"none"`/`unfused` never import it), add numerical parity against
    `reference.py` for the new hooks, and run the existing DSA suites with the new
    backend name.
+
+## Liger vocab-parallel cross entropy
+
+Install `liger-kernel>=0.8.5` (the dev image has it) and select
+`--cross-entropy-loss-fusion --cross-entropy-fusion-impl liger`. Full-iteration CUDA
+graphs can capture it: it makes no host syncs.
 
 ## Adding a cross-entropy or normalization backend
 

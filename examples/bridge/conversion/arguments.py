@@ -329,8 +329,12 @@ Examples:
     )
     export_parser.add_argument(
         "--export-weight-dtype",
-        choices=DTYPE_CHOICES,
-        help="Cast exported Hugging Face weights to this dtype (GPU backend only).",
+        choices=(*DTYPE_CHOICES, "source", "megatron"),
+        help=(
+            "Re-encode FP8/FP4 against source scales where supported ('source'), keep "
+            "converted tensor dtypes ('megatron'), or cast floating weights to a dtype. "
+            "Requires the GPU or distributed CPU backend."
+        ),
     )
 
     roundtrip_parser = subparsers.add_parser(

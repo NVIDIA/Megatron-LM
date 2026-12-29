@@ -38,6 +38,20 @@ class TEPartialCaptureMoEMixin:
         The parent retains the residual. With EP overlap, the schedule owns the
         remaining work and receives (hidden_states, probs, shared_expert_output).
         """
+        if self.config.moe_megakernel_backend == "te":
+            # Both partial scopes leave routed and shared experts outside the graph.
+            hidden_states, probs, indices = cuda_graph_output
+            output = apply_module(self.megakernel_experts)(
+                hidden_states,
+                probs,
+                indices,
+                padding_mask,
+                routing_preprocessed=(
+                    CudaGraphModule.moe_preprocess in self.config.cuda_graph_modules
+                ),
+            )
+            return output, None
+
         shared_expert_output, routing_map = None, None
         if (
             self.config.moe_shared_expert_intermediate_size is not None
