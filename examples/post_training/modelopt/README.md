@@ -308,18 +308,6 @@ Then only the draft model is called during training. AL is no longer reported du
 
 ```sh
 \
-    # Convert to online eagle3 model for base model feature extraction
-    MLM_MODEL_CKPT=<megatron_core_checkpoint> \
-    MLM_MODEL_SAVE=/tmp/Llama-3.2-1B-Eagle3 \
-    ./convert_speculative.sh meta-llama/Llama-3.2-1B-Instruct
-
-\
-    # Dump base model feature to disk
-    MLM_MODEL_CKPT=/tmp/Llama-3.2-1B-Eagle3 \
-    MLM_EXTRA_ARGS="--output-dir /tmp/offline_data" \
-    ./offline_feature_extrach.sh meta-llama/Llama-3.2-1B-Instruct
-
-\
     # Convert to offline eagle3 model
     MLM_MODEL_CKPT=<megatron_core_checkpoint> \
     MLM_MODEL_SAVE=/tmp/Llama-3.2-1B-Eagle3-offline \
@@ -393,11 +381,6 @@ The saved Megatron-LM distributed checkpoint (output of above scripts) can be re
 [Advanced Topics](./ADVANCED.md).
 
 ```sh
-\
-    TP=1 \
-    MLM_MODEL_CKPT=/tmp/Llama-3.2-1B-Instruct_quant \
-    ./generate.sh meta-llama/Llama-3.2-1B-Instruct
-
 \
     TP=1 \
     MLM_MODEL_CKPT=/tmp/Llama-3.2-1B-Instruct_quant \

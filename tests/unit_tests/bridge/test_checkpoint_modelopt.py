@@ -233,8 +233,7 @@ def test_modelopt_training_hybrid_builder_preserves_transformations(
     tmp_path, monkeypatch, modelopt_checkpointing, initial_transformations, expected_default_te_spec
 ):
     config = BridgeHybridModelConfig(
-        transformer=_config().transformer,
-        transformations=initial_transformations,
+        transformer=_config().transformer, transformations=initial_transformations
     )
     config.builder = "megatron.training.models.hybrid.HybridModelBuilder"
     model = torch.nn.Module()
@@ -264,6 +263,24 @@ def test_modelopt_training_hybrid_builder_preserves_transformations(
     assert config.transformations is initial_transformations
     assert not config.restore_modelopt_state
     modelopt_checkpointing.save_sharded_modelopt_state.assert_called_once()
+
+
+def test_modelopt_training_hybrid_builder_legacy_restore_rejected_before_save(
+    tmp_path, modelopt_checkpointing
+):
+    config = BridgeHybridModelConfig(
+        transformer=_config().transformer, restore_modelopt_state=True, transformations=None
+    )
+    config.builder = "megatron.training.models.hybrid.HybridModelBuilder"
+    model = torch.nn.Module()
+    model.model_config = config
+    model.converted = True
+    with pytest.raises(
+        NotImplementedError, match="megatron.training.models.hybrid.HybridModelBuilder"
+    ):
+        checkpoint.save_megatron_model([model], tmp_path)
+    assert not list(tmp_path.iterdir())
+    modelopt_checkpointing.save_sharded_modelopt_state.assert_not_called()
 
 
 def test_modelopt_virtual_chunks_rejected_before_save(tmp_path, modelopt_checkpointing):

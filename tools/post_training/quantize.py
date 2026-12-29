@@ -3,16 +3,14 @@
 """General-use Post-Training Quantization (PTQ) CLI for Megatron-LM using ModelOpt.
 
 Supports two input modes:
-  1. Hugging Face checkpoint via in-tree Megatron-Bridge AutoBridge (`--hf-model`), using the
-     native ModelConfig / ConfigContainer stack with no `conf/*.sh` boilerplate.
-  2. Existing Megatron-Core `torch_dist` checkpoint (`--load`), reading `run_config.yaml` when
-     present or accepting `--config` (`InferenceConfigContainer` YAML) / legacy CLI model flags
-     for internal checkpoints without a Hugging Face source.
+  1. Hugging Face checkpoint via in-tree Megatron-Bridge AutoBridge (``--hf-model``), using the
+     native ModelConfig / ConfigContainer stack with no ``conf/*.sh`` boilerplate.
+  2. Existing Megatron-Core ``torch_dist`` checkpoint (``--load``), reading ``--config``
+     (``InferenceConfigContainer`` YAML) or legacy CLI model flags for internal checkpoints
+     without a Hugging Face source.
 
-Supports saving a quantized Megatron `torch_dist` checkpoint (`--save`), optional direct
-Hugging Face deployment / vLLM fake-quant export (`--export-hf-dir`), ModelOpt YAML PTQ
-recipes (`--recipe`), mixed-precision `mtq.auto_quantize` (`--auto-quantize-bits`), and an
-optional in-process MMLU gate (`--eval-mmlu-fraction`).
+Calibration delegates directly to ModelOpt's shared Megatron calibration helpers
+(``modelopt.torch.utils.plugins.megatron_calibration``).
 """
 
 from __future__ import annotations
@@ -20,10 +18,10 @@ from __future__ import annotations
 import argparse
 import copy
 import gc
+import importlib
 import math
 import os
 import sys
-import warnings
 from typing import Any
 
 import torch
@@ -38,6 +36,10 @@ import modelopt.torch.quantization as mtq
 from modelopt.recipe import ModelOptPTQRecipe, load_recipe
 from modelopt.torch.quantization.config import _default_disabled_quantizer_cfg
 from modelopt.torch.utils.plugins import megatron_generate, megatron_prefill
+from modelopt.torch.utils.plugins.megatron_calibration import (
+    get_megatron_calibration_dataloader,
+    get_megatron_calibration_forward_loop,
+)
 from modelopt.torch.utils.plugins.megatron_generate import cp_split_sequence
 
 try:
@@ -46,18 +48,6 @@ try:
 except ImportError:
     PRESET_QUANT_CFG_CHOICES = {}
     PRESET_KV_QUANT_CFG_CHOICES = {}
-
-# Optional internal quantization plugins (live in modelopt_internal, which registers choices on mtq).
-for _plugin_mod in (
-    "modelopt_internal.torch.quantization.plugins.psx_formats",
-    "modelopt_internal.torch.quantization.plugins.luts",
-    "modelopt.torch.quantization.plugins.psx_formats",
-    "modelopt.torch.quantization.plugins.luts",
-):
-    try:
-        __import__(_plugin_mod)
-    except ImportError:
-        pass
 
 from megatron.bridge import AutoBridge
 from megatron.core import parallel_state
@@ -76,9 +66,6 @@ from megatron.training.config import InferenceConfigContainer
 from megatron.training.global_vars import set_run_config
 from megatron.training.models.transforms import ModelTransformConfig
 from megatron.training.utils import print_rank_0
-from tools.post_training.dataset_utils import build_calibration_dataloader
-
-warnings.filterwarnings("ignore")
 
 KV_QUANT_CFG_CHOICES: dict[str, str] = {
     "none": "none",
@@ -90,8 +77,14 @@ KV_QUANT_CFG_CHOICES: dict[str, str] = {
 }
 
 
+def load_plugin_modules(modules: list[str] | None) -> None:
+    """Import user-specified external quantization plugin modules without hiding errors."""
+    for module_name in modules or []:
+        importlib.import_module(module_name)
+
+
 def get_quant_cfg_choices() -> dict[str, dict[str, Any]]:
-    """Build the full dictionary of supported quantization configs (presets + mtq choices)."""
+    """Build the full dictionary of supported quantization configs (mtq choices + presets)."""
     choices: dict[str, dict[str, Any]] = {}
     for name in mtq.config.choices:
         choices[name] = getattr(mtq, name)
@@ -102,7 +95,6 @@ def get_quant_cfg_choices() -> dict[str, dict[str, Any]]:
 
 def _add_quantize_options(group: argparse._ArgumentGroup) -> None:
     """Register shared PTQ, calibration, export, and validation flags on an argument group."""
-    # Source & export options (HF AutoBridge mode)
     group.add_argument(
         "--hf-model",
         type=str,
@@ -122,26 +114,33 @@ def _add_quantize_options(group: argparse._ArgumentGroup) -> None:
         "--export-hf-dir",
         type=str,
         default=None,
-        help="Optional directory to export the quantized checkpoint directly to Hugging Face format.",
+        help="Optional directory to export the quantized checkpoint to Hugging Face format.",
     )
     group.add_argument(
         "--export-vllm-fq",
         action="store_true",
         default=False,
-        help="With --export-hf-dir, fold weights into BF16 with quantizer sidecars for vLLM fake-quant.",
+        help="With --export-hf-dir, fold weights to BF16 with sidecars for vLLM fake-quant.",
     )
     group.add_argument(
         "--no-clamp-kv-scales",
         action="store_false",
         dest="clamp_kv_scales",
         default=True,
-        help="Preserve learned FP8 KV-cache scales instead of clamping to >= 1.0 during HF export.",
+        help="Preserve learned FP8 KV-cache scales instead of clamping to >= 1.0 on export.",
     )
     group.add_argument(
         "--no-moe-grouped-gemm",
         action="store_true",
         default=False,
         help="Force SequentialMLP instead of TEGroupedMLP for MoE experts.",
+    )
+    group.add_argument(
+        "--plugin-modules",
+        type=str,
+        nargs="+",
+        default=[],
+        help="Optional Python module paths to import before resolving quantization configs.",
     )
 
     # Quantization config options
@@ -150,23 +149,25 @@ def _add_quantize_options(group: argparse._ArgumentGroup) -> None:
         type=str,
         default=None,
         help=(
-            "ModelOpt PTQ recipe YAML path or builtin name (e.g. 'general/ptq/nvfp4_default-kv_fp8'). "
-            "Authoritative for quant_cfg, algorithm, and KV-cache config."
+            "ModelOpt PTQ recipe YAML path or builtin name (e.g. "
+            "'general/ptq/nvfp4_default-kv_fp8'). Authoritative for quant_cfg and KV cache."
         ),
     )
     group.add_argument(
         "--quant-cfg",
         type=str,
         default=None,
-        help="Alias for --export-quant-cfg (preset name like 'nvfp4'/'fp8' or full mtq config name).",
+        help="Alias for --export-quant-cfg (preset like 'nvfp4'/'fp8' or full mtq config name).",
     )
-    group.add_argument("--compress", action="store_true", help="Compress weights to real low-bit format.")
+    group.add_argument(
+        "--compress", action="store_true", help="Compress weights to real low-bit format."
+    )
     group.add_argument(
         "--disable-qkv-quant",
         action="store_true",
         help="Disable quantization on self-attention Q/K/V linear projections (*linear_qkv*).",
     )
-    group.add_argument("--weight-only", action="store_true", help="Disable activation quantization.")
+    group.add_argument("--weight-only", action="store_true", help="Disable activation quant.")
 
     # AutoQuantize options
     group.add_argument(
@@ -202,39 +203,15 @@ def _add_quantize_options(group: argparse._ArgumentGroup) -> None:
         help="Optional path to save/restore auto_quantize search state across runs.",
     )
 
-    # Calibration dataset options
+    # Calibration dataset options (forwarded to ModelOpt's megatron_calibration plugin)
     group.add_argument(
-        "--calib-size",
-        type=int,
-        default=1024,
-        help="Number of samples to use for PTQ calibration.",
+        "--calib-size", type=int, default=1024, help="Number of samples to use for PTQ calibration."
     )
     group.add_argument(
         "--calib-dataset-path-or-name",
         type=str,
         default="nemotron-post-training-dataset-v2",
-        help=(
-            "Calibration dataset: local file (.jsonl/.json/.parquet/.arrow), local directory "
-            "(Arrow save_to_disk, HF mirror, or shard folder), registered name, or HF Hub ID."
-        ),
-    )
-    group.add_argument(
-        "--calib-dataset-config",
-        type=str,
-        default=None,
-        help="Optional HuggingFace dataset config/subset name override for calibration.",
-    )
-    group.add_argument(
-        "--calib-dataset-split",
-        type=str,
-        default=None,
-        help="Optional split override for calibration dataset.",
-    )
-    group.add_argument(
-        "--calib-local-root",
-        type=str,
-        default=None,
-        help="Optional local HF dataset root (e.g. /hf-local) for offline combo resolution.",
+        help="Calibration dataset name, local file (.jsonl/.json/.parquet), or local directory.",
     )
     group.add_argument(
         "--calib-max-sequence-length",
@@ -243,15 +220,7 @@ def _add_quantize_options(group: argparse._ArgumentGroup) -> None:
         help="Maximum sequence length for calibration.",
     )
     group.add_argument(
-        "--calib-batch-size",
-        type=int,
-        default=1,
-        help="Batch size for calibration.",
-    )
-    group.add_argument(
-        "--calib-use-random-offset",
-        action="store_true",
-        help="Slice long calibration documents from deterministic random offsets.",
+        "--calib-batch-size", type=int, default=1, help="Batch size for calibration."
     )
     group.add_argument(
         "--no-calib-pack",
@@ -261,7 +230,7 @@ def _add_quantize_options(group: argparse._ArgumentGroup) -> None:
         help="Disable EOS-separated global-stream document packing during calibration.",
     )
 
-    # Post-quantization sanity generation & optional backup MMLU gate (Option A)
+    # Post-quantization sanity generation & optional backup MMLU gate
     group.add_argument(
         "--prompts",
         type=str,
@@ -272,7 +241,7 @@ def _add_quantize_options(group: argparse._ArgumentGroup) -> None:
         "--references",
         type=str,
         default="",
-        help="Optional expected outputs separated by '|' (must match number of prompts if set).",
+        help="Optional expected outputs separated by '|' (must match prompt count if set).",
     )
     group.add_argument(
         "--skip-generate",
@@ -290,7 +259,7 @@ def _add_quantize_options(group: argparse._ArgumentGroup) -> None:
         "--eval-mmlu-fraction",
         type=float,
         default=None,
-        help="Optional backup in-process MMLU evaluation fraction (e.g. 0.05). Disabled when unset.",
+        help="Optional backup in-process MMLU evaluation fraction (e.g. 0.05).",
     )
     group.add_argument(
         "--eval-mmlu-batch-size",
@@ -315,20 +284,52 @@ def _add_quantize_options(group: argparse._ArgumentGroup) -> None:
 def build_bridge_arg_parser() -> argparse.ArgumentParser:
     """Clean standalone CLI parser for the primary AutoBridge (--hf-model) path."""
     parser = argparse.ArgumentParser(
-        description="Post-training quantization of Hugging Face models in Megatron-LM via AutoBridge.",
+        description="Post-training quantization of HF models in Megatron-LM via AutoBridge.",
         formatter_class=argparse.ArgumentDefaultsHelpFormatter,
     )
     io_group = parser.add_argument_group("Model & Parallelism")
     io_group.add_argument("--trust-remote-code", action="store_true", default=False)
     io_group.add_argument("--tokenizer-model", type=str, default=None)
-    io_group.add_argument("--save", type=str, default=None, help="Output Megatron torch_dist checkpoint dir.")
-    io_group.add_argument("--load", type=str, default=None, help="Existing Megatron checkpoint dir (optional).")
-    io_group.add_argument("--tensor-model-parallel-size", "--tp-size", dest="tensor_model_parallel_size", type=int, default=1)
-    io_group.add_argument("--pipeline-model-parallel-size", "--pp-size", dest="pipeline_model_parallel_size", type=int, default=1)
-    io_group.add_argument("--expert-model-parallel-size", "--ep-size", dest="expert_model_parallel_size", type=int, default=1)
-    io_group.add_argument("--expert-tensor-parallel-size", "--etp-size", dest="expert_tensor_parallel_size", type=int, default=1)
-    io_group.add_argument("--context-parallel-size", "--cp-size", dest="context_parallel_size", type=int, default=1)
-    io_group.add_argument("--seq-length", type=int, default=None, help="Override model sequence length.")
+    io_group.add_argument(
+        "--save", type=str, default=None, help="Output Megatron torch_dist checkpoint dir."
+    )
+    io_group.add_argument(
+        "--load", type=str, default=None, help="Existing Megatron checkpoint dir (optional)."
+    )
+    io_group.add_argument(
+        "--tensor-model-parallel-size",
+        "--tp-size",
+        dest="tensor_model_parallel_size",
+        type=int,
+        default=1,
+    )
+    io_group.add_argument(
+        "--pipeline-model-parallel-size",
+        "--pp-size",
+        dest="pipeline_model_parallel_size",
+        type=int,
+        default=1,
+    )
+    io_group.add_argument(
+        "--expert-model-parallel-size",
+        "--ep-size",
+        dest="expert_model_parallel_size",
+        type=int,
+        default=1,
+    )
+    io_group.add_argument(
+        "--expert-tensor-parallel-size",
+        "--etp-size",
+        dest="expert_tensor_parallel_size",
+        type=int,
+        default=1,
+    )
+    io_group.add_argument(
+        "--context-parallel-size", "--cp-size", dest="context_parallel_size", type=int, default=1
+    )
+    io_group.add_argument(
+        "--seq-length", type=int, default=None, help="Override model sequence length."
+    )
     io_group.add_argument(
         "--max-position-embeddings",
         type=int,
@@ -361,11 +362,37 @@ def add_legacy_ptq_args(parser: argparse.ArgumentParser) -> argparse.ArgumentPar
 
 def validate_ptq_args(args: argparse.Namespace) -> None:
     """Validate PTQ arguments and normalize aliases."""
-    if getattr(args, "quant_cfg", None) is not None and getattr(args, "export_quant_cfg", None) is None:
+    if (
+        getattr(args, "quant_cfg", None) is not None
+        and getattr(args, "export_quant_cfg", None) is None
+    ):
         args.export_quant_cfg = args.quant_cfg
 
     if getattr(args, "num_layers_per_virtual_pipeline_stage", None) is not None:
         raise ValueError("Interleaved virtual pipeline schedule is not supported for PTQ.")
+
+    # When combining --hf-model with --load, AutoBridge.load_megatron_model() restores the
+    # model config from the checkpoint's run_config.yaml, so build-time model flags are ignored.
+    if getattr(args, "hf_model", None) is not None and getattr(args, "load", None) is not None:
+        ignored_with_load = []
+        if getattr(args, "export_default_te_spec", False):
+            ignored_with_load.append("--export-default-te-spec")
+        if getattr(args, "export_force_local_attention", False):
+            ignored_with_load.append("--export-force-local-attention")
+        if getattr(args, "export_real_quant_cfg", "None") != "None":
+            ignored_with_load.append("--export-real-quant-cfg")
+        if getattr(args, "seq_length", None) is not None:
+            ignored_with_load.append("--seq-length")
+        if getattr(args, "max_position_embeddings", None) is not None:
+            ignored_with_load.append("--max-position-embeddings")
+        if getattr(args, "no_moe_grouped_gemm", False):
+            ignored_with_load.append("--no-moe-grouped-gemm")
+        if ignored_with_load:
+            raise ValueError(
+                f"Flags {', '.join(ignored_with_load)} cannot be combined with "
+                "--hf-model --load because AutoBridge.load_megatron_model restores the "
+                "model config from the checkpoint's run_config.yaml."
+            )
 
     prompts = args.prompts.split("|")
     if args.references:
@@ -420,7 +447,9 @@ def build_quantization_config(args: argparse.Namespace) -> dict[str, Any]:
         if args.disable_qkv_quant:
             ignored.append("--disable-qkv-quant")
         if ignored:
-            print_rank_0(f"WARNING: Ignoring {', '.join(ignored)} because --recipe is authoritative.")
+            print_rank_0(
+                f"WARNING: Ignoring {', '.join(ignored)} because --recipe is authoritative."
+            )
         mtq_config = recipe.quantize.model_dump()
     else:
         choices = get_quant_cfg_choices()
@@ -455,7 +484,6 @@ def build_quantization_config(args: argparse.Namespace) -> dict[str, Any]:
         if args.weight_only:
             mtq_config["quant_cfg"].append({"quantizer_name": "*input_quantizer", "enable": False})
 
-    # Validate --compress against any enabled KV-cache quantizers in the resolved config.
     if args.compress and any(
         isinstance(entry, dict)
         and "bmm_quantizer" in str(entry.get("quantizer_name", ""))
@@ -467,7 +495,9 @@ def build_quantization_config(args: argparse.Namespace) -> dict[str, Any]:
     return mtq_config
 
 
-def _build_lm_batch_for_autoquant(input_ids: torch.Tensor, cp_group: Any) -> dict[str, torch.Tensor]:
+def _build_lm_batch_for_autoquant(
+    input_ids: torch.Tensor, cp_group: Any
+) -> dict[str, torch.Tensor]:
     """Build tokens/labels/position_ids/loss_mask for auto_quantize gradient scoring."""
     batch_size, total_len = input_ids.shape
     seq_len = total_len - 1
@@ -491,22 +521,24 @@ def _build_lm_batch_for_autoquant(input_ids: torch.Tensor, cp_group: Any) -> dic
     return batch
 
 
-def run_auto_quantize(unwrapped_model: torch.nn.Module, tokenizer: Any, args: argparse.Namespace) -> dict:
+def run_auto_quantize(
+    unwrapped_model: torch.nn.Module, tokenizer: Any, args: argparse.Namespace
+) -> dict:
     """Run mtq.auto_quantize mixed-precision search on the unwrapped Megatron model."""
-    cp_size = parallel_state.get_context_parallel_world_size() if parallel_state.is_initialized() else 1
-    # Request +1 token so input_ids[:, :-1] has exact length calib_max_sequence_length (divisible by 2*cp).
-    loader_seq_len = args.calib_max_sequence_length + 1 if cp_size > 1 else args.calib_max_sequence_length
-    calib_dataloader = build_calibration_dataloader(
-        args.calib_dataset_path_or_name,
+    cp_size = (
+        parallel_state.get_context_parallel_world_size() if parallel_state.is_initialized() else 1
+    )
+    # Request +1 token when CP > 1 so input_ids[:, :-1] has exact length calib_max_sequence_length.
+    loader_seq_len = (
+        args.calib_max_sequence_length + 1 if cp_size > 1 else args.calib_max_sequence_length
+    )
+    calib_dataloader = get_megatron_calibration_dataloader(
         tokenizer,
+        dataset_name=args.calib_dataset_path_or_name,
         num_samples=args.calib_size,
         seq_length=loader_seq_len,
         batch_size=args.calib_batch_size,
         pack=args.calib_pack,
-        use_random_offset=args.calib_use_random_offset,
-        dataset_config=args.calib_dataset_config,
-        split=args.calib_dataset_split,
-        local_root=args.calib_local_root,
     )
 
     def forward_step(model, batch):
@@ -518,8 +550,7 @@ def run_auto_quantize(unwrapped_model: torch.nn.Module, tokenizer: Any, args: ar
 
     def forward_backward_step(model, batch):
         lm_batch = _build_lm_batch_for_autoquant(
-            batch["input_ids"],
-            cp_group=get_context_parallel_group() if cp_size > 1 else None,
+            batch["input_ids"], cp_group=get_context_parallel_group() if cp_size > 1 else None
         )
         loss = model.forward(
             input_ids=lm_batch["tokens"],
@@ -539,12 +570,13 @@ def run_auto_quantize(unwrapped_model: torch.nn.Module, tokenizer: Any, args: ar
         if "parent_class" not in entry
     ]
 
-    dp_world_size = parallel_state.get_data_parallel_world_size() if parallel_state.is_initialized() else 1
+    dp_world_size = (
+        parallel_state.get_data_parallel_world_size() if parallel_state.is_initialized() else 1
+    )
     num_calib_steps = len(calib_dataloader)
     score_samples_per_step = max(dp_world_size * args.calib_batch_size, 1)
     num_score_steps = min(
-        num_calib_steps,
-        max(math.ceil(args.auto_quantize_score_size / score_samples_per_step), 1),
+        num_calib_steps, max(math.ceil(args.auto_quantize_score_size / score_samples_per_step), 1)
     )
 
     print_rank_0(
@@ -575,37 +607,9 @@ def run_auto_quantize(unwrapped_model: torch.nn.Module, tokenizer: Any, args: ar
     return search_state
 
 
-def _make_calibration_forward_loop(tokenizer: Any, args: argparse.Namespace):
-    dataloader = build_calibration_dataloader(
-        args.calib_dataset_path_or_name,
-        tokenizer,
-        num_samples=args.calib_size,
-        seq_length=args.calib_max_sequence_length,
-        batch_size=args.calib_batch_size,
-        pack=args.calib_pack,
-        use_random_offset=args.calib_use_random_offset,
-        dataset_config=args.calib_dataset_config,
-        split=args.calib_dataset_split,
-        local_root=args.calib_local_root,
-    )
-
-    def _forward_loop(model: torch.nn.Module) -> None:
-        cp_size = parallel_state.get_context_parallel_world_size() if parallel_state.is_initialized() else 1
-        cp_group = get_context_parallel_group() if cp_size > 1 else None
-        is_rank_0 = not dist.is_initialized() or dist.get_rank() == 0
-        for sample in tqdm(dataloader, disable=not is_rank_0):
-            if cp_size > 1:
-                input_ids, position_ids = cp_split_sequence(sample["input_ids"], cp_group)
-                megatron_prefill(
-                    model, input_ids, position_ids=position_ids, skip_return_logits=True
-                )
-            else:
-                megatron_prefill(model, sample["input_ids"], skip_return_logits=True)
-
-    return _forward_loop
-
-
-def _run_sanity_generate(unwrapped_model: torch.nn.Module, tokenizer: Any, args: argparse.Namespace) -> None:
+def _run_sanity_generate(
+    unwrapped_model: torch.nn.Module, tokenizer: Any, args: argparse.Namespace
+) -> None:
     prompts = args.prompts.split("|")
     references = args.references.split("|") if args.references else [None] * len(prompts)
     unwrapped_model.eval()
@@ -622,11 +626,14 @@ def _run_sanity_generate(unwrapped_model: torch.nn.Module, tokenizer: Any, args:
         print_rank_0(f"Prompt {idx + 1}: {prompt}\nGenerated: {generated_texts}")
         if references[idx] is not None:
             assert references[idx] == generated_texts[0], (
-                f"Mismatch for prompt {idx}: expected {references[idx]!r}, got {generated_texts[0]!r}"
+                f"Mismatch for prompt {idx}: expected {references[idx]!r}, "
+                f"got {generated_texts[0]!r}"
             )
 
 
-def _run_optional_mmlu(unwrapped_model: torch.nn.Module, tokenizer: Any, args: argparse.Namespace) -> None:
+def _run_optional_mmlu(
+    unwrapped_model: torch.nn.Module, tokenizer: Any, args: argparse.Namespace
+) -> None:
     from modelopt.torch.utils.plugins import megatron_mmlu
 
     unwrapped_model.eval()
@@ -638,40 +645,18 @@ def _run_optional_mmlu(unwrapped_model: torch.nn.Module, tokenizer: Any, args: a
             fraction=args.eval_mmlu_fraction,
             batch_size=args.eval_mmlu_batch_size,
         )
-    if (not dist.is_initialized() or dist.get_rank() == 0) and args.eval_mmlu_lower_bound is not None:
-        assert avg > args.eval_mmlu_lower_bound, (
-            f"MMLU accuracy {avg:.4f} below lower bound {args.eval_mmlu_lower_bound}"
-        )
+    if (not dist.is_initialized() or dist.get_rank() == 0) and (
+        args.eval_mmlu_lower_bound is not None
+    ):
+        assert (
+            avg > args.eval_mmlu_lower_bound
+        ), f"MMLU accuracy {avg:.4f} below lower bound {args.eval_mmlu_lower_bound}"
 
 
 def _load_via_autobridge(args: argparse.Namespace):
     from transformers import AutoTokenizer
 
-    bridge = AutoBridge.from_hf_pretrained(
-        args.hf_model, trust_remote_code=args.trust_remote_code
-    )
-    model_config = bridge.get_model_config()
-    model_config.transformer.tensor_model_parallel_size = args.tensor_model_parallel_size
-    model_config.transformer.pipeline_model_parallel_size = args.pipeline_model_parallel_size
-    model_config.transformer.expert_model_parallel_size = args.expert_model_parallel_size
-    model_config.transformer.expert_tensor_parallel_size = args.expert_tensor_parallel_size
-    model_config.transformer.context_parallel_size = args.context_parallel_size
-    model_config.transformer.pipeline_dtype = torch.bfloat16
-    model_config.transformer.gradient_accumulation_fusion = False
-    if args.seq_length is not None:
-        model_config.seq_length = args.seq_length
-    elif getattr(args, "max_position_embeddings", None) is not None:
-        model_config.seq_length = args.max_position_embeddings
-    if args.no_moe_grouped_gemm:
-        model_config.transformer.moe_grouped_gemm = False
-
-    model_config.transformations = ModelTransformConfig(
-        default_te_spec=args.export_default_te_spec,
-        force_local_attention=args.export_force_local_attention,
-        real_quant_cfg=args.export_real_quant_cfg,
-        moe_grouped_gemm=not args.no_moe_grouped_gemm,
-    )
-
+    bridge = AutoBridge.from_hf_pretrained(args.hf_model, trust_remote_code=args.trust_remote_code)
     if args.load is not None:
         model = bridge.load_megatron_model(
             args.load,
@@ -685,6 +670,27 @@ def _load_via_autobridge(args: argparse.Namespace):
             wrap_with_ddp=False,
         )
     else:
+        model_config = bridge.get_model_config()
+        model_config.transformer.tensor_model_parallel_size = args.tensor_model_parallel_size
+        model_config.transformer.pipeline_model_parallel_size = args.pipeline_model_parallel_size
+        model_config.transformer.expert_model_parallel_size = args.expert_model_parallel_size
+        model_config.transformer.expert_tensor_parallel_size = args.expert_tensor_parallel_size
+        model_config.transformer.context_parallel_size = args.context_parallel_size
+        model_config.transformer.pipeline_dtype = torch.bfloat16
+        model_config.transformer.gradient_accumulation_fusion = False
+        if args.seq_length is not None:
+            model_config.seq_length = args.seq_length
+        elif getattr(args, "max_position_embeddings", None) is not None:
+            model_config.seq_length = args.max_position_embeddings
+        if args.no_moe_grouped_gemm:
+            model_config.transformer.moe_grouped_gemm = False
+
+        model_config.transformations = ModelTransformConfig(
+            default_te_spec=args.export_default_te_spec,
+            force_local_attention=args.export_force_local_attention,
+            real_quant_cfg=args.export_real_quant_cfg,
+            moe_grouped_gemm=not args.no_moe_grouped_gemm,
+        )
         model = bridge.get_model(model_config, load_weights=True, wrap_with_ddp=False)
 
     tokenizer_src = args.tokenizer_model or args.hf_model
@@ -697,8 +703,6 @@ def _load_via_autobridge(args: argparse.Namespace):
 def _load_via_megatron_checkpoint(args: argparse.Namespace):
     from transformers import AutoTokenizer
 
-    # Only force moe_grouped_gemm=False when explicitly requested or using legacy local spec
-    # that cannot run grouped GEMMs; preserve moe_grouped_gemm=True for --export-default-te-spec.
     if (
         args.no_moe_grouped_gemm
         and hasattr(args, "moe_grouped_gemm")
@@ -747,14 +751,13 @@ def _has_enabled_quantizer(model: list) -> bool:
     return local
 
 
-def _export_to_hf(
-    bridge: AutoBridge | None,
-    model: list,
-    args: argparse.Namespace,
-) -> None:
+def _export_to_hf(bridge: AutoBridge | None, model: list, args: argparse.Namespace) -> None:
     if bridge is None:
         if not args.tokenizer_model:
-            raise ValueError("--export-hf-dir without --hf-model requires --tokenizer-model pointing to an HF config.")
+            raise ValueError(
+                "--export-hf-dir without --hf-model requires --tokenizer-model "
+                "pointing to a Hugging Face config."
+            )
         bridge = AutoBridge.from_hf_pretrained(
             args.tokenizer_model, trust_remote_code=getattr(args, "trust_remote_code", False)
         )
@@ -765,20 +768,18 @@ def _export_to_hf(
         bridge.save_hf_pretrained(model, args.export_hf_dir)
     else:
         bridge.save_hf_pretrained_modelopt(
-            model,
-            args.export_hf_dir,
-            clamp_kv_cache_scales=args.clamp_kv_scales,
+            model, args.export_hf_dir, clamp_kv_cache_scales=args.clamp_kv_scales
         )
     print_rank_0(f"Exported Hugging Face checkpoint to {args.export_hf_dir}")
 
 
 def main(argv: list[str] | None = None) -> None:
     raw_argv = sys.argv[1:] if argv is None else argv
-    # Route to clean AutoBridge CLI when --hf-model is given; otherwise use Megatron CLI for --load.
     use_autobridge = any(tok == "--hf-model" or tok.startswith("--hf-model=") for tok in raw_argv)
 
     if use_autobridge:
         args = build_bridge_arg_parser().parse_args(raw_argv)
+        load_plugin_modules(args.plugin_modules)
         validate_ptq_args(args)
         bridge, model, tokenizer = _load_via_autobridge(args)
     else:
@@ -790,6 +791,7 @@ def main(argv: list[str] | None = None) -> None:
                 "no_load_optim": True,
             },
         )
+        load_plugin_modules(args.plugin_modules)
         validate_ptq_args(args)
         bridge, model, tokenizer, args = _load_via_megatron_checkpoint(args)
 
@@ -808,10 +810,19 @@ def main(argv: list[str] | None = None) -> None:
         mtq_config = build_quantization_config(args)
 
         if not mtq.need_calibration(mtq_config):
-            print_rank_0("Dynamic or weight-only config detected; skipping calibration forward pass.")
+            print_rank_0(
+                "Dynamic or weight-only config detected; skipping calibration forward pass."
+            )
             forward_loop = None
         else:
-            forward_loop = _make_calibration_forward_loop(tokenizer, args)
+            forward_loop = get_megatron_calibration_forward_loop(
+                tokenizer,
+                dataset_name=args.calib_dataset_path_or_name,
+                num_samples=args.calib_size,
+                seq_length=args.calib_max_sequence_length,
+                batch_size=args.calib_batch_size,
+                pack=args.calib_pack,
+            )
 
         if hasattr(unwrapped_model, "calibration_mode"):
             unwrapped_model.calibration_mode = True
