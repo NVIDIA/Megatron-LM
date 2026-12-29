@@ -14,6 +14,10 @@ from torch.utils.data import DataLoader, Dataset
 from megatron.core.rerun_state_machine import RerunDataIterator, RerunMode
 from megatron.training import arguments
 from megatron.training import training as training_mod
+from megatron.training.datasets.data_samplers import (
+    MegatronPretrainingRandomSampler,
+    MegatronPretrainingSampler,
+)
 from megatron.training.datasets.prefetch import (
     PrefetchIterator,
     enable_batch_prefetch,
@@ -98,17 +102,64 @@ class _OpaqueIteratorWrapper:
         return idx, vals
 
 
+class _RandomBatchSampler:
+    """Custom batch sampler drawing indices from parent CPU RNG (unsafe for read-ahead)."""
+
+    def __init__(self, size: int, num_batches: int) -> None:
+        self.size = size
+        self.num_batches = num_batches
+
+    def __iter__(self):
+        for _ in range(self.num_batches):
+            yield [int(torch.randint(0, self.size, (1,)).item())]
+
+    def __len__(self) -> int:
+        return self.num_batches
+
+
 def _make_loader(
-    consumed_samples: int, num_workers: int, random_dataset: bool = True
+    consumed_samples: int,
+    num_workers: int,
+    random_dataset: bool = True,
+    *,
+    dataloader_type: str = "single",
+    dataset_size: int = 20,
+    generator: torch.Generator | None = None,
+    use_default_generator: bool = False,
+    persistent_workers: bool = False,
 ) -> DataLoader:
-    generator = torch.Generator()
-    generator.manual_seed(0)
-    dataset = _RandomSampleDataset(20) if random_dataset else _DeterministicSampleDataset(20)
+    if not use_default_generator and generator is None:
+        generator = torch.Generator()
+        generator.manual_seed(0)
+    dataset = (
+        _RandomSampleDataset(dataset_size)
+        if random_dataset
+        else _DeterministicSampleDataset(dataset_size)
+    )
+    if dataloader_type == "cyclic":
+        batch_sampler = MegatronPretrainingRandomSampler(
+            dataset=dataset,
+            total_samples=dataset_size,
+            consumed_samples=consumed_samples,
+            micro_batch_size=1,
+            data_parallel_rank=0,
+            data_parallel_size=1,
+            data_sharding=False,
+        )
+    else:
+        batch_sampler = MegatronPretrainingSampler(
+            total_samples=dataset_size,
+            consumed_samples=consumed_samples,
+            micro_batch_size=1,
+            data_parallel_rank=0,
+            data_parallel_size=1,
+        )
     return DataLoader(
         dataset,
-        batch_sampler=[[i] for i in range(consumed_samples, 20)],
+        batch_sampler=batch_sampler,
         num_workers=num_workers,
         generator=generator,
+        persistent_workers=persistent_workers if num_workers > 0 else False,
     )
 
 
@@ -121,9 +172,13 @@ def _make_dataloader_iterator(
     source_kind: str, consumed_samples: int, num_workers: int = 0
 ) -> RerunDataIterator:
     if source_kind == "single":
-        source = iter(_make_loader(consumed_samples, num_workers))
+        source = iter(_make_loader(consumed_samples, num_workers, dataloader_type="single"))
     elif source_kind == "cyclic":
-        source = iter(training_mod.cyclic_iter(_make_loader(consumed_samples, num_workers)))
+        source = iter(
+            training_mod.cyclic_iter(
+                _make_loader(consumed_samples, num_workers, dataloader_type="cyclic")
+            )
+        )
     elif source_kind == "external_map":
         source = map(lambda batch: batch, _make_loader(consumed_samples, num_workers=0))
     elif source_kind == "external_wrapper_obj":
@@ -382,11 +437,156 @@ class TestEnableAndPrefetchBatches:
         )
         enable_batch_prefetch(rerun_iterator)
         assert isinstance(rerun_iterator.iterable, PrefetchIterator)
-        batch = next(rerun_iterator)
-        assert batch[0].item() == 0
+        first = next(rerun_iterator)
         prefetch_batches(rerun_iterator)
-        next_batch = next(rerun_iterator)
-        assert next_batch[0].item() == 1
+        second = next(rerun_iterator)
+        if dataloader_type == "single":
+            assert first[0].item() == 0
+            assert second[0].item() == 1
+        else:
+            assert first[0].item() != second[0].item()
+
+    def test_multi_worker_random_batch_sampler_with_validation_is_not_wrapped(self):
+        def _run(enable_prefetch: bool):
+            torch.manual_seed(1234)
+            own_gen = torch.Generator()
+            own_gen.manual_seed(0)
+            train_loader = DataLoader(
+                _DeterministicSampleDataset(1000),
+                batch_sampler=_RandomBatchSampler(size=1000, num_batches=10),
+                num_workers=1,
+                generator=own_gen,
+            )
+            valid_loader = _make_loader(consumed_samples=0, num_workers=0, random_dataset=True)
+            train_iter = RerunDataIterator(iter(train_loader))
+            valid_iter = iter(valid_loader)
+            if enable_prefetch:
+                with pytest.warns(UserWarning, match="supports_batch_prefetch"):
+                    enable_batch_prefetch(train_iter)
+                assert not isinstance(train_iter.iterable, PrefetchIterator)
+
+            train_samples = []
+            valid_samples = []
+            for _ in range(3):
+                train_samples.extend(next(train_iter)[0].item() for _ in range(2))
+                if enable_prefetch:
+                    prefetch_batches(train_iter)
+                valid_samples.append(next(valid_iter)[1].clone())
+            return train_samples, valid_samples, torch.get_rng_state()
+
+        off_train, off_valid, off_rng = _run(enable_prefetch=False)
+        on_train, on_valid, on_rng = _run(enable_prefetch=True)
+        assert on_train == off_train
+        for off_v, on_v in zip(off_valid, on_valid):
+            assert torch.equal(on_v, off_v)
+        assert torch.equal(on_rng, off_rng)
+
+    @pytest.mark.parametrize("generator", [None, torch.default_generator])
+    def test_cyclic_default_generator_epoch_wrap_is_not_wrapped(self, generator):
+        def _run(enable_prefetch: bool):
+            torch.manual_seed(1234)
+            loader = _make_loader(
+                consumed_samples=0,
+                num_workers=1,
+                random_dataset=False,
+                dataloader_type="cyclic",
+                dataset_size=4,
+                generator=generator,
+                use_default_generator=generator is None,
+            )
+            train_iter = RerunDataIterator(iter(training_mod.cyclic_iter(loader)))
+            if enable_prefetch:
+                with pytest.warns(UserWarning, match="supports_batch_prefetch"):
+                    enable_batch_prefetch(train_iter)
+                assert not isinstance(train_iter.iterable, PrefetchIterator)
+
+            batches = []
+            parent_draws = []
+            for _ in range(3):
+                batches.extend(next(train_iter)[0].item() for _ in range(2))
+                if enable_prefetch:
+                    prefetch_batches(train_iter)
+                parent_draws.append(torch.randint(0, 10**6, (4,)))
+            return batches, parent_draws, torch.get_rng_state()
+
+        off_batches, off_draws, off_rng = _run(enable_prefetch=False)
+        on_batches, on_draws, on_rng = _run(enable_prefetch=True)
+        assert on_batches == off_batches
+        for off_d, on_d in zip(off_draws, on_draws):
+            assert torch.equal(on_d, off_d)
+        assert torch.equal(on_rng, off_rng)
+
+    @pytest.mark.parametrize(
+        ("dataloader_type", "persistent_workers"),
+        [("single", False), ("cyclic", False), ("cyclic", True)],
+    )
+    def test_safe_repo_loader_preserves_batches_and_parent_rng_with_validation_and_epoch_wrap(
+        self, dataloader_type, persistent_workers
+    ):
+        def _run(enable_prefetch: bool):
+            torch.manual_seed(1234)
+            train_loader = _make_loader(
+                consumed_samples=0,
+                num_workers=1,
+                random_dataset=True,
+                dataloader_type=dataloader_type,
+                dataset_size=4 if dataloader_type == "cyclic" else 12,
+                persistent_workers=persistent_workers,
+            )
+            valid_loader = _make_loader(consumed_samples=0, num_workers=0, random_dataset=True)
+            train_source = (
+                training_mod.cyclic_iter(train_loader)
+                if dataloader_type == "cyclic"
+                else train_loader
+            )
+            train_iter = RerunDataIterator(iter(train_source))
+            valid_iter = iter(valid_loader)
+            if enable_prefetch:
+                enable_batch_prefetch(train_iter)
+                assert isinstance(train_iter.iterable, PrefetchIterator)
+
+            train_batches = []
+            valid_batches = []
+            parent_draws = []
+            # 3 steps x 2 microbatches = 6 batches, crossing epoch 0 -> 1 for cyclic (size 4).
+            for _ in range(3):
+                for _ in range(2):
+                    idx, vals = next(train_iter)
+                    train_batches.append((idx.item(), vals.clone()))
+                if enable_prefetch:
+                    prefetch_batches(train_iter)
+                valid_batches.append(next(valid_iter)[1].clone())
+                parent_draws.append(torch.randint(0, 10**6, (4,)))
+            return train_batches, valid_batches, parent_draws, torch.get_rng_state()
+
+        off_train, off_valid, off_draws, off_rng = _run(enable_prefetch=False)
+        on_train, on_valid, on_draws, on_rng = _run(enable_prefetch=True)
+        for (off_idx, off_vals), (on_idx, on_vals) in zip(off_train, on_train):
+            assert on_idx == off_idx
+            assert torch.equal(on_vals, off_vals)
+        for off_v, on_v in zip(off_valid, on_valid):
+            assert torch.equal(on_v, off_v)
+        for off_d, on_d in zip(off_draws, on_draws):
+            assert torch.equal(on_d, off_d)
+        assert torch.equal(on_rng, off_rng)
+
+    @pytest.mark.parametrize("dataloader_type", ["single", "cyclic"])
+    def test_allow_repo_dataloaders_false_requires_explicit_opt_in(self, dataloader_type):
+        rerun_iterator = _make_dataloader_iterator(
+            dataloader_type, consumed_samples=0, num_workers=1
+        )
+        with pytest.warns(UserWarning, match="supports_batch_prefetch"):
+            enable_batch_prefetch(rerun_iterator, allow_repo_dataloaders=False)
+        assert not isinstance(rerun_iterator.iterable, PrefetchIterator)
+
+        opted_in = RerunDataIterator(CountingSource(range(4)))
+        enable_batch_prefetch(opted_in, allow_repo_dataloaders=False)
+        assert isinstance(opted_in.iterable, PrefetchIterator)
+
+        stateful = RerunDataIterator(StatefulSource(range(4)))
+        with pytest.warns(UserWarning, match="save_state"):
+            enable_batch_prefetch(stateful, allow_repo_dataloaders=False)
+        assert not isinstance(stateful.iterable, PrefetchIterator)
 
     def test_model_chunks_with_distinct_sources_are_each_prefetched(self):
         sources = [CountingSource(range(10)), CountingSource(range(10, 20))]

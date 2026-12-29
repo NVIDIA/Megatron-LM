@@ -8,12 +8,18 @@ import warnings
 from collections import deque
 from typing import Any, Iterator, TypeVar
 
+import torch
 from torch.utils.data import DataLoader
 from torch.utils.data.dataloader import _MultiProcessingDataLoaderIter
 
 from megatron.core.rerun_state_machine import RerunDataIterator
+from megatron.training.datasets.data_samplers import (
+    MegatronPretrainingRandomSampler,
+    MegatronPretrainingSampler,
+)
 
 DataT = TypeVar("DataT")
+_SAFE_REPO_BATCH_SAMPLERS = (MegatronPretrainingSampler, MegatronPretrainingRandomSampler)
 
 
 class PrefetchIterator(Iterator[DataT]):
@@ -66,8 +72,16 @@ def _rerun_iterators(data_iterator: Any) -> list[RerunDataIterator]:
     return [it for it in iterators if isinstance(it, RerunDataIterator)]
 
 
-def _is_multi_worker_cyclic_iter(source: Any) -> bool:
-    """Return True if `source` is `training.cyclic_iter` wrapping a multi-worker `DataLoader`."""
+def _is_safe_repo_single_iter(source: Any) -> bool:
+    """Return True if `source` is a multi-worker iterator over a known-safe repo sampler."""
+    return (
+        type(source) is _MultiProcessingDataLoaderIter
+        and type(getattr(source, "_index_sampler", None)) in _SAFE_REPO_BATCH_SAMPLERS
+    )
+
+
+def _is_safe_repo_cyclic_iter(source: Any) -> bool:
+    """Return True if `source` is `training.cyclic_iter` over a known-safe repo `DataLoader`."""
     if not inspect.isgenerator(source) or source.gi_frame is None:
         return False
     training_mod = sys.modules.get("megatron.training.training")
@@ -76,34 +90,41 @@ def _is_multi_worker_cyclic_iter(source: Any) -> bool:
         return False
     iterable = source.gi_frame.f_locals.get("iterable")
     return (
-        isinstance(iterable, DataLoader)
-        and type(iterable).__iter__ is DataLoader.__iter__
+        type(iterable) is DataLoader
         and iterable.num_workers > 0
+        and iterable.generator is not None
+        and iterable.generator is not torch.default_generator
+        and type(iterable.batch_sampler) in _SAFE_REPO_BATCH_SAMPLERS
         and not hasattr(iterable, "save_state")
     )
 
 
-def _supports_batch_prefetch(source: Any) -> bool:
+def _supports_batch_prefetch(source: Any, *, allow_repo_dataloaders: bool = True) -> bool:
     """Return True only for sources known or declared safe for cross-step read-ahead."""
-    if type(source) is _MultiProcessingDataLoaderIter:
+    if bool(getattr(source, "supports_batch_prefetch", False)):
         return True
-    if _is_multi_worker_cyclic_iter(source):
-        return True
-    return bool(getattr(source, "supports_batch_prefetch", False))
+    if not allow_repo_dataloaders:
+        return False
+    return _is_safe_repo_single_iter(source) or _is_safe_repo_cyclic_iter(source)
 
 
-def enable_batch_prefetch(data_iterator: Any) -> None:
+def enable_batch_prefetch(data_iterator: Any, *, allow_repo_dataloaders: bool = True) -> None:
     """Wrap the source of each training `RerunDataIterator` in a `PrefetchIterator`.
 
     The wrapper sits below the `RerunDataIterator`, so its replay buffer only holds the batches a
     step consumed. Iterators sharing a source share one wrapper. Sources that checkpoint their own
-    position (`save_state`) are left alone, as are in-process `DataLoader`s (`num_workers == 0`)
-    and opaque external iterators (wrappers, transforms, custom generators) unless they opt in with
-    `supports_batch_prefetch = True`: reading ahead in the parent process would advance
-    checkpointed iterator or process RNG state past unconsumed batches.
+    position (`save_state`) are left alone. When `allow_repo_dataloaders` is True, multi-worker
+    PyTorch `DataLoader`s built with Megatron's deterministic samplers (and a dedicated generator
+    for `cyclic_iter`) are wrapped automatically. External or custom iterators are left alone
+    unless they explicitly opt in with `supports_batch_prefetch = True`: reading ahead in the
+    parent process can otherwise advance checkpointed iterator or parent RNG state past unconsumed
+    batches.
 
     Args:
         data_iterator: The training data iterator, a list of them (one per model chunk), or None.
+        allow_repo_dataloaders: Whether to automatically wrap known-safe repository multi-worker
+            `DataLoader` iterators without requiring `supports_batch_prefetch = True`. Pass False
+            for `dataloader_type="external"`.
     """
     wrapper_of_source: dict[int, PrefetchIterator] = {}
     for rerun_iterator in _rerun_iterators(data_iterator):
@@ -117,12 +138,12 @@ def enable_batch_prefetch(data_iterator: Any) -> None:
                 stacklevel=2,
             )
             continue
-        if not _supports_batch_prefetch(source):
+        if not _supports_batch_prefetch(source, allow_repo_dataloaders=allow_repo_dataloaders):
             warnings.warn(
-                "prefetch_next_step_batches is ignored for this data iterator; only multi-worker "
-                "PyTorch DataLoaders (num_workers > 0) or external iterators with "
-                "supports_batch_prefetch=True are wrapped, to preserve checkpoint-restart RNG "
-                "determinism.",
+                "prefetch_next_step_batches is ignored for this data iterator; only known-safe "
+                "multi-worker repository DataLoaders (num_workers > 0 with Megatron samplers and "
+                "a dedicated generator for cyclic_iter) or external iterators with "
+                "supports_batch_prefetch=True are wrapped, to preserve parent RNG determinism.",
                 stacklevel=2,
             )
             continue

@@ -1897,7 +1897,11 @@ def pretrain(
             if not build_train:
                 train_data_iterator = None
             elif cfg_container.train.prefetch_next_step_batches:
-                enable_batch_prefetch(train_data_iterator)
+                enable_batch_prefetch(
+                    train_data_iterator,
+                    allow_repo_dataloaders=cfg_container.data.dataloader.dataloader_type
+                    != "external",
+                )
     else:
         # Caller-managed training data with no datasets at all (e.g. RL rollouts).
         # The flags follow the hooks: train when there are iterations, validate only when
