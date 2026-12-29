@@ -8,7 +8,6 @@ from unittest.mock import patch
 
 import pytest
 import torch
-from tests.unit_tests.test_utilities import Utils
 
 from megatron.core.dist_checkpointing.mapping import ShardedTensor
 from megatron.core.dist_checkpointing.optimizer import get_param_id_to_sharded_param_map
@@ -18,6 +17,7 @@ from megatron.core.tensor_parallel.random import model_parallel_cuda_manual_seed
 from megatron.core.transformer.enums import AttnMaskType
 from megatron.core.transformer.identity_op import IdentityOp
 from megatron.core.transformer.transformer_config import MLATransformerConfig
+from tests.unit_tests.test_utilities import Utils
 
 if HAVE_TE:
     import transformer_engine.common.recipe as te_recipe

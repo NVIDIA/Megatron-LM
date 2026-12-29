@@ -5,7 +5,6 @@ from unittest.mock import patch
 
 import pytest
 import torch
-from tests.unit_tests.test_utilities import Utils
 
 from megatron.core.process_groups_config import ProcessGroupCollection
 from megatron.core.tensor_parallel.random import model_parallel_cuda_manual_seed
@@ -34,6 +33,7 @@ from megatron.core.transformer.experimental_attention_variant.dsa import (
     fused_qk_topk_naive,
 )
 from megatron.core.transformer.transformer_config import MLATransformerConfig
+from tests.unit_tests.test_utilities import Utils
 
 try:
     from fast_hadamard_transform import hadamard_transform as _hadamard_transform

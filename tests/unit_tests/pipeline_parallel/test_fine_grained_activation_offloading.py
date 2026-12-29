@@ -11,7 +11,6 @@ from typing import Dict, List, Optional, Tuple
 import pytest
 import torch
 import torch.nn.functional as F
-from tests.unit_tests.test_utilities import Utils
 
 from megatron.core._rank_utils import safe_get_rank
 from megatron.core.models.gpt.gpt_layer_specs import get_gpt_layer_with_transformer_engine_spec
@@ -35,6 +34,7 @@ from megatron.core.transformer.enums import AttnBackend
 from megatron.core.transformer.moe.fused_a2a import reset_hybrid_ep_buffer
 from megatron.core.transformer.transformer_config import MLATransformerConfig, TransformerConfig
 from megatron.core.utils import is_te_min_version
+from tests.unit_tests.test_utilities import Utils
 
 # Tolerance for memory expectation check (GPU allocator jitter etc).
 EPSILON = 0.30

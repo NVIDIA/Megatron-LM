@@ -75,12 +75,12 @@ def test_packed_indexer_metadata_and_loss_replay():
 def test_async_context_parallel_collectives_replay():
     """Launch/wait preserves autograd and bit-exact NCCL replay under the suite's Ring policy."""
     import torch.distributed as dist
-    from tests.unit_tests.test_utilities import Utils
 
     from megatron.core.tensor_parallel.mappings import (
         async_gather_from_sequence_parallel_region,
         async_reduce_scatter_along_first_dim,
     )
+    from tests.unit_tests.test_utilities import Utils
 
     Utils.initialize_model_parallel(tensor_model_parallel_size=1, pipeline_model_parallel_size=1)
     try:
