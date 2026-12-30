@@ -227,7 +227,7 @@ def test_reset_gtp_gather_residency_clears_stamps_and_rewinds_cursors(monkeypatc
     cache = gtp.get_global_GTP_cache()
     buf = object()
     param = SimpleNamespace(ag_event=SimpleNamespace(wait=lambda: None))
-    cache.stamp(buf, param, True, ordered=True)
+    cache.stamp(buf, param, True, is_async=True)
     assert id(buf) in cache._stamps
 
     plan_fwd = gtp._PrefetchPlan()
@@ -247,8 +247,8 @@ def test_reset_gtp_gather_residency_clears_stamps_and_rewinds_cursors(monkeypatc
     assert gtp._COLD_START_DUE == {"fwd": True, "bwd": True}
 
 
-def test_stamp_ordered_skips_ag_event_wait_for_sync_gather():
-    """Sync overwrite waits on ag_event only when the previous stamp was async (ordered=True)."""
+def test_stamp_is_async_skips_ag_event_wait_for_sync_gather():
+    """Sync overwrite waits on ag_event only when the previous stamp was async (is_async=True)."""
     from types import SimpleNamespace
 
     from megatron.core.tensor_parallel.generalized_tensor_parallelism import GTPWeightCache
@@ -262,18 +262,18 @@ def test_stamp_ordered_skips_ag_event_wait_for_sync_gather():
     p_next = SimpleNamespace(ag_event=SimpleNamespace(wait=lambda: waits.append("next")))
 
     # Sync gather followed by sync overwrite: must NOT wait on p_sync.ag_event.
-    cache.stamp(buf, p_sync, True, ordered=False)
-    cache.stamp(buf, p_next, True, ordered=False)
+    cache.stamp(buf, p_sync, True, is_async=False)
+    cache.stamp(buf, p_next, True, is_async=False)
     assert waits == []
 
     # Async gather followed by sync overwrite: MUST wait on p_async.ag_event.
-    cache.stamp(buf, p_async, True, ordered=True)
-    cache.stamp(buf, p_next, True, ordered=False)
+    cache.stamp(buf, p_async, True, is_async=True)
+    cache.stamp(buf, p_next, True, is_async=False)
     assert waits == ["async"]
 
 
 def test_get_prefetched_weight_skips_ag_event_wait_for_sync_resident_read(monkeypatch):
-    """Resident read of a synchronous gather (ordered=False) must not wait on ag_event."""
+    """Resident read of a synchronous gather (is_async=False) must not wait on ag_event."""
     from types import SimpleNamespace
 
     import torch
@@ -301,12 +301,12 @@ def test_get_prefetched_weight_skips_ag_event_wait_for_sync_resident_read(monkey
         _ag_ticket_fwd=ticket,
     )
 
-    cache.stamp(tensor, fake_param, True, ordered=False)
+    cache.stamp(tensor, fake_param, True, is_async=False)
     out = gtp.GTPShardedParam._get_prefetched_weight(fake_param, fwd=True)
     assert torch.equal(out, tensor)
     assert waits == []
 
-    cache.stamp(tensor, fake_param, True, ordered=True)
+    cache.stamp(tensor, fake_param, True, is_async=True)
     out = gtp.GTPShardedParam._get_prefetched_weight(fake_param, fwd=True)
     assert torch.equal(out, tensor)
     assert waits == ["wait"]

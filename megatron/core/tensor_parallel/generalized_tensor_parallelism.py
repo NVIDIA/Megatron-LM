@@ -1916,7 +1916,7 @@ class GTPShardedParam(torch.nn.Parameter):
         if not recompute and self._residency_enabled():
             # Residency: the buffers now hold this gather; a BF16 one serves both directions.
             direction = None if isinstance(dtypes[0], torch.dtype) else fwd
-            cache.stamp(out_buffers[0], self, direction, ordered=async_op)
+            cache.stamp(out_buffers[0], self, direction, is_async=async_op)
 
         # 3. Communicate.
         gtp_remat_group = self._cached_gtp_remat_group
@@ -2092,7 +2092,7 @@ class GTPShardedParam(torch.nn.Parameter):
             self._wait_param_gather()
         # Skip ag_event.wait() for sync (on-demand) gathers, which never record ag_event.
         stamp = get_global_GTP_cache().stamp_of(self, fwd) if self._residency_enabled() else None
-        if stamp is None or stamp.ordered:
+        if stamp is None or stamp.is_async:
             self.ag_event.wait()
 
         # Retrieve prefetched results from cache
@@ -2145,7 +2145,7 @@ class GTPShardedParam(torch.nn.Parameter):
             self._wait_param_gather()
         self._already_ag_drained = True
         stamp = get_global_GTP_cache().stamp_of(self, fwd) if self._residency_enabled() else None
-        if stamp is None or stamp.ordered:
+        if stamp is None or stamp.is_async:
             self.ag_event.wait()
 
         cache = get_global_GTP_cache()
@@ -2973,11 +2973,11 @@ class _TicketSlot:
 
 
 class _GatherStamp(NamedTuple):
-    """Buffer residency: ``param`` in ``direction`` (None: both, BF16); ``ordered`` iff async."""
+    """Buffer residency: ``param`` in ``direction`` (None: both, BF16); ``is_async`` iff async."""
 
     param: "GTPShardedParam"
     direction: Optional[bool]
-    ordered: bool = True
+    is_async: bool = True
 
 
 def _holds_gather(stamp: Optional[_GatherStamp], param, fwd: bool) -> bool:
@@ -3156,15 +3156,15 @@ class GTPWeightCache:
     # grouped weight's tickets are always reserved, filled and released together, expert by
     # expert, and its cache keys differ only in expert_idx, so expert k's buffer is shared with
     # another group's exactly when the anchors' buffers are: the anchor's stamp stands for all.
-    def stamp(self, buffer, param, direction, ordered: bool) -> None:
+    def stamp(self, buffer, param, direction, is_async: bool) -> None:
         """Record that ``buffer`` now holds ``param``'s gather (``direction`` None: both).
-        Unless ``ordered`` (async: queued behind the previous gather on the chain's AG stream),
+        Unless ``is_async`` (queued behind the previous gather on the chain's AG stream),
         first wait for the previous holder's in-flight gather.
         """
         previous = self._stamps.get(id(buffer))
-        if not ordered and previous is not None and previous.ordered:
+        if not is_async and previous is not None and previous.is_async:
             previous.param.ag_event.wait()
-        self._stamps[id(buffer)] = _GatherStamp(param, direction, ordered)
+        self._stamps[id(buffer)] = _GatherStamp(param, direction, is_async)
 
     def _slot(self, param, fwd: bool) -> Optional[_TicketSlot]:
         return self._slots.get(param._ag_ticket_fwd if fwd else param._ag_ticket_bwd)
