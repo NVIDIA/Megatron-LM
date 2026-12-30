@@ -1134,7 +1134,10 @@ class _VocabParallelSelectiveLogProbs(torch.autograd.Function):
             chunk_fp32 = logits_2d[s:e].to(torch.float32, copy=True)
             row_log_softmax = torch.nn.functional.log_softmax(chunk_fp32, dim=-1)
             row_max, row_argmax = chunk_fp32.max(dim=-1, keepdim=True)
-            local_lse[s:e] = (row_max - row_log_softmax.gather(-1, row_argmax)).squeeze(-1)
+            # An entirely masked shard has zero mass. Its local log_softmax is NaN,
+            # but its contribution to the cross-rank logsumexp must be -inf.
+            lse = row_max - row_log_softmax.gather(-1, row_argmax)
+            local_lse[s:e] = torch.where(row_max.isneginf(), row_max, lse).squeeze(-1)
             raw_target_logit[s:e] = chunk_fp32.gather(
                 -1, masked_target[s:e].unsqueeze(-1)
             ).squeeze(-1)

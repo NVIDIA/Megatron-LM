@@ -540,6 +540,10 @@ def _vp_inputs(dtype, sliced, out_dtype):
     batch, seq, vocab = 2, 17, 64
     logits = torch.randn(batch, seq, vocab, dtype=dtype)
     tokens = torch.randint(0, vocab, (batch, seq))
+    # One locally empty TP shard per row, with the selected token on the other rank.
+    logits[0, 0, : vocab // 2] = -torch.inf
+    logits[1, 0, vocab // 2 :] = -torch.inf
+    tokens[:, int(sliced)] = torch.tensor([vocab - 1, 0])
     grad_out = torch.randn(batch, seq - 1 if sliced else seq, dtype=out_dtype)
     return logits, tokens, grad_out
 
