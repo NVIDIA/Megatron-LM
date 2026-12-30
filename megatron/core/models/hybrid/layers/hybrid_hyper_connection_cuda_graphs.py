@@ -98,21 +98,8 @@ class TECudaGraphHyperConnectionHybridLayerMixin(TECudaGraphMixin):
 
     @property
     def offload_module_in_cuda_graph(self) -> bool:
-        """Whether the captured attention records fine-grained activation offloads.
-
-        TE capture and replay read this flag from the graphed module, which is this wrapper,
-        while TransformerLayer.register_te_cuda_graph sets it on the inner layer. Under the
-        attention graph split the graph runs the inner layer's input layernorm and
-        self-attention, so the inner layer's offload groups (core_attn, attn_proj, qkv_linear)
-        are the ones captured.
-        """
-        # register_te_cuda_graph runs before the wrapper installs its inner layer.
-        inner_layer = self._modules.get("inner_layer")
-        return (
-            inner_layer is not None
-            and self._is_attention_graph_split()
-            and getattr(inner_layer, "offload_module_in_cuda_graph", False)
-        )
+        """Forward the inner attention layer's TE graph offload flag under the attention split."""
+        return self._is_attention_graph_split() and self.inner_layer.offload_module_in_cuda_graph
 
     def _packed_sequences(self) -> bool:
         return self.config.sequence_packing_scheduler is not None

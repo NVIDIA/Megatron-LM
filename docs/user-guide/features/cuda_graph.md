@@ -313,8 +313,7 @@ eagerly, as for any GDN layer with these batches.
 
 Fine-grained activation offloading works with the attention graph split for the
 groups that start and commit inside the captured attention: `core_attn`,
-`attn_proj`, and `qkv_linear` (Transformer Engine graphs, without
-`fine_grained_offloading_max_inflight_offloads`). The graph records the offload
+`attn_proj`, and `qkv_linear` (Transformer Engine graphs). The graph records the offload
 streams' joins as for a plain attention graph. Groups around the eager mHC
 operations and MLP, CPU offloading, and the other mHC graph modes are rejected,
 as is expert-parallel communication overlap. Packed THD input outside the attention graph split,
