@@ -137,6 +137,13 @@ KERNELS: Tuple[KernelEntry, ...] = (
         notes="Packed per-expert LoRA grouped GEMM, including an empty expert and backward.",
     ),
     KernelEntry(
+        name="dsa_cudnn_indexer_scoring",
+        sources=("megatron/core/transformer/experimental_attention_variant/dsa_cudnn_kernels.py",),
+        tests=(K + "test_fused_triton_kernels.py",),
+        kind="dispatch",
+        notes="Replay BF16 scoring and chunked top-k with FP32 RoPE inputs.",
+    ),
+    KernelEntry(
         name="mtp_kl_loss",
         sources=("megatron/core/ops/mtp_kl_loss.py",),
         tests=(K + "test_mtp_kl_loss.py",),
@@ -1510,10 +1517,15 @@ KERNELS: Tuple[KernelEntry, ...] = (
     KernelEntry(
         name="dsa_dispatch",
         sources=("megatron/core/transformer/experimental_attention_variant/dsa.py",),
-        tests=(K + "test_fused_triton_kernels.py", R + 'test_indexer_replay.py'),
+        tests=(
+            K + "test_fused_triton_kernels.py",
+            K + "test_te_wrappers.py",
+            R + 'test_indexer_replay.py',
+        ),
         kind="dispatch",
         notes="DSA weights projection dispatches Transformer Engine general_gemm when available; "
-        "replay covers the selected GEMM, deterministic torch fallback, and chunked KPool top-k.",
+        "replay covers the selected GEMM, deterministic torch fallback, chunked KPool top-k, "
+        "and FP32 Hadamard rotation forward/backward.",
     ),
     KernelEntry(
         name="dsa_triton_inference",

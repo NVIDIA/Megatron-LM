@@ -630,13 +630,19 @@ class TestTEWrappers:
 
     @pytest.mark.parametrize("use_relu", [False, True], ids=["no-relu", "relu"])
     @pytest.mark.parametrize("grad", [False, True], ids=["no-grad", "grad"])
-    def test_dsa_indexer_compute_index_scores_replays(self, grad, use_relu):
+    @pytest.mark.parametrize(
+        "input_dtype,weight_dtype",
+        [(torch.bfloat16, torch.bfloat16), (torch.float32, torch.bfloat16)],
+    )
+    def test_dsa_indexer_compute_index_scores_replays(
+        self, grad, use_relu, input_dtype, weight_dtype
+    ):
         """Replay the chunked DSA index-score path (no-grad in-place vs grad-collect)."""
         seeded()
         sq, batch, n_heads, head_dim, sk = 9, 2, 4, 8, 7
-        q = torch.randn(sq, batch, n_heads, head_dim, device="cuda", dtype=torch.bfloat16)
-        k = torch.randn(sk, batch, head_dim, device="cuda", dtype=torch.bfloat16)
-        weights = torch.randn(sq, batch, n_heads, device="cuda", dtype=torch.bfloat16)
+        q = torch.randn(sq, batch, n_heads, head_dim, device="cuda", dtype=input_dtype)
+        k = torch.randn(sk, batch, head_dim, device="cuda", dtype=input_dtype)
+        weights = torch.randn(sq, batch, n_heads, device="cuda", dtype=weight_dtype)
         if grad:
             q.requires_grad_(True)
             weights.requires_grad_(True)
@@ -657,9 +663,9 @@ class TestTEWrappers:
                 what=f"DSA index scores[relu={use_relu}, grad={grad}]",
             )
             assert outputs["out"].dtype is torch.float32
-            assert gradients["in[0]"].dtype is torch.bfloat16
-            assert gradients["in[1]"].dtype is torch.bfloat16
-            assert gradients["in[2]"].dtype is torch.bfloat16
+            assert gradients["in[0]"].dtype is input_dtype
+            assert gradients["in[1]"].dtype is weight_dtype
+            assert gradients["in[2]"].dtype is input_dtype
         else:
             outputs, _ = assert_replays_bit_exact(
                 score,
@@ -670,6 +676,22 @@ class TestTEWrappers:
                 what=f"DSA index scores[relu={use_relu}, grad={grad}]",
             )
             assert outputs["out"].dtype is torch.float32
+
+    def test_dsa_fp32_rotation_replays(self):
+        from megatron.core.transformer.experimental_attention_variant.dsa import rotate_activation
+
+        seeded()
+        operand = torch.randn(2, 3, 128, device="cuda", dtype=torch.float32, requires_grad=True)
+        outputs, gradients = assert_replays_bit_exact(
+            rotate_activation,
+            (operand,),
+            replays=3,
+            backward=True,
+            contention=True,
+            what="DSA FP32 Hadamard rotation",
+        )
+        assert outputs["out"].dtype == torch.float32
+        assert gradients["in[0]"].dtype == torch.float32
 
     @pytest.mark.internal
     @pytest.mark.launch_on_gb200

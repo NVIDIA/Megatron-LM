@@ -1754,11 +1754,11 @@ def test_cudnn_sparse_loss_masks_invalid_query_rows_for_backward(monkeypatch):
 def test_cudnn_sparse_loss_reduces_attention_target_across_tp(monkeypatch):
     seen = {"all_reduce_calls": 0}
 
-    class FakeTPGroup:
-        def size(self):
-            return 2
-
-    tp_group = FakeTPGroup()
+    # This test also runs before any distributed process group has been initialized.
+    tp_group = object()
+    monkeypatch.setattr(
+        dsa_cudnn_kernels, "get_pg_size", lambda group: 2 if group is tp_group else 1
+    )
 
     class FakeDSA:
         @staticmethod

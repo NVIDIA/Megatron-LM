@@ -1,5 +1,6 @@
 # Copyright (c) 2025, NVIDIA CORPORATION. All rights reserved.
 
+import dataclasses
 import logging
 from contextlib import nullcontext
 from types import SimpleNamespace
@@ -18,7 +19,7 @@ from megatron.core.packed_seq_params import PackedSeqParams
 from megatron.core.process_groups_config import ProcessGroupCollection
 from megatron.core.recompute import checkpointed_forward
 from megatron.core.tensor_parallel.random import model_parallel_cuda_manual_seed
-from megatron.core.transformer.enums import AttnMaskType
+from megatron.core.transformer.enums import AttnBackend, AttnMaskType
 from megatron.core.transformer.experimental_attention_variant import dsa_indexer_loss, dsa_kernels
 from megatron.core.transformer.experimental_attention_variant.absorbed_mla import (
     AbsorbedMLASelfAttention,
@@ -60,6 +61,10 @@ from megatron.core.transformer.experimental_attention_variant.dsa_masking import
 )
 from megatron.core.transformer.transformer_config import MLATransformerConfig
 from tests.unit_tests.test_utilities import Utils
+from tests.unit_tests.transformer.experimental_attention_variant.dsa_native_parity_utils import (
+    _make_config,
+    _skip_if_backend_unavailable,
+)
 
 try:
     from fast_hadamard_transform import hadamard_transform
@@ -1757,23 +1762,24 @@ class TestRotateActivation:
         yield
         Utils.destroy_model_parallel()
 
-    def test_rotate_activation_shape(self):
+    @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
+    def test_rotate_activation_shape(self, dtype):
         """Test that rotate_activation preserves shape."""
         batch_size = 2
         seq_len = 16
         hidden_size = 128
 
-        x = torch.randn(seq_len, batch_size, hidden_size, dtype=torch.bfloat16).cuda()
+        x = torch.randn(seq_len, batch_size, hidden_size, dtype=dtype).cuda()
         output = rotate_activation(x)
 
         assert output.shape == x.shape
-        assert output.dtype == torch.bfloat16
+        assert output.dtype == dtype
 
     def test_rotate_activation_dtype_check(self):
-        """Test that rotate_activation only accepts bfloat16."""
-        x = torch.randn(16, 2, 128, dtype=torch.float32).cuda()
+        """Test that rotation rejects unsupported operand types."""
+        x = torch.randn(16, 2, 128, dtype=torch.float64).cuda()
 
-        with pytest.raises(AssertionError, match="only support bf16"):
+        with pytest.raises(AssertionError, match="only support bf16 or fp32"):
             rotate_activation(x)
 
 
@@ -2546,6 +2552,7 @@ class TestDSAIndexer:
         )
 
         cls.pg_collection = ProcessGroupCollection.use_mpu_process_groups(required_pgs=['tp', 'cp'])
+        cls.indexer_submodules = indexer_submodules
         cls.indexer = DSAIndexer(cls.config, indexer_submodules, cls.pg_collection)
 
         yield
@@ -2812,6 +2819,38 @@ class TestDSAIndexer:
             for i in range(seqlen):
                 assert torch.all(topk_indices[b, i] <= max(self.index_topk, i))
 
+    def test_fp32_preprocessing_matches_reference(self, seqlen):
+        config = dataclasses.replace(
+            self.config,
+            dsa_indexer_rope_fp32=True,
+            dsa_indexer_rotate_activation=False,
+            dsa_indexer_rope_interleaved=False,
+            apply_rope_fusion=False,
+        )
+        indexer = DSAIndexer(config, self.indexer_submodules, self.pg_collection).cuda()
+        hidden = torch.randn(seqlen, 1, config.hidden_size, device="cuda", dtype=torch.bfloat16)
+        qr = torch.randn(seqlen, 1, config.q_lora_rank, device="cuda", dtype=torch.bfloat16)
+        query, key, _ = indexer.forward_before_topk(hidden, qr)
+        assert query.dtype == key.dtype == torch.float32
+        # At position zero RoPE is the identity, so any BF16 round trip is visible.
+        projected_key, _ = indexer.linear_wk(hidden)
+        norm = indexer.k_norm
+        expected = torch.nn.functional.layer_norm(
+            projected_key[0].float(),
+            (indexer.index_head_dim,),
+            norm.weight.float(),
+            norm.bias.float(),
+            norm.eps,
+        )
+        torch.testing.assert_close(key[0], expected)
+
+    def test_tilelang_rejects_fp32_rope(self, seqlen):
+        config = _make_config(
+            use_sparse_loss=False, calculate_per_token_loss=False, dsa_kernel_backend="tilelang"
+        )
+        with pytest.raises(ValueError, match="fused indexer requires BF16"):
+            dataclasses.replace(config, dsa_indexer_rope_fp32=True)
+
 
 @pytest.mark.single_rank
 class TestDSAttention:
@@ -2877,6 +2916,40 @@ class TestDSAttention:
 
         yield
         Utils.destroy_model_parallel()
+
+    @pytest.mark.parametrize("use_sparse_loss", [False, True], ids=["dense_loss", "sparse_loss"])
+    def test_fused_indexer_precision(self, use_sparse_loss):
+        from megatron.core.extensions.transformer_engine_spec_provider import TESpecProvider
+        from megatron.core.transformer.spec_utils import build_module
+
+        _skip_if_backend_unavailable("cudnn")
+        config = _make_config(
+            use_sparse_loss=use_sparse_loss,
+            calculate_per_token_loss=False,
+            dsa_kernel_backend="cudnn",
+        )
+        config = dataclasses.replace(
+            config, attention_backend=AttnBackend.auto, dsa_indexer_rope_fp32=True
+        )
+        spec = get_dsa_module_spec_for_backend(config=config, backend=TESpecProvider())
+        layer = build_module(
+            spec, config=config, layer_number=1, cp_comm_type=None, pg_collection=None
+        ).cuda()
+        hidden = torch.randn(
+            128, 1, config.hidden_size, dtype=torch.bfloat16, device="cuda", requires_grad=True
+        )
+        mask = torch.triu(torch.full((1, 1, 128, 128), float("-inf"), device="cuda"), diagonal=1)
+        output, _ = layer(hidden, attention_mask=mask)
+        output.backward(torch.randn_like(output))
+        assert torch.isfinite(output).all()
+        assert torch.isfinite(hidden.grad).all()
+        if config.dsa_indexer_loss_coeff:
+            grads = [
+                p.grad
+                for name, p in layer.named_parameters()
+                if "indexer" in name and p.requires_grad
+            ]
+            assert grads and all(g is not None and torch.isfinite(g).all() for g in grads)
 
     def test_dsa_constructor(self):
         """Test sparse attention initialization."""

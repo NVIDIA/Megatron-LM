@@ -1307,7 +1307,10 @@ def _indexer_topk_bshd(
 def _sbhd_to_bshd_indexer_inputs(
     q_indexer: Tensor, k_indexer: Tensor, weights: Tensor
 ) -> Tuple[Tensor, Tensor, Tensor]:
-    """Permute the indexer inputs SBHD→BSHD once."""
+    """Prepare scoring operands before converting from SBHD to BSHD."""
+    q_indexer = q_indexer.to(torch.bfloat16)
+    k_indexer = k_indexer.to(torch.bfloat16)
+    weights = weights.to(torch.bfloat16)
     q_bshd = q_indexer.permute(1, 0, 2, 3).contiguous()
     k_bsd = k_indexer.permute(1, 0, 2).contiguous()
     w_bsh = weights.permute(1, 0, 2).contiguous()
