@@ -343,8 +343,8 @@ def test_prefetch_size_zero_disables_allgather_overlap(distributed_setup):
     ), "All-gathers overlapped GEMM compute despite zero prefetch budgets."
 
 
-def test_hybrid_zero1_separates_deferred_inner_and_outer_reduction_streams(distributed_setup):
-    """2D hybrid ZeRO-1 runs deferred DP-inner and DP-outer reductions on distinct streams."""
+def test_hybrid_zero1_separates_inner_and_outer_reduction_streams(distributed_setup):
+    """2D hybrid ZeRO-1 runs DP-inner and DP-outer reductions on distinct streams."""
     world_size = distributed_setup.world_size
     device = distributed_setup.device
     if world_size < 4 or world_size % 2 != 0:

@@ -833,14 +833,16 @@ class FsdpParameterGroup:
             self._install_sharded_grads()
         self.partial_grad = None
 
-    def reduce_deferred_inner_gradients(self) -> DBuffer:
-        """Finalize any deferred inner-axis reductions in-place before DP-outer.
+    def reduce_accumulated_inner_gradients(self) -> DBuffer:
+        """Reduce remaining inner DP axes of ``main_grad`` in-place before DP-outer.
 
-        Used on the last microbatch when DP-inner gradients were accumulated locally
-        (e.g. hybrid ZeRO-1), so inner reductions run on ``inner_reduction_stream``
-        before ``reduce_outer_gradients()`` runs DP-outer on ``outer_reduction_stream``.
-        Returns the reduced view into ``main_grad`` (or ``main_grad`` unchanged when
-        at most one reduction axis remains).
+        When ``main_grad`` keeps ``Partial`` on both DP-outer and DP-inner (e.g.
+        hybrid ZeRO-1), microbatches only accumulate locally, so both axes remain
+        unreduced on the last microbatch. Reducing the inner axes here lets the
+        caller run inner and outer reductions on separate streams, overlapping
+        the two axes across groups with no scratch allocation. Returns the reduced
+        view into ``main_grad`` (or ``main_grad`` unchanged if at most one axis
+        remains).
         """
         assert self.main_grad is not None
         assert self.pre_optimizer_main_grad is not None
@@ -868,7 +870,7 @@ class FsdpParameterGroup:
         All-reduce (HSDP) or reduce-scatter (HFSDP) the accumulator across DP-outer
         into ``pre_optimizer_main_grad`` (the persistent buffer's optimizer-layout
         view backing each sharded ``.grad``). Runs after
-        ``reduce_inner_gradients`` (or ``reduce_deferred_inner_gradients``) on the
+        ``reduce_inner_gradients`` (or ``reduce_accumulated_inner_gradients``) on the
         last microbatch; the caller can run it on its own stream to overlap the
         DP-inner reductions (see ``FsdpModule._reduce_gradient_groups``). main_grad
         and its views are persistent, so running on a separate stream needs no
