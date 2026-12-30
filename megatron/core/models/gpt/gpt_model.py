@@ -899,7 +899,13 @@ class GPTModel(LanguageModule, GraphableMegatronModule):
                     output_layer=self.output_layer,
                     output_weight=output_weight,
                     is_training=self.training,
-                    compute_language_model_loss=self.compute_language_model_loss,
+                    # The FP4 MTP heads (mtp_output_layer_fp4) quantize a BF16 gradient of the
+                    # logits with their own recipe, not the MXFP8 gradient of the main head.
+                    compute_language_model_loss=(
+                        functools.partial(self.compute_language_model_loss, quantized_grad=False)
+                        if self.config.mtp_output_layer_fp4
+                        else self.compute_language_model_loss
+                    ),
                     config=self.config,
                     cp_group=self.pg_collection.cp,
                     tp_group=self.tp_group,

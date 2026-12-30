@@ -836,6 +836,14 @@ class TransformerConfig(ModelParallelConfig):
     gradient has the bytes the LM head's own quantization would produce. Requires a Transformer
     Engine whose parallel_cross_entropy accepts grad_quantizer."""
 
+    mtp_output_layer_fp4: bool = False
+    """With an FP4 model, the TE LM head (fp8_output_proj) and MTP layers, run the MTP heads'
+    calls of the shared output layer (fprop, dgrad and wgrad GEMMs) under the model's FP4
+    recipe. The main LM head keeps its MXFP8 autocast. Both heads use the same BF16 weight
+    parameter, and the FP4 calls keep their own quantized copy of the weight, which is refreshed
+    once per step. With cross_entropy_mxfp8_grad, only the main head gets the MXFP8 gradient of
+    the logits; the MTP heads get a BF16 gradient, which the FP4 recipe quantizes."""
+
     fp8_recipe_attrs: Optional[Dict[str, Any]] = None
     """Attributes to set in the FP8 recipe."""
 
@@ -2831,6 +2839,25 @@ class TransformerConfig(ModelParallelConfig):
                 raise ValueError(
                     "cross_entropy_mxfp8_grad does not support use_mup: the MuP logit scaling "
                     "between the LM head and the loss would take the MXFP8 gradient."
+                )
+
+        if self.mtp_output_layer_fp4:
+            if not self.fp4:
+                raise ValueError("mtp_output_layer_fp4 requires fp4 mode.")
+            if not self.fp8_output_proj:
+                raise ValueError("mtp_output_layer_fp4 requires fp8_output_proj=True.")
+            if not self.mtp_num_layers:
+                raise ValueError("mtp_output_layer_fp4 requires mtp_num_layers > 0.")
+            if self.mtp_detach_heads:
+                raise ValueError(
+                    "mtp_output_layer_fp4 does not support mtp_detach_heads: the TE LM head "
+                    "does not accept a detached runtime weight."
+                )
+            if self.mtp_loss_early_backward:
+                raise ValueError(
+                    "mtp_output_layer_fp4 does not support mtp_loss_early_backward: the FP4 MTP "
+                    "heads add their weight gradient to the main head's, so their backward must "
+                    "run after the main head's backward."
                 )
 
         # FP4 validation

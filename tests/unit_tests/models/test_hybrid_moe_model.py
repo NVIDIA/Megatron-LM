@@ -333,6 +333,7 @@ GOLDEN_CONFIG: Dict[str, Any] = {
     "mtp_loss_scaling_factor": 0.1,
     "mtp_normalize_loss_by_main_tokens": False,
     "mtp_num_layers": None,
+    "mtp_output_layer_fp4": False,
     "mtp_standalone": False,
     "mtp_use_repeated_layer": False,
     "multi_latent_attention": False,

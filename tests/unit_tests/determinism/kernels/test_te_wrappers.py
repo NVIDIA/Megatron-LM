@@ -579,6 +579,47 @@ class TestTEWrappers:
         )
         assert head.fp8_meta["recipe"].mxfp8()
 
+    @pytest.mark.skipif(not _IS_BLACKWELL, reason="MXFP8 and NVFP4 require Blackwell")
+    def test_te_lm_head_fp4_mtp_head_replays(self):
+        """The LM head of an FP4 model with mtp_output_layer_fp4: an NVFP4 MTP-head call and an
+        MXFP8 main-head call on one weight, with the weight gradient accumulated into main_grad."""
+        seeded()
+        config = _config(
+            fp4="e2m1",
+            fp8_output_proj=True,
+            mtp_num_layers=1,
+            mtp_output_layer_fp4=True,
+            gradient_accumulation_fusion=True,
+        )
+        head = TELMHeadColumnParallelLinear(
+            HIDDEN, 4096, config=config, init_method=init_method_normal(0.02), bias=False
+        ).cuda()
+        # As in test_te_lm_head_two_uses_replays: no is_first_microbatch, so every replay adds.
+        head.is_repeated_layer = True
+        head.mtp_projection.is_repeated_layer = True
+        head.weight.main_grad = torch.zeros_like(head.weight, dtype=torch.float32)
+        head.weight.grad_added_to_main_grad = False
+
+        class MtpAndMainHeads(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.head = head
+
+            def forward(self, x, y):
+                mtp_logits = self.head(x, runtime_gather_output=False, is_mtp=True)[0]
+                return self.head(y)[0] + mtp_logits
+
+        x, y = (
+            torch.randn(1024, 2, HIDDEN, device="cuda", dtype=torch.bfloat16, requires_grad=True)
+            for _ in range(2)
+        )
+        _, grads = assert_module_replays_bit_exact(
+            MtpAndMainHeads(), (x, y), replays=3, contention=True, what="FP4 MTP head"
+        )
+        assert torch.count_nonzero(grads["chunk0.head.weight"]) > 0
+        assert head.fp8_meta["recipe"].mxfp8()
+        assert head.mtp_projection._view[0].fp8_meta["recipe"].nvfp4()
+
     @pytest.mark.parametrize(
         "backend", ["te", "torch"], ids=["te-general-gemm", "torch-mm-fallback"]
     )
