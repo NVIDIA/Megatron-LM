@@ -1472,6 +1472,13 @@ def _end_gather_iteration() -> None:
     _COLD_START_DUE["fwd"] = _COLD_START_DUE["bwd"] = True
 
 
+def _needs_ag_event_wait(param, fwd: bool) -> bool:
+    """True unless a synchronous (on-demand) gather is resident and never recorded ag_event."""
+    residency = getattr(param, "_residency_enabled", None)
+    stamp = get_global_GTP_cache().stamp_of(param, fwd) if (residency and residency()) else None
+    return stamp is None or stamp.is_async
+
+
 class GTPShardedParam(torch.nn.Parameter):
     """A weight parameter sharded 1/N across a GTP process group.
 
@@ -2091,8 +2098,7 @@ class GTPShardedParam(torch.nn.Parameter):
             # Intra-graph or eager consume: drain inline.
             self._wait_param_gather()
         # Skip ag_event.wait() for sync (on-demand) gathers, which never record ag_event.
-        stamp = get_global_GTP_cache().stamp_of(self, fwd) if self._residency_enabled() else None
-        if stamp is None or stamp.is_async:
+        if _needs_ag_event_wait(self, fwd):
             self.ag_event.wait()
 
         # Retrieve prefetched results from cache
@@ -2144,8 +2150,7 @@ class GTPShardedParam(torch.nn.Parameter):
         if self._prefetch_handle is not None:
             self._wait_param_gather()
         self._already_ag_drained = True
-        stamp = get_global_GTP_cache().stamp_of(self, fwd) if self._residency_enabled() else None
-        if stamp is None or stamp.is_async:
+        if _needs_ag_event_wait(self, fwd):
             self.ag_event.wait()
 
         cache = get_global_GTP_cache()
