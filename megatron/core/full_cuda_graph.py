@@ -843,9 +843,9 @@ class FullCudaGraphWrapper:
                 FullCudaGraphWrapper.result[training_str] = self.forward_backward_func(
                     *args, **kwargs
                 )
-                if not training:
-                    self._wait_for_gtp_all_gather_on_current_stream()
             torch.cuda.synchronize()
+            if not training:
+                self._reset_gtp_gather_residency(cold_start=False)
             torch.distributed.barrier()
             logger.info(f'CUDA graph capture done for {training_str}!!!')
         if FullCudaGraphWrapper.cuda_graph[training_str] is None:
@@ -858,9 +858,9 @@ class FullCudaGraphWrapper:
                 FullCudaGraphWrapper.result[training_str] = self.forward_backward_func(
                     *args, **kwargs
                 )
-                if not training:
-                    self._wait_for_gtp_all_gather_on_current_stream()
             caller_stream.wait_stream(warmup_stream)
+            if not training:
+                self._reset_gtp_gather_residency(cold_start=False)
         else:
             FullCudaGraphWrapper.cuda_graph[training_str].replay()
             if self.batched_input_staging:
@@ -888,18 +888,6 @@ class FullCudaGraphWrapper:
             from megatron.core.tensor_parallel.gtp_api import reset_gtp_gather_residency
 
             reset_gtp_gather_residency(cold_start=cold_start)
-
-    @staticmethod
-    def _wait_for_gtp_all_gather_on_current_stream() -> None:
-        """Drain GTP all-gather streams and clear forward-only gather residency when available."""
-        from megatron.core.tensor_parallel.gtp_api import HAVE_GTP
-
-        if HAVE_GTP:
-            from megatron.core.tensor_parallel.gtp_api import (
-                wait_for_gtp_all_gather_on_current_stream,
-            )
-
-            wait_for_gtp_all_gather_on_current_stream()
 
     def curr_iter(self, stage):
         """Return current training/validation iteration."""

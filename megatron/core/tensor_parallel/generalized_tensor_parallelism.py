@@ -638,36 +638,6 @@ def wait_for_gtp_grad_reduction_on_current_stream() -> None:
         cur.wait_stream(s)
 
 
-def wait_for_gtp_all_gather_on_current_stream() -> None:
-    """Fence the current stream against GTP all-gather work and end a forward-only gather
-    iteration.
-
-    Forward-only steps (such as validation) skip ``finalize_model_grads`` and therefore never
-    call ``wait_for_gtp_grad_reduction_on_current_stream``. Ending the gather iteration here
-    drains any in-flight all-gathers, joins the AG side streams, clears gather residency (so a
-    validation CUDA-graph capture after warmup cannot omit its gathers and later replay stale
-    weights after an optimizer step), and rewinds forward prefetch cursors without building
-    training plans from an eval pass.
-    """
-    for param in list(_inflight_comm_params):
-        if param._prefetch_handle is not None:
-            param._wait_param_gather()
-        param._already_ag_drained = False
-    for param in _GTP_PARAMS:
-        param._already_ag_drained = False
-    if _AG_STREAMS:
-        cur = torch.cuda.current_stream()
-        for s in _AG_STREAMS.values():
-            cur.wait_stream(s)
-    get_global_GTP_cache().clear_residency()
-    for chain in GTPShardedParam._chain_state.values():
-        plan = chain["fwd"]
-        if plan.prefetches is None and plan.consumes is not None:
-            plan.consumes.clear()
-        plan.cursor = 0
-    _COLD_START_DUE["fwd"] = True
-
-
 @dataclass
 class GTPRematConfig:
     """Global configuration for Generalized Tensor Parallelism (weight remat)."""
@@ -2121,11 +2091,7 @@ class GTPShardedParam(torch.nn.Parameter):
             # Intra-graph or eager consume: drain inline.
             self._wait_param_gather()
         # Skip ag_event.wait() for sync (on-demand) gathers, which never record ag_event.
-        stamp = (
-            get_global_GTP_cache().stamp_of(self, fwd)
-            if self._residency_enabled() and fwd is not None
-            else None
-        )
+        stamp = get_global_GTP_cache().stamp_of(self, fwd) if self._residency_enabled() else None
         if stamp is None or stamp.ordered:
             self.ag_event.wait()
 
