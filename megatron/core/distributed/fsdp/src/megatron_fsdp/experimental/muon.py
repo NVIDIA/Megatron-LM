@@ -263,6 +263,7 @@ class FsdpMuon(Muon):
     """
 
     _fsdp_group_assignments: list[_FsdpGroupAssignment]
+    scaled_orthogonalize_fn: Callable[[torch.Tensor], torch.Tensor]
 
     def __init__(self, *args: Any, num_groups_in_flight: int = 8, **kwargs: Any) -> None:
         super().__init__(*args, **kwargs)
