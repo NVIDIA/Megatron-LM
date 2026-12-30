@@ -7,6 +7,7 @@ bypassed on groups of two ranks or fewer, and the per-rank test vectors below ar
 exact in BF16 only for those two world sizes.
 """
 
+import contextlib
 import os
 
 import pytest
@@ -83,8 +84,8 @@ def test_gtp_fp32_accumulation_reduce_scatter_rounds_bf16_main_grad_once(async_o
             # The async path reserves a persistent output ticket; it must be FP32 and hold
             # the exact shard sum before main_grad.add_ rounds it.
             outputs, handle, release_bufs = weight._reduce_scatter([wgrad], async_op=True)
-            with torch.cuda.stream(get_rs_stream(weight.chain_id, group)):
-                handle.wait()
+            assert handle is None
+            torch.cuda.current_stream().wait_stream(get_rs_stream(weight.chain_id, group))
             torch.cuda.synchronize(device)
             (out,) = outputs
             assert out.dtype == torch.float32
@@ -117,3 +118,91 @@ def test_gtp_fp32_accumulation_reduce_scatter_rounds_bf16_main_grad_once(async_o
         )
         reset_gtp_state()
         dist.barrier(group)
+
+
+@requires_group
+@pytest.mark.parametrize("wrapped", [False, True], ids=["plain", "debug-wrapped"])
+@pytest.mark.parametrize("async_op", [False, True])
+def test_gtp_batched_fp32_accum_rs_stream_ordered_and_no_unwritten_scratch(
+    monkeypatch, async_op, wrapped
+):
+    """Batched FP32-accum RS coalesces synchronously and never sums unwritten scratch."""
+    from megatron.core.tensor_parallel import generalized_tensor_parallelism as gtp
+
+    Utils.initialize_distributed()
+    if wrapped:
+        level = dist.get_debug_level()
+        dist.set_debug_level(dist.DebugLevel.DETAIL)
+        try:
+            group = dist.new_group(list(range(dist.get_world_size())))
+        finally:
+            dist.set_debug_level(level)
+    else:
+        group = dist.group.WORLD
+
+    try:
+        world = group.size()
+        assert not gtp.uses_gtp_symm_pool(group, collective="rs")
+        monkeypatch.setattr(gtp, "_wgrad_buf_pool", {})
+        monkeypatch.setattr(gtp.GTP_CONFIG, "reduce_scatter_with_fp32_accumulation", True)
+        monkeypatch.setattr(gtp.GTP_CONFIG, "calculate_per_token_loss", True)
+        monkeypatch.setattr(gtp.GTP_CONFIG, "check_param_states", False)
+
+        num_weights = 8
+        shape = (2048 * world, 4096)
+        module = torch.nn.Module()
+        names = [f"weight{i}" for i in range(num_weights)]
+        for name in names:
+            module.register_parameter(
+                name, torch.nn.Parameter(torch.zeros(shape, dtype=torch.bfloat16, device="cuda"))
+            )
+        gtp.wrap_module_params_gtp(module, names, group, is_grouped=True)
+        weight = module.weight0
+
+        coalesced_regions = []
+        orig_cm = dist._coalescing_manager
+
+        def recording_cm(*args, **kwargs):
+            coalesced_regions.append(kwargs)
+            return orig_cm(*args, **kwargs)
+
+        pool_get = gtp._wgrad_pool_get
+
+        def poisoned_pool_get(*args, **kwargs):
+            scratch = pool_get(*args, **kwargs)
+            scratch.fill_(float("nan"))
+            return scratch
+
+        monkeypatch.setattr(dist, "_coalescing_manager", recording_cm)
+        monkeypatch.setattr(gtp, "_wgrad_pool_get", poisoned_pool_get)
+
+        expected = world * (world + 1) / 2
+        rs_stream = gtp.get_rs_stream(weight.chain_id, group)
+        for _ in range(5):
+            coalesced_regions.clear()
+            wgrads = [
+                torch.full(shape, group.rank() + 1, dtype=torch.bfloat16, device="cuda")
+                for _ in range(num_weights)
+            ]
+            outputs, handle, release_bufs = weight._reduce_scatter(wgrads, async_op=async_op)
+            assert handle is None
+            assert len(coalesced_regions) == 1
+            assert coalesced_regions[0].get("device") is not None
+            assert coalesced_regions[0].get("async_ops") is False
+            check_ctx = torch.cuda.stream(rs_stream) if async_op else contextlib.nullcontext()
+            with check_ctx:
+                wrong = [int((output != expected).sum().item()) for output in outputs]
+            assert wrong == [0] * num_weights, f"wrong elements per weight: {wrong}"
+            assert all(output.dtype == torch.float32 for output in outputs)
+            weight._release_wgrad_scratch(("_rs_a2a_bufs",))
+            del outputs, release_bufs, wgrads
+            cache = gtp.get_global_GTP_cache()
+            for w in weight._weights:
+                if w._rs_ticket is not None:
+                    cache.release(w._rs_ticket)
+            torch.cuda.synchronize()
+    finally:
+        gtp.reset_gtp_state()
+        if wrapped:
+            dist.destroy_process_group(group)
+        dist.barrier()
