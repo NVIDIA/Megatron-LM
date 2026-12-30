@@ -398,6 +398,31 @@ class TestSFTData:
         rows = right.build_datasets((1, 0, 0))[0]
         assert len(rows) == 1 and rows[0] == [([1, 2, 3, 4], [2, 3, 4, -100])]
 
+    def test_bulk_rows_use_cpu_tensors_and_keep_packed_boundaries(self, tmp_path):
+        samples = [([1, 2, 3, 4], [-100, 2, 3, 4]), ([5, 6], [5, 6]), ([7, 8], [7, 8])]
+        config = Ernie55SFTDatasetConfig(
+            seq_length=4,
+            pad_token_id=9,
+            path=_write_jsonl(tmp_path / "data.jsonl", samples),
+            pack=True,
+        )
+        train, _, _ = config.build_datasets((4, 0, 0))
+        loader = torch.utils.data.DataLoader(train, batch_size=2, collate_fn=list)
+        rows = next(iter(loader))
+        for row in rows:
+            for ids, labels in row:
+                assert ids.device.type == labels.device.type == "cpu"
+                assert ids.dtype == labels.dtype == torch.long
+        expected = train.collate_fn([train[0], train[1]])
+        actual = train.collate_fn(rows)
+        assert actual["pad_token_id"] == 9
+        for key in ("tokens", "labels", "cu_seqlens"):
+            assert torch.equal(actual[key], expected[key])
+        single = next(row for row in rows if len(row) == 1)
+        batch = train.collate_fn([single])
+        assert batch["tokens"].data_ptr() == single[0][0].data_ptr()
+        assert batch["labels"].data_ptr() == single[0][1].data_ptr()
+
     def test_aligned_labels_are_kept(self, tmp_path):
         path = _write_jsonl(tmp_path / "data.jsonl", [([1, 2, 3], [2, 3, -100])])
         config = Ernie55SFTDatasetConfig(

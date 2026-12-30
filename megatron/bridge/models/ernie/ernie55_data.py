@@ -83,6 +83,7 @@ __all__ = [
 _IGNORE = -100
 
 Document = tuple[list[int], list[int]]
+_TensorDocument = tuple[torch.Tensor, torch.Tensor]
 
 
 def _shift(input_ids: list[int], labels: list[int]) -> Document:
@@ -101,7 +102,9 @@ def _chunks(
     ]
 
 
-def collate_ernie55_rows(rows: Sequence[list[Document]], *, pad_token_id: int) -> dict[str, Any]:
+def collate_ernie55_rows(
+    rows: Sequence[Sequence[Document | _TensorDocument]], *, pad_token_id: int
+) -> dict[str, Any]:
     """Concatenate the documents of a micro-batch's rows into one packed row.
 
     Args:
@@ -114,11 +117,15 @@ def collate_ernie55_rows(rows: Sequence[list[Document]], *, pad_token_id: int) -
     """
     documents = [document for row in rows for document in row]
     lengths = [len(input_ids) for input_ids, _ in documents]
+
+    def join(field: int) -> torch.Tensor:
+        parts = [torch.as_tensor(doc[field], dtype=torch.long, device="cpu") for doc in documents]
+        # Preserve the DataLoader's pinned storage for a single long document.
+        return (parts[0] if len(parts) == 1 else torch.cat(parts)).unsqueeze(0)
+
     return {
-        "tokens": torch.tensor(
-            [token for input_ids, _ in documents for token in input_ids]
-        ).unsqueeze(0),
-        "labels": torch.tensor([label for _, labels in documents for label in labels]).unsqueeze(0),
+        "tokens": join(0),
+        "labels": join(1),
         "cu_seqlens": torch.tensor([0, *torch.tensor(lengths).cumsum(0).tolist()]),
         "pad_token_id": pad_token_id,
     }
@@ -306,7 +313,20 @@ class Ernie55SFTDataset(Dataset):
             self._read_document(offset, chunk) for offset, chunk in self.rows[index % self.num_rows]
         ]
 
-    def collate_fn(self, rows: Sequence[list[Document]]) -> dict[str, Any]:
+    def __getitems__(self, indices: Sequence[int]) -> list[list[_TensorDocument]]:
+        """Tensorize before worker IPC and pinning, leaving scalar indexing unchanged."""
+        return [
+            [
+                (
+                    torch.tensor(ids, dtype=torch.long, device="cpu"),
+                    torch.tensor(labels, dtype=torch.long, device="cpu"),
+                )
+                for ids, labels in self[index]
+            ]
+            for index in indices
+        ]
+
+    def collate_fn(self, rows: Sequence[Sequence[Document | _TensorDocument]]) -> dict[str, Any]:
         """Collate a micro-batch for the ERNIE 5.5 step (:func:`collate_ernie55_rows`)."""
         return collate_ernie55_rows(rows, pad_token_id=self.config.pad_token_id)
 
