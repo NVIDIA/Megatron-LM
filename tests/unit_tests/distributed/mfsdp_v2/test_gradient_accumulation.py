@@ -586,3 +586,49 @@ def test_register_post_accumulate_grad_hook_keeps_fsdp_reduction(distributed_set
         for parameter in model.parameters():
             grad = parameter.grad.to_local()
             torch.testing.assert_close(grad, torch.full_like(grad, 2.0 * step))
+
+
+@pytest.mark.parametrize("set_to_none", [False, True])
+def test_reduced_accumulation_scales_in_main_grad_dtype(distributed_setup, set_to_none):
+    """Mixed-dtype reduced accumulation scales both stale and later microbatches in FP32."""
+    setup = distributed_setup
+    if setup.world_size < 2 or setup.world_size & (setup.world_size - 1):
+        pytest.skip(
+            "Requires inner reduction with a power-of-two world size for exact BF16 averaging."
+        )
+    mesh = init_device_mesh(setup.device.type, (setup.world_size,))
+    model = nn.Linear(
+        4096, 8 * setup.world_size, bias=False, device=setup.device, dtype=torch.bfloat16
+    )
+    scale = 0.1
+    context = FsdpContext(device=setup.device)
+    with fully_shard_context(context):
+        fully_shard(
+            model,
+            mesh,
+            _default_placements(),
+            grad_scale=scale,
+            mixed_precision_policy=MixedPrecisionPolicy(
+                main_grads_dtype=torch.float32, grad_comm_dtype=torch.bfloat16
+            ),
+        )
+    optimizer = torch.optim.SGD(model.parameters(), lr=0.01)
+    fully_shard_optimizer(optimizer)
+    generator = torch.Generator(device=setup.device).manual_seed(0)
+    # Only rank 0 contributes nonzero gradients, so BF16 ReduceOp.AVG only adds zeros
+    # and divides by a power-of-two world_size without multi-rank ring-sum rounding.
+    inputs = torch.randn(2, 1, 4096, device=setup.device, dtype=torch.bfloat16, generator=generator)
+    dist.broadcast(inputs, src=0)
+    rank_inputs = inputs if setup.rank == 0 else torch.zeros_like(inputs)
+    reduced = inputs.float() / setup.world_size
+    expected = (reduced[0] * scale + reduced[1] * scale).expand(8, 4096)
+
+    for _ in range(2):
+        optimizer.zero_grad(set_to_none=set_to_none)
+        with context.finalize_gradients(mode=GradientFinalizationMode.REDUCE_INNER_ONLY):
+            model(rank_inputs[0]).float().sum().backward()
+        model(rank_inputs[1]).float().sum().backward()
+        context.finish_grad_sync()
+        actual = model.weight.grad.to_local().reshape(8, 4096)
+        torch.testing.assert_close(actual, expected, rtol=1e-5, atol=1e-6)
+        optimizer.step()
