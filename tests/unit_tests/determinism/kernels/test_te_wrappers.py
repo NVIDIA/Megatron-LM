@@ -632,7 +632,11 @@ class TestTEWrappers:
     @pytest.mark.parametrize("grad", [False, True], ids=["no-grad", "grad"])
     @pytest.mark.parametrize(
         "input_dtype,weight_dtype",
-        [(torch.bfloat16, torch.bfloat16), (torch.float32, torch.bfloat16)],
+        [
+            (torch.bfloat16, torch.bfloat16),
+            (torch.float32, torch.bfloat16),
+            (torch.float32, torch.float32),
+        ],
     )
     def test_dsa_indexer_compute_index_scores_replays(
         self, grad, use_relu, input_dtype, weight_dtype

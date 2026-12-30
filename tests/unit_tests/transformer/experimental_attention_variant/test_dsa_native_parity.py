@@ -1,5 +1,6 @@
 # Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 
+import dataclasses
 from types import SimpleNamespace
 
 import pytest
@@ -10,8 +11,12 @@ from megatron.core.transformer.enums import AttnBackend, AttnMaskType
 from megatron.core.transformer.experimental_attention_variant import dsa as dsa_module
 from megatron.core.transformer.experimental_attention_variant import (
     dsa_cudnn_kernels,
+    dsa_kernels,
     dsa_layout,
     dsa_masking,
+)
+from tests.unit_tests.transformer.experimental_attention_variant.dsa_native_parity_utils import (
+    _make_config,
 )
 from tests.unit_tests.transformer.experimental_attention_variant.dsa_native_parity_utils import (
     assert_similarity as _assert_similarity,
@@ -1111,6 +1116,7 @@ def test_cudnn_split_topk_hook_uses_indexer_topk(monkeypatch):
         packed_max_seqlen_q=None,
         packed_max_seqlen_k=None,
         packed_cp_size=1,
+        scoring_precision="bf16",
     ):
         seen["q_shape"] = q_bshd.shape
         seen["k_shape"] = k_bsd.shape
@@ -1258,6 +1264,7 @@ def test_cudnn_split_topk_with_loss_returns_precomputed_indexer_grads(monkeypatc
         packed_max_seqlen_q=None,
         packed_max_seqlen_k=None,
         packed_cp_size=1,
+        scoring_precision="bf16",
     ):
         seen["return_scores"] = return_scores
         seen["return_topk_scores"] = return_topk_scores
@@ -1613,6 +1620,7 @@ def test_cudnn_sparse_loss_uses_selected_topk_scores(monkeypatch):
         packed_max_seqlen_q=None,
         packed_max_seqlen_k=None,
         packed_cp_size=1,
+        scoring_precision="bf16",
     ):
         del (
             single_packed_thd_sequence,
@@ -2603,6 +2611,7 @@ def test_cudnn_full_fusion_accepts_varlen_when_indexer_loss_disabled(monkeypatch
         local_packed_cp_query_start=0,
         local_packed_cp_query_len=None,
         tp_group=None,
+        scoring_precision="bf16",
     ):
         seen["sparse_loss"] = sparse_loss
         seen["loss_coeff"] = loss_coeff
@@ -2693,6 +2702,7 @@ def test_cudnn_full_fusion_skips_varlen_dense_indexer_loss_under_no_grad(monkeyp
         local_packed_cp_query_start=0,
         local_packed_cp_query_len=None,
         tp_group=None,
+        scoring_precision="bf16",
     ):
         seen["loss_coeff"] = loss_coeff
         seen["sparse_loss"] = sparse_loss
@@ -2780,6 +2790,7 @@ def test_cudnn_full_fusion_accepts_local_varlen_for_sparse_indexer_loss(monkeypa
         local_packed_cp_query_start=0,
         local_packed_cp_query_len=None,
         tp_group=None,
+        scoring_precision="bf16",
     ):
         seen["sparse_loss"] = sparse_loss
         seen["loss_coeff"] = loss_coeff
@@ -2931,6 +2942,7 @@ def test_cudnn_full_fusion_strips_flagged_plain_causal_varlen(monkeypatch):
         local_packed_cp_query_start=0,
         local_packed_cp_query_len=None,
         tp_group=None,
+        scoring_precision="bf16",
     ):
         seen["called"] = True
         seen["varlen_starts"] = varlen_starts
@@ -3096,3 +3108,162 @@ def test_cudnn_split_real_kernel_packed_cp_varlen_matches_reference():
     ref_output, ref_loss = _reference_absorbed_output_and_sparse_loss(case, topk_indices)
     _assert_similarity(fused_output, ref_output, eps=5e-3)
     torch.testing.assert_close(fused_loss, ref_loss, rtol=5e-2, atol=5e-3)
+
+
+@pytest.mark.parametrize("capability", [(8, 0), (10, 0)])
+def test_fp8_scoring_rejects_unsupported_architecture(monkeypatch, capability):
+    monkeypatch.setattr(dsa_cudnn_kernels, "_current_sm", lambda: capability)
+    operand = torch.empty(0)
+    with pytest.raises(ValueError, match=f"requires SM90.*SM{capability[0]}{capability[1]}"):
+        dsa_cudnn_kernels._indexer_forward(
+            operand, operand, operand, ratio=1, sm_scale=1.0, scoring_precision="fp8"
+        )
+
+
+def _fp8_operands():
+    if not torch.cuda.is_available() or torch.cuda.get_device_capability() != (9, 0):
+        pytest.skip("Native FP8 folded-weight contract requires SM90")
+    if not hasattr(pytest.importorskip("cudnn"), "DSA"):
+        pytest.skip("cuDNN DSA unavailable")
+    dsa_cudnn_kernels._ensure_dsa_namespace()
+    torch.manual_seed(17)
+    q = torch.randn(1, 256, 32, 128, device="cuda")
+    k = torch.randn(1, 256, 1, 128, device="cuda")
+    raw = torch.randn(1, 256, 32, device="cuda", dtype=torch.bfloat16)
+    return q, k, raw.float() * (32**-0.5) * (128**-0.5)
+
+
+@pytest.mark.parametrize("bottom_right_key_start", [None, 128])
+def test_fp8_chunked_topk_matches_dense(monkeypatch, bottom_right_key_start):
+    query, key, weights = _fp8_operands()
+    query_rows = 256 if bottom_right_key_start is None else 128
+    query = query[:, -query_rows:].contiguous()
+    weights = weights[:, -query_rows:].contiguous()
+    row_offset = bottom_right_key_start or 0
+    seq_lens = torch.arange(row_offset + 1, row_offset + query_rows + 1, device="cuda").int()
+    expected_scores = dsa_cudnn_kernels._indexer_forward(
+        query, key, weights, ratio=1, sm_scale=1.0, scoring_precision="fp8"
+    )["scores"].reshape(query_rows, 256)
+    expected = dsa_cudnn_kernels._indexer_top_k_wrapper_chunked(
+        expected_scores, seq_lens, topk_k=32, return_topk_scores=True
+    )
+    monkeypatch.setattr(dsa_cudnn_kernels, "_indexer_score_chunk_rows", lambda *_args: 64)
+    indices, scores = dsa_cudnn_kernels._indexer_topk_from_score_chunks(
+        query,
+        key,
+        weights,
+        seq_lens,
+        32,
+        True,
+        bottom_right_key_start=bottom_right_key_start,
+        scoring_precision="fp8",
+    )
+    valid = torch.arange(32, device="cuda").view(1, -1) < seq_lens.view(-1, 1)
+    torch.testing.assert_close(indices[0][valid], expected["indices"][valid], rtol=0, atol=0)
+    torch.testing.assert_close(scores[0][valid], expected["values"][valid], rtol=0, atol=0)
+
+
+def test_fp8_plain_causal_split_indexer_cuda_graph(monkeypatch):
+    query, key, weights = _fp8_operands()
+    query = query.transpose(0, 1).contiguous()
+    key = key.squeeze(2).transpose(0, 1).contiguous()
+    weights = weights.transpose(0, 1).contiguous()
+    starts = torch.zeros(256, device="cuda", dtype=torch.int32)
+    ends = torch.arange(1, 257, device="cuda", dtype=torch.int32)
+    config = dataclasses.replace(
+        _make_config(
+            use_sparse_loss=False, calculate_per_token_loss=False, dsa_kernel_backend="cudnn"
+        ),
+        attention_backend=AttnBackend.auto,
+        dsa_indexer_loss_coeff=0.0,
+        dsa_indexer_scoring_precision="fp8",
+        kv_lora_rank=256,
+    )
+    monkeypatch.setattr(dsa_cudnn_kernels, "_indexer_score_chunk_rows", lambda *_args: 64)
+
+    def run():
+        return dsa_kernels.run_fused_qk_topk(
+            config,
+            query,
+            key,
+            weights,
+            32,
+            starts,
+            ends,
+            block_size=8192,
+            varlen_is_plain_causal=True,
+        )
+
+    warmup = torch.cuda.Stream()
+    warmup.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(warmup):
+        expected = run()
+        run()
+    torch.cuda.current_stream().wait_stream(warmup)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        captured = run()
+    for _ in range(2):
+        graph.replay()
+        for actual, reference in zip(captured, expected):
+            torch.testing.assert_close(actual, reference, rtol=0, atol=0)
+
+
+def test_fp8_explicit_bounds_reset_and_empty_rows():
+    q, k, weights = _fp8_operands()
+    bounds = torch.cat([torch.zeros(4), torch.arange(1, 125), torch.arange(1, 129)]).to(
+        device="cuda", dtype=torch.int64
+    )
+    actual = dsa_cudnn_kernels._compute_indexer_scores_chunk_with_global_rows(
+        q,
+        k,
+        weights,
+        row_start=0,
+        indexer_ratio=1,
+        sm_scale=1.0,
+        seq_lens=bounds,
+        scoring_precision="fp8",
+    )
+    assert torch.isneginf(actual[:, :4]).all()
+    for start, end in [(4, 128), (128, 256)]:
+        expected = dsa_cudnn_kernels._indexer_forward(
+            q[:, start:end].contiguous(),
+            k,
+            weights[:, start:end].contiguous(),
+            ratio=1,
+            sm_scale=1.0,
+            scoring_precision="fp8",
+            q_causal_offsets=torch.zeros(1, device="cuda", dtype=torch.int32),
+        )["scores"]
+        torch.testing.assert_close(actual[:, start:end], expected, rtol=0, atol=0)
+
+
+def test_fp8_packed_thd_bottom_right_offsets():
+    q, k, weights = _fp8_operands()
+    cu_q = torch.tensor([0, 32, 80], device="cuda", dtype=torch.int32)
+    cu_k = torch.tensor([0, 64, 144], device="cuda", dtype=torch.int32)
+    actual = dsa_cudnn_kernels._indexer_forward(
+        q[0, :80].contiguous(),
+        k[0, :144].contiguous(),
+        weights[0, :80].contiguous(),
+        ratio=1,
+        sm_scale=1.0,
+        scoring_precision="fp8",
+        cu_seqlens_q=cu_q,
+        cu_seqlens_k=cu_k,
+        max_seqlen_q=48,
+        max_seqlen_k=80,
+    )["scores"]
+    for qstart, qend, kstart, kend in [(0, 32, 0, 64), (32, 80, 64, 144)]:
+        expected = dsa_cudnn_kernels._indexer_forward(
+            q[:, qstart:qend].contiguous(),
+            k[:, kstart:kend].contiguous(),
+            weights[:, qstart:qend].contiguous(),
+            ratio=1,
+            sm_scale=1.0,
+            scoring_precision="fp8",
+        )["scores"]
+        torch.testing.assert_close(
+            actual[qstart:qend, : kend - kstart], expected[0], rtol=0, atol=0
+        )
+        assert torch.isneginf(actual[qstart:qend, kend - kstart :]).all()

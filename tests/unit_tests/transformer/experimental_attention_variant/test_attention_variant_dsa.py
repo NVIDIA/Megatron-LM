@@ -2819,18 +2819,23 @@ class TestDSAIndexer:
             for i in range(seqlen):
                 assert torch.all(topk_indices[b, i] <= max(self.index_topk, i))
 
-    def test_fp32_preprocessing_matches_reference(self, seqlen):
+    @pytest.mark.parametrize("precision", ["bf16", "fp8"])
+    def test_fp32_preprocessing_matches_reference(self, seqlen, precision):
         config = dataclasses.replace(
             self.config,
             dsa_indexer_rope_fp32=True,
             dsa_indexer_rotate_activation=False,
-            dsa_indexer_rope_interleaved=False,
+            dsa_indexer_rope_interleaved=precision == "fp8",
             apply_rope_fusion=False,
+            dsa_indexer_scoring_precision=precision,
+            dsa_indexer_loss_coeff=0.0,
+            dsa_kernel_backend="cudnn",
+            attention_backend=AttnBackend.auto,
         )
         indexer = DSAIndexer(config, self.indexer_submodules, self.pg_collection).cuda()
         hidden = torch.randn(seqlen, 1, config.hidden_size, device="cuda", dtype=torch.bfloat16)
         qr = torch.randn(seqlen, 1, config.q_lora_rank, device="cuda", dtype=torch.bfloat16)
-        query, key, _ = indexer.forward_before_topk(hidden, qr)
+        query, key, weights = indexer.forward_before_topk(hidden, qr)
         assert query.dtype == key.dtype == torch.float32
         # At position zero RoPE is the identity, so any BF16 round trip is visible.
         projected_key, _ = indexer.linear_wk(hidden)
@@ -2843,6 +2848,12 @@ class TestDSAIndexer:
             norm.eps,
         )
         torch.testing.assert_close(key[0], expected)
+        if precision == "fp8":
+            projected_weights, _ = indexer.linear_weights_proj(hidden)
+            expected_weights = (
+                projected_weights.float() * indexer.index_n_heads**-0.5 * indexer.softmax_scale
+            )
+            torch.testing.assert_close(weights, expected_weights)
 
     def test_tilelang_rejects_fp32_rope(self, seqlen):
         config = _make_config(
@@ -2850,6 +2861,101 @@ class TestDSAIndexer:
         )
         with pytest.raises(ValueError, match="fused indexer requires BF16"):
             dataclasses.replace(config, dsa_indexer_rope_fp32=True)
+
+    def test_scoring_precision_config_contract(self, seqlen):
+        """Defaults plus the fp8 gating contract (cuDNN backend, zero indexer loss)."""
+        base = _make_config(
+            use_sparse_loss=False, calculate_per_token_loss=False, dsa_kernel_backend="none"
+        )
+        assert base.dsa_indexer_rope_fp32 is False
+        assert base.dsa_indexer_scoring_precision == "bf16"
+        # rope_fp32 is orthogonal and does not force a backend.
+        assert dataclasses.replace(base, dsa_indexer_rope_fp32=True).dsa_indexer_rope_fp32
+        # fp8 requires the cuDNN backend...
+        for backend in ("none", "tilelang"):
+            with pytest.raises(ValueError, match="requires dsa_kernel_backend='cudnn'"):
+                dataclasses.replace(
+                    base, dsa_kernel_backend=backend, dsa_indexer_scoring_precision="fp8"
+                )
+        # ...and a zero indexer loss (the loss path would silently stay BF16).
+        with pytest.raises(ValueError, match="requires dsa_indexer_loss_coeff=0"):
+            dataclasses.replace(
+                base,
+                dsa_kernel_backend="cudnn",
+                dsa_indexer_scoring_precision="fp8",
+                dsa_indexer_loss_coeff=0.1,
+                attention_backend=AttnBackend.auto,
+            )
+
+        config = dataclasses.replace(
+            base,
+            dsa_kernel_backend="cudnn",
+            dsa_indexer_loss_coeff=0.0,
+            dsa_indexer_scoring_precision="fp8",
+            attention_backend=AttnBackend.auto,
+        )
+        for backend in (AttnBackend.unfused, "unfused"):
+            with pytest.raises(ValueError, match="attention_backend='unfused'"):
+                dataclasses.replace(config, attention_backend=backend)
+        with pytest.raises(ValueError, match="requires dsa_indexer_kpool=1"):
+            dataclasses.replace(config, dsa_indexer_kpool=4)
+
+    @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA not available")
+    def test_indexer_scoring_fp8_matches_e4m3_reference(self, seqlen):
+        """FP8 scoring reproduces an E4M3-quantized score reference and differs from BF16."""
+        if torch.cuda.get_device_capability()[0] != 9:
+            pytest.skip("Native per-vector FP8 scoring requires SM90")
+        if not hasattr(pytest.importorskip("cudnn"), "DSA"):
+            pytest.skip("cuDNN DSA unavailable")
+        from megatron.core.transformer.experimental_attention_variant import (
+            dsa_cudnn_kernels as kern,
+        )
+
+        kern._ensure_dsa_namespace()
+        torch.manual_seed(0)
+        q = torch.randn(1, 128, 32, 128, device="cuda", dtype=torch.bfloat16)
+        k = torch.randn(1, 128, 1, 128, device="cuda", dtype=torch.bfloat16)
+        w = torch.randn(1, 128, 32, device="cuda", dtype=torch.bfloat16)
+
+        def fp8_roundtrip(x):
+            quantized, scale = kern._fp8_ue8m0_quantize_last_dim(x)
+            return quantized.float() * scale.unsqueeze(-1)
+
+        def ref(qq, kk, ww):
+            s = torch.einsum("bqhd,btd->bqht", qq.float(), kk.float().squeeze(2))
+            return (torch.relu(s) * ww.float().unsqueeze(-1)).sum(dim=2)
+
+        def topk_overlap(a, b, kk=64):
+            m = torch.triu(torch.ones(128, 128, device=a.device, dtype=torch.bool), diagonal=1)
+            a = a.masked_fill(m.unsqueeze(0), float("-inf"))
+            b = b.masked_fill(m.unsqueeze(0), float("-inf"))
+            ia, ib = a.topk(kk, dim=-1).indices, b.topk(kk, dim=-1).indices
+            inter = total = 0
+            for qi in range(128):
+                valid = min(qi + 1, kk)
+                inter += len(set(ia[0, qi, :valid].tolist()) & set(ib[0, qi, :valid].tolist()))
+                total += valid
+            return inter / max(total, 1)
+
+        bf16 = kern._indexer_forward(
+            q,
+            k,
+            w,
+            ratio=kern._INDEXER_RATIO,
+            sm_scale=kern._INDEXER_SOFTMAX_SCALE,
+            scoring_precision="bf16",
+        )["scores"]
+        fp8 = kern._indexer_forward(
+            q.float(),
+            k.float(),
+            w,
+            ratio=kern._INDEXER_RATIO,
+            sm_scale=kern._INDEXER_SOFTMAX_SCALE,
+            scoring_precision="fp8",
+        )["scores"]
+        ref_fp8 = ref(fp8_roundtrip(q), fp8_roundtrip(k), w)
+        assert topk_overlap(fp8, ref_fp8) > 0.98  # fp8 path == E4M3-quantized math
+        assert topk_overlap(fp8, bf16) < 1.0  # the precision switch actually changes selection
 
 
 @pytest.mark.single_rank
@@ -2917,19 +3023,35 @@ class TestDSAttention:
         yield
         Utils.destroy_model_parallel()
 
-    @pytest.mark.parametrize("use_sparse_loss", [False, True], ids=["dense_loss", "sparse_loss"])
-    def test_fused_indexer_precision(self, use_sparse_loss):
+    @pytest.mark.parametrize(
+        "precision,rope_fp32,use_sparse_loss,kv_rank",
+        [
+            ("bf16", True, False, 512),
+            ("bf16", True, True, 512),
+            ("fp8", False, False, 512),
+            ("fp8", True, False, 512),
+            ("fp8", True, False, 256),
+        ],
+    )
+    def test_fused_indexer_precision(self, precision, rope_fp32, use_sparse_loss, kv_rank):
         from megatron.core.extensions.transformer_engine_spec_provider import TESpecProvider
         from megatron.core.transformer.spec_utils import build_module
 
         _skip_if_backend_unavailable("cudnn")
+        if precision == "fp8" and torch.cuda.get_device_capability()[0] != 9:
+            pytest.skip("Native per-vector FP8 scoring requires SM90")
         config = _make_config(
             use_sparse_loss=use_sparse_loss,
             calculate_per_token_loss=False,
             dsa_kernel_backend="cudnn",
         )
         config = dataclasses.replace(
-            config, attention_backend=AttnBackend.auto, dsa_indexer_rope_fp32=True
+            config,
+            attention_backend=AttnBackend.auto,
+            dsa_indexer_rope_fp32=rope_fp32,
+            dsa_indexer_scoring_precision=precision,
+            kv_lora_rank=kv_rank,
+            dsa_indexer_loss_coeff=0.0 if precision == "fp8" else config.dsa_indexer_loss_coeff,
         )
         spec = get_dsa_module_spec_for_backend(config=config, backend=TESpecProvider())
         layer = build_module(
@@ -2950,6 +3072,40 @@ class TestDSAttention:
                 if "indexer" in name and p.requires_grad
             ]
             assert grads and all(g is not None and torch.isfinite(g).all() for g in grads)
+
+    @pytest.mark.parametrize("explicit_mask", [False, True])
+    def test_fp8_rejects_unquantized_fallback(self, monkeypatch, explicit_mask):
+        from megatron.core.transformer.experimental_attention_variant import dsa
+
+        sequence_length = 4
+        monkeypatch.setattr(self.config, "attention_backend", AttnBackend.auto)
+        monkeypatch.setattr(self.config, "dsa_kernel_backend", "cudnn")
+        monkeypatch.setattr(self.config, "dsa_indexer_scoring_precision", "fp8")
+        monkeypatch.setattr(self.config, "dsa_indexer_loss_coeff", 0.0)
+        monkeypatch.setattr(
+            self.sparse_attention.indexer,
+            "forward_before_topk",
+            lambda *_args: (torch.randn(4, 1, 2, 4), torch.randn(4, 1, 4), torch.ones(4, 1, 2)),
+        )
+        monkeypatch.setattr(dsa.dsa_kernels, "run_fused_dsa_attention", lambda **_kwargs: None)
+        monkeypatch.setattr(dsa.dsa_kernels, "run_fused_qk_topk", lambda *_args, **_kwargs: None)
+
+        def reject_reference(*_args, **_kwargs):
+            pytest.fail("FP8 scoring must not reach the unquantized reference scorer")
+
+        monkeypatch.setattr(dsa, "fused_qk_topk_naive", reject_reference)
+        operand = torch.randn(sequence_length, 1, self.config.num_attention_heads, 16)
+        mask = torch.ones(1, 1, sequence_length, sequence_length, dtype=torch.bool).triu(1)
+        with pytest.raises(ValueError, match="would fall back to unquantized scoring"):
+            self.sparse_attention(
+                query=operand,
+                key=operand,
+                value=operand,
+                x=torch.randn(sequence_length, 1, self.config.hidden_size),
+                qr=torch.randn(sequence_length, 1, self.config.q_lora_rank),
+                attention_mask=mask if explicit_mask else None,
+                attn_mask_type=None if explicit_mask else AttnMaskType.causal,
+            )
 
     def test_dsa_constructor(self):
         """Test sparse attention initialization."""
