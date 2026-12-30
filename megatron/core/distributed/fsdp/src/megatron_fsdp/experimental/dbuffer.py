@@ -557,21 +557,18 @@ class DBuffer:
             placements[axis] = Replicate()
             view = out.view(placements)
             group = self.mesh.get_group(axis)
-            lsa = (out.is_symmetric_memory or inp.is_symmetric_memory) and is_group_lsa(
-                group, out.local_buffer.device
-            )
             if self.layout.has_equal_shard_sizes:
                 # Symmetric-memory registration is scoped to the collective's process
                 # group, so rendezvous both buffers on LSA-covered mesh axes.
-                if lsa and out.is_symmetric_memory:
+                if out.is_symmetric_memory and is_group_lsa(group, out.local_buffer.device):
                     out.rendezvous(axis)
-                if lsa and inp.is_symmetric_memory:
+                if inp.is_symmetric_memory and is_group_lsa(group, inp.local_buffer.device):
                     inp.rendezvous(axis)
                 dist.all_gather_into_tensor(
                     output_tensor=view.local_buffer, input_tensor=inp.local_buffer, group=group
                 )
             else:
-                if lsa and out.is_symmetric_memory:
+                if out.is_symmetric_memory and is_group_lsa(group, out.local_buffer.device):
                     symmetric_all_gather(
                         inp.local_buffer,
                         out.local_buffer,
