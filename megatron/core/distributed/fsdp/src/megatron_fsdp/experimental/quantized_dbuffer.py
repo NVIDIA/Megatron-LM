@@ -410,35 +410,19 @@ class QuantizedDBuffer:
             )
         selected_in = self.planes_for(rowwise=rowwise, columnwise=columnwise)
         selected_out = out.planes_for(rowwise=rowwise, columnwise=columnwise)
-        axes = tuple(
-            ax
-            for ax, (old, new) in enumerate(zip(self.rowwise_data.placements, new_placements))
-            if old != new
-        )
-        if (
-            len(selected_in) > 1
-            and axes
-            and all(
-                self.rowwise_data.placements[ax].is_shard() and new_placements[ax].is_replicate()
-                for ax in axes
-            )
-            and all(
-                p.layout.has_equal_shard_sizes
-                and not p.is_symmetric_memory
-                and not o.is_symmetric_memory
-                for p, o in zip(selected_in, selected_out)
-            )
-            and not (torch.cuda.is_available() and torch.cuda.is_current_stream_capturing())
-            and all(dist.get_backend(self.mesh.get_group(ax)) == "nccl" for ax in axes)
+        axes = [
+            ax for ax, (old, new) in enumerate(zip(self.placements, new_placements)) if old != new
+        ]
+        if axes and all(
+            self.placements[ax].is_shard() and new_placements[ax].is_replicate() for ax in axes
         ):
             inps = list(selected_in)
             placements = [list(plane.placements) for plane in selected_in]
-            for i, axis in enumerate(axes):
+            for axis in axes:
                 with dist._coalescing_manager(self.mesh.get_group(axis), async_ops=False):
                     for idx, (inp, out_plane, pl) in enumerate(zip(inps, selected_out, placements)):
                         pl[axis] = Replicate()
-                        dst = out_plane if i == len(axes) - 1 else out_plane.view(pl)
-                        inps[idx] = inp.allgather(axis, out=dst)
+                        inps[idx] = inp.allgather(axis, out=out_plane.view(pl))
             return out
         for plane, out_plane in zip(selected_in, selected_out):
             plane.redistribute(out_plane.placements, out=out_plane)
