@@ -18,6 +18,7 @@ from megatron.core.transformer.attention import SelfAttention, SelfAttentionSubm
 from megatron.core.transformer.enums import AttnMaskType, LayerType
 from megatron.core.transformer.identity_op import IdentityOp
 from megatron.core.transformer.mlp import MLPSubmodules
+from megatron.core.transformer.mlp_fusion import requests_dense_fusion, use_grouped_dense_mlp
 from megatron.core.transformer.multi_latent_attention import (
     FusedMLASelfAttention,
     MLASelfAttention,
@@ -512,7 +513,7 @@ def get_mlp_module_spec_for_backend(
         raise ValueError(
             "use_te_op_fuser is no longer honoured here and would be silently ignored: which "
             "MLP block gets built is the provider's decision. Build the backend with "
-            "TESpecProvider(use_te_op_fuser=True), or pass --use-transformer-engine-op-fuser."
+            "TESpecProvider(use_te_op_fuser=True), or pass --te-mlp-op-fusion dense."
         )
     if use_te_op_fuser is not None:
         warnings.warn(
@@ -571,9 +572,8 @@ def get_gpt_decoder_layer_specs(
     )
 
     if use_transformer_engine:
-        dense_layer_spec = get_gpt_layer_with_transformer_engine_spec(
-            num_experts=None,
-            moe_grouped_gemm=False,
+        te_layer_spec = partial(
+            get_gpt_layer_with_transformer_engine_spec,
             qk_layernorm=config.qk_layernorm,
             multi_latent_attention=config.multi_latent_attention,
             qk_l2_norm=qk_l2_norm,
@@ -583,17 +583,20 @@ def get_gpt_decoder_layer_specs(
             kitchen_attention_backend=config.kitchen_attention_backend,
             mla_down_proj_fusion=getattr(config, "mla_down_proj_fusion", False),
         )
-        moe_layer_spec = get_gpt_layer_with_transformer_engine_spec(
-            num_experts=config.num_moe_experts,
-            moe_grouped_gemm=config.moe_grouped_gemm,
-            qk_layernorm=config.qk_layernorm,
-            multi_latent_attention=config.multi_latent_attention,
-            qk_l2_norm=qk_l2_norm,
-            use_kitchen=config.use_kitchen,
-            use_te_activation_func=config.use_te_activation_func,
-            use_kitchen_attention=config.use_kitchen_attention,
-            kitchen_attention_backend=config.kitchen_attention_backend,
-            mla_down_proj_fusion=getattr(config, "mla_down_proj_fusion", False),
+        # The legacy global fuser did not affect dense layers in mixed GPT blocks.
+        # Only opt these layers into a new execution path for an explicit dense target.
+        dense_layer_spec = te_layer_spec(
+            num_experts=None,
+            moe_grouped_gemm=False,
+            use_te_op_fuser=requests_dense_fusion(config),
+            use_grouped_gemm_for_dense_mlp=use_grouped_dense_mlp(config),
+        )
+        moe_layer_spec = (
+            dense_layer_spec
+            if config.num_moe_experts is None
+            else te_layer_spec(
+                num_experts=config.num_moe_experts, moe_grouped_gemm=config.moe_grouped_gemm
+            )
         )
     elif config.transformer_impl == "inference_optimized":
         dense_layer_spec = get_gpt_layer_with_inference_spec(

@@ -7,6 +7,11 @@ from unittest.mock import Mock, call, patch
 import pytest
 import torch
 
+from megatron.core.extensions.transformer_engine import TEFusedMLPWithGroupedLinear
+from megatron.core.models.gpt.experimental_attention_variant_module_specs import (
+    get_transformer_layer_with_experimental_attention_variant_spec,
+)
+from megatron.core.models.gpt.gpt_layer_specs import get_gpt_decoder_layer_specs
 from megatron.core.transformer import MLATransformerConfig, ModuleSpec
 from megatron.core.transformer.enums import AttnBackend
 from megatron.core.transformer.heterogeneous.heterogeneous_config import (
@@ -50,10 +55,10 @@ def _make_dispatch_config(**transformer_kwargs):
     config = Mock()
     config.restore_modelopt_state = False
     config.transformations = None
-    config.use_transformer_engine_op_fuser = False
     config.use_arbitrary_attention_mask = None
 
     transformer = Mock(spec=TransformerConfig)
+    transformer.use_transformer_engine_op_fuser = False
     transformer.transformer_impl = "local"
     transformer.experimental_attention_variant = None
     transformer.num_moe_experts = None
@@ -82,6 +87,26 @@ def _make_dispatch_config(**transformer_kwargs):
 
 class TestDefaultLayerSpecDispatch:
     """Tests for ``default_layer_spec`` — branch dispatch on config flags."""
+
+    @pytest.mark.skipif(TEFusedMLPWithGroupedLinear is None, reason="Requires TE operation fusion")
+    def test_dense_fusion_all_gpt_builders(self):
+        from gpt_builders import _get_transformer_layer_spec
+
+        transformer = _make_transformer(
+            te_mlp_op_fusion=["dense"],
+            add_bias_linear=False,
+            gated_linear_unit=True,
+            activation_func=torch.nn.functional.silu,
+        )
+        config = _make_gpt_config(transformer=transformer)
+        specs = [
+            default_layer_spec(config, vp_stage=None),
+            _get_transformer_layer_spec(use_te=True, config=transformer),
+            *get_gpt_decoder_layer_specs(transformer, use_transformer_engine=True),
+            *get_transformer_layer_with_experimental_attention_variant_spec(transformer),
+        ]
+        for spec in specs:
+            assert spec.submodules.mlp.func.__self__ is TEFusedMLPWithGroupedLinear
 
     @patch("megatron.training.models.gpt.get_gpt_modelopt_layer_spec")
     def test_transform_config_selects_modelopt_spec(self, mock_get_spec):
@@ -233,7 +258,7 @@ class TestDefaultLayerSpecDispatch:
         mock_get_spec.return_value = Mock(spec=ModuleSpec)
         config = _make_dispatch_config()
         config.transformer.transformer_impl = "transformer_engine"
-        config.use_transformer_engine_op_fuser = True
+        config.transformer.use_transformer_engine_op_fuser = True
 
         default_layer_spec(config, vp_stage=None)
 

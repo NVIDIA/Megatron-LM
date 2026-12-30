@@ -1561,7 +1561,8 @@ class TestMoEModules:
 
     @pytest.mark.skipif(not HAVE_TE, reason="TE grouped MLP needs Transformer Engine")
     @pytest.mark.launch_on_gb200
-    def test_te_grouped_mlp_op_fuser_replays_on_uneven_experts(self):
+    @pytest.mark.parametrize("legacy", [False, True])
+    def test_te_grouped_mlp_op_fuser_replays_on_uneven_experts(self, legacy):
         if not is_te_min_version("2.14.0"):
             pytest.skip("Grouped operation-fuser requires Transformer Engine >=2.14")
         self._init()
@@ -1573,7 +1574,8 @@ class TestMoEModules:
         config = _moe_config(
             hidden_size=2048,
             ffn_hidden_size=4096,
-            use_transformer_engine_op_fuser=True,
+            use_transformer_engine_op_fuser=legacy,
+            te_mlp_op_fusion=[] if legacy else ["routed_expert"],
             activation_func=squared_relu,
             gated_linear_unit=False,
             use_fused_weighted_squared_relu=True,
@@ -1814,12 +1816,6 @@ class TestMoEModules:
         from transformer_engine.pytorch.fp8 import FP8GlobalStateManager
         from transformer_engine.pytorch.ops.fused.grouped_mlp import GroupedMLP_CuTeGEMMGLU
 
-        from megatron.core.extensions.transformer_engine import (
-            TEColumnParallelLinear,
-            TERowParallelLinear,
-        )
-        from megatron.core.transformer.mlp import MLPSubmodules
-
         available, reason = FP8GlobalStateManager.is_mxfp8_available()
         if not available:
             pytest.skip(reason)
@@ -1853,19 +1849,21 @@ class TestMoEModules:
             params_dtype=torch.bfloat16,
             fp8="e4m3",
             fp8_recipe="mxfp8",
-            use_grouped_gemm_for_shared_expert=True,
+            te_mlp_op_fusion=["shared_expert"],
             moe_shared_expert_glu_interleave_size=interleave_size,
         )
-        submodules = MLPSubmodules(
-            linear_fc1=TEColumnParallelLinear, linear_fc2=TERowParallelLinear
-        )
+        spec = get_gpt_layer_with_transformer_engine_spec(num_experts=4, moe_grouped_gemm=True)
         with get_fp8_context(config, is_init=True):
-            shared_expert = FusedSharedExpertMLP(
-                config,
-                submodules,
-                gate=False,
-                pg_collection=ProcessGroupCollection.use_mpu_process_groups(),
-            ).cuda()
+            shared_expert = (
+                get_submodules(spec.submodules.mlp)
+                .shared_experts(
+                    config=config,
+                    gate=False,
+                    pg_collection=ProcessGroupCollection.use_mpu_process_groups(),
+                )
+                .cuda()
+            )
+        assert isinstance(shared_expert, FusedSharedExpertMLP)
         # 256 tokens, the fused ops' alignment.
         hidden_states = (
             torch.randn(256, 1, config.hidden_size, device="cuda", dtype=torch.bfloat16) * 4

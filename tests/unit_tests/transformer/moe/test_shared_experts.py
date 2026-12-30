@@ -160,6 +160,7 @@ def _fake_shared_expert(**config_kwargs):
         fp4=None,
         fp4_recipe="nvfp4",
         fp8="e4m3",
+        first_last_layers_bf16=False,
         fp8_recipe="mxfp8",
     )
     for key, value in config_kwargs.items():
@@ -451,7 +452,7 @@ class TestSharedExperts:
     @pytest.mark.launch_on_gb200
     @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA not available")
     @pytest.mark.parametrize("overlap", [False, True])
-    @pytest.mark.parametrize("precision", ["bf16", "mxfp8", "bf16_override"])
+    @pytest.mark.parametrize("precision", ["bf16", "mxfp8", "bf16_override", "first_bf16"])
     @pytest.mark.parametrize("glu_interleave_size", [None, 32])
     def test_gpu_split_alignment_enables_fusion_without_env(
         self, monkeypatch, overlap, precision, glu_interleave_size
@@ -470,10 +471,10 @@ class TestSharedExperts:
         if not mxfp8_available:
             pytest.skip(reason)
         if glu_interleave_size is None:
-            require_canonical_grouped_glu("bf16" if precision == "bf16_override" else precision)
+            require_canonical_grouped_glu("mxfp8" if precision == "mxfp8" else "bf16")
         fused_cls = (
             te.ops.fused.GroupedMLP_CuTeGEMMGLUBf16
-            if precision in ("bf16", "bf16_override")
+            if precision != "mxfp8"
             else te.ops.fused.GroupedMLP_CuTeGEMMGLU
         )
         if not fused_cls.is_supported():
@@ -486,14 +487,17 @@ class TestSharedExperts:
             hidden_size=128,
             ffn_hidden_size=256,
             moe_shared_expert_intermediate_size=256,
-            use_grouped_gemm_for_shared_expert=True,
+            use_grouped_gemm_for_shared_expert=precision != "first_bf16",
+            te_mlp_op_fusion=["shared_expert"] if precision == "first_bf16" else [],
+            first_last_layers_bf16=precision == "first_bf16",
+            num_layers_at_start_in_bf16=int(precision == "first_bf16"),
             moe_shared_expert_glu_interleave_size=glu_interleave_size,
             moe_shared_expert_overlap=overlap,
             use_cpu_initialization=False,
             bias_activation_fusion=False,
             bf16=True,
             params_dtype=torch.bfloat16,
-            fp8="e4m3" if precision in ("mxfp8", "bf16_override") else None,
+            fp8="e4m3" if precision != "bf16" else None,
             fp8_recipe="mxfp8",
         )
         with get_fp8_context(config, is_init=True):
@@ -522,7 +526,7 @@ class TestSharedExperts:
             output = shared_expert(hidden)
         grad_output = torch.randn_like(output)
         output.backward(grad_output)
-        if precision in ("bf16", "bf16_override") and glu_interleave_size is None:
+        if precision != "mxfp8" and glu_interleave_size is None:
             ref_input = hidden.detach().clone().requires_grad_()
             ref_fc1 = shared_expert.linear_fc1.weight.detach().clone().requires_grad_()
             ref_fc2 = shared_expert.linear_fc2.weight.detach().clone().requires_grad_()

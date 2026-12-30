@@ -253,6 +253,27 @@ def test_non_grouped_shared_expert_ignores_inactive_interleave_setting():
     validate_glu_optimizer_layout({"args": args}, _args(), loading_optimizer=True)
 
 
+@pytest.mark.parametrize("kind,target", [("dense", "dense"), ("shared", "shared_expert")])
+def test_mlp_fusion_targets_preserve_legacy_glu_layout(kind, target):
+    """Changing flag syntax leaves model rows and optimizer partitions intact."""
+    legacy = _args(**{kind: 32})
+    args = _args()
+    args.te_mlp_op_fusion = [target]
+    args.mlp_glu_interleave_size = args.moe_shared_expert_glu_interleave_size = 32
+    weights = {DENSE + "weight": _canonical((128, 3)), SHARED + "weight": _canonical((128, 3))}
+    checkpoint = {"args": vars(legacy), "model": weights}
+
+    validate_glu_optimizer_layout(checkpoint, args, loading_optimizer=True)
+    validate_glu_optimizer_layout({"cfg": {"model": vars(args)}}, legacy, loading_optimizer=True)
+    loaded = prepare_glu_checkpoint_for_load(checkpoint, args)
+    for prefix, module in ((DENSE, "dense"), (SHARED, "shared")):
+        key = prefix + "weight"
+        expected = _interleaved(weights[key], 32) if module == kind else weights[key]
+        torch.testing.assert_close(loaded["model"][key], expected, rtol=0, atol=0)
+    saved = prepare_glu_checkpoint_for_save(loaded, args)
+    torch.testing.assert_close(saved["model"], weights, rtol=0, atol=0)
+
+
 @pytest.mark.parametrize("tp", [1, 2])
 def test_dense_grouped_layout_preserves_checkpoint_and_swiglu_output(tp):
     """Explicit dense interleave32 converts FC1 rows only on the grouped TP=1 path."""

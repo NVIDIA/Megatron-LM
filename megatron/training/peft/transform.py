@@ -9,6 +9,10 @@ from torch import nn
 
 from megatron.core.distributed import finalize_model_grads
 from megatron.core.tensor_parallel import ColumnParallelLinear, RowParallelLinear
+from megatron.core.transformer.mlp_fusion import (
+    use_routed_expert_op_fuser,
+    use_shared_expert_op_fuser,
+)
 from megatron.core.transformer.module import mark_keep_in_fp32
 from megatron.core.transformer.moe.router import TopKRouter
 from megatron.core.transformer.peft.adapters import LinearAdapter, ParallelLinearAdapter
@@ -61,29 +65,39 @@ def _wrap(module, path, components, config, pg_collection):
             "use transformer_engine so adapters receive the normalized input"
         )
     expert = is_expert_linear(path)
+    leaf = path.rsplit(".", 1)[-1]
     if expert and module.config.moe_megakernel_backend is not None:
         raise NotImplementedError(
             "Routed expert LoRA does not support moe_megakernel_backend; "
             "disable it or exclude routed expert projections"
         )
-    if ".shared_experts." in f".{path}" and module.config.use_grouped_gemm_for_shared_expert:
+    shared = ".shared_experts." in f".{path}"
+    if shared and use_shared_expert_op_fuser(module.config):
         raise NotImplementedError(
-            "Shared expert LoRA does not support use_grouped_gemm_for_shared_expert; "
-            "disable it or exclude shared expert projections"
+            "Shared expert LoRA does not support shared_expert fusion "
+            "(formerly use_grouped_gemm_for_shared_expert). Exclude shared expert projections."
         )
-    if path.rsplit(".", 1)[-1] == "linear_q_up_proj" and getattr(
-        module.config, "use_fused_mla_q_uproj", False
+    # Attaching either adapter sends the entire MLP through MLP.forward, which
+    # expects contiguous gate and up halves for FC1.
+    if (
+        not expert
+        and not shared
+        and leaf in ("linear_fc1", "linear_fc2")
+        and "dense" in getattr(module.config, "te_mlp_op_fusion", ())
+        and module.config.tensor_model_parallel_size == 1
+        and module.config.mlp_glu_interleave_size is not None
     ):
+        raise NotImplementedError("Dense MLP LoRA requires mlp_glu_interleave_size=None")
+    if leaf == "linear_q_up_proj" and getattr(module.config, "use_fused_mla_q_uproj", False):
         raise NotImplementedError(
             "LoRA on linear_q_up_proj requires use_fused_mla_q_uproj=False; "
             "the fused kernel bypasses the adapter"
         )
-    use_fuser = getattr(module.config, "use_transformer_engine_op_fuser", False)
     if is_grouped_expert_linear(path):
-        if use_fuser:
+        if use_routed_expert_op_fuser(module.config):
             raise NotImplementedError(
-                "Grouped expert LoRA does not support Transformer Engine MLP fusion; "
-                "disable transformer.use_transformer_engine_op_fuser"
+                "Grouped expert LoRA does not support Transformer Engine MLP fusion. "
+                "Disable routed_expert fusion or exclude routed expert projections."
             )
         if (
             module.config.moe_expert_rank_capacity_factor is not None
@@ -106,11 +120,7 @@ def _wrap(module, path, components, config, pg_collection):
             "LoRA on shared experts with overlapped TP communication is not supported; "
             "disable moe_shared_expert_overlap or exclude these projections"
         )
-    if (
-        path.rsplit(".", 1)[-1] == "output_layer"
-        and module.config.mtp_num_layers
-        and module.config.mtp_detach_heads
-    ):
+    if leaf == "output_layer" and module.config.mtp_num_layers and module.config.mtp_detach_heads:
         raise NotImplementedError("Output-head LoRA does not support mtp_detach_heads=True")
     dim = get_effective_lora_dim(
         module, dim=config.dim, normalize_moe_lora=config.normalize_moe_lora, is_expert=expert
@@ -168,7 +178,6 @@ def _wrap(module, path, components, config, pg_collection):
         )
         return adapter.to(dtype=config.lora_dtype) if config.lora_dtype is not None else adapter
 
-    leaf = path.rsplit(".", 1)[-1]
     if leaf == "linear_qkv" and config.canonical_qkv_projections:
         groups = module.config.num_query_groups
         if groups < pg_collection.tp.size():
@@ -210,6 +219,8 @@ def _wrap(module, path, components, config, pg_collection):
                 adapter.split_output_for_checkpoint = False
         return LoRALinearSplitFC1UpGate(module, adapters)
     adapter = make(attrs.out_features)
+    # Only the legacy global switch also opts into TE fusion for LoRA adapters.
+    use_fuser = getattr(module.config, "use_transformer_engine_op_fuser", False)
     if use_fuser and not (shared_outer or per_expert) and pg_collection.tp.size() == 1:
         from megatron.core.transformer.peft.fused_lora import (
             TEFusedLoRALinear,

@@ -23,6 +23,7 @@ from megatron.core.tensor_parallel.inference_layers import (
 from megatron.core.tensor_parallel.layers import ColumnParallelLinear, RowParallelLinear
 from megatron.core.transformer.dot_product_attention import DotProductAttention
 from megatron.core.transformer.mlp import MLPSubmodules, TEActivationFunctionBuilder
+from megatron.core.transformer.mlp_fusion import use_dense_op_fuser
 from megatron.core.transformer.moe.experts import (
     GroupedMLPSubmodules,
     InferenceGroupedMLP,
@@ -384,7 +385,7 @@ def get_backend_from_config(
         use_kitchen=getattr(config, "use_kitchen", False),
         use_kitchen_attention=getattr(config, "use_kitchen_attention", False),
         kitchen_attention_backend=getattr(config, "kitchen_attention_backend", "sdpa"),
-        use_te_op_fuser=getattr(config, "use_transformer_engine_op_fuser", False),
+        use_te_op_fuser=use_dense_op_fuser(config),
         cross_entropy_loss_fusion=getattr(config, "cross_entropy_loss_fusion", False),
         cross_entropy_fusion_impl=getattr(config, "cross_entropy_fusion_impl", "native"),
         cuda_graph_impl=getattr(config, "cuda_graph_impl", None),

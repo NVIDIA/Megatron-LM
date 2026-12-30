@@ -68,6 +68,7 @@ from megatron.core.tensor_parallel.utils import divide
 from megatron.core.transformer.custom_layers import batch_invariant_kernels as bi_kernels
 from megatron.core.transformer.enums import AttnMaskType
 from megatron.core.transformer.mlp import MLP, MLPSubmodules
+from megatron.core.transformer.mlp_fusion import use_routed_expert_op_fuser
 from megatron.core.transformer.module import is_first_microbatch_tracked
 from megatron.core.transformer.transformer_config import TransformerConfig
 from megatron.core.transformer.utils import (
@@ -573,6 +574,13 @@ def _get_fp8_autocast_recipe_for_quant_params(
     if FP8GlobalStateManager.is_fp8_enabled():
         return recipe if recipe.override_quantized_autocast else None
     return recipe if recipe.override_nonquantized_autocast else None
+
+
+def _use_fp8_for_grouped_mlp(config: TransformerConfig) -> bool:
+    """Honor the layer's FP8 context when the first or last layers stay in BF16."""
+    return bool(config.fp8) and (
+        not config.first_last_layers_bf16 or FP8GlobalStateManager.is_fp8_enabled()
+    )
 
 
 def _get_fused_linears_quant_recipe(linear_fc1, linear_fc2, what: str):
@@ -3377,7 +3385,7 @@ if HAVE_TE and is_te_min_version("1.9.0.dev0"):
 
             if _TE_GROUPED_LINEAR_SUPPORTS_GROUPED_TENSOR:
                 extra_kwargs["use_grouped_tensor"] = config.moe_use_grouped_tensor
-            elif config.moe_use_grouped_tensor and not config.use_transformer_engine_op_fuser:
+            elif config.moe_use_grouped_tensor and not use_routed_expert_op_fuser(config):
                 raise RuntimeError(
                     "moe_use_grouped_tensor=True requires a Transformer Engine GroupedLinear "
                     "that exposes the use_grouped_tensor argument."
@@ -4310,7 +4318,7 @@ if HAVE_TE and is_te_min_version("1.13.0"):
                         qfactory=make_nvfp4_ue5m3_quantizer
                     )
                     self._recipe.enable_cutedsl_fused_grouped_mlp = True
-                elif self.config.fp8:
+                elif _use_fp8_for_grouped_mlp(self.config):
                     # Recipe helpers import TE linear wrappers, so keep these imports lazy.
                     from megatron.core.fp8_utils import get_fp8_recipe
 

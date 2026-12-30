@@ -5,9 +5,10 @@ import logging
 import math
 import os
 import warnings
+from collections.abc import Sequence
 from copy import deepcopy
 from dataclasses import MISSING, dataclass, field, fields
-from typing import Any, Callable, Dict, List, Literal, Optional, Self, Tuple, Union, cast
+from typing import Any, Callable, Dict, List, Literal, Optional, Self, Tuple, Union, cast, get_args
 
 import torch
 import torch.nn.functional as F
@@ -31,6 +32,13 @@ from megatron.core.transformer.enums import (
     CudaGraphScope,
     InferenceCudaGraphScope,
     LayerType,
+)
+from megatron.core.transformer.mlp_fusion import (
+    MLPFusionTarget,
+    use_dense_op_fuser,
+    use_grouped_dense_mlp,
+    use_routed_expert_op_fuser,
+    use_shared_expert_op_fuser,
 )
 from megatron.core.transformer.pipeline_parallel_layer_layout import PipelineParallelLayerLayout
 from megatron.core.transformer.wide_residual_config import WideResidualConfig
@@ -693,9 +701,14 @@ class TransformerConfig(ModelParallelConfig):
     fused_residual_rmsnorm: bool = False
     """If True, fuses residual connection and RMSNorm backward pass when TE is used."""
 
+    te_mlp_op_fusion: List[MLPFusionTarget] = field(default_factory=list)
+    """MLPs to run through Transformer Engine operations. Select any combination of
+    ``dense``, ``shared_expert`` and ``routed_expert``. TE selects the available fusions.
+    Megakernels own routed experts, and MOK also owns shared experts.
+    """
+
     use_transformer_engine_op_fuser: bool = False
-    """If True, submodules may use Transformer Engine's operation fuser
-    API to enable advanced fusions."""
+    """Deprecated global TE op fuser switch. Use ``te_mlp_op_fusion`` for MLPs."""
 
     ####################
     # activation recomputation
@@ -965,16 +978,16 @@ class TransformerConfig(ModelParallelConfig):
     """
 
     use_grouped_gemm_for_shared_expert: bool = False
-    """Use GroupedLinear(num_groups=1) for the shared expert MLP to trigger the
+    """Deprecated. Use ``te_mlp_op_fusion=["shared_expert"]`` instead.
+    Use GroupedLinear(num_groups=1) for the shared expert MLP to trigger the
     Transformer Engine grouped SwiGLU fusion path. Only effective when
     moe-shared-expert-intermediate-size is set.
     """
 
     moe_shared_expert_glu_interleave_size: Optional[int] = None
     """When set, GLU activations in the shared expert MLP will use a block
-    interleaved format. This is only effective when
-    use_grouped_gemm_for_shared_expert is set. Leave unset for canonical gate/up
-    weights, including GTP and Megatron FSDP grouped-GEMM execution.
+    interleaved format. This is only effective with shared expert op fusion. Leave unset
+    for canonical gate/up weights, including GTP and Megatron FSDP grouped-GEMM execution.
     Requires BF16 or FP16 model parameters when GLU is enabled.
     """
     moe_shortcut_connection: bool = False
@@ -1170,7 +1183,8 @@ class TransformerConfig(ModelParallelConfig):
     Required when ``moe_num_hash_layers > 0``."""
 
     use_grouped_gemm_for_dense_mlp: bool = False
-    """Use GroupedLinear(num_groups=1) for dense MLP.
+    """Deprecated. Use ``te_mlp_op_fusion=["dense"]`` to request dense MLP fusion.
+    The legacy switch selects GroupedLinear(num_groups=1) for dense MLP.
     Supports cuDNN BF16, MXFP8, and NVFP4 fusion on SM100+ with the matching TE/frontend.
     Requires ``use_transformer_engine_op_fuser=True`` and SwiGLU activation.
     """
@@ -1179,8 +1193,8 @@ class TransformerConfig(ModelParallelConfig):
     """FC1 weight layout for the dense grouped MLP at tensor-parallel size 1.
     None uses contiguous gate/up halves; 32 uses interleaved blocks of 32 rows.
     Model parameters and optimizer state use the selected layout, like routed/shared experts.
-    Only effective with ``use_grouped_gemm_for_dense_mlp=True`` and the Transformer Engine
-    op fuser. TP>1 keeps the ordinary dense MLP implementation and contiguous gate/up layout.
+    Only effective with a grouped dense MLP. TP>1 keeps the ordinary dense MLP implementation
+    and contiguous gate/up layout.
     """
 
     moe_grouped_gemm: bool = True
@@ -1371,7 +1385,7 @@ class TransformerConfig(ModelParallelConfig):
     (ep_bootstrap zero_copy + symm-mem-backed receive/combine buffers) instead of the default HBM
     staged-copy path, saving one copy on the wire. Requires moe_expert_rank_capacity_factor (the
     symm-mem buffers are a fixed [recv_capacity, hidden] and cannot be resized per step) and the
-    fused op (use_transformer_engine_op_fuser). Defaults to False."""
+    fused routed expert MLP. Defaults to False."""
 
     moe_dispatch_fwd_dtype: Literal['bf16', 'mxfp8', 'nvfp4'] = 'bf16'
     """Wire dtype of the MoE dispatch forward payload for NCCL EP. With
@@ -2141,7 +2155,7 @@ class TransformerConfig(ModelParallelConfig):
                 mxfp8 and self.moe_shortcut_connection and self.moe_shared_expert_gate
             ),
             "MXFP8 shortcut blocks with use_grouped_gemm_for_shared_expert": (
-                mxfp8 and self.moe_shortcut_connection and self.use_grouped_gemm_for_shared_expert
+                mxfp8 and self.moe_shortcut_connection and use_shared_expert_op_fuser(self)
             ),
         }
         invalid = [name for name, enabled in unsupported.items() if enabled]
@@ -2207,6 +2221,70 @@ class TransformerConfig(ModelParallelConfig):
                 f"tensor-parallel size, got {self.tensor_model_parallel_size}."
             )
 
+    def _validate_te_mlp_op_fusion(self) -> None:
+        """Check target selection before deriving any grouped tensor requirements."""
+        targets = self.te_mlp_op_fusion
+        choices = get_args(MLPFusionTarget)
+        if (
+            isinstance(targets, str)
+            or not isinstance(targets, Sequence)
+            or any(target not in choices for target in targets)
+        ):
+            raise ValueError(f"te_mlp_op_fusion must be a list of targets from {choices}.")
+        if len(set(targets)) != len(targets):
+            raise ValueError("te_mlp_op_fusion targets must be unique.")
+
+        if (
+            self.use_transformer_engine_op_fuser
+            or self.use_grouped_gemm_for_dense_mlp
+            or self.use_grouped_gemm_for_shared_expert
+        ):
+            if targets:
+                raise ValueError(
+                    "Do not combine te_mlp_op_fusion with legacy op fuser or grouped MLP flags."
+                )
+            warn_single_rank(
+                "use_transformer_engine_op_fuser, use_grouped_gemm_for_dense_mlp and "
+                "use_grouped_gemm_for_shared_expert are deprecated. Use te_mlp_op_fusion "
+                "to select dense, shared_expert or routed_expert.",
+                category=DeprecationWarning,
+            )
+        if not targets:
+            return
+        if self.transformer_impl != "transformer_engine":
+            raise ValueError("te_mlp_op_fusion requires transformer_impl='transformer_engine'.")
+        if self.batch_invariant_mode:
+            # TE ops bypass the linear wrappers that enforce fixed GEMM partitioning.
+            raise ValueError("te_mlp_op_fusion does not support batch_invariant_mode.")
+        if "shared_expert" in targets and self.moe_megakernel_backend == "mok":
+            raise ValueError("MOK already manages shared_expert fusion.")
+        if "routed_expert" in targets:
+            if self.moe_megakernel_backend is not None:
+                raise ValueError("The MoE megakernel already manages routed_expert fusion.")
+            if not self.moe_grouped_gemm:
+                raise ValueError("routed_expert fusion requires moe_grouped_gemm=True.")
+        if "dense" in targets:
+            if self.use_kitchen:
+                raise ValueError("Dense TE op fusion is incompatible with use_kitchen.")
+            if (
+                self.activation_func_clamp_value is not None
+                or self.activation_func_tanh_clamp_scale is not None
+                or self.glu_linear_offset != 0
+            ):
+                raise ValueError(
+                    "Dense TE op fusion does not support activation clamps or GLU offsets."
+                )
+            if (
+                self.mlp_glu_interleave_size is not None
+                and self.tensor_model_parallel_size == 1
+                and not use_grouped_dense_mlp(self)
+            ):
+                raise ValueError("Dense GLU interleaving requires a bias-free SwiGLU MLP.")
+        if "shared_expert" in targets and (
+            self.activation_func_tanh_clamp_scale is not None or self.glu_linear_offset != 0
+        ):
+            raise ValueError("Shared expert fusion does not support tanh clamps or GLU offsets.")
+
     def _validate_te_fused_moe_op(self) -> None:
         """Validate the NCCL EP plus TE grouped-MLP execution contract."""
         # Import locally because moe_utils also imports TransformerConfig.
@@ -2247,7 +2325,7 @@ class TransformerConfig(ModelParallelConfig):
             if (
                 self.activation_func_tanh_clamp_scale is not None
                 and self.moe_shared_expert_intermediate_size is not None
-                and self.use_grouped_gemm_for_shared_expert
+                and use_shared_expert_op_fuser(self)
             ):
                 # The separate grouped shared expert would silently run plain SwiGLU.
                 raise ValueError("Disable use_grouped_gemm_for_shared_expert for SiTU-GLU")
@@ -2503,8 +2581,9 @@ class TransformerConfig(ModelParallelConfig):
                 "cudnn" if self.experimental_attention_variant == "dsv4_hybrid" else "none"
             )
 
+        self._validate_te_mlp_op_fusion()
         if (
-            self.use_transformer_engine_op_fuser or self.moe_megakernel_backend == "te"
+            use_routed_expert_op_fuser(self) or self.moe_megakernel_backend == "te"
         ) and self.moe_grouped_gemm:
             self.moe_use_grouped_tensor = True
 
@@ -3306,12 +3385,12 @@ class TransformerConfig(ModelParallelConfig):
                     "dispatcher backend."
                 )
             if not (
-                (self.use_transformer_engine_op_fuser or self.moe_megakernel_backend == "te")
+                (use_routed_expert_op_fuser(self) or self.moe_megakernel_backend == "te")
                 and self.moe_grouped_gemm
             ):
                 raise ValueError(
                     "moe_dispatch_fwd_dtype / moe_combine_bwd_dtype = 'mxfp8' or 'nvfp4' require "
-                    "BOTH use_transformer_engine_op_fuser and moe_grouped_gemm: only the fused "
+                    "BOTH routed_expert fusion and moe_grouped_gemm. Only the fused "
                     "grouped GEMM path consumes the pre-quantized GroupedTensor payload."
                 )
             if 'nvfp4' in (self.moe_dispatch_fwd_dtype, self.moe_combine_bwd_dtype):
@@ -3733,12 +3812,12 @@ class TransformerConfig(ModelParallelConfig):
             if (
                 self.moe_megakernel_backend != "te"
                 and self.moe_flex_dispatcher_backend == "hybridep"
-                and not self.use_transformer_engine_op_fuser
+                and not use_routed_expert_op_fuser(self)
                 and not self.moe_use_grouped_tensor
             ):
                 raise ValueError(
                     "moe_expert_rank_capacity_factor with the 'hybridep' backend requires "
-                    "use_transformer_engine_op_fuser=True or moe_use_grouped_tensor=True."
+                    "routed_expert fusion or moe_use_grouped_tensor=True."
                 )
 
         if self.cpu_offloading and (
@@ -4167,8 +4246,8 @@ class TransformerConfig(ModelParallelConfig):
             ), "delta_offload_bytes_across_pp_ranks must be non-negative."
 
             if "fused_group_mlp" in self.offload_modules:
-                if not self.use_transformer_engine_op_fuser:
-                    raise ValueError("fused_group_mlp requires use_transformer_engine_op_fuser.")
+                if not use_routed_expert_op_fuser(self):
+                    raise ValueError("fused_group_mlp requires routed_expert fusion.")
                 # "fused_group_mlp" and "expert_fc1" + "moe_act" are equivalent spellings that
                 # each GroupedMLP maps onto its own path; listing both is redundant.
                 moe_partial_offload = {"expert_fc1", "moe_act"} & set(self.offload_modules)
@@ -4219,10 +4298,10 @@ class TransformerConfig(ModelParallelConfig):
                     f"(paged stash covers those activations). "
                     f"Remove: {moe_offload_conflict}"
                 )
-            if not self.use_transformer_engine_op_fuser and self.moe_megakernel_backend != "te":
+            if not use_routed_expert_op_fuser(self) and self.moe_megakernel_backend != "te":
                 if not self.moe_use_grouped_tensor:
                     raise ValueError(
-                        "moe_paged_stash without use_transformer_engine_op_fuser requires "
+                        "moe_paged_stash without routed_expert fusion requires "
                         "moe_use_grouped_tensor=True."
                     )
                 if (
@@ -4432,8 +4511,8 @@ class TransformerConfig(ModelParallelConfig):
         if self.mlp_glu_interleave_size not in (None, 32):
             raise ValueError("mlp_glu_interleave_size must be None or 32.")
         dense_glu_interleave = (
-            self.use_grouped_gemm_for_dense_mlp
-            and self.use_transformer_engine_op_fuser
+            use_grouped_dense_mlp(self)
+            and use_dense_op_fuser(self)
             and self.transformer_impl == "transformer_engine"
             and self.tensor_model_parallel_size == 1
             and self.mlp_glu_interleave_size is not None
@@ -4442,7 +4521,7 @@ class TransformerConfig(ModelParallelConfig):
             dense_glu_interleave
             or self.moe_mlp_glu_interleave_size is not None
             or (
-                self.use_grouped_gemm_for_shared_expert
+                use_shared_expert_op_fuser(self)
                 and self.moe_shared_expert_glu_interleave_size is not None
             )
         )
@@ -4462,7 +4541,7 @@ class TransformerConfig(ModelParallelConfig):
             )
         if (
             self.gated_linear_unit
-            and self.use_grouped_gemm_for_shared_expert
+            and use_shared_expert_op_fuser(self)
             and self.moe_shared_expert_glu_interleave_size is not None
         ):
             assert self.gtp_weight_remat_size == 1, (
@@ -5982,8 +6061,8 @@ class TransformerConfig(ModelParallelConfig):
                         TE_GROUPED_GEMM_EXPERT_TOKEN_ALIGNMENT,
                     )
 
-                    assert (
-                        not self.use_transformer_engine_op_fuser
+                    assert not use_routed_expert_op_fuser(
+                        self
                     ), "Batch-invariant training does not support TE op fuser."
                     assert self.moe_use_grouped_tensor or not bool(
                         int(os.getenv("NVTE_GROUPED_LINEAR_USE_FUSED_GROUPED_GEMM", "0"))

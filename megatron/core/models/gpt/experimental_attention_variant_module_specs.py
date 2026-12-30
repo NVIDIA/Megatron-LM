@@ -27,6 +27,7 @@ from megatron.core.transformer.hyper_connection_transformer_layer import (
     HyperConnectionTransformerLayer,
 )
 from megatron.core.transformer.identity_op import IdentityOp
+from megatron.core.transformer.mlp_fusion import requests_dense_fusion, use_grouped_dense_mlp
 from megatron.core.transformer.spec_utils import ModuleSpec
 from megatron.core.transformer.transformer_block import (
     TransformerBlockSubmodules,
@@ -556,8 +557,14 @@ def _get_dense_mlp_module_spec(
 
     from megatron.core.models.gpt.gpt_layer_specs import get_mlp_module_spec_for_backend
 
+    dense_fusion = requests_dense_fusion(config)
     return (
-        get_mlp_module_spec_for_backend(backend=backend, num_experts=None),
+        get_mlp_module_spec_for_backend(
+            backend=backend,
+            num_experts=None,
+            use_te_activation_func=dense_fusion and config.use_te_activation_func,
+            use_grouped_gemm_for_dense_mlp=dense_fusion and use_grouped_dense_mlp(config),
+        ),
         backend.fuse_layernorm_and_linear(),
     )
 

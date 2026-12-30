@@ -6,7 +6,14 @@ from dataclasses import dataclass, field
 import pytest
 import torch
 
+from megatron.core._rank_utils import safe_get_rank
 from megatron.core.activations import squared_relu
+from megatron.core.transformer.mlp_fusion import (
+    use_dense_op_fuser,
+    use_grouped_dense_mlp,
+    use_routed_expert_op_fuser,
+    use_shared_expert_op_fuser,
+)
 from megatron.core.transformer.transformer_config import TransformerConfig
 from megatron.core.utils import is_te_min_version
 
@@ -26,6 +33,73 @@ def _make_glu_interleave_config(**overrides):
     )
     kwargs.update(overrides)
     return TransformerConfig(**kwargs)
+
+
+@pytest.mark.parametrize("dense", [False, True])
+@pytest.mark.parametrize("shared", [False, True])
+@pytest.mark.parametrize("routed", [False, True])
+def test_te_mlp_op_fusion_targets_are_independent(dense, shared, routed):
+    targets = [
+        name
+        for name, enabled in (
+            ("dense", dense),
+            ("shared_expert", shared),
+            ("routed_expert", routed),
+        )
+        if enabled
+    ]
+    config = _make_glu_interleave_config(
+        te_mlp_op_fusion=targets,
+        moe_shared_expert_intermediate_size=256,
+        activation_func=torch.nn.functional.silu,
+        add_bias_linear=False,
+        moe_grouped_gemm=True,
+    )
+    assert use_dense_op_fuser(config) is dense
+    assert use_grouped_dense_mlp(config) is dense
+    assert use_shared_expert_op_fuser(config) is shared
+    assert use_routed_expert_op_fuser(config) is routed
+    assert config.moe_use_grouped_tensor is routed
+    assert not config.use_transformer_engine_op_fuser
+    assert not config.use_grouped_gemm_for_dense_mlp
+    assert not config.use_grouped_gemm_for_shared_expert
+
+
+@pytest.mark.parametrize(
+    "targets, options, error",
+    [
+        ("dense", {}, "list of targets"),
+        (["unknown"], {}, "list of targets"),
+        (["dense", "dense"], {}, "unique"),
+        (["dense"], {"transformer_impl": "local"}, "transformer_impl"),
+        (["dense"], {"batch_invariant_mode": True}, "batch_invariant_mode"),
+        (["routed_expert"], {"moe_grouped_gemm": False}, "moe_grouped_gemm"),
+        (["dense"], {"activation_func_clamp_value": 7.0}, "activation clamps"),
+        (["dense"], {"mlp_glu_interleave_size": 32, "add_bias_linear": True}, "SwiGLU"),
+        (["shared_expert"], {"glu_linear_offset": 1.0}, "GLU offsets"),
+    ],
+)
+def test_invalid_te_mlp_op_fusion(targets, options, error):
+    with pytest.raises(ValueError, match=error):
+        _make_glu_interleave_config(te_mlp_op_fusion=targets, **options)
+
+
+@pytest.mark.parametrize(
+    "legacy_flag",
+    [
+        "use_transformer_engine_op_fuser",
+        "use_grouped_gemm_for_dense_mlp",
+        "use_grouped_gemm_for_shared_expert",
+    ],
+)
+def test_legacy_mlp_flags(legacy_flag):
+    warning = pytest.warns(DeprecationWarning, match="te_mlp_op_fusion")
+    with warning if safe_get_rank() == 0 else nullcontext():
+        config = _make_glu_interleave_config(**{legacy_flag: True})
+    assert config.te_mlp_op_fusion == []
+    assert getattr(config, legacy_flag)
+    with pytest.raises(ValueError, match="legacy"):
+        _make_glu_interleave_config(te_mlp_op_fusion=["dense"], **{legacy_flag: True})
 
 
 @pytest.mark.parametrize("kind", ["routed", "shared", "dense"])
@@ -963,7 +1037,10 @@ class TestTransformerConfig:
         assert config.num_query_groups == 0
 
 
-def test_offload_modules_fused_group_mlp_excludes_unfused_expert_knobs():
+@pytest.mark.parametrize(
+    "fusion", [{"use_transformer_engine_op_fuser": True}, {"te_mlp_op_fusion": ["routed_expert"]}]
+)
+def test_offload_modules_fused_group_mlp_excludes_unfused_expert_knobs(fusion):
     """Native expert offloading rejects redundant selections and the TE-only MoE option."""
     common = dict(
         num_layers=1,
@@ -972,8 +1049,8 @@ def test_offload_modules_fused_group_mlp_excludes_unfused_expert_knobs():
         num_moe_experts=2,
         moe_grouped_gemm=True,
         moe_token_dispatcher_type="alltoall",
-        use_transformer_engine_op_fuser=True,
         fine_grained_activation_offloading=True,
+        **fusion,
     )
     TransformerConfig(offload_modules=["fused_group_mlp"], **common)
     TransformerConfig(offload_modules=["expert_fc1", "moe_act"], **common)

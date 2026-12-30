@@ -13,11 +13,11 @@ Contributed in collaboration with RedNote.
 
 Fine-grained activation offloading reduces GPU memory by asynchronously transferring activations to CPU at the granularity of individual submodules within a transformer layer. Unlike layer-level offloading, it allows precise control over which activations to offload, enabling a tradeoff between memory savings and PCIe bandwidth overhead.
 
-Supported offloading modules are `"attn_norm"`, `"qkv_linear"`, `"core_attn"`, `"attn_proj"`, `"mlp_norm"`, `"expert_fc1"`, `"moe_act"`, `"fused_group_mlp"`, `"fused_moe_op"`, and `"shortcut_post_norm"`. They can be combined with fine-grained recomputation to free almost all activations for a transformer layer on the device. `fused_group_mlp` requires `--use-transformer-engine-op-fuser` and offloads the whole fused grouped MLP, so it cannot be combined with `expert_fc1` or `moe_act`. `shortcut_post_norm` requires `--moe-shortcut-connection`.
+Supported offloading modules are `"attn_norm"`, `"qkv_linear"`, `"core_attn"`, `"attn_proj"`, `"mlp_norm"`, `"expert_fc1"`, `"moe_act"`, `"fused_group_mlp"`, `"fused_moe_op"`, and `"shortcut_post_norm"`. They can be combined with fine-grained recomputation to free almost all activations for a transformer layer on the device. `fused_group_mlp` requires `--te-mlp-op-fusion routed_expert` and offloads the whole fused grouped MLP, so it cannot be combined with `expert_fc1` or `moe_act`. `shortcut_post_norm` requires `--moe-shortcut-connection`.
 
 For the TE MegaMoE backend (`--moe-megakernel-backend te`), use
-`--offload-modules fused_moe_op`. This does not require
-`--use-transformer-engine-op-fuser` or select a particular TE fusion.
+`--offload-modules fused_moe_op`. The megakernel already owns routed expert execution.
+Omit `routed_expert` from `--te-mlp-op-fusion` when using this backend.
 The offload context covers eligible saved activations from dispatch, expert
 computation, and combine; routing and shared experts remain outside it.
 `fused_group_mlp`, `expert_fc1`, and `moe_act` retain their meanings for existing
@@ -51,7 +51,7 @@ are offloaded to CPU during forward and reloaded before backward:
 | `mlp_norm` | Pre-MLP layernorm | Skipped if using `IdentityOp` |
 | `expert_fc1` | First FC layer in MoE experts | MoE models only |
 | `moe_act` | Activation function in MoE experts | MoE models only |
-| `fused_group_mlp` | Whole fused grouped MLP | Requires `--use-transformer-engine-op-fuser`; cannot be combined with `expert_fc1` or `moe_act` |
+| `fused_group_mlp` | Whole fused grouped MLP | Requires `--te-mlp-op-fusion routed_expert`. Incompatible with `expert_fc1` or `moe_act` |
 | `fused_moe_op` | Saved activations of the complete TE MoE operation | Requires `--moe-megakernel-backend te`; independent of TE fusion boundaries; excludes routing and shared experts |
 | `shortcut_post_norm` | Shortcut post-combine normalization | Requires `--moe-shortcut-connection` |
 

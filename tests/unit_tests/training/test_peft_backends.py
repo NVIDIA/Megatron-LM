@@ -110,7 +110,7 @@ def make_fused_layer(groups, merge_only=False, dtype=torch.bfloat16, deferred_bi
     return layer
 
 
-def make_fused_lora_mlp(groups, grouped=False):
+def make_fused_lora_mlp(groups, grouped=False, *, target=False, interleave=None):
     """Build the actual fused dense MLP selected by native recipes, then attach LoRA."""
     if grouped and not is_te_min_version("2.14.0"):
         pytest.skip("Grouped dense MLP fusion requires Transformer Engine >= 2.14")
@@ -124,7 +124,11 @@ def make_fused_lora_mlp(groups, grouped=False):
         add_bias_linear=False,
         bias_activation_fusion=False,
         gradient_accumulation_fusion=False,
-        use_transformer_engine_op_fuser=True,
+        use_transformer_engine_op_fuser=not target,
+        te_mlp_op_fusion=["dense"] if target else [],
+        mlp_glu_interleave_size=interleave,
+        params_dtype=torch.bfloat16 if interleave else torch.float32,
+        bf16=interleave is not None,
     )
     cls = TEFusedMLPWithGroupedLinear if grouped else TEFusedMLP
     model = cls(
@@ -138,9 +142,14 @@ def make_fused_lora_mlp(groups, grouped=False):
     return model
 
 
-@pytest.mark.parametrize("grouped", [False, True])
-def test_fused_dense_mlp_lora_forward_backward(groups, grouped):
-    mlp = make_fused_lora_mlp(groups, grouped)
+def test_dense_mlp_lora_rejects_interleaved_rows(groups):
+    with pytest.raises(NotImplementedError, match="mlp_glu_interleave_size"):
+        make_fused_lora_mlp(groups, grouped=True, target=True, interleave=32)
+
+
+@pytest.mark.parametrize("grouped,target", [(False, False), (True, False), (True, True)])
+def test_fused_dense_mlp_lora_forward_backward(groups, grouped, target):
+    mlp = make_fused_lora_mlp(groups, grouped, target=target)
     x = torch.randn(256, 1, 64, device="cuda", requires_grad=True)
     ref_x = x.detach().clone().requires_grad_()
     actual, bias = mlp(x)
@@ -188,7 +197,8 @@ def test_fused_dense_mlp_lora_forward_backward(groups, grouped):
 
 
 @pytest.mark.parametrize(
-    "feature", ["mlp_fusion", "te_megakernel", "per_expert_capacity", "shared_outer_capacity"]
+    "feature",
+    ["mlp_fusion", "routed", "te_megakernel", "per_expert_capacity", "shared_outer_capacity"],
 )
 def test_grouped_lora_rejects_unsupported_execution(groups, feature):
     config = TransformerConfig(
@@ -217,6 +227,9 @@ def test_grouped_lora_rejects_unsupported_execution(groups, feature):
     if feature == "mlp_fusion":
         config.use_transformer_engine_op_fuser = True
         message = "Transformer Engine MLP fusion"
+    elif feature == "routed":
+        config.te_mlp_op_fusion = ["routed_expert"]
+        message = "Transformer Engine MLP fusion"
     elif feature == "te_megakernel":
         config.moe_megakernel_backend = "te"
         config.moe_grouped_gemm = True
@@ -239,7 +252,8 @@ def test_grouped_lora_rejects_unsupported_execution(groups, feature):
         apply_lora(model, peft, pg_collection=groups)
 
 
-def test_shared_expert_lora_rejects_grouped_fusion(groups):
+@pytest.mark.parametrize("target", [False, True])
+def test_shared_expert_lora_rejects_grouped_fusion(groups, target):
     config = TransformerConfig(
         num_layers=1,
         hidden_size=64,
@@ -248,7 +262,10 @@ def test_shared_expert_lora_rejects_grouped_fusion(groups):
         gated_linear_unit=True,
         activation_func=torch.nn.functional.silu,
         add_bias_linear=False,
-        use_grouped_gemm_for_shared_expert=True,
+        use_grouped_gemm_for_shared_expert=not target,
+        te_mlp_op_fusion=["shared_expert"] if target else [],
+        num_moe_experts=2,
+        moe_shared_expert_intermediate_size=128,
     )
     model = nn.Module()
     model.mlp = nn.Module()

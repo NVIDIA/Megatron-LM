@@ -13,7 +13,7 @@
 
 **Paged stash** = **sync-free** expert execution + **paged stashing** (packing routed-expert activations for backward into paged buffers).
 
-**Sync-free:** `--moe-flex-dispatcher-backend hybridep` and `--moe-expert-rank-capacity-factor` pre-size dispatch and grouped expert buffers from a user-controlled capacity, avoiding a per-step device query / realloc loop for buffer sizing. Expert compute can use either `--use-transformer-engine-op-fuser` or the device-initiated Transformer Engine GroupedTensor path (`--moe-grouped-gemm --moe-use-grouped-tensor`).
+**Sync-free:** `--moe-flex-dispatcher-backend hybridep` and `--moe-expert-rank-capacity-factor` pre-size dispatch and grouped expert buffers from a user-controlled capacity, avoiding a per-step device query / realloc loop for buffer sizing. Expert compute can use either `--te-mlp-op-fusion routed_expert` or the device-initiated Transformer Engine GroupedTensor path (`--moe-grouped-gemm --moe-use-grouped-tensor`).
 
 **Paged stashing:** `--moe-paged-stash` stores those activations in paged CUDA buffers (optional pinned host spill). It helps save activation memory; sync-free still works without it, at the cost of higher activation memory use.
 
@@ -37,7 +37,7 @@ HybridEP and TE grouped experts are required whenever `moe_expert_rank_capacity_
 # Choose one expert-compute path:
 
 # A. TE operation fuser (used by the full-iteration CUDA graph + CuTe DSL route)
---use-transformer-engine-op-fuser
+--te-mlp-op-fusion routed_expert
 
 # B. Device-initiated GroupedLinear, without the operation fuser
 --moe-grouped-gemm
