@@ -15,6 +15,9 @@ from megatron.core.distributed.param_and_grad_buffer import (
     _ParamAndGradBucketGroup,
 )
 from megatron.core.distributed.param_gather import _layerwise_gather_sources
+from megatron.core.distributed.torch_fully_sharded_data_parallel_config import (
+    TorchFullyShardedDataParallelConfig,
+)
 from megatron.core.fp8_utils import copy_tensor_to_quantized_param, copy_tensors_to_quantized_params
 from megatron.core.optimizer.distrib_optimizer import DistributedOptimizer
 from megatron.core.optimizer.optimizer import Float16OptimizerWithFloat16Params
@@ -35,6 +38,7 @@ from megatron.core.quantization.fake_quant import (
 from megatron.core.transformer.transformer_config import TransformerConfig
 from megatron.training import training as training_mod
 from megatron.training.arguments import parse_args, validate_args
+from megatron.training.config.container import PretrainConfigContainer
 from megatron.training.utils import initialize_moe_expert_fake_quant_weights
 
 try:
@@ -380,6 +384,36 @@ class TestParameterPublicationBoundary:
         assert staged[0][0, 1].item() == 0.5
         assert p_lw.main_param[0, 1].item() == pytest.approx(0.2501)
 
+        # Padded LayerWise MXFP8 layout (_stage_layerwise_mxfp8_params): tagged params
+        # must run FP32-first MXFP4 conversion while untagged params copy verbatim.
+        n_elem = 4 * 64
+        p_pad_tagged = _tagged_param(torch.empty(4, 64, dtype=torch.bfloat16))
+        p_pad_untagged = torch.nn.Parameter(torch.empty(4, 64, dtype=torch.bfloat16))
+        for p_pad in (p_pad_tagged, p_pad_untagged):
+            p_pad.is_managed_by_layer_wise_optimizer = True
+            p_pad.main_param = torch.zeros(4, 64, dtype=torch.float32)
+            p_pad.main_param[:, 0], p_pad.main_param[:, 1] = 6.0, 0.2501
+        padded_buf = torch.zeros(2 * n_elem, dtype=torch.bfloat16)
+        padded_bucket = _ParamAndGradBucket(
+            params=[p_pad_tagged, p_pad_untagged],
+            param_data=padded_buf,
+            grad_data=torch.zeros_like(padded_buf),
+            offset=0,
+            numel_unpadded=padded_buf.numel(),
+            gradient_scaling_factor=1.0,
+            bucket_id=0,
+            param_index_map={p_pad_tagged: (0, n_elem, 0), p_pad_untagged: (n_elem, 2 * n_elem, 0)},
+            params_with_extra_main_grads=[],
+        )
+        local_view = torch.zeros(2 * n_elem, dtype=torch.bfloat16)
+        with patch(
+            "megatron.core.distributed.param_and_grad_buffer.is_mxfp8tensor", return_value=True
+        ):
+            padded_bucket._stage_layerwise_mxfp8_params(local_view, local_rank=0)
+        assert local_view[1].item() == 0.5  # FP32-first MXFP4 (BF16-first would be 0.0)
+        assert local_view[n_elem + 1].item() == 0.25  # untagged BF16 cast of 0.2501
+        assert p_pad_tagged.main_param[0, 1].item() == pytest.approx(0.2501)
+
 
 class TestConfigAndArgumentValidation:
     """Validation tests for TransformerConfig, DDP, CLI args, precision-aware opt, and init."""
@@ -631,10 +665,12 @@ class TestConfigAndArgumentValidation:
         assert torch.equal(m_lora.frozen_expert.detach(), fake_quant_mxfp4(frozen_orig))
         assert torch.equal(m_lora.adapter.detach(), adapter_orig)
 
-        # 3. Config-only Python API (get_args() is None) still triggers initialization.
-        assert 'cfg.model.transformer, "moe_expert_fake_quant"' in inspect.getsource(
-            training_mod.setup_model_and_optimizer
-        )
+        # 3. Config-only Python API (get_args() is None) and hybrid per-layer MoELayerConfig
+        # overrides still trigger initialization.
+        setup_src = inspect.getsource(training_mod.setup_model_and_optimizer)
+        assert 'cfg.model.transformer, "moe_expert_fake_quant"' in setup_src
+        assert "hybrid_layer_config_list" in setup_src
+        assert "is_moe_expert_fake_quant_param" in setup_src
         m_cfg = torch.nn.Module()
         m_cfg.w = _tagged_param(torch.randn(8, 64, dtype=torch.bfloat16, device=device))
         w_orig = m_cfg.w.detach().clone()
@@ -652,3 +688,52 @@ class TestConfigAndArgumentValidation:
             )
             with pytest.raises(ValueError, match="Omit --fp8-param-gather"):
                 initialize_moe_expert_fake_quant_weights([m_q], None)
+
+    def test_container_and_distrib_optimizer_reject_fsdp_with_fake_quant(self, monkeypatch):
+        """PretrainConfigContainer._validate_ddp_config and DistributedOptimizer both reject
+        Megatron-FSDP / Torch FSDP2 for global and hybrid per-layer moe_expert_fake_quant."""
+        monkeypatch.delenv("CUDA_DEVICE_MAX_CONNECTIONS", raising=False)
+        for ddp_cfg in (
+            DistributedDataParallelConfig(use_megatron_fsdp=True),
+            TorchFullyShardedDataParallelConfig(),
+        ):
+            for global_fq, hybrid_layers in (
+                ("mxfp4", None),
+                (None, [SimpleNamespace(moe_expert_fake_quant="mxfp4")]),
+            ):
+                stub = SimpleNamespace(
+                    ddp=ddp_cfg,
+                    optimizer=OptimizerConfig(optimizer="adam", use_distributed_optimizer=False),
+                    model=SimpleNamespace(
+                        transformer=SimpleNamespace(
+                            moe_shortcut_connection=False,
+                            moe_megakernel_backend="none",
+                            moe_expert_fake_quant=global_fq,
+                        ),
+                        hybrid_layer_config_list=hybrid_layers,
+                    ),
+                )
+                with pytest.raises(ValueError, match="Megatron-FSDP or Torch FSDP2"):
+                    PretrainConfigContainer._validate_ddp_config(stub)
+
+        # Defense-in-depth guard inside DistributedOptimizer.__init__ for Megatron-FSDP.
+        chunk = torch.nn.Module()
+        chunk.ddp_config = DistributedDataParallelConfig(use_megatron_fsdp=True)
+        chunk.weight = _tagged_param(torch.zeros(4, 64, dtype=torch.bfloat16))
+        with patch(
+            "megatron.core.optimizer.distrib_optimizer.MixedPrecisionOptimizer.__init__",
+            return_value=None,
+        ):
+            with pytest.raises(ValueError, match="Megatron-FSDP"):
+                DistributedOptimizer(
+                    optimizer=None,
+                    config=OptimizerConfig(bf16=True),
+                    grad_scaler=None,
+                    init_state_fn=None,
+                    model_chunks=[chunk],
+                    per_model_buffers={},
+                    data_parallel_group=None,
+                    data_parallel_group_gloo=None,
+                    data_parallel_group_idx=0,
+                    distributed_optimizer_instance_id=0,
+                )

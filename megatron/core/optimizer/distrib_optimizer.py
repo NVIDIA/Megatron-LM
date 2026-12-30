@@ -837,22 +837,27 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
 
         super().__init__(optimizer, config, grad_scaler, init_state_fn)
         self.model_chunks = model_chunks
-        if config.use_precision_aware_optimizer_no_fp8_or_ds_fp8:
-            from ..quantization.fake_quant import MOE_EXPERT_FAKE_QUANT_ATTR
+        self.ddp_config = self.model_chunks[0].ddp_config
+        for model_chunk in self.model_chunks:
+            assert self.ddp_config == model_chunk.ddp_config
+        if (
+            config.use_precision_aware_optimizer_no_fp8_or_ds_fp8
+            or self.ddp_config.use_megatron_fsdp
+        ):
+            from ..quantization.fake_quant import is_moe_expert_fake_quant_param
 
             if any(
-                getattr(p, MOE_EXPERT_FAKE_QUANT_ATTR, None) is not None
+                is_moe_expert_fake_quant_param(p)
                 for chunk in self.model_chunks
                 for p in chunk.parameters()
             ):
+                if self.ddp_config.use_megatron_fsdp:
+                    raise ValueError("moe_expert_fake_quant is not supported with Megatron-FSDP.")
                 raise ValueError(
                     "moe_expert_fake_quant is not supported with "
                     "use_precision_aware_optimizer when FusedAdam manages master weights "
                     "in place: rounding model parameters would corrupt the master weights."
                 )
-        self.ddp_config = self.model_chunks[0].ddp_config
-        for model_chunk in self.model_chunks:
-            assert self.ddp_config == model_chunk.ddp_config
         _check_reuse_grad_buf_config(self.ddp_config, config)
         self.distributed_optimizer_instance_id = distributed_optimizer_instance_id
         self._param_norm_plan = None

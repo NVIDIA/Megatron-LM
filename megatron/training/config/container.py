@@ -836,6 +836,13 @@ class PretrainConfigContainer(ConfigContainerBase):
                 raise ValueError("FSDP does not support MoE shortcut connections.")
             if transformer is not None and transformer.moe_megakernel_backend == "mok":
                 raise ValueError("MOK has not been validated with FSDP.")
+            if (transformer is not None and transformer.moe_expert_fake_quant is not None) or any(
+                getattr(layer, "moe_expert_fake_quant", None) is not None
+                for layer in (getattr(self.model, "hybrid_layer_config_list", None) or ())
+            ):
+                raise ValueError(
+                    "moe_expert_fake_quant is not supported with Megatron-FSDP or Torch FSDP2."
+                )
         if transformer is not None:
             if self.ddp.fp8_param_gather and not transformer.fp8:
                 raise ValueError("FP8 parameter gathering requires FP8 compute.")

@@ -1,4 +1,4 @@
-# Copyright (c) 2024, NVIDIA CORPORATION. All rights reserved.
+# Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 
 import fnmatch
 import functools
@@ -39,6 +39,10 @@ from ..fp8_utils import (
     post_all_gather_processing,
 )
 from ..optimizer.param_layout import pad_bucket_end, pad_param_start
+from ..quantization.fake_quant import (
+    convert_main_param_to_model_param,
+    is_moe_expert_fake_quant_param,
+)
 from ..utils import is_torch_min_version
 from .distributed_data_parallel_config import DistributedDataParallelConfig
 from .param_gather import (
@@ -217,7 +221,12 @@ class _ParamAndGradBucket:
                     "LayerWise MXFP8 master and DDP parameter slot must have equal size: "
                     f"master={main_param.numel()}, slot={param_slot.numel()}."
                 )
-            param_slot.copy_(main_param.detach().reshape(-1))
+            if is_moe_expert_fake_quant_param(param):
+                convert_main_param_to_model_param(
+                    main_param.detach().reshape(-1), param_slot, param=param
+                )
+            else:
+                param_slot.copy_(main_param.detach().reshape(-1))
 
     def set_layerwise_params_list(self, layerwise_params_list: List[List[torch.nn.Parameter]]):
         """Set per-rank parameter lists for layer-wise async all-gather.
