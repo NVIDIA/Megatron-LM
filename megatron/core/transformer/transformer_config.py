@@ -58,6 +58,25 @@ except ImportError:
     HAVE_PACKAGING = False
 
 
+def repeated_mtp_overlap_conflicts(config) -> list[str]:
+    """Options that cannot share one MTP layer across several EP-overlap depth plans.
+
+    Each depth's plan calls the same modules, so per-module state that these options keep
+    for a single pending call (delayed-wgrad wrappers, offload and paged-stash handles,
+    per-layer CUDA graphs) would be shared between the depths.
+    """
+    conflicts = []
+    if config.delay_wgrad_compute:
+        conflicts.append("delay_wgrad_compute")
+    if config.fine_grained_activation_offloading:
+        conflicts.append("fine_grained_activation_offloading")
+    if config.moe_paged_stash:
+        conflicts.append("moe_paged_stash")
+    if config.cuda_graph_impl not in ("none", "full_iteration"):
+        conflicts.append(f"cuda_graph_impl='{config.cuda_graph_impl}'")
+    return conflicts
+
+
 @dataclass
 class TransformerConfig(ModelParallelConfig):
     """Configuration object for megatron-core transformers.
@@ -5477,11 +5496,13 @@ class TransformerConfig(ModelParallelConfig):
                 # chains the depths in its callables instead of calling
                 # MultiTokenPredictionBlock.forward, so depth-level features that live in
                 # that forward (or need a cross-depth hand-off) are gated here.
-                assert not self.mtp_use_repeated_layer, (
-                    "mtp_use_repeated_layer with mtp_num_layers > 1 is not yet supported with "
-                    "overlap_moe_expert_parallel_comm: the schedule plan builds one layer plan "
-                    "per MTP layer module, so a shared layer would run only one depth."
-                )
+                if self.mtp_use_repeated_layer:
+                    conflicts = repeated_mtp_overlap_conflicts(self)
+                    assert not conflicts, (
+                        "mtp_use_repeated_layer with mtp_num_layers > 1 and "
+                        f"overlap_moe_expert_parallel_comm does not support {', '.join(conflicts)}"
+                        ": every depth's layer plan calls the same shared modules."
+                    )
                 assert not self.mtp_hsm, (
                     "mtp_hsm is not yet supported with overlap_moe_expert_parallel_comm: the "
                     "hidden-state mixing runs in MultiTokenPredictionBlock.forward, which the "

@@ -23,6 +23,7 @@ from typing import TYPE_CHECKING
 
 from megatron.core.distributed import DistributedDataParallelConfig
 from megatron.core.optimizer import OptimizerConfig
+from megatron.core.transformer.transformer_config import repeated_mtp_overlap_conflicts
 from megatron.core.utils import get_te_version, is_te_min_version, is_torch_min_version
 from megatron.training.utils.cuda_graph import has_cuda_graph_module
 
@@ -570,10 +571,8 @@ class CommOverlapConfig:
             assert transformer_config.mtp_num_layers is None or transformer_config.mtp_num_layers >= 0, (
                 "mtp_num_layers must be non-negative when enabling overlap_moe_expert_parallel_comm"
             )
+            # A repeated MTP layer is checked in setup, once delay_wgrad_compute is applied.
             if transformer_config.mtp_num_layers is not None and transformer_config.mtp_num_layers > 1:
-                assert not transformer_config.mtp_use_repeated_layer, (
-                    "EP overlap with multiple MTP layers does not support mtp_use_repeated_layer"
-                )
                 assert not transformer_config.mtp_hsm, (
                     "EP overlap with multiple MTP layers does not support mtp_hsm"
                 )
@@ -711,6 +710,16 @@ class CommOverlapConfig:
             self._apply_cfgs(optimizer_overlap_cfg, effective_ddp, skip_none=skip_none)
         comm_overlap_cfg = self._get_model_comm_overlap_cfgs(transformer_config, effective_ddp)
         self._apply_cfgs(comm_overlap_cfg, transformer_config)
+        # Checked after applying: delay_wgrad_compute comes from this config.
+        if (
+            transformer_config.overlap_moe_expert_parallel_comm
+            and transformer_config.mtp_use_repeated_layer
+            and (transformer_config.mtp_num_layers or 0) > 1
+        ):
+            conflicts = repeated_mtp_overlap_conflicts(transformer_config)
+            assert not conflicts, (
+                f"EP overlap with a repeated MTP layer does not support {', '.join(conflicts)}"
+            )
         # TP tuning belongs to the outer model config, not TransformerConfig.
         model_config.tp_comm_overlap_cfg = comm_overlap_cfg.tp_comm_overlap_cfg
         if transformer_config.tp_comm_overlap:

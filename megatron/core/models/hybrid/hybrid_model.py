@@ -39,6 +39,7 @@ from megatron.core.transformer.multi_token_prediction import (
     process_mtp_loss,
 )
 from megatron.core.transformer.spec_utils import ModuleSpec, build_module
+from megatron.core.transformer.transformer_config import repeated_mtp_overlap_conflicts
 from megatron.core.utils import (
     WrappedTensor,
     deprecate_inference_params,
@@ -447,14 +448,22 @@ class HybridModel(LanguageModule, GraphableMegatronModule):
             self.config.mtp_num_layers is None or self.config.mtp_num_layers <= 0
         ):
             raise ValueError("MTP KL loss requires positive mtp_num_layers")
-        if self.mtp_num_depths > 0 and any(
-            getattr(layer_config, "overlap_moe_expert_parallel_comm", False)
-            for layer_config in mtp_overlap_configs
-        ):
-            raise ValueError(
-                "Hybrid MTP does not support overlap_moe_expert_parallel_comm because the "
-                "overlap schedule supports decoder layers only."
+        # The pattern can set the depth count after TransformerConfig validation ran.
+        if (
+            self.mtp_num_depths > 1
+            and self.config.mtp_use_repeated_layer
+            and any(
+                getattr(layer_config, "overlap_moe_expert_parallel_comm", False)
+                for layer_config in mtp_overlap_configs
             )
+        ):
+            conflicts = repeated_mtp_overlap_conflicts(self.config)
+            if conflicts:
+                raise ValueError(
+                    "Hybrid MTP with mtp_use_repeated_layer and more than one depth does not "
+                    f"support {', '.join(conflicts)} with overlap_moe_expert_parallel_comm: "
+                    "every depth's schedule group calls the same shared modules."
+                )
         if self.config.freeze_base_model_for_mtp and self.mtp_num_depths < 1:
             raise ValueError(
                 "freeze_base_model_for_mtp requires the HybridModel architecture "
@@ -846,6 +855,11 @@ class HybridModel(LanguageModule, GraphableMegatronModule):
         if extra_block_kwargs:
             raise ValueError(
                 "HybridModel.build_schedule_plan does not support nonempty extra_block_kwargs."
+            )
+        if decoder_input is not None and self.mtp_process:
+            # Eager MTP would shift these precomputed embeddings; the schedule re-embeds IDs.
+            raise ValueError(
+                "HybridModel.build_schedule_plan does not support decoder_input with MTP."
             )
         return build_hybrid_schedule_plan(
             self,

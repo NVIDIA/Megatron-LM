@@ -3,6 +3,7 @@
 """Build combined-1F1B callables for transformer layers and MTP depths."""
 
 from contextlib import nullcontext
+from dataclasses import replace
 from functools import partial
 
 import torch
@@ -27,19 +28,36 @@ def build_mtp_layer_callables(layer):
 
     forward_funcs, backward_dw = build_layer_callables(layer.mtp_model_layer)
     is_moe, _ = get_layer_moe_metadata(layer.mtp_model_layer)
-    pre_dispatch_forward, dispatch_forward, mlp_forward, combine_forward, _ = forward_funcs
     assert is_moe, "MTP layer in a2a overlap only supports MoE layer for now."
+    return wrap_mtp_layer_callables(layer, forward_funcs, backward_dw)
+
+
+def wrap_mtp_layer_callables(layer, forward_funcs, backward_dw):
+    """Attach one MTP depth's pre- and post-processing to its inner layer's callables.
+
+    ``layer`` is the ``MultiTokenPredictionLayer``; ``forward_funcs`` and ``backward_dw``
+    schedule its inner layer, or a model-supplied group of its inner physical layers.
+    """
+    pre_dispatch_forward, dispatch_forward, mlp_forward, combine_forward, _ = forward_funcs
 
     def submodule_mtp_pre_dispatch_forward(node, hidden_states):
         state = node.chunk_state
         # MTP Block Preprocess
         if node.is_first_layer:
-            # On an MTP-only Hybrid stage, normalize the main hidden states before
-            # splitting off the activations for each prediction depth.
+            # The depths roll these inputs; the loss needs the originals back.
+            node.chunk_state.mtp_original_inputs = (
+                node.chunk_state.input_ids,
+                node.chunk_state.position_ids,
+                node.chunk_state.padding_mask,
+                node.chunk_state.mtp_input_mask,
+                getattr(node.chunk_state, "aux_inputs", None),
+            )
+            # A Hybrid schedule leaves the decoder's final norm to its output node,
+            # so normalize the main hidden states before splitting off the depths.
             from megatron.core.models.hybrid.hybrid_model import HybridModel
 
             model = state.model
-            if isinstance(model, HybridModel) and len(model.decoder.layers) == 0:
+            if isinstance(model, HybridModel):
                 final_norm = getattr(model.decoder, "final_norm", None) or getattr(
                     model.decoder, "final_layernorm", None
                 )
@@ -58,22 +76,29 @@ def build_mtp_layer_callables(layer):
             # twice; node.backward_impl merges their gradients into this slot.
             state.mtp_hidden_states = [node.detach(chunk) for chunk in chunks]
             hidden_states = chunks[offset]
+            if layer.config.mtp_detach_heads:
+                # As in MultiTokenPredictionBlock.forward: no MTP gradient into the backbone.
+                hidden_states = hidden_states.detach()
 
+        # Hybrid inner layers read the SP-aligned mask from aux_inputs; shift that one,
+        # as the eager MTP block does with its layer_inputs.
+        aux_inputs = getattr(state, "aux_inputs", None)
+        padding_mask = state.padding_mask if aux_inputs is None else aux_inputs.padding_mask
         # The schedule saves and restores the shifted fields for replay.
-        (
-            decoder_input,
-            state.input_ids,
-            state.position_ids,
-            state.mtp_input_mask,
-            state.padding_mask,
-        ) = layer._shift_and_embed(
-            state.input_ids,
-            state.position_ids,
-            state.model.embedding,
-            mtp_input_mask=getattr(state, 'mtp_input_mask', None),
-            padding_mask=state.padding_mask,
-            packed_seq_params=state.packed_seq_params,
+        decoder_input, state.input_ids, state.position_ids, state.mtp_input_mask, padding_mask = (
+            layer._shift_and_embed(
+                state.input_ids,
+                state.position_ids,
+                state.model.embedding,
+                mtp_input_mask=getattr(state, 'mtp_input_mask', None),
+                padding_mask=padding_mask,
+                packed_seq_params=state.packed_seq_params,
+            )
         )
+        if aux_inputs is None:
+            state.padding_mask = padding_mask
+        else:
+            state.aux_inputs = replace(aux_inputs, padding_mask=padding_mask)
         hidden_states = _prepare_mtp_hidden_states(hidden_states)
 
         # MTP Layer Preprocess
@@ -100,6 +125,14 @@ def build_mtp_layer_callables(layer):
         if node.is_last_layer:
             hidden_states = torch.cat(node.chunk_state.mtp_hidden_states + [hidden_states], dim=0)
             node.chunk_state.mtp_hidden_states = None
+            (
+                node.chunk_state.input_ids,
+                node.chunk_state.position_ids,
+                node.chunk_state.padding_mask,
+                node.chunk_state.mtp_input_mask,
+                node.chunk_state.aux_inputs,
+            ) = node.chunk_state.mtp_original_inputs
+            node.chunk_state.mtp_original_inputs = None
         else:
             # This depth's output feeds both the next depth and the torch.cat in the last
             # depth's mtp_post_process. Hand the cat a detached copy: otherwise the last
@@ -136,11 +169,16 @@ def build_mtp_layer_callables(layer):
         combine_func,
         mtp_post_process_func,
     ]
-    pre_dispatch_bwd = backward_dw["pre_dispatch_computation"]
-    if isinstance(pre_dispatch_bwd, list):
-        pre_dispatch_bwd.append(layer.eh_proj)
-    else:
-        backward_dw["pre_dispatch_computation"] = [pre_dispatch_bwd, layer.eh_proj]
+    pre_dispatch_bwd = backward_dw.get("pre_dispatch_computation")
+    # A model-supplied group lists only the wgrad it defers, so it can have none.
+    if pre_dispatch_bwd is not None or layer.config.delay_wgrad_compute:
+        if isinstance(pre_dispatch_bwd, list):
+            pre_dispatch_bwd.append(layer.eh_proj)
+        else:
+            backward_dw["pre_dispatch_computation"] = [
+                *([] if pre_dispatch_bwd is None else [pre_dispatch_bwd]),
+                layer.eh_proj,
+            ]
 
     return forward_funcs, backward_dw
 

@@ -53,8 +53,17 @@ def test_capture_collectives_replay_bit_exact(monkeypatch, grouped, full_iterati
         .to(leader.dtype)
     )
     assert all((param.pad_length > 0) == padded for param in params)
+    hook_streams = []
+    hook_reads = []
+
+    def grad_ready_hook(param):
+        # DDP reads main_grad and allocates on the stream that fires grad-ready.
+        hook_streams.append(torch.cuda.current_stream())
+        hook_reads.append(param.main_grad.clone())
+
     for param in params:
         param.main_grad = torch.zeros_like(param)
+        param.register_grad_accum_hook(None, lambda param=param: grad_ready_hook(param))
     ag_stream = gtp.get_ag_stream(leader.chain_id, group)
     rs_stream = gtp.get_rs_stream(leader.chain_id, group)
     assert ag_stream.priority == rs_stream.priority == torch.cuda.Stream.priority_range()[1]
@@ -138,6 +147,17 @@ def test_capture_collectives_replay_bit_exact(monkeypatch, grouped, full_iterati
         results.extend(param.main_grad.clone() for param in params)
         return results
 
+    def expected_grad_after(actual, use, index, value):
+        # main_grad after `use` has been finalized: sum of uses 0..use.
+        expected = (use + 1) * ((group.size() - 1) / 2 + 8 * index + value) + sum(range(use + 1))
+        expected_grad = torch.zeros_like(actual)
+        # Padding contributes zero, including the tail of the last rank's shard.
+        valid_rows = max(0, min(actual.shape[0], shape[0] - group.rank() * actual.shape[0]))
+        row_start = group.rank() * actual.shape[0]
+        rows = grad_pattern[row_start : row_start + valid_rows]
+        expected_grad[:valid_rows] = (use + 1) * rows + expected
+        return expected_grad
+
     def assert_outputs(step_results, value):
         for use in range(3):
             for index in range(len(params)):
@@ -147,15 +167,12 @@ def test_capture_collectives_replay_bit_exact(monkeypatch, grouped, full_iterati
                 )
                 assert torch.equal(actual, expected)
         for index, actual in enumerate(step_results[3 * len(params) :]):
-            expected = 3 * ((group.size() - 1) / 2 + 8 * index + value) + 3
-            expected_grad = torch.zeros_like(actual)
-            # Padding contributes zero, including the tail of the last rank's shard.
-            valid_rows = max(0, min(actual.shape[0], shape[0] - group.rank() * actual.shape[0]))
-            row_start = group.rank() * actual.shape[0]
-            expected_grad[:valid_rows] = (
-                3 * grad_pattern[row_start : row_start + valid_rows] + expected
-            )
-            assert torch.equal(actual, expected_grad)
+            assert torch.equal(actual, expected_grad_after(actual, 2, index, value))
+        # Each grad-ready hook read main_grad right after its use was finalized.
+        for use in range(3):
+            for index in range(len(params)):
+                actual = hook_reads[use * len(params) + index]
+                assert torch.equal(actual, expected_grad_after(actual, use, index, value))
 
     stream = torch.cuda.Stream()
     stream.wait_stream(torch.cuda.current_stream())
@@ -166,6 +183,10 @@ def test_capture_collectives_replay_bit_exact(monkeypatch, grouped, full_iterati
                 eager_results = step()
         torch.cuda.current_stream().wait_stream(stream)
         torch.cuda.synchronize()
+        # Grad-ready fires on the caller stream, after the rs_stream adds it waits for.
+        assert len(hook_streams) == 3 * 3 * len(params)
+        assert all(hook_stream == stream for hook_stream in hook_streams)
+        hook_reads[:] = hook_reads[-3 * len(params) :]
         assert_outputs(eager_results, 0)
         assert observations and all(
             not capturing and not asynchronous for capturing, asynchronous in observations
@@ -175,8 +196,12 @@ def test_capture_collectives_replay_bit_exact(monkeypatch, grouped, full_iterati
         )
         observations.clear()
         rs_observations.clear()
+        hook_streams.clear()
+        hook_reads.clear()
         with torch.cuda.graph(graph, stream=stream):
             results = step()
+        assert len(hook_streams) == 3 * len(params)
+        assert all(hook_stream == stream for hook_stream in hook_streams)
         assert len(observations) == 3
         assert all(capturing and not asynchronous for capturing, asynchronous in observations)
         assert len(rs_observations) == 3

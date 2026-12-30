@@ -39,6 +39,7 @@ from megatron.core.pipeline_parallel.utils import (
 from megatron.core.ssm.mamba_mixer import MambaMixer
 from megatron.core.transformer.layer_interface import AuxInputs, RotaryInputs
 from megatron.core.transformer.module import float16_to_fp32
+from megatron.core.transformer.multi_token_prediction import process_mtp_loss
 from megatron.core.transformer.transformer_layer import make_viewless_tensor
 
 _ATTENTION_CONFIG_TYPES = (
@@ -106,10 +107,10 @@ def validate_overlap_schedule(model):
     config = model.config
     if model._has_custom_layers:
         raise ValueError("Custom hybrid layers do not support overlap_moe_expert_parallel_comm.")
-    if config.cuda_graph_impl != "none":
+    if config.cuda_graph_impl not in ("none", "full_iteration"):
         raise ValueError(
-            "overlap_moe_expert_parallel_comm with HybridModel does not support CUDA graphs "
-            "yet. Set cuda_graph_impl='none'."
+            "overlap_moe_expert_parallel_comm with HybridModel supports only "
+            "cuda_graph_impl='none' or 'full_iteration'."
         )
     if config.enable_mhc_connections or config.moe_shortcut_connection:
         raise ValueError(
@@ -129,23 +130,72 @@ def validate_overlap_schedule(model):
             "overlap_moe_expert_parallel_comm with HybridModel does not support "
             "recompute_granularity='full' yet."
         )
-    # This schedule supports physical layers that keep the global CP layout.
-    # HybridStack.forward supplies the packed metadata for chunkwise linear layers.
     decoder = model.decoder
     # A dynamic microbatch can use multiple CP ranks even when the static group has size 1.
     may_use_multi_rank_cp = config.dynamic_context_parallel or decoder.cp_group.size() > 1
-    if may_use_multi_rank_cp and any(
-        layout != decoder.boundary_layout for layout in decoder.required_cp_layouts
-    ):
+    _validate_stack_cp_layouts(decoder, may_use_multi_rank_cp, "HybridModel")
+    if getattr(model, "mtp_process", False):
+        _validate_mtp_overlap_schedule(model, may_use_multi_rank_cp)
+
+
+def _validate_stack_cp_layouts(stack, may_use_multi_rank_cp, owner):
+    """Reject CP handling that HybridStack.forward does and the schedule does not.
+
+    The schedule calls physical layers directly, so each must keep the stack's boundary
+    layout. HybridStack.forward supplies the packed metadata for chunkwise linear layers.
+    """
+    if not may_use_multi_rank_cp:
+        return
+    if any(layout != stack.boundary_layout for layout in stack.required_cp_layouts):
         raise ValueError(
-            "overlap_moe_expert_parallel_comm with HybridModel does not support mixed "
-            "context-parallel layouts (a compute layout differs from global_cp_layout)."
+            f"overlap_moe_expert_parallel_comm with {owner} does not support mixed "
+            "context-parallel layouts (a compute layout differs from the boundary layout)."
         )
-    if may_use_multi_rank_cp and decoder._has_linear_layer_with_chunkwise_cp:
+    if stack._has_linear_layer_with_chunkwise_cp:
         raise ValueError(
-            "overlap_moe_expert_parallel_comm with HybridModel does not support "
+            f"overlap_moe_expert_parallel_comm with {owner} does not support "
             "linear_cp_mode='chunkwise' with context_parallel_size > 1."
         )
+
+
+def _validate_mtp_overlap_schedule(model, may_use_multi_rank_cp):
+    """Reject MTP features that live outside the per-depth callables."""
+    config = model.config
+    if config.freeze_base_model_for_mtp or config.mtp_loss_early_backward:
+        raise ValueError(
+            "overlap_moe_expert_parallel_comm with HybridModel MTP does not support "
+            "freeze_base_model_for_mtp or mtp_loss_early_backward."
+        )
+    # Hidden-state mixing runs in MultiTokenPredictionBlock.forward. Core rejects it only
+    # for an explicit mtp_num_layers > 1, and HybridModel can infer the depths later.
+    if config.mtp_hsm:
+        raise ValueError(
+            "overlap_moe_expert_parallel_comm with HybridModel MTP does not support mtp_hsm."
+        )
+    # The schedule shares one rotary embedding between the decoder and MTP.
+    if model.hybrid_layer_config_list is not None and model._decoder_uses_mla != (
+        model._mtp_uses_mla
+    ):
+        raise ValueError(
+            "overlap_moe_expert_parallel_comm with HybridModel MTP requires the decoder and "
+            "MTP to agree on MLA."
+        )
+    # MultiTokenPredictionBlock.prepare_inputs's CP layout conversion is not scheduled.
+    if may_use_multi_rank_cp and model.decoder.boundary_layout != config.attention_cp_layout:
+        raise ValueError(
+            "overlap_moe_expert_parallel_comm with HybridModel MTP does not support a "
+            "decoder boundary layout that differs from attention_cp_layout with "
+            "context_parallel_size > 1."
+        )
+    for mtp_layer in model.mtp.layers:
+        stack = mtp_layer.mtp_model_layer
+        _validate_stack_cp_layouts(stack, may_use_multi_rank_cp, "HybridModel MTP")
+        try:
+            _split_hybrid_layers_for_overlap(stack.layers, stack.layer_config_list)
+        except ValueError as error:
+            raise ValueError(
+                f"Each MTP depth runs as one overlap schedule group: {error}"
+            ) from error
 
 
 def hybrid_layer_schedule_groups(decoder):
@@ -159,6 +209,31 @@ def hybrid_layer_schedule_groups(decoder):
         callables = build_hybrid_stack_callables(layers, decoder.layer_config_list[start:end])
         groups.append(LayerScheduleGroup(layers, *callables))
         start = end
+    return groups
+
+
+def hybrid_mtp_schedule_groups(mtp):
+    """Build one schedule slot per MTP depth over that depth's whole inner stack.
+
+    A depth is a fused unit (the MTP pattern has no brackets), so a pattern such
+    as ``*E`` schedules like the decoder's ``[*E]``.
+    """
+    from megatron.core.models.common.fine_grained_callables import wrap_mtp_layer_callables
+
+    groups = []
+    # A repeated layer gets a group, with its own callables and state, for every depth.
+    for mtp_layer in mtp.depth_layers():
+        stack = mtp_layer.mtp_model_layer
+        layers = tuple(stack.layers)
+        forward, backward_dw, is_moe, num_local_experts = build_hybrid_stack_callables(
+            layers, stack.layer_config_list
+        )
+        forward, backward_dw = wrap_mtp_layer_callables(mtp_layer, forward, backward_dw)
+        groups.append(
+            LayerScheduleGroup(
+                layers, forward, backward_dw, is_moe, num_local_experts, mtp_layer=mtp_layer
+            )
+        )
     return groups
 
 
@@ -493,17 +568,41 @@ class HybridOutputNode(PostProcessNode):
         from .hybrid_model import _project_logits, _run_output_processor
 
         model, state = self.model, self.chunk_state
-        final_norm = getattr(model.decoder, "final_norm", None)
-        if final_norm is not None:
-            hidden_states = final_norm(hidden_states)
-            hidden_states = make_viewless_tensor(
-                inp=hidden_states, requires_grad=True, keep_graph=True
-            )
         weight = (
             model.shared_embedding_or_output_weight()
             if model.share_embeddings_and_output_weights
             else None
         )
+        if model.mtp_process:
+            # The first MTP depth already applied final_norm to the main hidden states,
+            # which lead the concatenated depth outputs. Attach the MTP loss as eager does.
+            hidden_states = process_mtp_loss(
+                hidden_states=hidden_states,
+                labels=state.labels,
+                loss_mask=state.loss_mask,
+                output_layer=model.output_layer,
+                output_weight=weight,
+                is_training=model.training,
+                compute_language_model_loss=model.compute_language_model_loss,
+                config=model.config,
+                cp_group=model.pg_collection.cp,
+                tp_group=model.tp_group,
+                packed_seq_params=state.packed_seq_params,
+                scale_logits_fn=model._scale_logits if model.config.use_mup else None,
+                input_ids=state.input_ids,
+                mtp_input_mask=state.mtp_input_mask,
+                metric_avg_group=(
+                    getattr(model.pg_collection, 'dp_cp_gtp_remat', None)
+                    or model.pg_collection.dp_cp
+                ),
+            )
+        else:
+            final_norm = getattr(model.decoder, "final_norm", None)
+            if final_norm is not None:
+                hidden_states = final_norm(hidden_states)
+                hidden_states = make_viewless_tensor(
+                    inp=hidden_states, requires_grad=True, keep_graph=True
+                )
         if state.output_processor is not None:
             output = _run_output_processor(
                 model,
@@ -544,5 +643,9 @@ def build_hybrid_schedule_plan(model, *args, **kwargs):
     if model.config.moe_paged_stash:
         model.preprocess_for_paged_stash()
     return HybridSchedulePlan(
-        model, *args, decoder_layer_groups=hybrid_layer_schedule_groups(model.decoder), **kwargs
+        model,
+        *args,
+        decoder_layer_groups=hybrid_layer_schedule_groups(model.decoder),
+        mtp_layer_groups=hybrid_mtp_schedule_groups(model.mtp) if model.mtp_process else None,
+        **kwargs,
     )

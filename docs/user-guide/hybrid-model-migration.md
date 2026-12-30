@@ -87,8 +87,10 @@ Groups have the following constraints:
 - A group cannot be empty or nested, cannot span a `|` pipeline boundary, and
   cannot appear in an MTP pattern.
 - An MoE layer must be the last layer of its group.
-- EP overlap requires built-in layers. It does not support MTP, mHC connections,
-  wide residual streams or MoE shortcut connections.
+- EP overlap requires built-in layers. It does not support mHC connections,
+  wide residual streams or MoE shortcut connections. With MTP, each depth's MoE
+  or MLP layer must come last; see the
+  [EP overlap MTP constraints](features/moe_a2a_overlap.md#other-feature-interactions).
 
 Code that reads a pattern segment parses it with `HybridLayerPattern.parse()`.
 `layers` lists one symbol per physical layer, and `schedule_group_sizes` lists
