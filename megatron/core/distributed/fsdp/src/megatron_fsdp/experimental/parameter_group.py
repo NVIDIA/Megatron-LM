@@ -410,6 +410,9 @@ class FsdpParameterGroup:
         self.main_grad = None
         self.partial_grad = None
         self.pre_optimizer_main_grad = None
+        # Weight gradients written by a custom backward (MoK) instead of autograd; see
+        # allocate_external_wgrad.
+        self._external_wgrads: dict[nn.Parameter, torch.Tensor] = {}
         grad_dtype = mixed_precision_policy.main_grads_dtype or parameters[0].dtype
         self.grad_comm_dtype = mixed_precision_policy.grad_comm_dtype or grad_dtype
         if not self.requires_grad:
@@ -727,12 +730,33 @@ class FsdpParameterGroup:
                     parameter.main_grad.add_(parameter.grad)
                 del parameter.main_grad
             else:
-                if parameter.grad is None:
-                    raise RuntimeError(
-                        f"Missing gradient for FSDP parameter {fsdp_parameter.fqns!r}."
-                    )
-                partial_grad.get_tensor_view(index).copy_(parameter.grad)
+                partial_grad.get_tensor_view(index).copy_(
+                    self._take_unsharded_gradient(fsdp_parameter)
+                )
             parameter.grad = None
+
+    def allocate_external_wgrad(self, parameter: nn.Parameter) -> torch.Tensor:
+        """Allocate the FP32 gradient a custom backward writes for one unsharded parameter.
+
+        The backward (for example MoK) must write this parameter's entire gradient here and
+        return only a placeholder to autograd, whose accumulation then fires the reduction
+        hook. The reduction reads this buffer instead of ``.grad``.
+        """
+        if self.main_grad is None or self.main_grad.dtype != torch.float32:
+            raise ValueError("External weight gradients require FP32 main gradients.")
+        if parameter in self._external_wgrads:
+            raise RuntimeError("An external weight gradient for this parameter is still pending.")
+        gradient = torch.zeros(parameter.shape, device=parameter.device, dtype=torch.float32)
+        self._external_wgrads[parameter] = gradient
+        return gradient
+
+    def _take_unsharded_gradient(self, fsdp_parameter) -> torch.Tensor:
+        gradient = self._external_wgrads.pop(fsdp_parameter.unsharded, None)
+        if gradient is None:
+            gradient = fsdp_parameter.unsharded.grad
+        if gradient is None:
+            raise RuntimeError(f"Missing gradient for FSDP parameter {fsdp_parameter.fqns!r}.")
+        return gradient
 
     def accumulate_local_gradients(self) -> None:
         """Accumulate on compute, retaining source gradients for caller cleanup.
@@ -758,8 +782,7 @@ class FsdpParameterGroup:
 
         stale = self._main_grad_is_stale()
         for index, fsdp_parameter in enumerate(self.fsdp_parameters):
-            grad = fsdp_parameter.unsharded.grad
-            assert grad is not None
+            grad = self._take_unsharded_gradient(fsdp_parameter)
             _accumulate_scaled(
                 self.main_grad.get_tensor_view(index), grad, scale=self.grad_scale, overwrite=stale
             )

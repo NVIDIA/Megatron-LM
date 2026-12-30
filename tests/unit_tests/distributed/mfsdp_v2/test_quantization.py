@@ -547,3 +547,52 @@ def test_mxfp8_fused_wgrad_matches_reference(distributed_setup, placements):
     torch.testing.assert_close(
         model.weight.grad.full_tensor(), reference.weight.grad, rtol=1.6e-2, atol=1e-5
     )
+
+
+@pytest.mark.launch_on_gb200
+@requires_mxfp8
+def test_mxfp8_backward_gathers_rowwise_only_for_named_parameters(distributed_setup):
+    """Checks only the named parameters gather rowwise planes in backward.
+
+    They form their own parameter group: ``fc1.weight`` gathers both planes in backward, while
+    ``fc2.weight`` in the same unit gathers only its columnwise ones. Backward releases both.
+    """
+    device = distributed_setup.device
+    if distributed_setup.world_size < 2:
+        pytest.skip("Distributed MXFP8 coverage requires at least two ranks.")
+
+    recipe = MXFP8BlockScaling()
+    with te.quantized_model_init(recipe=recipe, preserve_high_precision_init_val=True):
+        model = _RecomputedMLP(device, use_reentrant=None)
+    mesh = init_device_mesh(device.type, (distributed_setup.world_size,))
+    policy = SchedulePolicy(all_planes_in_backward_parameters=frozenset({"fc1.weight"}))
+    with fully_shard_context(FsdpContext(device=device)):
+        fully_shard(model, mesh=mesh, placements=_ZERO3_PLACEMENTS, schedule_policy=policy)
+    mxfp8_groups = {
+        group.fsdp_parameters[0].fqns[0]: group._unsharded_model_weight
+        for group in model.parameter_groups
+        if isinstance(group.model_weight, QuantizedDBuffer)
+    }
+    assert sorted(mxfp8_groups) == ["fc1.weight", "fc2.weight"]
+
+    def planes():
+        return {
+            name: (weight.is_rowwise_allocated, weight.is_columnwise_allocated)
+            for name, weight in mxfp8_groups.items()
+        }
+
+    recorded = []
+    model.fc2.register_full_backward_pre_hook(lambda *_: recorded.append(planes()))
+    x = torch.randn(32, 64, dtype=torch.bfloat16, device=device)
+    with te.autocast(recipe=recipe):
+        output = model(x)
+    output.float().square().mean().backward()
+
+    assert recorded == [{"fc1.weight": (True, True), "fc2.weight": (False, True)}]
+    assert planes() == {"fc1.weight": (False, False), "fc2.weight": (False, False)}
+
+    unknown = SchedulePolicy(all_planes_in_backward_parameters=frozenset({"fc3.weight"}))
+    with fully_shard_context(FsdpContext(device=device)), pytest.raises(ValueError, match="own"):
+        fully_shard(
+            _make_mlp(device), mesh=mesh, placements=_ZERO3_PLACEMENTS, schedule_policy=unknown
+        )
