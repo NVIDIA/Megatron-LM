@@ -649,6 +649,33 @@ def test_post_warmup_callback_warns_on_duplicated_storage_offload(caplog, monkey
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is required for offload check.")
+def test_mark_not_offload_skips_pending_saved_aliases():
+    output = torch.arange(1024, device="cuda", dtype=torch.float32)
+    saved = output.view(32, 32).transpose(0, 1)
+    independent = saved.clone()
+    group = OffloadTensorGroup("core_attn")
+    group.push_tensor((1, 0), saved)
+    group.push_tensor((1, 1), independent)
+    chunk = _make_warmup_chunk([group])
+    chunk._groups_to_offload = [group]
+
+    manager = PipelineOffloadManager.get_instance()
+    prev_chunk = manager._cur_forward_chunk
+    manager._cur_forward_chunk = chunk
+    try:
+        off_interface.mark_not_offload(output.view(128, 8))
+    finally:
+        manager._cur_forward_chunk = prev_chunk
+
+    chunk.bulk_offload_group(group)
+    torch.cuda.synchronize()
+
+    assert group.pop_tensor((1, 0)).is_set_to(saved)
+    assert isinstance(group.pop_tensor((1, 1)), tuple)
+    assert group.total_offload_bytes == independent.numel() * independent.element_size()
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is required for offload check.")
 def test_bulk_offload_group_flags_disjoint_views_taking_the_whole_storage_path():
     base = torch.randn(1024, 512, device="cuda")
     storage_bytes = base.numel() * base.element_size()
