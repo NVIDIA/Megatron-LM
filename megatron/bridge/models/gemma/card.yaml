@@ -1,0 +1,31 @@
+# Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+
+title: DiffusionGemma 26B-A4B
+summary: >-
+  Block-diffusion SFT starts from an imported torch_dist checkpoint. The loader uses synthetic
+  examples by default or JSONL with train_path. The encoder length and two 256-token canvases
+  determine the sequence length. Pass the model and data configs to pretrain_diffusion_gemma(config,
+  data).
+
+verification_index:
+  training:
+    GB200:
+      unverified: [sft]
+
+model:
+  hf_id: google/diffusiongemma-26B-A4B-it
+  architecture: DiffusionGemmaForBlockDiffusion
+
+items:
+  sft:
+    GB200:
+      status: unverified
+      variants:
+        - recipe: megatron.bridge.models.gemma.recipes.gb200.diffusion_gemma:diffusion_gemma_26b_sft_config
+          data_config: megatron.bridge.models.gemma.recipes.gb200.diffusion_gemma:diffusion_gemma_data_config
+          training_function: megatron.bridge.models.gemma.diffusion_gemma.training:pretrain_diffusion_gemma
+          num_gpus: 8
+          precision: bf16
+          parallelism: {tp: 1, pp: 1, cp: 1, ep: 8}
+          dataset: synthetic
+          batch: {global_batch_size: 8, micro_batch_size: 1}

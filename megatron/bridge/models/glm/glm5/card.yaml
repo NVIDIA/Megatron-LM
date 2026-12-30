@@ -1,0 +1,138 @@
+# Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# Historical results adapted from NVIDIA-NeMo/Megatron-Bridge (Apache-2.0).
+# https://github.com/NVIDIA-NeMo/Megatron-Bridge/blob/0ccde23a411049f90314d24d2ebb05a0b1cb753c/examples/model_verification_cards/glm5/card.yaml
+# https://github.com/NVIDIA-NeMo/Megatron-Bridge/blob/0ccde23a411049f90314d24d2ebb05a0b1cb753c/examples/model_verification_cards/glm5-2/card.yaml
+
+title: GLM-5 and GLM-5.2
+summary: >-
+  LoRA adapts MLA attention in the decoder and MTP layers using packed Tulu 3. The absorbed MLA
+  path leaves linear_kv_up_proj without an adapter gradient. The source card runs cover the two
+  GB200 layouts.
+
+verification_index:
+  training:
+    GB200:
+      unverified: [peft]
+    H100:
+      unverified: [peft]
+
+model:
+  variants:
+    - hf_id: zai-org/GLM-5.2
+      architecture: GlmMoeDsaForCausalLM
+      hf_revision: 4d67f66cc64d3219133b767c253b2ad1425c6c88  # pragma: allowlist secret
+    - hf_id: zai-org/GLM-5
+      architecture: GlmMoeDsaForCausalLM
+      hf_revision: 4e6698ba8e85059d749020e3c4d2123719f23926  # pragma: allowlist secret
+
+items:
+  peft:
+    GB200:
+      status: unverified
+      variants:
+        - recipe: megatron.bridge.models.glm.glm5.recipes.gb200.glm5:glm52_peft_192gpu_gb200_bf16_config
+          hf_id: zai-org/GLM-5.2
+          num_gpus: 192
+          precision: bf16
+          seq_length: 2048
+          parallelism: {tp: 1, pp: 6, cp: 1, ep: 32}
+          note: >-
+            Early, unoptimized layout with full activation recomputation.
+          dataset: tulu3
+          batch: {global_batch_size: 32, micro_batch_size: 1}
+        - recipe: megatron.bridge.models.glm.glm5.recipes.gb200.glm5:glm5_peft_192gpu_gb200_bf16_config
+          hf_id: zai-org/GLM-5
+          num_gpus: 192
+          precision: bf16
+          seq_length: 2048
+          parallelism: {tp: 1, pp: 6, cp: 1, ep: 32}
+          note: >-
+            Early, unoptimized layout with full activation recomputation.
+          dataset: tulu3
+          batch: {global_batch_size: 32, micro_batch_size: 1}
+    H100:
+      status: unverified
+      variants:
+        - recipe: megatron.bridge.models.glm.glm5.recipes.h100.glm5:glm52_peft_208gpu_h100_bf16_config
+          hf_id: zai-org/GLM-5.2
+          num_gpus: 208
+          precision: bf16
+          seq_length: 2048
+          parallelism: {tp: 1, pp: 13, cp: 1, ep: 16}
+          note: >-
+            Early, unoptimized layout with full activation recomputation.
+          dataset: tulu3
+          batch: {global_batch_size: 32, micro_batch_size: 1}
+
+# Historical observations only. Native verification status is recorded above.
+bridge_cards:
+  glm5:
+    source: https://github.com/NVIDIA-NeMo/Megatron-Bridge/blob/0ccde23a411049f90314d24d2ebb05a0b1cb753c/examples/model_verification_cards/glm5/card.yaml
+    model:
+      hf_id: zai-org/GLM-5
+      hf_revision: 4e6698ba8e85059d749020e3c4d2123719f23926  # pragma: allowlist secret
+      architecture: GlmMoeDsaForCausalLM
+      min_transformers_version: 5.12.1
+    verification_environment:
+      base_container: nvcr.io/nvidia/nemo:26.08.rc3
+      bridge_commit: fc668edc894255bc1d20043af179a09646046289  # pragma: allowlist secret
+    model_level:
+      verified:
+        - hf_to_megatron_cpu
+        - hf_to_megatron_gpu
+        - megatron_to_hf_cpu
+        - megatron_to_hf_gpu
+        - manual_forward_pass
+        - inference
+    items:
+      peft:
+        GB200:
+          status: verified
+          recipe: glm5_peft_192gpu_gb200_bf16_config
+          num_gpus: 192
+          precision: bf16
+          enabled_features:
+            sequence_packing: offline
+          bridge_commit: e2f2496cbb89e3c881fd54b1568d2689d91df764  # pragma: allowlist secret
+          last_verified: '2026-10-15'
+          metrics:
+            initial_loss: 1.545165
+            final_loss: 0.9403105
+            last_10_steps_step_time_ms_avg: 5760.54
+            last_10_steps_model_tflops_per_gpu_avg: 15.72
+            last_10_steps_tokens_per_second_per_gpu_avg: 59.253704
+  glm5-2:
+    source: https://github.com/NVIDIA-NeMo/Megatron-Bridge/blob/0ccde23a411049f90314d24d2ebb05a0b1cb753c/examples/model_verification_cards/glm5-2/card.yaml
+    model:
+      hf_id: zai-org/GLM-5.2
+      hf_revision: 4d67f66cc64d3219133b767c253b2ad1425c6c88  # pragma: allowlist secret
+      architecture: GlmMoeDsaForCausalLM
+      min_transformers_version: 5.12.1
+    verification_environment:
+      base_container: nvcr.io/nvidia/nemo:26.08.rc3
+      bridge_commit: fc668edc894255bc1d20043af179a09646046289  # pragma: allowlist secret
+    model_level:
+      verified:
+        - hf_to_megatron_cpu
+        - hf_to_megatron_gpu
+        - megatron_to_hf_cpu
+        - megatron_to_hf_gpu
+        - manual_forward_pass
+        - inference
+    items:
+      peft:
+        GB200:
+          status: verified
+          recipe: glm52_peft_192gpu_gb200_bf16_config
+          num_gpus: 192
+          precision: bf16
+          enabled_features:
+            sequence_packing: offline
+          bridge_commit: e2f2496cbb89e3c881fd54b1568d2689d91df764  # pragma: allowlist secret
+          last_verified: '2026-10-15'
+          metrics:
+            initial_loss: 1.903709
+            final_loss: 0.8795374
+            last_10_steps_step_time_ms_avg: 5695.94
+            last_10_steps_model_tflops_per_gpu_avg: 21.57
+            last_10_steps_tokens_per_second_per_gpu_avg: 59.925725

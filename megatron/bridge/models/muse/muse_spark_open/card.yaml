@@ -1,0 +1,93 @@
+# Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# Historical results adapted from NVIDIA-NeMo/Megatron-Bridge (Apache-2.0).
+# https://github.com/NVIDIA-NeMo/Megatron-Bridge/blob/0ccde23a411049f90314d24d2ebb05a0b1cb753c/examples/model_verification_cards/muse-spark-open-816b-a42b/card.yaml
+
+title: Muse Spark Open 816B-A42B
+summary: >-
+  The deterministic pretraining proxy trains six full-width blocks on mock text. Text LoRA adapts
+  attention, routed experts and latent projections on Tulu 3. Image-text LoRA adapts attention
+  on CORD-v2. Keep each HybridEP group within one NVL72 domain.
+
+verification_index:
+  training:
+    GB200:
+      unverified: [pretrain, peft]
+
+model:
+  hf_id: meta-models/Muse-Spark-Open-816B-A42B
+  architecture: MuseSparkForConditionalGeneration
+
+items:
+  pretrain:
+    GB200:
+      status: unverified
+      variants:
+        - recipe: megatron.bridge.models.muse.muse_spark_open.recipes.gb200.muse_spark_open:muse_spark_open_pretrain_16gpu_gb200_bf16_proxy_config
+          num_gpus: 16
+          precision: bf16
+          seq_length: 4096
+          parallelism: {tp: 1, pp: 1, cp: 1, ep: 16}
+          dataset: mock_gpt
+          batch: {global_batch_size: 256, micro_batch_size: 1}
+          deterministic: true
+          scope: proxy
+  peft:
+    GB200:
+      status: unverified
+      variants:
+        - recipe: megatron.bridge.models.muse.muse_spark_open.recipes.gb200.muse_spark_open:muse_spark_open_peft_64gpu_gb200_bf16_config
+          num_gpus: 64
+          precision: bf16
+          seq_length: 4096
+          parallelism: {tp: 4, pp: 1, cp: 1, ep: 64}
+          dataset: tulu3
+          batch: {global_batch_size: 128, micro_batch_size: 1}
+        - recipe: megatron.bridge.models.muse.muse_spark_open.recipes.gb200.muse_spark_open:muse_spark_open_peft_16gpu_gb200_bf16_multimodal_config
+          num_gpus: 16
+          precision: bf16
+          seq_length: 4096
+          parallelism: {tp: 4, pp: 1, cp: 1, ep: 16}
+          dataset: cord_v2
+          batch: {global_batch_size: 8, micro_batch_size: 1}
+
+# Historical observations only. Native verification status is recorded above.
+bridge_cards:
+  muse-spark-open-816b-a42b:
+    source: https://github.com/NVIDIA-NeMo/Megatron-Bridge/blob/0ccde23a411049f90314d24d2ebb05a0b1cb753c/examples/model_verification_cards/muse-spark-open-816b-a42b/card.yaml
+    model:
+      hf_id: meta-models/Muse-Spark-Open-816B-A42B
+      hf_revision: 0fb02478b02565b2ce7fc57e6051c91172774ac9  # pragma: allowlist secret
+      architecture: MuseSparkForConditionalGeneration
+      min_transformers_version: 5.20.0
+    verification_environment:
+      base_container: nvcr.io/nvidia/nemo:26.10.rc0
+      bridge_commit: 82740463320ca29a3cd042d2369c983c1ea9d5ef  # pragma: allowlist secret
+    model_level:
+      verified:
+        - hf_to_megatron_gpu
+        - megatron_to_hf_gpu
+        - manual_forward_pass
+        - inference
+      unverified:
+        - hf_to_megatron_cpu
+        - megatron_to_hf_cpu
+    items:
+      peft:
+        GB200:
+          status: verified
+          recipe: muse_spark_open_peft_64gpu_gb200_bf16_config
+          num_gpus: 64
+          precision: bf16
+          enabled_features:
+            sequence_packing: offline
+            moe_dispatcher: hybridep
+          bridge_commit: 54af98ad417d31f97de49c095f8f04a17d382391  # pragma: allowlist secret
+          last_verified: '2026-10-16'
+          metrics:
+            initial_loss: 1.428229
+            final_loss: 0.74849
+            last_10_steps_step_time_ms_avg: 11099.81
+            last_10_steps_model_tflops_per_gpu_avg: 201.84
+            last_10_steps_tokens_per_second_per_gpu_avg: 738.031
+          note: >-
+            The 85-step run used a date-pinned chat template and disabled checkpoint saves.

@@ -126,8 +126,13 @@ models = bridge.get_model(model_config, load_weights=True, wrap_with_ddp=False)
 These configs use MLM model builders and can be inspected and serialized without
 constructing a model. Model construction uses only the config/builder APIs above;
 the older model-provider classes and APIs are not included.
-This port does not provide Bridge recipes, data pipelines,
-PEFT training, or a unified end-to-end training entrypoint.
+
+## Training recipes
+
+See the [recipe verification cards](../../megatron/bridge/models/verification_cards.md)
+for native training configurations, hardware requirements and historical Megatron-Bridge
+results. Each card distinguishes local verification status from earlier runs. The
+[recipe runner](recipes/run_recipe.py) accepts a card's `module:factory` reference.
 
 ## Tests
 
@@ -141,7 +146,7 @@ uv run --no-sync python -m torch.distributed.run --standalone --nproc-per-node=1
 
 They cover config serialization and copying, dispatch, tensor mappings, Hybrid
 builders, Nemotron-H and Qwen config/mapping conversion, and native checkpoint I/O.
-Tests for unported model families, Bridge's training CLI, and PEFT are excluded.
+Recipe tests also cover configuration validation, serialization and LoRA adapter selection.
 
 ## Source
 

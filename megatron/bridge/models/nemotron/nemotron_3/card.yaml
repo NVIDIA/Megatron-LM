@@ -1,0 +1,777 @@
+# Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# Historical results adapted from NVIDIA-NeMo/Megatron-Bridge (Apache-2.0).
+# https://github.com/NVIDIA-NeMo/Megatron-Bridge/blob/0ccde23a411049f90314d24d2ebb05a0b1cb753c/examples/model_verification_cards/nemotron-3-nano-30b-a3b/card.yaml
+# https://github.com/NVIDIA-NeMo/Megatron-Bridge/blob/0ccde23a411049f90314d24d2ebb05a0b1cb753c/examples/model_verification_cards/nemotron-3-nano-4b/card.yaml
+# https://github.com/NVIDIA-NeMo/Megatron-Bridge/blob/0ccde23a411049f90314d24d2ebb05a0b1cb753c/examples/model_verification_cards/nemotron-3-super-120b-a12b/card.yaml
+# https://github.com/NVIDIA-NeMo/Megatron-Bridge/blob/0ccde23a411049f90314d24d2ebb05a0b1cb753c/examples/model_verification_cards/nemotron-3-ultra-550b-a55b/card.yaml
+# https://github.com/NVIDIA-NeMo/Megatron-Bridge/blob/0ccde23a411049f90314d24d2ebb05a0b1cb753c/examples/model_verification_cards/nemotron-3.5-lightning/card.yaml
+# https://github.com/NVIDIA-NeMo/Megatron-Bridge/blob/0ccde23a411049f90314d24d2ebb05a0b1cb753c/examples/model_verification_cards/nemotron-3.5-super-vl-120b-a12b-text-only/card.yaml
+
+title: Nemotron 3 and 3.5 Lightning
+summary: >-
+  Lightning builds on Nano 30B with two prediction depths sharing one MTP layer. The H100 Lightning
+  pretraining layout needs 16 GPUs for optimizer state. The Ultra 256-GB200 recipe is deterministic.
+  Training results for ordinary variants do not qualify deterministic runs.
+
+verification_index:
+  training:
+    GB200:
+      unverified: [pretrain, sft, sft_long_context, peft]
+    H100:
+      unverified: [pretrain, sft, sft_long_context, peft]
+
+model:
+  variants:
+    - hf_id: nvidia/NVIDIA-Nemotron-3-Nano-30B-A3B-BF16
+      architecture: NemotronHForCausalLM
+    - hf_id: nvidia/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-BF16
+      architecture: NemotronHForCausalLM
+      hf_revision: b3caaabed0263651a17dc1f2d4ce97e794f76c44  # pragma: allowlist secret
+    - hf_id: nvidia/NVIDIA-Nemotron-3-Super-120B-A12B-BF16
+      architecture: NemotronHForCausalLM
+    - hf_id: nvidia/NVIDIA-Nemotron-3-Ultra-550B-A55B-BF16
+      architecture: NemotronHForCausalLM
+    - hf_id: nvidia/NVIDIA-Nemotron-3-Nano-4B-BF16
+      architecture: NemotronHForCausalLM
+      hf_revision: dfaf35de3e30f1867dd8dbc38a7fc9fb52d3914f  # pragma: allowlist secret
+
+items:
+  pretrain:
+    GB200:
+      status: unverified
+      variants:
+        - recipe: megatron.bridge.models.nemotron.nemotron_3.recipes.gb200.nemotron_3:nemotron_3_nano_pretrain_8gpu_gb200_bf16_config
+          hf_id: nvidia/NVIDIA-Nemotron-3-Nano-30B-A3B-BF16
+          num_gpus: 8
+          precision: bf16
+          seq_length: 4096
+          parallelism: {tp: 1, pp: 1, cp: 1, ep: 8}
+          dataset: mock_gpt
+          batch: {global_batch_size: 512, micro_batch_size: 2}
+        - recipe: megatron.bridge.models.nemotron.nemotron_3.recipes.gb200.nemotron_3:nemotron_3_nano_pretrain_8gpu_gb200_bf16_deterministic_config
+          hf_id: nvidia/NVIDIA-Nemotron-3-Nano-30B-A3B-BF16
+          num_gpus: 8
+          precision: bf16
+          seq_length: 4096
+          parallelism: {tp: 1, pp: 1, cp: 1, ep: 8}
+          dataset: mock_gpt
+          batch: {global_batch_size: 512, micro_batch_size: 2}
+          deterministic: true
+        - recipe: megatron.bridge.models.nemotron.nemotron_3.recipes.gb200.nemotron_3:nemotron_3_5_lightning_pretrain_8gpu_gb200_bf16_8k_config
+          hf_id: nvidia/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-BF16
+          num_gpus: 8
+          precision: bf16
+          seq_length: 8192
+          parallelism: {tp: 1, pp: 1, cp: 1, ep: 8}
+          dataset: mock_gpt
+          batch: {global_batch_size: 512, micro_batch_size: 2}
+        - recipe: megatron.bridge.models.nemotron.nemotron_3.recipes.gb200.nemotron_3:nemotron_3_5_lightning_pretrain_8gpu_gb200_bf16_8k_deterministic_config
+          hf_id: nvidia/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-BF16
+          num_gpus: 8
+          precision: bf16
+          seq_length: 8192
+          parallelism: {tp: 1, pp: 1, cp: 1, ep: 8}
+          dataset: mock_gpt
+          batch: {global_batch_size: 512, micro_batch_size: 2}
+          deterministic: true
+        - recipe: megatron.bridge.models.nemotron.nemotron_3.recipes.gb200.nemotron_3:nemotron_3_super_pretrain_64gpu_gb200_bf16_config
+          hf_id: nvidia/NVIDIA-Nemotron-3-Super-120B-A12B-BF16
+          num_gpus: 64
+          precision: bf16
+          seq_length: 8192
+          parallelism: {tp: 2, pp: 1, cp: 1, ep: 64}
+          dataset: mock_gpt
+          batch: {global_batch_size: 512, micro_batch_size: 1}
+        - recipe: megatron.bridge.models.nemotron.nemotron_3.recipes.gb200.nemotron_3:nemotron_3_ultra_pretrain_256gpu_gb200_bf16_ep16_deterministic_config
+          hf_id: nvidia/NVIDIA-Nemotron-3-Ultra-550B-A55B-BF16
+          num_gpus: 256
+          precision: bf16
+          seq_length: 8192
+          parallelism: {tp: 4, pp: 4, cp: 1, ep: 16}
+          dataset: mock_gpt
+          batch: {global_batch_size: 256, micro_batch_size: 1}
+          deterministic: true
+    H100:
+      status: unverified
+      variants:
+        - recipe: megatron.bridge.models.nemotron.nemotron_3.recipes.h100.nemotron_3:nemotron_3_nano_4b_pretrain_8gpu_h100_bf16_config
+          hf_id: nvidia/NVIDIA-Nemotron-3-Nano-4B-BF16
+          num_gpus: 8
+          precision: bf16
+          seq_length: 4096
+          parallelism: {tp: 1, pp: 1, cp: 1, ep: 1}
+          dataset: mock_gpt
+          batch: {global_batch_size: 1024, micro_batch_size: 1}
+        - recipe: megatron.bridge.models.nemotron.nemotron_3.recipes.h100.nemotron_3:nemotron_3_5_lightning_pretrain_config
+          hf_id: nvidia/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-BF16
+          num_gpus: 16
+          precision: bf16
+          seq_length: 8192
+          parallelism: {tp: 1, pp: 1, cp: 2, ep: 8}
+          dataset: mock_gpt
+          batch: {global_batch_size: 512, micro_batch_size: 1}
+          note: >-
+            The 16-GPU layout shards optimizer state across two expert data-parallel ranks. Eight
+            H100s run out of memory.
+        - recipe: megatron.bridge.models.nemotron.nemotron_3.recipes.h100.nemotron_3:nemotron_3_super_pretrain_16gpu_h100_bf16_config
+          hf_id: nvidia/NVIDIA-Nemotron-3-Super-120B-A12B-BF16
+          num_gpus: 16
+          precision: bf16
+          seq_length: 8192
+          parallelism: {tp: 8, pp: 1, cp: 1, ep: 16}
+          dataset: mock_gpt
+          batch: {global_batch_size: 1024, micro_batch_size: 1}
+        - recipe: megatron.bridge.models.nemotron.nemotron_3.recipes.h100.nemotron_3:nemotron_3_super_pretrain_64gpu_h100_bf16_config
+          hf_id: nvidia/NVIDIA-Nemotron-3-Super-120B-A12B-BF16
+          num_gpus: 64
+          precision: bf16
+          seq_length: 4096
+          parallelism: {tp: 1, pp: 2, cp: 1, ep: 32}
+          dataset: mock_gpt
+          batch: {global_batch_size: 1280, micro_batch_size: 1}
+  sft:
+    GB200:
+      status: unverified
+      variants:
+        - recipe: megatron.bridge.models.nemotron.nemotron_3.recipes.gb200.nemotron_3:nemotron_3_5_lightning_sft_8gpu_gb200_bf16_openmathinstruct2_packed_tp1_config
+          hf_id: nvidia/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-BF16
+          num_gpus: 8
+          precision: bf16
+          seq_length: 4096
+          parallelism: {tp: 1, pp: 1, cp: 1, ep: 8}
+          dataset: openmathinstruct2
+          batch: {global_batch_size: 128, micro_batch_size: 1}
+    H100:
+      status: unverified
+      variants:
+        - recipe: megatron.bridge.models.nemotron.nemotron_3.recipes.h100.nemotron_3:nemotron_3_nano_4b_sft_8gpu_h100_bf16_config
+          hf_id: nvidia/NVIDIA-Nemotron-3-Nano-4B-BF16
+          num_gpus: 8
+          precision: bf16
+          seq_length: 2048
+          parallelism: {tp: 1, pp: 1, cp: 1, ep: 1}
+          dataset: squad
+          batch: {global_batch_size: 32, micro_batch_size: 1}
+  sft_long_context:
+    GB200:
+      status: unverified
+      variants:
+        - recipe: megatron.bridge.models.nemotron.nemotron_3.recipes.gb200.nemotron_3:nemotron_3_5_lightning_sft_8gpu_gb200_bf16_32k_config
+          hf_id: nvidia/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-BF16
+          num_gpus: 8
+          precision: bf16
+          seq_length: 32768
+          parallelism: {tp: 1, pp: 1, cp: 2, ep: 8}
+          dataset: squad
+          batch: {global_batch_size: 128, micro_batch_size: 1}
+        - recipe: megatron.bridge.models.nemotron.nemotron_3.recipes.gb200.nemotron_3:nemotron_3_5_lightning_sft_8gpu_gb200_bf16_32k_deterministic_config
+          hf_id: nvidia/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-BF16
+          num_gpus: 8
+          precision: bf16
+          seq_length: 32768
+          parallelism: {tp: 1, pp: 1, cp: 2, ep: 8}
+          dataset: squad
+          batch: {global_batch_size: 128, micro_batch_size: 1}
+          deterministic: true
+    H100:
+      status: unverified
+      variants:
+        - recipe: megatron.bridge.models.nemotron.nemotron_3.recipes.h100.nemotron_3:nemotron_3_nano_4b_sft_8gpu_h100_bf16_32k_config
+          hf_id: nvidia/NVIDIA-Nemotron-3-Nano-4B-BF16
+          num_gpus: 8
+          precision: bf16
+          seq_length: 32768
+          parallelism: {tp: 2, pp: 1, cp: 2, ep: 1}
+          dataset: squad
+          batch: {global_batch_size: 8, micro_batch_size: 1}
+  peft:
+    GB200:
+      status: unverified
+      variants:
+        - recipe: megatron.bridge.models.nemotron.nemotron_3.recipes.gb200.nemotron_3:nemotron_3_super_peft_16gpu_gb200_bf16_config
+          hf_id: nvidia/NVIDIA-Nemotron-3-Super-120B-A12B-BF16
+          num_gpus: 16
+          precision: bf16
+          seq_length: 2048
+          parallelism: {tp: 8, pp: 1, cp: 1, ep: 16}
+          dataset: squad
+          batch: {global_batch_size: 16, micro_batch_size: 1}
+    H100:
+      status: unverified
+      variants:
+        - recipe: megatron.bridge.models.nemotron.nemotron_3.recipes.h100.nemotron_3:nemotron_3_nano_4b_peft_8gpu_h100_bf16_config
+          hf_id: nvidia/NVIDIA-Nemotron-3-Nano-4B-BF16
+          num_gpus: 8
+          precision: bf16
+          seq_length: 2048
+          parallelism: {tp: 1, pp: 1, cp: 1, ep: 1}
+          dataset: squad
+          batch: {global_batch_size: 32, micro_batch_size: 1}
+        - recipe: megatron.bridge.models.nemotron.nemotron_3.recipes.h100.nemotron_3:nemotron_3_nano_peft_8gpu_h100_bf16_config
+          hf_id: nvidia/NVIDIA-Nemotron-3-Nano-30B-A3B-BF16
+          num_gpus: 8
+          precision: bf16
+          seq_length: 2048
+          parallelism: {tp: 1, pp: 1, cp: 1, ep: 8}
+          dataset: squad
+          batch: {global_batch_size: 128, micro_batch_size: 1}
+        - recipe: megatron.bridge.models.nemotron.nemotron_3.recipes.h100.nemotron_3:nemotron_3_5_lightning_peft_config
+          hf_id: nvidia/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-BF16
+          num_gpus: 8
+          precision: bf16
+          seq_length: 2048
+          parallelism: {tp: 1, pp: 1, cp: 1, ep: 8}
+          dataset: squad
+          batch: {global_batch_size: 128, micro_batch_size: 1}
+        - recipe: megatron.bridge.models.nemotron.nemotron_3.recipes.h100.nemotron_3:nemotron_3_super_peft_1gpu_h100_bf16_config
+          hf_id: nvidia/NVIDIA-Nemotron-3-Super-120B-A12B-BF16
+          num_gpus: 1
+          precision: bf16
+          seq_length: 2048
+          parallelism: {tp: 1, pp: 1, cp: 1, ep: 1}
+          dataset: squad
+          batch: {global_batch_size: 128, micro_batch_size: 1}
+          note: >-
+            Template only. The frozen BF16 base needs about 240 GB and exceeds one H100. Use
+            the 16-GPU layout.
+        - recipe: megatron.bridge.models.nemotron.nemotron_3.recipes.h100.nemotron_3:nemotron_3_super_peft_16gpu_h100_bf16_config
+          hf_id: nvidia/NVIDIA-Nemotron-3-Super-120B-A12B-BF16
+          num_gpus: 16
+          precision: bf16
+          seq_length: 2048
+          parallelism: {tp: 8, pp: 1, cp: 1, ep: 16}
+          dataset: squad
+          batch: {global_batch_size: 16, micro_batch_size: 1}
+        - recipe: megatron.bridge.models.nemotron.nemotron_3.recipes.h100.nemotron_3:nemotron_3_ultra_peft_32gpu_h100_bf16_openmathinstruct2_packed_config
+          hf_id: nvidia/NVIDIA-Nemotron-3-Ultra-550B-A55B-BF16
+          num_gpus: 32
+          precision: bf16
+          seq_length: 4096
+          parallelism: {tp: 2, pp: 4, cp: 1, ep: 8}
+          dataset: openmathinstruct2
+          batch: {global_batch_size: 128, micro_batch_size: 1}
+
+# Historical observations only. Native verification status is recorded above.
+bridge_cards:
+  nemotron-3-nano-30b-a3b:
+    source: https://github.com/NVIDIA-NeMo/Megatron-Bridge/blob/0ccde23a411049f90314d24d2ebb05a0b1cb753c/examples/model_verification_cards/nemotron-3-nano-30b-a3b/card.yaml
+    model:
+      hf_id: nvidia/NVIDIA-Nemotron-3-Nano-30B-A3B-BF16
+      hf_revision: 2d59de1cbd51c0adf384eb906b766d1aee0e0517  # pragma: allowlist secret
+      architecture: NemotronHForCausalLM
+      min_transformers_version: 5.8.1
+    verification_environment:
+      base_container: nvcr.io/nvidia/nemo:26.08
+      bridge_commit: d352aceda8ed4136f1db787bcf449c1b210a2438  # pragma: allowlist secret
+    model_level:
+      verified:
+        - hf_to_megatron_gpu
+        - megatron_to_hf_cpu
+        - megatron_to_hf_gpu
+        - inference
+      unverified:
+        - hf_to_megatron_cpu
+        - manual_forward_pass
+    items:
+      peft:
+        H100:
+          status: unverified
+          precision: bf16
+  nemotron-3-nano-4b:
+    source: https://github.com/NVIDIA-NeMo/Megatron-Bridge/blob/0ccde23a411049f90314d24d2ebb05a0b1cb753c/examples/model_verification_cards/nemotron-3-nano-4b/card.yaml
+    model:
+      hf_id: nvidia/NVIDIA-Nemotron-3-Nano-4B-BF16
+      hf_revision: dfaf35de3e30f1867dd8dbc38a7fc9fb52d3914f  # pragma: allowlist secret
+      architecture: NemotronHForCausalLM
+      min_transformers_version: 5.8.1
+    verification_environment:
+      base_container: nvcr.io/nvidia/pytorch:26.04-py3
+      bridge_commit: 0e6c1837edeb442b07c9175b855b3d288c5cad33  # pragma: allowlist secret
+    model_level:
+      verified:
+        - hf_to_megatron_cpu
+        - hf_to_megatron_gpu
+        - megatron_to_hf_cpu
+        - megatron_to_hf_gpu
+        - manual_forward_pass
+        - inference
+    items:
+      pretrain:
+        H100:
+          status: verified
+          recipe: nemotron_3_nano_4b_pretrain_8gpu_h100_bf16_config
+          num_gpus: 8
+          precision: bf16
+          last_verified: '2026-07-20'
+          metrics:
+            initial_loss: 12.4325
+            final_loss: 5.511951
+            last_10_steps_step_time_ms_avg: 26775.11
+            last_10_steps_model_tflops_per_gpu_avg: 402.51
+            last_10_steps_tokens_per_second_per_gpu_avg: 19581.171
+          note: >-
+            The training run used indexed data.
+      checkpoint_resume:
+        H100:
+          status: verified
+          recipe: nemotron_3_nano_4b_pretrain_8gpu_h100_bf16_config
+          num_gpus: 8
+          precision: bf16
+          last_verified: '2026-07-20'
+          metrics:
+            initial_loss: 6.173212
+            final_loss: 5.512038
+            last_10_steps_step_time_ms_avg: 26943.07
+            last_10_steps_model_tflops_per_gpu_avg: 400.11
+            last_10_steps_tokens_per_second_per_gpu_avg: 19459.104
+          note: >-
+            Resume of the indexed-data run.
+      sft:
+        H100:
+          status: verified
+          recipe: nemotron_3_nano_4b_sft_8gpu_h100_bf16_config
+          num_gpus: 8
+          precision: bf16
+          enabled_features:
+            sequence_packing: offline
+          last_verified: '2026-07-20'
+          metrics:
+            initial_loss: 1.839282
+            final_loss: 1.234906
+            last_10_steps_step_time_ms_avg: 627.0
+            last_10_steps_model_tflops_per_gpu_avg: 262.89
+            last_10_steps_tokens_per_second_per_gpu_avg: 13065.391
+          note: >-
+            The run used Tulu 3 instead of the SQuAD default.
+      sft_long_context:
+        H100:
+          status: verified
+          recipe: nemotron_3_nano_4b_sft_8gpu_h100_bf16_32k_config
+          num_gpus: 8
+          precision: bf16
+          enabled_features:
+            sequence_packing: offline
+            context_parallel_size: 2
+          last_verified: '2026-07-20'
+          metrics:
+            initial_loss: 1.65866
+            final_loss: 1.100197
+            last_10_steps_step_time_ms_avg: 5575.59
+            last_10_steps_model_tflops_per_gpu_avg: 142.06
+            last_10_steps_tokens_per_second_per_gpu_avg: 5877.046
+          note: >-
+            The run used packed Tulu 3 with TP2 and CP2.
+      peft:
+        H100:
+          status: verified
+          recipe: nemotron_3_nano_4b_peft_8gpu_h100_bf16_config
+          num_gpus: 8
+          precision: bf16
+          enabled_features:
+            sequence_packing: offline
+          last_verified: '2026-07-20'
+          metrics:
+            initial_loss: 1.769892
+            final_loss: 1.256916
+            last_10_steps_step_time_ms_avg: 381.69
+            last_10_steps_model_tflops_per_gpu_avg: 431.9
+            last_10_steps_tokens_per_second_per_gpu_avg: 21462.443
+          note: >-
+            The run used packed Tulu 3.
+  nemotron-3-super-120b-a12b:
+    source: https://github.com/NVIDIA-NeMo/Megatron-Bridge/blob/0ccde23a411049f90314d24d2ebb05a0b1cb753c/examples/model_verification_cards/nemotron-3-super-120b-a12b/card.yaml
+    model:
+      hf_id: nvidia/NVIDIA-Nemotron-3-Super-120B-A12B-BF16
+      hf_revision: d51eab0d1f979ebc26b546e634a04f450d99158e  # pragma: allowlist secret
+      architecture: NemotronHForCausalLM
+      min_transformers_version: 5.8.1
+    verification_environment:
+      base_container: nvcr.io/nvidia/nemo:26.06
+      bridge_commit: ffeb5a7ae817a5a6ccfa3850d7dee937faad7f0b  # pragma: allowlist secret
+    model_level:
+      verified:
+        - hf_to_megatron_gpu
+        - megatron_to_hf_cpu
+        - megatron_to_hf_gpu
+        - inference
+      unverified:
+        - hf_to_megatron_cpu
+        - manual_forward_pass
+    items:
+      pretrain_performance:
+        GB200:
+          status: verified
+          recipe: nemotron_3_super_pretrain_64gpu_gb200_bf16_config
+          num_gpus: 64
+          precision: bf16
+          bridge_commit: ae2c24890ecd1cf1d535b9e4aa473af1bc94ab71  # pragma: allowlist secret
+          last_verified: '2026-07-24'
+          metrics:
+            initial_loss: 12.17778
+            final_loss: 0.01120061
+            last_10_steps_step_time_ms_avg: 9926.35
+            last_10_steps_model_tflops_per_gpu_avg: 559.39
+            last_10_steps_tokens_per_second_per_gpu_avg: 6602.225
+          note: >-
+            Separate benchmark with forced expert balancing and HybridEP. The native layout uses
+            NCCL EP.
+        H100:
+          status: verified
+          recipe: nemotron_3_super_pretrain_64gpu_h100_bf16_config
+          num_gpus: 64
+          precision: bf16
+          last_verified: '2026-08-03'
+          metrics:
+            initial_loss: 12.19134
+            final_loss: 0.006422824
+            last_10_steps_step_time_ms_avg: 27588.58
+            last_10_steps_model_tflops_per_gpu_avg: 248.61
+            last_10_steps_tokens_per_second_per_gpu_avg: 2969.345
+          note: >-
+            Separate benchmark with forced expert balancing. The native H100 recipe uses natural
+            routing.
+      pretrain:
+        H100:
+          status: verified
+          recipe: nemotron_3_super_pretrain_config
+          native_recipe: nemotron_3_super_pretrain_64gpu_h100_bf16_config
+          num_gpus: 64
+          precision: bf16
+          enabled_features:
+            moe_dispatcher: hybridep
+          bridge_commit: 5bf7e75c95e93c8806c5d9087de5b33bcd3dd223  # pragma: allowlist secret
+          last_verified: '2026-11-06'
+          metrics:
+            initial_loss: 12.19921
+            final_loss: 5.70551
+            last_10_steps_step_time_ms_avg: 27330.23
+            last_10_steps_model_tflops_per_gpu_avg: 251.59
+            last_10_steps_tokens_per_second_per_gpu_avg: 2997.413
+          note: >-
+            The convergence recipe uses natural routing. The performance recipe with the longer
+            name forces balancing.
+        GB200:
+          status: verified
+          recipe: nemotron_3_super_pretrain_config
+          native_recipe: nemotron_3_super_pretrain_64gpu_h100_bf16_config
+          num_gpus: 64
+          precision: bf16
+          enabled_features:
+            moe_dispatcher: hybridep
+          bridge_commit: b54e844c7292488410e4ec3f9d7acee157e28053  # pragma: allowlist secret
+          last_verified: '2026-11-18'
+          metrics:
+            initial_loss: 10.54598
+            final_loss: 3.886796
+            last_10_steps_step_time_ms_avg: 29118.95
+            last_10_steps_model_tflops_per_gpu_avg: 236.8
+            last_10_steps_tokens_per_second_per_gpu_avg: 2813.288
+          note: >-
+            This runs the H100 convergence recipe on GB200 with TP1, PP2 and EP32. The native
+            GB200 layout uses TP2, PP1 and EP64.
+      checkpoint_resume:
+        H100:
+          status: verified
+          recipe: nemotron_3_super_pretrain_config
+          native_recipe: nemotron_3_super_pretrain_64gpu_h100_bf16_config
+          num_gpus: 64
+          precision: bf16
+          bridge_commit: 5bf7e75c95e93c8806c5d9087de5b33bcd3dd223  # pragma: allowlist secret
+          last_verified: '2026-11-06'
+          metrics:
+            initial_loss: 6.285746
+            final_loss: 5.704863
+            last_10_steps_step_time_ms_avg: 27854.75
+            last_10_steps_model_tflops_per_gpu_avg: 246.8
+            last_10_steps_tokens_per_second_per_gpu_avg: 2940.971
+        GB200:
+          status: verified
+          recipe: nemotron_3_super_pretrain_config
+          native_recipe: nemotron_3_super_pretrain_64gpu_h100_bf16_config
+          num_gpus: 64
+          precision: bf16
+          bridge_commit: b54e844c7292488410e4ec3f9d7acee157e28053  # pragma: allowlist secret
+          last_verified: '2026-11-18'
+          metrics:
+            initial_loss: 4.838639
+            final_loss: 3.893195
+            last_10_steps_step_time_ms_avg: 27706.79
+            last_10_steps_model_tflops_per_gpu_avg: 249.1
+            last_10_steps_tokens_per_second_per_gpu_avg: 2956.676
+          note: >-
+            Resume of the H100 convergence layout on GB200.
+      peft:
+        H100:
+          status: unverified
+          recipe: nemotron_3_super_peft_16gpu_h100_bf16_config
+          num_gpus: 16
+          precision: bf16
+          enabled_features:
+            sequence_packing: offline
+        GB200:
+          status: verified
+          recipe: nemotron_3_super_peft_16gpu_h100_bf16_config
+          num_gpus: 16
+          precision: bf16
+          enabled_features:
+            sequence_packing: offline
+          bridge_commit: ae2c24890ecd1cf1d535b9e4aa473af1bc94ab71  # pragma: allowlist secret
+          last_verified: '2026-07-24'
+          metrics:
+            initial_loss: 1.23861
+            final_loss: 0.8878498
+            last_10_steps_step_time_ms_avg: 12699.46
+            last_10_steps_model_tflops_per_gpu_avg: 54.12
+            last_10_steps_tokens_per_second_per_gpu_avg: 645.067
+          note: >-
+            Bridge used 8K Tulu 3 packs on GB200. The 2K SQuAD recipe for H100 remains unverified.
+  nemotron-3-ultra-550b-a55b:
+    source: https://github.com/NVIDIA-NeMo/Megatron-Bridge/blob/0ccde23a411049f90314d24d2ebb05a0b1cb753c/examples/model_verification_cards/nemotron-3-ultra-550b-a55b/card.yaml
+    model:
+      hf_id: nvidia/NVIDIA-Nemotron-3-Ultra-550B-A55B-BF16
+      hf_revision: 624ba927cfbef0427354998700de3d51173c8c04  # pragma: allowlist secret
+      architecture: NemotronHForCausalLM
+      min_transformers_version: 5.8.0
+    verification_environment:
+      base_container: nvcr.io/nvidia/nemo:26.08
+      bridge_commit: d352aceda8ed4136f1db787bcf449c1b210a2438  # pragma: allowlist secret
+    model_level:
+      verified:
+        - hf_to_megatron_gpu
+        - megatron_to_hf_cpu
+        - megatron_to_hf_gpu
+        - inference
+      unverified:
+        - hf_to_megatron_cpu
+        - manual_forward_pass
+    items:
+      peft:
+        H100:
+          status: unverified
+          recipe: nemotron_3_ultra_peft_32gpu_h100_bf16_openmathinstruct2_packed_config
+          num_gpus: 32
+          precision: bf16
+          enabled_features:
+            sequence_packing: offline
+            moe_dispatcher: hybridep
+  nemotron-3.5-lightning:
+    source: https://github.com/NVIDIA-NeMo/Megatron-Bridge/blob/0ccde23a411049f90314d24d2ebb05a0b1cb753c/examples/model_verification_cards/nemotron-3.5-lightning/card.yaml
+    model:
+      hf_id: nvidia/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-BF16
+      hf_revision: b3caaabed0263651a17dc1f2d4ce97e794f76c44  # pragma: allowlist secret
+      architecture: NemotronHForCausalLM
+      min_transformers_version: 5.8.1
+    verification_environment:
+      base_container: nvcr.io/nvidia/nemo:26.08
+      bridge_commit: bcd2d134c59d096f9f9231fd03d7d5ddede3665e  # pragma: allowlist secret
+    model_level:
+      verified:
+        - hf_to_megatron_cpu
+        - hf_to_megatron_gpu
+        - megatron_to_hf_cpu
+        - megatron_to_hf_gpu
+        - manual_forward_pass
+        - inference
+    items:
+      pretrain:
+        GB200:
+          status: verified
+          recipe: nemotron_3_5_lightning_pretrain_8k_config
+          native_recipe: nemotron_3_5_lightning_pretrain_8gpu_gb200_bf16_8k_config
+          num_gpus: 8
+          precision: bf16
+          enabled_features:
+            moe_dispatcher: hybridep
+          bridge_commit: a5abd32c092f989eef3bd633e6274fd2240d353f  # pragma: allowlist secret
+          last_verified: '2026-11-21'
+          metrics:
+            initial_loss: 12.17234
+            final_loss: 5.780638
+            last_10_steps_step_time_ms_avg: 21348.29
+            last_10_steps_model_tflops_per_gpu_avg: 691.37
+            last_10_steps_tokens_per_second_per_gpu_avg: 24558.782
+            peak_allocated_memory_gib: 158.94
+            peak_reserved_memory_gib: 167.8
+        H100:
+          status: verified
+          recipe: nemotron_3_5_lightning_pretrain_config
+          num_gpus: 16
+          precision: bf16
+          enabled_features:
+            moe_dispatcher: hybridep
+            context_parallel_size: 2
+            cuda_graph:
+              implementation: transformer_engine
+              scopes:
+                - mamba
+          last_verified: '2026-10-09'
+          metrics:
+            initial_loss: 12.18931
+            final_loss: 7.238761
+            last_10_steps_step_time_ms_avg: 36909.78
+            last_10_steps_model_tflops_per_gpu_avg: 199.96
+            last_10_steps_tokens_per_second_per_gpu_avg: 7102.291
+            peak_allocated_memory_gib: 67.753
+            peak_reserved_memory_gib: 70.758
+      checkpoint_resume:
+        GB200:
+          status: verified
+          recipe: nemotron_3_5_lightning_pretrain_8k_config
+          native_recipe: nemotron_3_5_lightning_pretrain_8gpu_gb200_bf16_8k_config
+          num_gpus: 8
+          precision: bf16
+          bridge_commit: a5abd32c092f989eef3bd633e6274fd2240d353f  # pragma: allowlist secret
+          last_verified: '2026-11-21'
+          metrics:
+            initial_loss: 6.170808
+            final_loss: 5.780383
+            last_10_steps_step_time_ms_avg: 20062.69
+            last_10_steps_model_tflops_per_gpu_avg: 735.7
+            last_10_steps_tokens_per_second_per_gpu_avg: 26132.488
+        H100:
+          status: verified
+          recipe: nemotron_3_5_lightning_pretrain_config
+          num_gpus: 16
+          precision: bf16
+          last_verified: '2026-10-09'
+          metrics:
+            initial_loss: 7.987772
+            final_loss: 7.239301
+            last_10_steps_step_time_ms_avg: 66845.27
+            last_10_steps_model_tflops_per_gpu_avg: 172.8
+            last_10_steps_tokens_per_second_per_gpu_avg: 3921.654
+      sft:
+        GB200:
+          status: verified
+          recipe: nemotron_3_5_lightning_sft_openmathinstruct2_packed_tp1_config
+          native_recipe: nemotron_3_5_lightning_sft_8gpu_gb200_bf16_openmathinstruct2_packed_tp1_config
+          num_gpus: 8
+          precision: bf16
+          enabled_features:
+            sequence_packing: offline
+            moe_dispatcher: ncclep
+          bridge_commit: 6d9fdede29f6baad1a37b3502d35deac2770b5ee  # pragma: allowlist secret
+          last_verified: '2026-12-03'
+          metrics:
+            initial_loss: 0.4408119
+            final_loss: 0.2759641
+            last_10_steps_step_time_ms_avg: 6257.23
+            last_10_steps_model_tflops_per_gpu_avg: 279.12
+            last_10_steps_tokens_per_second_per_gpu_avg: 10473.644
+            peak_allocated_memory_gib: 99.782
+            peak_reserved_memory_gib: 100.36
+      sft_long_context:
+        GB200:
+          status: verified
+          recipe: nemotron_3_5_lightning_sft_32k_config
+          native_recipe: nemotron_3_5_lightning_sft_8gpu_gb200_bf16_32k_config
+          num_gpus: 8
+          precision: bf16
+          enabled_features:
+            sequence_packing: offline
+            context_parallel_size: 2
+            moe_dispatcher: hybridep
+          bridge_commit: a5abd32c092f989eef3bd633e6274fd2240d353f  # pragma: allowlist secret
+          last_verified: '2026-11-06'
+          metrics:
+            initial_loss: 0.4268937
+            final_loss: 0.2648948
+            last_10_steps_step_time_ms_avg: 31931.38
+            last_10_steps_model_tflops_per_gpu_avg: 437.85
+            last_10_steps_tokens_per_second_per_gpu_avg: 16419.209
+          note: >-
+            The run overrides the SQuAD default with OpenMathInstruct-2.
+      peft:
+        H100:
+          status: verified
+          recipe: nemotron_3_5_lightning_peft_config
+          num_gpus: 8
+          precision: bf16
+          enabled_features:
+            sequence_packing: offline
+            moe_dispatcher: deepep
+          last_verified: '2026-10-09'
+          metrics:
+            initial_loss: 0.4407612
+            final_loss: 0.2858826
+            last_10_steps_step_time_ms_avg: 19558.31
+            last_10_steps_model_tflops_per_gpu_avg: 89.58
+            last_10_steps_tokens_per_second_per_gpu_avg: 3350.801
+          note: >-
+            Bridge used 4K OpenMathInstruct-2 packs and TP2. The native recipe uses 2K SQuAD
+            packs and TP1.
+        GB200:
+          status: verified
+          recipe: nemotron_3_5_lightning_peft_config
+          num_gpus: 8
+          precision: bf16
+          enabled_features:
+            sequence_packing: offline
+            moe_dispatcher: hybridep
+          bridge_commit: a5abd32c092f989eef3bd633e6274fd2240d353f  # pragma: allowlist secret
+          last_verified: '2026-11-21'
+          metrics:
+            initial_loss: 0.440778
+            final_loss: 0.2893645
+            last_10_steps_step_time_ms_avg: 21336.24
+            last_10_steps_model_tflops_per_gpu_avg: 82.01
+            last_10_steps_tokens_per_second_per_gpu_avg: 3071.581
+          note: >-
+            Bridge ran the H100 factory on GB200 with HybridEP, 4K OpenMathInstruct-2 packs and
+            TP2.
+  nemotron-3.5-super-vl-120b-a12b-text-only:
+    source: https://github.com/NVIDIA-NeMo/Megatron-Bridge/blob/0ccde23a411049f90314d24d2ebb05a0b1cb753c/examples/model_verification_cards/nemotron-3.5-super-vl-120b-a12b-text-only/card.yaml
+    model:
+      hf_id: nvidia/NVIDIA-Nemotron-3.5-Super-VL-120B-A12B-BF16
+      hf_revision: 1f8953f7f0935358e3605150d22bc15df062061c  # pragma: allowlist secret
+      architecture: NemotronHForCausalLM
+      min_transformers_version: 5.12.1
+    verification_environment:
+      base_container: nvcr.io/nvidia/nemo:26.08.01
+      bridge_commit: 5e63b9d9ebb0230199aaf6177efa86e06bbce5d3  # pragma: allowlist secret
+    model_level:
+      verified:
+        - hf_to_megatron_gpu
+        - megatron_to_hf_gpu
+        - manual_forward_pass
+        - inference
+      unverified:
+        - hf_to_megatron_cpu
+        - megatron_to_hf_cpu
+    items:
+      peft:
+        GB200:
+          status: verified
+          recipe: nemotron_3_super_peft_16gpu_gb200_bf16_config
+          num_gpus: 16
+          precision: bf16
+          enabled_features:
+            sequence_packing: offline
+            moe_dispatcher: hybridep
+          bridge_commit: 20874c8dbf87af6eafa8c93c0f44586ddc47fe5a  # pragma: allowlist secret
+          last_verified: '2026-11-04'
+          metrics:
+            initial_loss: 0.6531439
+            final_loss: 0.6626119
+            last_10_steps_step_time_ms_avg: 12117.31
+            last_10_steps_model_tflops_per_gpu_avg: 14.12
+            last_10_steps_tokens_per_second_per_gpu_avg: 169.01440996392762
+          note: >-
+            The command substitutes the text backbone of Super VL 3.5 for Super 3.
+        H100:
+          status: verified
+          recipe: nemotron_3_super_peft_16gpu_h100_bf16_config
+          num_gpus: 16
+          precision: bf16
+          enabled_features:
+            sequence_packing: offline
+            moe_dispatcher: hybridep
+          last_verified: '2026-10-21'
+          metrics:
+            initial_loss: 0.653011
+            final_loss: 0.6625877
+            last_10_steps_step_time_ms_avg: 8459.2
+            last_10_steps_model_tflops_per_gpu_avg: 20.44
+            last_10_steps_tokens_per_second_per_gpu_avg: 242.10327217703798
+          note: >-
+            The command substitutes the text backbone of Super VL 3.5 for Super 3.

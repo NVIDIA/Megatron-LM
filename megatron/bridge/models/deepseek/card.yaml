@@ -1,0 +1,63 @@
+# Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+
+title: DeepSeek-V4.1-Flash
+summary: >-
+  These GB300 throughput recipes use MXFP8 and forced expert balancing. The eager variants pack
+  mock 64K documents. The CUDA graph variants use regular 64K rows. The 16-GPU layouts shrink
+  the expert count from 384 to 48 and reduce the Engram tables. Only the 128-GPU layout uses
+  the full model. Both graph variants and the eager megakernel variant require MoK. Supply the
+  LLM forward step when using the recipe runner.
+
+verification_index:
+  training:
+    GB300:
+      unverified: [pretrain]
+
+model:
+  hf_id: deepseek-ai/DeepSeek-V4.1-Flash
+  architecture: DeepseekV41ForCausalLM
+
+items:
+  pretrain:
+    GB300:
+      status: unverified
+      variants:
+        - recipe: megatron.bridge.models.deepseek.recipes.gb300.deepseek_v41:deepseek_v41_flash_pretrain_16gpu_config
+          forward_step: megatron.training.forward_steps.llm_step:forward_step
+          num_gpus: 16
+          precision: mxfp8
+          seq_length: 65536
+          parallelism: {tp: 1, pp: 1, cp: 16, ep: 8}
+          moe_router_force_load_balancing: true
+          dataset: mock_varlen
+          batch: {global_batch_size: 32, micro_batch_size: 1}
+          scope: proxy
+        - recipe: megatron.bridge.models.deepseek.recipes.gb300.deepseek_v41:deepseek_v41_flash_pretrain_16gpu_megakernel_config
+          forward_step: megatron.training.forward_steps.llm_step:forward_step
+          num_gpus: 16
+          precision: mxfp8
+          seq_length: 65536
+          parallelism: {tp: 1, pp: 1, cp: 16, ep: 8}
+          moe_router_force_load_balancing: true
+          dataset: mock_varlen
+          batch: {global_batch_size: 32, micro_batch_size: 1}
+          scope: proxy
+        - recipe: megatron.bridge.models.deepseek.recipes.gb300.deepseek_v41:deepseek_v41_flash_pretrain_16gpu_cuda_graph_config
+          forward_step: megatron.training.forward_steps.llm_step:forward_step
+          num_gpus: 16
+          precision: mxfp8
+          seq_length: 65536
+          parallelism: {tp: 1, pp: 1, cp: 16, ep: 8}
+          moe_router_force_load_balancing: true
+          dataset: mock_gpt
+          batch: {global_batch_size: 32, micro_batch_size: 1}
+          scope: proxy
+        - recipe: megatron.bridge.models.deepseek.recipes.gb300.deepseek_v41:deepseek_v41_flash_pretrain_128gpu_cuda_graph_config
+          forward_step: megatron.training.forward_steps.llm_step:forward_step
+          num_gpus: 128
+          precision: mxfp8
+          seq_length: 65536
+          parallelism: {tp: 1, pp: 1, cp: 16, ep: 64}
+          moe_router_force_load_balancing: true
+          dataset: mock_gpt
+          batch: {global_batch_size: 256, micro_batch_size: 1}

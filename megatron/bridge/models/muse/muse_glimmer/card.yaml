@@ -1,0 +1,93 @@
+# Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# Historical results adapted from NVIDIA-NeMo/Megatron-Bridge (Apache-2.0).
+# https://github.com/NVIDIA-NeMo/Megatron-Bridge/blob/0ccde23a411049f90314d24d2ebb05a0b1cb753c/examples/model_verification_cards/muse-glimmer-30b/card.yaml
+
+title: Muse Glimmer 30B
+summary: >-
+  Both recipes use CORD-v2 receipts. Pretraining updates the whole model from random weights.
+  LoRA adapts language attention on a frozen base. The native cyclic sampler reshuffles the 800
+  examples each epoch, so sample order differs from Bridge.
+
+verification_index:
+  training:
+    H100:
+      unverified: [pretrain, peft]
+
+model:
+  hf_id: meta-models/Muse-Glimmer-30B
+  architecture: MuseGlimmerForConditionalGeneration
+  hf_revision: f84ecc3a0ea984a4c04542a84269e3d065350a6e  # pragma: allowlist secret
+
+items:
+  pretrain:
+    H100:
+      status: unverified
+      variants:
+        - recipe: megatron.bridge.models.muse.muse_glimmer.recipes.h100.muse_glimmer:muse_glimmer_30b_pretrain_32gpu_h100_bf16_multimodal_config
+          num_gpus: 32
+          precision: bf16
+          seq_length: 4096
+          parallelism: {tp: 4, pp: 4, cp: 1, ep: 1}
+          dataset: cord_v2
+          batch: {global_batch_size: 1024, micro_batch_size: 2}
+  peft:
+    H100:
+      status: unverified
+      variants:
+        - recipe: megatron.bridge.models.muse.muse_glimmer.recipes.h100.muse_glimmer:muse_glimmer_30b_peft_8gpu_h100_bf16_config
+          num_gpus: 8
+          precision: bf16
+          seq_length: 8192
+          parallelism: {tp: 8, pp: 1, cp: 1, ep: 1}
+          dataset: cord_v2
+          batch: {global_batch_size: 8, micro_batch_size: 1}
+
+# Historical observations only. Native verification status is recorded above.
+bridge_cards:
+  muse-glimmer-30b:
+    source: https://github.com/NVIDIA-NeMo/Megatron-Bridge/blob/0ccde23a411049f90314d24d2ebb05a0b1cb753c/examples/model_verification_cards/muse-glimmer-30b/card.yaml
+    model:
+      hf_id: meta-models/Muse-Glimmer-30B
+      hf_revision: f84ecc3a0ea984a4c04542a84269e3d065350a6e  # pragma: allowlist secret
+      architecture: MuseGlimmerForConditionalGeneration
+      min_transformers_version: 5.15.0
+    verification_environment:
+      base_container: nvcr.io/nvidia/pytorch:26.07-py3
+      bridge_commit: 923f894c09181215d38f0856d40e5ce5e8eee8ca  # pragma: allowlist secret
+    model_level:
+      verified:
+        - hf_to_megatron_cpu
+        - hf_to_megatron_gpu
+        - megatron_to_hf_cpu
+        - megatron_to_hf_gpu
+        - manual_forward_pass
+        - inference
+    items:
+      pretrain:
+        H100:
+          status: verified
+          recipe: muse_glimmer_30b_pretrain_32gpu_h100_bf16_multimodal_config
+          num_gpus: 32
+          precision: bf16
+          bridge_commit: 5d678741d1e570ec502e35767ceea0015c793ec3  # pragma: allowlist secret
+          last_verified: '2026-09-29'
+          metrics:
+            initial_loss: 12.23791
+            final_loss: 0.6403766
+            last_10_steps_step_time_ms_avg: 105995.34
+            last_10_steps_model_tflops_per_gpu_avg: 205.59
+            last_10_steps_tokens_per_second_per_gpu_avg: 1236.583
+      peft:
+        H100:
+          status: verified
+          recipe: muse_glimmer_30b_peft_8gpu_h100_bf16_config
+          num_gpus: 8
+          precision: bf16
+          bridge_commit: 8be93c49130954e3257158db774d59075d2beaa6  # pragma: allowlist secret
+          last_verified: '2026-08-12'
+          metrics:
+            initial_loss: 0.7263421
+            final_loss: 0.03298394
+            last_10_steps_step_time_ms_avg: 4823.07
+            last_10_steps_model_tflops_per_gpu_avg: 283.36
+            last_10_steps_tokens_per_second_per_gpu_avg: 1698.503

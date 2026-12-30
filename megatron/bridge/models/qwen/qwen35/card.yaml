@@ -1,0 +1,494 @@
+# Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# Historical results adapted from NVIDIA-NeMo/Megatron-Bridge (Apache-2.0).
+# https://github.com/NVIDIA-NeMo/Megatron-Bridge/blob/0ccde23a411049f90314d24d2ebb05a0b1cb753c/examples/model_verification_cards/qwen3.6-35b-a3b/card.yaml
+# https://github.com/NVIDIA-NeMo/Megatron-Bridge/blob/0ccde23a411049f90314d24d2ebb05a0b1cb753c/examples/model_verification_cards/qwen3.8-27b/card.yaml
+
+title: Qwen3.5 text and vision-language models
+summary: >-
+  The text recipes read the base checkpoint text config. The vision-language recipes train on
+  mock image conversations or fine-tune on CORD-v2. Historical Qwen3.6 and Qwen3.8 runs use shared
+  recipe names with different weights or data. See the source commands before comparing throughput.
+
+verification_index:
+  training:
+    GB200:
+      unverified: [pretrain, peft]
+    GB300:
+      unverified: [pretrain]
+    H100:
+      unverified: [pretrain, sft, peft]
+
+model:
+  variants:
+    - hf_id: Qwen/Qwen3.5-9B-Base
+      architecture: Qwen3_5ForConditionalGeneration
+      hf_revision: 68c46c4b3498877f3ef123c856ecfde50c39f404  # pragma: allowlist secret
+    - hf_id: Qwen/Qwen3.5-35B-A3B-Base
+      architecture: Qwen3_5MoeForConditionalGeneration
+      hf_revision: 0f0813072d2358973511097385626f21fcb6d422  # pragma: allowlist secret
+    - hf_id: Qwen/Qwen3.5-27B
+      architecture: Qwen3_5ForConditionalGeneration
+    - hf_id: Qwen/Qwen3.5-35B-A3B
+      architecture: Qwen3_5MoeForConditionalGeneration
+    - hf_id: Qwen/Qwen3.5-397B-A17B
+      architecture: Qwen3_5MoeForConditionalGeneration
+    - hf_id: Qwen/Qwen3.5-0.8B
+      architecture: Qwen3_5ForConditionalGeneration
+    - hf_id: Qwen/Qwen3.5-2B
+      architecture: Qwen3_5ForConditionalGeneration
+    - hf_id: Qwen/Qwen3.5-4B
+      architecture: Qwen3_5ForConditionalGeneration
+    - hf_id: Qwen/Qwen3.5-9B
+      architecture: Qwen3_5ForConditionalGeneration
+    - hf_id: Qwen/Qwen3.5-122B-A10B
+      architecture: Qwen3_5MoeForConditionalGeneration
+
+items:
+  pretrain:
+    GB200:
+      status: unverified
+      variants:
+        - recipe: megatron.bridge.models.qwen.qwen35.recipes.gb200.qwen35:qwen35_text_9b_pretrain_8gpu_gb200_bf16_config
+          hf_id: Qwen/Qwen3.5-9B-Base
+          num_gpus: 8
+          precision: bf16
+          seq_length: 4096
+          parallelism: {tp: 1, pp: 1, cp: 1, ep: 1}
+          dataset: mock_gpt
+          batch: {global_batch_size: 128, micro_batch_size: 2}
+        - recipe: megatron.bridge.models.qwen.qwen35.recipes.gb200.qwen35:qwen35_text_9b_pretrain_8gpu_gb200_bf16_deterministic_config
+          hf_id: Qwen/Qwen3.5-9B-Base
+          num_gpus: 8
+          precision: bf16
+          seq_length: 4096
+          parallelism: {tp: 1, pp: 1, cp: 1, ep: 1}
+          dataset: mock_gpt
+          batch: {global_batch_size: 128, micro_batch_size: 1}
+          deterministic: true
+        - recipe: megatron.bridge.models.qwen.qwen35.recipes.gb200.qwen35:qwen35_text_35b_a3b_pretrain_8gpu_gb200_bf16_config
+          hf_id: Qwen/Qwen3.5-35B-A3B-Base
+          num_gpus: 8
+          precision: bf16
+          seq_length: 4096
+          parallelism: {tp: 1, pp: 1, cp: 1, ep: 8}
+          dataset: mock_gpt
+          batch: {global_batch_size: 512, micro_batch_size: 1}
+        - recipe: megatron.bridge.models.qwen.qwen35.recipes.gb200.qwen35_vl:qwen35_vl_27b_pretrain_16gpu_gb200_bf16_mock_config
+          hf_id: Qwen/Qwen3.5-27B
+          num_gpus: 16
+          precision: bf16
+          seq_length: 4096
+          parallelism: {tp: 2, pp: 1, cp: 1, ep: 1}
+          dataset: mock_vlm
+          batch: {global_batch_size: 32, micro_batch_size: 2}
+    GB300:
+      status: unverified
+      variants:
+        - recipe: megatron.bridge.models.qwen.qwen35.recipes.gb300.qwen35_vl:qwen35_vl_397b_a17b_pretrain_config
+          hf_id: Qwen/Qwen3.5-397B-A17B
+          num_gpus: 64
+          precision: bf16
+          seq_length: 4096
+          parallelism: {tp: 1, pp: 1, cp: 1, ep: 32}
+          dataset: mock_vlm
+          batch: {global_batch_size: 1024, micro_batch_size: 1}
+        - recipe: megatron.bridge.models.qwen.qwen35.recipes.gb300.qwen35_vl:qwen35_vl_35b_a3b_pretrain_16gpu_gb300_bf16_config
+          hf_id: Qwen/Qwen3.5-35B-A3B
+          num_gpus: 16
+          precision: bf16
+          seq_length: 4096
+          parallelism: {tp: 1, pp: 1, cp: 1, ep: 4}
+          dataset: mock_vlm
+          batch: {global_batch_size: 2048, micro_batch_size: 4}
+        - recipe: megatron.bridge.models.qwen.qwen35.recipes.gb300.qwen35_vl:qwen35_vl_35b_a3b_pretrain_8gpu_gb300_fp8mx_library_config
+          hf_id: Qwen/Qwen3.5-35B-A3B
+          num_gpus: 8
+          precision: mxfp8
+          seq_length: 4096
+          parallelism: {tp: 1, pp: 1, cp: 1, ep: 4}
+          dataset: mock_vlm
+          batch: {global_batch_size: 2048, micro_batch_size: 4}
+    H100:
+      status: unverified
+      variants:
+        - recipe: megatron.bridge.models.qwen.qwen35.recipes.h100.qwen35_vl:qwen35_vl_35b_a3b_pretrain_config
+          hf_id: Qwen/Qwen3.5-35B-A3B
+          num_gpus: 16
+          precision: bf16
+          seq_length: 4096
+          parallelism: {tp: 1, pp: 2, cp: 1, ep: 8}
+          dataset: mock_vlm
+          batch: {global_batch_size: 512, micro_batch_size: 1}
+  sft:
+    H100:
+      status: unverified
+      variants:
+        - recipe: megatron.bridge.models.qwen.qwen35.recipes.h100.qwen35_vl:qwen35_vl_27b_sft_16gpu_h100_bf16_config
+          hf_id: Qwen/Qwen3.5-27B
+          num_gpus: 16
+          precision: bf16
+          seq_length: 4096
+          parallelism: {tp: 4, pp: 4, cp: 1, ep: 1}
+          dataset: cord_v2
+          batch: {global_batch_size: 32, micro_batch_size: 4}
+  peft:
+    GB200:
+      status: unverified
+      variants:
+        - recipe: megatron.bridge.models.qwen.qwen35.recipes.gb200.qwen35_vl:qwen35_vl_35b_a3b_peft_8gpu_gb200_bf16_functional_config
+          hf_id: Qwen/Qwen3.5-35B-A3B
+          num_gpus: 8
+          precision: bf16
+          seq_length: 4096
+          parallelism: {tp: 1, pp: 1, cp: 1, ep: 8}
+          dataset: cord_v2
+          batch: {global_batch_size: 32, micro_batch_size: 1}
+    H100:
+      status: unverified
+      variants:
+        - recipe: megatron.bridge.models.qwen.qwen35.recipes.h100.qwen35_vl:qwen35_vl_800m_peft_1gpu_h100_bf16_config
+          hf_id: Qwen/Qwen3.5-0.8B
+          num_gpus: 1
+          precision: bf16
+          seq_length: 4096
+          parallelism: {tp: 1, pp: 1, cp: 1, ep: 1}
+          dataset: cord_v2
+          batch: {global_batch_size: 32, micro_batch_size: 4}
+        - recipe: megatron.bridge.models.qwen.qwen35.recipes.h100.qwen35_vl:qwen35_vl_2b_peft_1gpu_h100_bf16_config
+          hf_id: Qwen/Qwen3.5-2B
+          num_gpus: 1
+          precision: bf16
+          seq_length: 4096
+          parallelism: {tp: 1, pp: 1, cp: 1, ep: 1}
+          dataset: cord_v2
+          batch: {global_batch_size: 32, micro_batch_size: 4}
+        - recipe: megatron.bridge.models.qwen.qwen35.recipes.h100.qwen35_vl:qwen35_vl_4b_peft_1gpu_h100_bf16_config
+          hf_id: Qwen/Qwen3.5-4B
+          num_gpus: 1
+          precision: bf16
+          seq_length: 4096
+          parallelism: {tp: 1, pp: 1, cp: 1, ep: 1}
+          dataset: cord_v2
+          batch: {global_batch_size: 32, micro_batch_size: 4}
+        - recipe: megatron.bridge.models.qwen.qwen35.recipes.h100.qwen35_vl:qwen35_vl_9b_peft_1gpu_h100_bf16_config
+          hf_id: Qwen/Qwen3.5-9B
+          num_gpus: 1
+          precision: bf16
+          seq_length: 4096
+          parallelism: {tp: 1, pp: 1, cp: 1, ep: 1}
+          dataset: cord_v2
+          batch: {global_batch_size: 32, micro_batch_size: 4}
+        - recipe: megatron.bridge.models.qwen.qwen35.recipes.h100.qwen35_vl:qwen35_vl_27b_peft_2gpu_h100_bf16_config
+          hf_id: Qwen/Qwen3.5-27B
+          num_gpus: 2
+          precision: bf16
+          seq_length: 4096
+          parallelism: {tp: 2, pp: 1, cp: 1, ep: 1}
+          dataset: cord_v2
+          batch: {global_batch_size: 32, micro_batch_size: 4}
+        - recipe: megatron.bridge.models.qwen.qwen35.recipes.h100.qwen35_vl:qwen35_vl_35b_a3b_peft_4gpu_h100_bf16_config
+          hf_id: Qwen/Qwen3.5-35B-A3B
+          num_gpus: 4
+          precision: bf16
+          seq_length: 4096
+          parallelism: {tp: 2, pp: 1, cp: 1, ep: 4}
+          note: >-
+            Early, unoptimized layout with full activation recomputation.
+          dataset: cord_v2
+          batch: {global_batch_size: 32, micro_batch_size: 1}
+        - recipe: megatron.bridge.models.qwen.qwen35.recipes.h100.qwen35_vl:qwen35_vl_35b_a3b_peft_16gpu_h100_bf16_config
+          hf_id: Qwen/Qwen3.5-35B-A3B
+          num_gpus: 16
+          precision: bf16
+          seq_length: 4096
+          parallelism: {tp: 1, pp: 2, cp: 1, ep: 8}
+          dataset: cord_v2
+          batch: {global_batch_size: 32, micro_batch_size: 1}
+        - recipe: megatron.bridge.models.qwen.qwen35.recipes.h100.qwen35_vl:qwen35_vl_122b_a10b_peft_8gpu_h100_bf16_config
+          hf_id: Qwen/Qwen3.5-122B-A10B
+          num_gpus: 8
+          precision: bf16
+          seq_length: 4096
+          parallelism: {tp: 2, pp: 1, cp: 1, ep: 8}
+          dataset: cord_v2
+          batch: {global_batch_size: 36, micro_batch_size: 1}
+        - recipe: megatron.bridge.models.qwen.qwen35.recipes.h100.qwen35_vl:qwen35_vl_397b_a17b_peft_32gpu_h100_bf16_config
+          hf_id: Qwen/Qwen3.5-397B-A17B
+          num_gpus: 32
+          precision: bf16
+          seq_length: 4096
+          parallelism: {tp: 2, pp: 1, cp: 1, ep: 32}
+          dataset: cord_v2
+          batch: {global_batch_size: 32, micro_batch_size: 1}
+
+# Historical observations only. Native verification status is recorded above.
+bridge_cards:
+  qwen3.6-35b-a3b:
+    source: https://github.com/NVIDIA-NeMo/Megatron-Bridge/blob/0ccde23a411049f90314d24d2ebb05a0b1cb753c/examples/model_verification_cards/qwen3.6-35b-a3b/card.yaml
+    model:
+      hf_id: Qwen/Qwen3.6-35B-A3B
+      hf_revision: 995ad96eacd98c81ed38be0c5b274b04031597b0  # pragma: allowlist secret
+      architecture: Qwen3_5MoeForConditionalGeneration
+      min_transformers_version: 5.8.1
+    verification_environment:
+      base_container: nvcr.io/nvidia/nemo:26.06
+      bridge_commit: 5db2290dea4887a2ca9072c0d554707bf272945d  # pragma: allowlist secret
+    model_level:
+      verified:
+        - hf_to_megatron_cpu
+        - hf_to_megatron_gpu
+        - megatron_to_hf_cpu
+        - megatron_to_hf_gpu
+        - manual_forward_pass
+        - inference
+    items:
+      pretrain:
+        GB200:
+          status: verified
+          recipe: qwen35_text_35b_a3b_pretrain_8gpu_gb200_bf16_config
+          num_gpus: 8
+          precision: bf16
+          enabled_features:
+            cuda_graph:
+              implementation: transformer_engine
+              scopes:
+                - attn
+                - moe_router
+                - moe_preprocess
+            moe_dispatcher: ncclep
+          bridge_commit: 6d9fdede29f6baad1a37b3502d35deac2770b5ee  # pragma: allowlist secret
+          last_verified: '2026-12-04'
+          metrics:
+            initial_loss: 2.203172
+            final_loss: 2.134898
+            last_10_steps_step_time_ms_avg: 16299.95
+            last_10_steps_model_tflops_per_gpu_avg: 360.54
+            last_10_steps_tokens_per_second_per_gpu_avg: 16082.503
+            peak_allocated_memory_gib: 124.965
+            peak_reserved_memory_gib: 132.499
+          note: >-
+            Bridge labels this an early, unoptimized recipe. The run used Qwen3.6 language weights
+            and RedPajama2 data and fell below the roughly 400 TFLOP/s/GPU target.
+        GB300:
+          status: verified
+          recipe: qwen35_vl_35b_a3b_pretrain_16gpu_gb300_bf16_config
+          num_gpus: 16
+          precision: bf16
+          enabled_features:
+            cuda_graph:
+              implementation: transformer_engine
+              scopes:
+                - attn
+                - moe_router
+                - moe_preprocess
+          bridge_commit: 0912fa4720385f0275f9a31bdd4fbfbcb69669e0  # pragma: allowlist secret
+          last_verified: '2026-12-01'
+          metrics:
+            initial_loss: 2.028771
+            final_loss: 0.03174543
+            last_10_steps_step_time_ms_avg: 20066.88
+            last_10_steps_model_tflops_per_gpu_avg: 599.68
+            last_10_steps_tokens_per_second_per_gpu_avg: 26127.031
+          note: >-
+            The main run used Qwen3.6 on MedPix. The card separately reports 420.70 TFLOP/s/GPU
+            for Qwen3.5 on MedPix.
+        H100:
+          status: verified
+          recipe: qwen35_vl_35b_a3b_pretrain_config
+          num_gpus: 16
+          precision: bf16
+          enabled_features:
+            cuda_graph:
+              implementation: transformer_engine
+              scopes:
+                - attn
+                - moe_router
+                - moe_preprocess
+            moe_dispatcher: hybridep
+          bridge_commit: e7a6dbfec036e2877a2bf785df94475b1b6c5eb7  # pragma: allowlist secret
+          last_verified: '2026-11-03'
+          metrics:
+            initial_loss: 3.600145
+            final_loss: 3.062526
+            last_10_steps_step_time_ms_avg: 22738.33
+            last_10_steps_model_tflops_per_gpu_avg: 132.83
+            last_10_steps_tokens_per_second_per_gpu_avg: 5764.364
+          note: >-
+            The run used Qwen3.6 weights and DataComp.
+      peft:
+        GB200:
+          status: verified
+          recipe: qwen35_vl_35b_a3b_peft_8gpu_gb200_bf16_functional_config
+          num_gpus: 8
+          precision: bf16
+          enabled_features:
+            moe_dispatcher: ncclep
+          bridge_commit: 6d9fdede29f6baad1a37b3502d35deac2770b5ee  # pragma: allowlist secret
+          last_verified: '2026-12-03'
+          metrics:
+            initial_loss: 2.208772
+            final_loss: 1.324921
+            last_10_steps_step_time_ms_avg: 7010.69
+            last_10_steps_model_tflops_per_gpu_avg: 53.7
+            last_10_steps_tokens_per_second_per_gpu_avg: 2337.002
+          note: >-
+            The run used Qwen3.6 on MedPix.
+        GB300:
+          status: verified
+          recipe: qwen35_vl_35b_a3b_peft_8gpu_gb200_bf16_functional_config
+          num_gpus: 8
+          precision: bf16
+          bridge_commit: b54e844c7292488410e4ec3f9d7acee157e28053  # pragma: allowlist secret
+          last_verified: '2026-11-24'
+          metrics:
+            initial_loss: 2.211273
+            final_loss: 1.31927
+            last_10_steps_step_time_ms_avg: 3732.35
+            last_10_steps_model_tflops_per_gpu_avg: 100.79
+            last_10_steps_tokens_per_second_per_gpu_avg: 4389.728
+          note: >-
+            The GB200 factory ran on eight GB300s. The card separately reports 77.2 TFLOP/s/GPU
+            for Qwen3.5 on this hardware.
+        H100:
+          status: verified
+          recipe: qwen35_vl_35b_a3b_peft_16gpu_h100_bf16_config
+          num_gpus: 16
+          precision: bf16
+          enabled_features:
+            cuda_graph:
+              implementation: transformer_engine
+              scopes:
+                - attn
+                - mlp
+                - moe_router
+                - moe_preprocess
+            moe_dispatcher: hybridep
+          bridge_commit: 19b2647fe9495dd1497e0400a760abf8ca541309  # pragma: allowlist secret
+          last_verified: '2026-08-05'
+          metrics:
+            initial_loss: 2.212696
+            final_loss: 1.270382
+            last_10_steps_step_time_ms_avg: 1714.3
+            last_10_steps_model_tflops_per_gpu_avg: 109.94
+            last_10_steps_tokens_per_second_per_gpu_avg: 4778.627
+          note: >-
+            The run used Qwen3.6 on MedPix.
+      checkpoint_resume:
+        GB300:
+          status: verified
+          recipe: qwen35_vl_35b_a3b_pretrain_16gpu_gb300_bf16_config
+          num_gpus: 16
+          precision: bf16
+          bridge_commit: 0912fa4720385f0275f9a31bdd4fbfbcb69669e0  # pragma: allowlist secret
+          last_verified: '2026-12-01'
+          metrics:
+            initial_loss: 0.1842192
+            final_loss: 0.03169198
+            last_10_steps_step_time_ms_avg: 20588.57
+            last_10_steps_model_tflops_per_gpu_avg: 585.52
+            last_10_steps_tokens_per_second_per_gpu_avg: 25465.003
+          note: >-
+            The main run resumed Qwen3.6. The card separately reports 424.59 TFLOP/s/GPU for
+            Qwen3.5.
+  qwen3.8-27b:
+    source: https://github.com/NVIDIA-NeMo/Megatron-Bridge/blob/0ccde23a411049f90314d24d2ebb05a0b1cb753c/examples/model_verification_cards/qwen3.8-27b/card.yaml
+    model:
+      hf_id: Qwen/Qwen3.8-27B
+      hf_revision: 1d4bf0f2ff6012fd82039f2fa52739d0dd7c60c0  # pragma: allowlist secret
+      architecture: Qwen3_5ForConditionalGeneration
+      min_transformers_version: 5.8.0
+    verification_environment:
+      base_container: nvcr.io/nvidia/nemo:26.08.rc5
+      bridge_commit: d790e32a88654968021291d68c510f41d64df461  # pragma: allowlist secret
+    model_level:
+      verified:
+        - hf_to_megatron_cpu
+        - hf_to_megatron_gpu
+        - megatron_to_hf_cpu
+        - megatron_to_hf_gpu
+        - manual_forward_pass
+        - inference
+    items:
+      pretrain_performance:
+        GB200:
+          status: verified
+          recipe: qwen35_vl_27b_pretrain_16gpu_gb200_bf16_mock_config
+          num_gpus: 16
+          precision: bf16
+          bridge_commit: 2e945d0734f2f0fb764320dda9c90139d02b792d  # pragma: allowlist secret
+          last_verified: '2026-08-20'
+          metrics:
+            initial_loss: 6.852387
+            final_loss: 3.884668
+            last_10_steps_step_time_ms_avg: 1679.46
+            last_10_steps_model_tflops_per_gpu_avg: 819.19
+            last_10_steps_tokens_per_second_per_gpu_avg: 4877.758
+            peak_allocated_memory_gib: 174.12
+          note: >-
+            Mock pretraining with the Qwen3.8 checkpoint and processor.
+      sft:
+        H100:
+          status: verified
+          recipe: qwen35_vl_27b_sft_16gpu_h100_bf16_config
+          num_gpus: 16
+          precision: bf16
+          bridge_commit: 97a8808a8314afe6d92afb36e8bdfeea4c49f4e8  # pragma: allowlist secret
+          last_verified: '2026-11-09'
+          metrics:
+            initial_loss: 2.120037
+            final_loss: 1.437724
+            last_10_steps_step_time_ms_avg: 5632.6
+            last_10_steps_model_tflops_per_gpu_avg: 244.26
+            last_10_steps_tokens_per_second_per_gpu_avg: 1454.391
+            peak_allocated_memory_gib: 70.715
+            peak_reserved_memory_gib: 72.637
+          note: >-
+            The 16-H100 run used Qwen3.8 and MedPix with selective recomputation.
+        GB200:
+          status: verified
+          recipe: qwen35_vl_27b_sft_16gpu_h100_bf16_config
+          num_gpus: 16
+          precision: bf16
+          last_verified: '2026-08-14'
+          metrics:
+            initial_loss: 2.116404
+            final_loss: 1.429567
+            last_10_steps_step_time_ms_avg: 24160.49
+            last_10_steps_model_tflops_per_gpu_avg: 58.01
+            last_10_steps_tokens_per_second_per_gpu_avg: 339.066
+          note: >-
+            The H100 factory ran on 16 GB200s with Qwen3.8, MedPix and full recomputation.
+      sft_long_context:
+        GB200:
+          status: verified
+          recipe: qwen35_vl_27b_sft_16gpu_h100_bf16_config
+          num_gpus: 16
+          precision: bf16
+          enabled_features:
+            sequence_packing: in_batch
+            context_parallel_size: 2
+          last_verified: '2026-08-14'
+          metrics:
+            initial_loss: 2.343622
+            final_loss: 1.378064
+            last_10_steps_step_time_ms_avg: 8164.79
+            last_10_steps_model_tflops_per_gpu_avg: 362.53
+            last_10_steps_tokens_per_second_per_gpu_avg: 2006.665
+          note: >-
+            The H100 factory ran on 16 GB200s with 8K rows, PP2, CP2 and full recomputation.
+      peft:
+        GB200:
+          status: verified
+          recipe: qwen35_vl_27b_peft_2gpu_h100_bf16_config
+          num_gpus: 4
+          precision: bf16
+          last_verified: '2026-08-14'
+          metrics:
+            initial_loss: 2.115661
+            final_loss: 1.558339
+            last_10_steps_step_time_ms_avg: 74048.55
+            last_10_steps_model_tflops_per_gpu_avg: 75.79
+            last_10_steps_tokens_per_second_per_gpu_avg: 442.52
+          note: >-
+            The run used Qwen3.8 on four GB200s with TP4 and full recomputation. It does not
+            verify the two-H100 layout.
