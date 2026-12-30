@@ -119,7 +119,7 @@ Contrast with FSDP: FSDP implementations gather through module hooks (typically 
 CG compatibility is designed-in from day one, not retrofitted. The entire sync / buffer / chain architecture is shaped around making **captured fwd/bwd replays produce identical bit-for-bit behavior** — without the usual capture-vs-eager pitfalls that force other weight-sharding schemes to either disable CG or require special handling.
 
 - **Chains never cross the capture axis** (`GTPChain.GRAPHED` / `GTPChain.UNGRAPHED`, plus the separate grouped-expert FC1 and FC2 chains of §3.4). A use only prefetches uses of its own chain, so a captured traversal never reaches into eager Python and vice-versa.
-- **`torch.cuda.Event(external=True)`** for each gather buffer's ready event and the `rs_event` — the events survive CG capture boundaries and can be waited on from replay-time streams.
+- **`torch.cuda.Event(external=True)`** for each gather buffer's `ready_event` and the `rs_event` — the events survive CG capture boundaries and can be waited on from replay-time streams.
 - **Fixed gather storage**: a weight's gather buffer is assigned on its first use and never moves, so replays read the same buffer address as capture. Captured reduce-scatter tickets in `GTPWeightCache` keep their buffer exclusively for the same reason.
 - **Captures bake in their own prefetches**: on a graphed chain a prefetch is always issued (never skipped because a warmup pass left the buffer holding the weight), and a use reads a prefetched gather only if the use before it in the chain's order issued it — never the chain head's. Warmup passes run eagerly between captures and can rewrite what a buffer holds (a BF16 weight's forward and backward uses share one), so the runner restores the graphed chains' buffer state around them (`preserve_graphed_gather_state`).
 - **Allocate-in-pool at creation** (`set_cuda_graph_mempool` + `cuda_graph_pool_allocation`): GRAPHED-chain AG/RS buffers and quantized weight storage are allocated **directly into the CG memory pool** at first creation (during warmup, before capture), so no CUDA allocations happen inside the captured graph and no post-hoc reallocation/clone is needed. UNGRAPHED buffers stay in regular allocator memory.
@@ -154,7 +154,7 @@ Steady-state bwd (MXFP8 / BF16):
                           (columnwise view of the same FP8 shard; no quant)
 ```
 
-For the native-FP8 (MXFP8), native-NVFP4, and BF16 paths the forward all-gather is a **single** NCCL op per weight dispatched directly on GTP's dedicated high-priority `ag_stream` (`async_op=False` inside `with torch.cuda.stream(ag_stream)`), with no per-microbatch quantize or GTP_remat-group amax on the critical path (the standard DP-group FP8 amax allreduce in `reduce_and_update_fp8_tensors` is unchanged by GTP_remat). Because the NCCL kernel executes directly on `ag_stream` (overlapping with compute-stream GEMMs) and records the gather buffer's `ready` event immediately after issue, consumers order via a single `compute_stream.wait_event(ready)` with no c10d `ncclStream` bounce or second wait-time synchronization across eager, partial-CG, and full-iteration CUDA graphs.
+For the native-FP8 (MXFP8), native-NVFP4, and BF16 paths the forward all-gather is a **single** NCCL op per weight dispatched directly on GTP's dedicated high-priority `ag_stream` (`async_op=False` inside `with torch.cuda.stream(ag_stream)`), with no per-microbatch quantize or GTP_remat-group amax on the critical path (the standard DP-group FP8 amax allreduce in `reduce_and_update_fp8_tensors` is unchanged by GTP_remat). Because the NCCL kernel executes directly on `ag_stream` (overlapping with compute-stream GEMMs) and records the gather buffer's `ready_event` immediately after issue, consumers order via a single `compute_stream.wait_event(ready_event)` with no c10d `ncclStream` bounce or second wait-time synchronization across eager, partial-CG, and full-iteration CUDA graphs.
 
 #### Communication volume breakdown
 
@@ -974,12 +974,12 @@ and ordinary gradient reduce-scatters always dispatch directly (`async_op=False`
 on GTP's high-priority communication streams (`ag_stream` and `rs_stream`, or on
 the caller stream for synchronous calls) across eager, partial-capture, and
 full-iteration modes, recording their completion events (the gather buffer's
-`ready` event, `rs_event`, and wgrad ring-slot readiness) immediately after issue
+`ready_event`, `rs_event`, and wgrad ring-slot readiness) immediately after issue
 with no asynchronous NCCL `Work` handle. No additional configuration is required.
 
 ![All-gather completion with private NCCL dispatch versus direct GTP-stream dispatch](../../images/generalized_tensor_parallel/gtp_full_iteration_collective_dispatch.png)
 
-Compute waits on the gather buffer's `ready` event / `rs_event` in every mode, preserving compute
+Compute waits on the gather buffer's `ready_event` / `rs_event` in every mode, preserving compute
 overlap without bouncing through c10d's private per-group NCCL stream.
 
 Prefetch, completion events, and asynchronous gradient finalization are

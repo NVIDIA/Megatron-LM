@@ -1362,18 +1362,25 @@ _USE_KINDS = ("fwd", "bwd", "recompute")
 class _HeldGather(NamedTuple):
     """The gather a buffer holds: ``param``'s, for a use of ``kind``.
 
-    ``prefetched``:
+    ``unread_prefetch``:
       * True: the gather was issued as a prefetch (on the AG stream) and its use has not read it
         yet. Only then may a use read it before the first fence or on a graphed chain
         (_can_read), and an on-demand gather into the buffer must first wait for it to finish
         (_gather_into).
-      * False: the gather was done on demand, or its use has read it (eager chains only;
-        graphed chains keep True, because a capture replays its read on every replay).
+      * False: the gather was done on demand, or its use has read it. Only eager chains set it
+        back to False on the read: a graphed chain's capture replays the read on every replay,
+        so the prefetch stays unread for the next capture or warmup pass.
+
+    ``peeked``:
+      * True: a peek (_peek) issued the gather for the use that comes next. On a graphed chain
+        that use may then read it even at position 0, because the peek is in the same capture.
+      * False: no peek issued it, or the use has read it.
     """
 
     param: "GTPShardedParam"
     kind: str
-    prefetched: bool
+    unread_prefetch: bool
+    peeked: bool = False
 
 
 class _GatherBuffer:
@@ -1381,31 +1388,31 @@ class _GatherBuffer:
     the gather it holds, and the events that order gathers into it against its reads.
     """
 
-    __slots__ = ("tensors", "held", "ready", "writable")
+    __slots__ = ("tensors", "held", "ready_event", "writable_event")
 
     def __init__(self):
         self.tensors: Optional[list] = None  # allocated by the first gather
         self.held: Optional[_HeldGather] = None
-        # ready: the last gather into the buffer has finished (read after write).
+        # ready_event: the last gather into the buffer has finished (read after write).
         #
         #   AG stream       --[all-gather W -> buf]--(R)
         #                                              \
         #   current stream  --[earlier GEMMs]-----------(r)--[GEMM reads W from buf]-->
         #
-        #   (R) ready.record()  in _gather_into, right after the collective on the same stream
-        #   (r) ready.wait()    in _consume / _peek, before a prefetched or held gather is read
+        #   (R) ready_event.record()  in _gather_into, right after the collective, same stream
+        #   (r) ready_event.wait()    in _consume / _peek, before a held gather is read
         #
         # An on-demand gather into a buffer whose prefetch is still unread also waits on (R) first,
         # so the two writes cannot race. Partial CUDA graphs can record (R) in one graph and wait
         # (r) in the next, so the event is external unless the whole iteration is one graph.
-        self.ready = torch.cuda.Event(external=not _FULL_ITERATION)
-        # writable: every read of the buffer enqueued so far has run (write after read).
+        self.ready_event = torch.cuda.Event(external=not _FULL_ITERATION)
+        # writable_event: every read of the buffer enqueued so far has run (write after read).
         #
         #   current stream  --[GEMM reads V from buf]--(W)--[GEMM of the consuming use]-->
         #                                                \
         #   AG stream       ------------------------------(w)--[all-gather X -> buf]--(R)-->
         #
-        #   (W) writable.record()            in _gather_into, on the issuing stream, per prefetch
+        #   (W) writable_event.record()      in _gather_into, on the issuing stream, per prefetch
         #   (w) ag_stream.wait_event(...)    before the prefetch's collective
         #
         # (W) covers only reads already enqueued. The consuming use's GEMM is enqueued after its
@@ -1413,7 +1420,7 @@ class _GatherBuffer:
         # never issues a gather before its buffer's last read (_build_plan). Prefetches into one
         # chain's buffers run in order on one AG stream; an on-demand gather is on the reader's
         # stream, so neither needs another event.
-        self.writable = torch.cuda.Event()
+        self.writable_event = torch.cuda.Event()
 
 
 def _build_plan(uses: List[tuple], depth: int) -> Dict[int, List[int]]:
@@ -1686,11 +1693,16 @@ class _PrefetchChain:
         log_single_rank(logger, logging.INFO, "\n".join(lines) + "\n")
 
 
-def _gathered_data(tensor) -> list:
-    """The data tensors of a gathered weight: a quantized one's raw data, else the tensor."""
+def _gathered_tensors(tensor) -> list:
+    """The tensors that make up a gathered weight, in a fixed order: a quantized one's raw data
+    and scales (None for a layout it does not hold), else the tensor itself."""
     if isinstance(tensor, QuantizedTensor):
-        get_data_tensors = getattr(tensor, "get_data_tensors", None)
-        return list(get_data_tensors()) if get_data_tensors else [tensor.dequantize()]
+        metadata = tensor.get_metadata()
+        return [
+            metadata[key]
+            for key in sorted(metadata)
+            if metadata[key] is None or isinstance(metadata[key], torch.Tensor)
+        ]
     return [tensor]
 
 
@@ -1794,6 +1806,7 @@ class GTPShardedParam(torch.nn.Parameter):
 
     # Collective transport strategy used by _gather_into, _check_gather and wgrad_reduce_scatter.
     gtp_placement: GTPPlacement = RowShardPlacement()
+
     @staticmethod
     def __new__(cls, tensor, *args, **kwargs):  # pylint: disable=unused-argument
         requires_grad = kwargs.get("requires_grad", True)
@@ -1910,8 +1923,8 @@ class GTPShardedParam(torch.nn.Parameter):
         use of ``kind``, and record in ``buffer.held`` that the buffer now holds it.
 
         A prefetch runs asynchronously on the chain's AG stream; its reader waits on
-        ``buffer.ready``. Otherwise the gather runs on demand on the current stream, ahead of
-        the reading GEMM.
+        ``buffer.ready_event``. Otherwise the gather runs on demand on the current stream, ahead
+        of the reading GEMM.
         """
         fwd = kind != "bwd"
         if nvtx_label is None:
@@ -1939,24 +1952,25 @@ class GTPShardedParam(torch.nn.Parameter):
             ]
 
         # 2. Communicate (see _GatherBuffer for both events). A prefetch first waits for the
-        #    reads enqueued so far on the current stream (``writable``), then runs on the AG
+        #    reads enqueued so far on the current stream (``writable_event``), then runs on the AG
         #    stream. An on-demand gather runs on the current stream, after any prefetch still
-        #    writing the buffer (``ready``). The buffer owns the events, so they are not recycled
-        #    between capture and replay.
+        #    writing the buffer (``ready_event``). The buffer owns the events, so they are not
+        #    recycled between capture and replay.
         if prefetch:
             ag_stream = get_ag_stream(self.chain_id, self.group)
-            buffer.writable.record()
-            ag_stream.wait_event(buffer.writable)
+            buffer.writable_event.record()
+            ag_stream.wait_event(buffer.writable_event)
             register_capture_comm(self, ag_stream, reduce_scatter=False)
             ag_ctx = torch.cuda.stream(ag_stream)
         else:
-            if buffer.held is not None and buffer.held.prefetched:
-                buffer.ready.wait()
+            if buffer.held is not None and buffer.held.unread_prefetch:
+                buffer.ready_event.wait()
             ag_ctx = nullcontext()
         with ag_ctx:
             # Enqueue directly on the active stream (the AG stream for a prefetch, the current
-            # stream on demand) with no c10d Work: ``ready`` recorded right after the collective
-            # on that stream marks its completion, before later prefetches append unrelated work.
+            # stream on demand) with no c10d Work: ``ready_event`` recorded right after the
+            # collective on that stream marks its completion, before later prefetches append
+            # unrelated work.
             # The placement sets the FP8 usage direction on the gather quantizers and picks the
             # gather inputs (the native FP8 shard, or the padded BF16 shard).
             placement = self.gtp_placement
@@ -1971,10 +1985,15 @@ class GTPShardedParam(torch.nn.Parameter):
             # TE fills ``output_tensor`` for BF16, MXFP8 and NVFP4 but returns new storage for
             # per-tensor (delayed / current-scaling) and blockwise FP8: copy those into the buffer,
             # which every reader and a graph replay addresses.
+            # copy_from_storage copies the raw data and scale tensors as they are; copy_ on a
+            # quantized tensor could dequantize and requantize against the buffer's scales.
             for result, tensor in zip(results, buffer.tensors):
                 if result is not tensor:
-                    tensor.copy_(result)
-            buffer.ready.record()
+                    if isinstance(tensor, QuantizedTensor):
+                        tensor.copy_from_storage(result)
+                    else:
+                        tensor.copy_(result)
+            buffer.ready_event.record()
         buffer.held = _HeldGather(self, kind, prefetch)
         nvtx_range_pop(f"{nvtx_label}.all_gather_weight")
 
@@ -1996,16 +2015,20 @@ class GTPShardedParam(torch.nn.Parameter):
         On eager chains past the first fence: any gather of this weight the buffer still holds.
         Otherwise only an unread prefetch for this use's kind. On a graphed chain the capture
         bakes the answer into every replay, so it may only read a prefetch that replay also
-        provides: one issued by an earlier use in first-use order. The first weight (position 0)
-        has no earlier use; a prefetch it finds came from a warmup pass or a peek, so it gathers
-        on demand.
+        provides: one issued by an earlier use in first-use order, or by this use's own peek,
+        which is in the same capture. The first weight (position 0) has no earlier use; any other
+        prefetch it finds came from a warmup pass, so it gathers on demand.
         """
         held = buffer.held
         if not GTP_CONFIG.weight_prefetch or held is None or held.param is not self:
             return False
         if chain.reuses_held_gathers:
             return True
-        return held.kind == kind and held.prefetched and (position > 0 or not chain.graphed)
+        return (
+            held.kind == kind
+            and held.unread_prefetch
+            and (position > 0 or not chain.graphed or held.peeked)
+        )
 
     def _prefetch(
         self, chain: _PrefetchChain, kind: str, consumer_buffer=None, nvtx_label=None
@@ -2036,16 +2059,19 @@ class GTPShardedParam(torch.nn.Parameter):
         if GTP_CONFIG.weight_prefetch and _ITERATION_START_PENDING[0] and not chain.graphed:
             _issue_iteration_start_gathers()
 
-        # 2. Read the buffer if it holds this weight (``_can_read``; wait on ``ready``), else
+        # 2. Read the buffer if it holds this weight (``_can_read``; wait on ``ready_event``), else
         #    gather on demand.
         if self._can_read(chain, buffer, kind, position):
-            buffer.ready.wait()
+            buffer.ready_event.wait()
             if GTP_CONFIG.check_param_states:
                 self._check_gather(buffer, kind)
-            if not chain.graphed:
-                # Mark the prefetch read. A graphed chain leaves it marked: the capture replays
-                # this read every time, so the capture must find the prefetch as warmup did.
-                buffer.held = buffer.held._replace(prefetched=False)
+            if chain.graphed:
+                # Leave the prefetch unread: the capture replays this read every time, so the
+                # capture must find the prefetch as warmup did. Clear the peek mark, so the next
+                # pass's peek issues its own gather.
+                buffer.held = buffer.held._replace(peeked=False)
+            else:
+                buffer.held = buffer.held._replace(unread_prefetch=False, peeked=False)
         else:
             self._gather_into(buffer, kind, prefetch=False, nvtx_label=nvtx_label)
 
@@ -2069,13 +2095,18 @@ class GTPShardedParam(torch.nn.Parameter):
             return
         fresh_all = self.gtp_placement.all_gather(self._weights, None, fwd=kind != "bwd").outputs
         for expert, (buf, fresh) in enumerate(zip(buffer.tensors, fresh_all)):
-            pairs = zip(_gathered_data(buf), _gathered_data(fresh))
-            if not all(a is None or torch.equal(a, b) for a, b in pairs):
+            pairs = zip(_gathered_tensors(buf), _gathered_tensors(fresh))
+            # A component present on one side only (a missing layout) is a mismatch too.
+            if not all(
+                (a is None and b is None) or (a is not None and b is not None and torch.equal(a, b))
+                for a, b in pairs
+            ):
                 held = buffer.held
                 raise RuntimeError(
                     f"[GTP] {self._debug_name} ({kind} use, expert {expert}): the gathered weight "
                     f"it reads differs from a fresh gather of its shards. Buffer held: "
-                    f"{held.param._debug_name} ({held.kind}, prefetched={held.prefetched})."
+                    f"{held.param._debug_name} ({held.kind}, "
+                    f"unread_prefetch={held.unread_prefetch})."
                 )
 
     def _peek(self, kind: str):
@@ -2102,7 +2133,9 @@ class GTPShardedParam(torch.nn.Parameter):
             self._gather_into(
                 buffer, kind, prefetch=True, nvtx_label=f"{self._debug_name}.{kind}.peek"
             )
-        buffer.ready.wait()
+            # The use that follows reads this gather instead of gathering again (_can_read).
+            buffer.held = buffer.held._replace(peeked=True)
+        buffer.ready_event.wait()
         return self._gathered_view(buffer, detach=False)
 
     def all_gather_and_prefetch(self, fwd: bool = True, nvtx_label: str = None):

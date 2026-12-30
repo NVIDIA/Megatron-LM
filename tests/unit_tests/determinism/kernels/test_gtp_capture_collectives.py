@@ -113,7 +113,7 @@ def test_capture_collectives_replay_bit_exact(monkeypatch, grouped, full_iterati
                 for index, param in enumerate(params):
                     param.copy_(shard_pattern).add_(group.rank() + 8 * index + use).add_(offset)
             leader._gather_into(buffer, "fwd", prefetch=True)
-            torch.cuda.current_stream().wait_event(buffer.ready)
+            torch.cuda.current_stream().wait_event(buffer.ready_event)
             tensors = buffer.tensors  # the padded gather outputs
             results.extend(tensor.clone() for tensor in tensors)
             packed = torch.empty((len(params), *shape), device="cuda", dtype=torch.bfloat16)

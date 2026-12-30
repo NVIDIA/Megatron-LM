@@ -1754,7 +1754,7 @@ class TestGTPBufferReuse:
             if readiness != "missing":
                 p._gather_into(buffer, kind, prefetch=True)  # a predecessor's prefetch
             if readiness == "ready":
-                torch.cuda.current_stream().wait_event(buffer.ready)
+                torch.cuda.current_stream().wait_event(buffer.ready_event)
                 torch.cuda.synchronize()
             peeked = peek()
             # Read immediately: a later consume must not supply the missing completion wait.
@@ -2226,7 +2226,8 @@ class TestGTPCaptureParamReadiness:
     @pytest.mark.parametrize("graphed", [False, True], ids=["eager", "graphed"])
     def test_only_a_predecessors_prefetch_is_read_before_the_fence(self, monkeypatch, graphed):
         """A capture bakes in whether a use gathers. A graphed chain's head is prefetched only
-        by a warmup pass or a peek, never by a use the capture replays, so it always gathers."""
+        by a warmup pass or by its own peek, never by a use the capture replays, so it gathers
+        unless its peek (which is in the same capture) issued the prefetch."""
         from types import SimpleNamespace
 
         monkeypatch.setattr(gtp_module.GTP_CONFIG, "weight_prefetch", True)
@@ -2239,10 +2240,48 @@ class TestGTPCaptureParamReadiness:
         assert can_read("fwd", 1)
         assert can_read("fwd", 0) == (not graphed)
         assert not can_read("bwd", 1)  # a prefetch serves its own kind only
+        buffer.held = gtp_module._HeldGather(param, "fwd", True, peeked=True)
+        assert can_read("fwd", 0)  # its own peek issued the prefetch
         buffer.held = gtp_module._HeldGather(param, "fwd", False)  # read already
         assert not can_read("fwd", 1)
         buffer.held = gtp_module._HeldGather(other, "fwd", True)
         assert not can_read("fwd", 1)
+
+    @pytest.mark.parametrize("graphed", [False, True], ids=["eager", "graphed"])
+    def test_peek_then_use_gathers_once(self, monkeypatch, graphed):
+        """The use reads the gather its peek issued, even as a graphed chain's head (position 0),
+        and the next pass's peek gathers again, so every capture contains its own gather."""
+        from types import SimpleNamespace
+
+        monkeypatch.setattr(gtp_module.GTP_CONFIG, "weight_prefetch", True)
+        monkeypatch.setattr(gtp_module.GTP_CONFIG, "check_param_states", False)
+        monkeypatch.setattr(gtp_module, "in_activation_recompute_phase", lambda: False)
+        monkeypatch.setattr(gtp_module, "_ITERATION_START_PENDING", [False])
+        gathers = []
+        buffer = SimpleNamespace(held=None, ready_event=SimpleNamespace(wait=lambda: None))
+        chain = SimpleNamespace(
+            graphed=graphed,
+            reuses_held_gathers=False,
+            locate=lambda *_: (0, buffer),
+            advance_plan=lambda *_: None,
+            prefetch_targets=lambda *_: (),
+        )
+        monkeypatch.setattr(gtp_module, "_get_prefetch_chain", lambda _cid: chain)
+        param = SimpleNamespace(_debug_name="w", chain_id="c")
+
+        def gather_into(target, kind, prefetch, nvtx_label=None):
+            gathers.append(prefetch)
+            target.held = gtp_module._HeldGather(param, kind, prefetch)
+
+        param._gather_into = gather_into
+        param._can_read = lambda *args: GTPShardedParam._can_read(param, *args)
+        param._gathered_view = lambda *_args, **_kwargs: "gathered"
+
+        for passes in (1, 2):
+            GTPShardedParam._peek(param, "fwd")
+            assert GTPShardedParam._consume(param, "fwd") == "gathered"
+            assert gathers == [True] * passes  # the peek's prefetch only, once per pass
+            assert not buffer.held.peeked
 
     def test_graphed_prefetch_always_gathers(self):
         """Every capture must contain the prefetches it hands on, even when warmup left the
@@ -2593,6 +2632,8 @@ def test_overlapping_backwards_drain_independently_per_chain(monkeypatch):
     monkeypatch.setattr(gtp_module, "_inflight_comm_params", set())
     monkeypatch.setattr(gtp_module, "_chain_is_graphed", lambda _cid: False)
     monkeypatch.setattr(gtp_module, "_chain_is_grouped", lambda _cid: False)
+    # No stub is its chain's head, so every reduce-scatter takes the async, deferred path.
+    monkeypatch.setattr(gtp_module, "_is_chain_head", lambda _p: False)
     monkeypatch.setattr(gtp_module, "get_rs_stream", lambda _cid, _g: None)
     monkeypatch.setattr(gtp_module, "register_capture_comm", lambda *a, **kw: None)
     monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
@@ -2610,7 +2651,6 @@ def test_overlapping_backwards_drain_independently_per_chain(monkeypatch):
             _debug_name=name,
             chain_id=chain_id,
             group=None,
-            prev_w=object(),
             _wgrad_accum_buf=None,
             _wgrad_input_bufs=None,
             _wgrad_rs_handle=None,

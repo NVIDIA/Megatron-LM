@@ -424,7 +424,7 @@ def test_consumer_does_not_wait_for_later_gather(expert_group, captured, grouped
             # Stand in for unrelated work queued after this gather on the AG stream.
             torch.cuda._sleep(100_000_000)
             tail.record()
-        buffer.ready.wait()
+        buffer.ready_event.wait()
         ready.record()
         torch.cuda.current_stream().wait_stream(ag_stream)
 
@@ -480,23 +480,28 @@ def test_sync_fallback_records_completion(expert_group, monkeypatch, recompute, 
     buffer = chain.buffers[(id(param), kind)]
     param._gather_into(buffer, kind, prefetch=True)
     assert calls == [True]  # Dense and single-expert weights use the non-coalesced path.
-    buffer.ready.wait()
+    buffer.ready_event.wait()
     torch.cuda.synchronize()
-    assert buffer.ready.query()
+    assert buffer.ready_event.query()
     result = param._gathered_view(buffer)
     assert (result[0] if grouped else result).shape == (128, 128)
 
 
 @pytest.mark.parametrize("prefetch", [False, True], ids=["on_demand", "prefetch"])
 @pytest.mark.parametrize("kind", ["fwd", "bwd"])
-@pytest.mark.parametrize("recipe_name", ["Float8CurrentScaling", "DelayedScaling"])
-def test_per_tensor_fp8_gather_fills_buffer(expert_group, recipe_name, kind, prefetch):
-    """TE returns new storage for a per-tensor FP8 gather instead of filling ``output_tensor``;
-    the gather buffer every reader addresses must still hold the gathered weight."""
+@pytest.mark.parametrize(
+    "recipe_name", ["Float8CurrentScaling", "DelayedScaling", "MXFP8BlockScaling"]
+)
+def test_fp8_gather_fills_buffer(expert_group, recipe_name, kind, prefetch):
+    """TE returns new storage for a per-tensor FP8 gather instead of filling ``output_tensor``
+    (MXFP8 fills it); either way the gather buffer every reader addresses must hold the gathered
+    weight, data and scales."""
     from transformer_engine.common import recipe
 
     if not te.is_fp8_available():
         pytest.skip("FP8 not available")
+    if recipe_name == "MXFP8BlockScaling" and not te.is_mxfp8_available():
+        pytest.skip("MXFP8 not available")
     group = expert_group
     with te.fp8_model_init(enabled=True, recipe=getattr(recipe, recipe_name)()):
         layer = te.Linear(128, 128, bias=False, params_dtype=torch.bfloat16, device="cuda")
@@ -506,6 +511,16 @@ def test_per_tensor_fp8_gather_fills_buffer(expert_group, recipe_name, kind, pre
     chain = gtp._get_prefetch_chain(param.chain_id)
     _, buffer = chain.locate(param, kind)
     param._gather_into(buffer, kind, prefetch=prefetch)
-    buffer.ready.wait()
+    buffer.ready_event.wait()
     # Raises if the buffer differs from what a fresh gather of the same shards returns.
     param._check_gather(buffer, kind)
+    # Same data, different scales: the check compares scales too.
+    metadata = buffer.tensors[0].get_metadata()
+    scale = next(
+        metadata[key]
+        for key in sorted(metadata)
+        if "scale_inv" in key and isinstance(metadata[key], torch.Tensor)
+    )
+    scale.add_(1)
+    with pytest.raises(RuntimeError, match="differs from a fresh gather"):
+        param._check_gather(buffer, kind)
