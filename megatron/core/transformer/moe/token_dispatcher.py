@@ -37,6 +37,7 @@ from megatron.core.transformer.moe.fused_a2a import (
     get_elastic_buffer,
     hybrid_ep_combine,
     hybrid_ep_dispatch,
+    hybrid_ep_local_padded_dispatch,
     hybrid_ep_local_quantized_dispatch,
     is_nccl_ep_bootstrapped,
     mxfp8_autocast_active,
@@ -51,6 +52,7 @@ from megatron.core.transformer.moe.moe_utils import (
     ProcessGroupCollection,
     get_align_size_for_quantization,
     get_capacity,
+    get_moe_expert_padded_width,
     maybe_move_tensor_to_cpu,
     pad_routing_map,
     permute,
@@ -1144,6 +1146,18 @@ class _HybridEPManager(_DispatchManager):
                 "mask-map moe_unpermute."
             )
         self.local_combine_row_id_map: Optional[torch.Tensor] = None
+        # moe_expert_width_pad_multiple: the experts are wider than the tokens. The EP=1 dispatch
+        # gathers the tokens into zero-padded expert rows and the local combine reads back the
+        # logical columns, so the padding needs the local combine (a single-rank group).
+        self.expert_row_width: Optional[int] = None
+        if self.config.moe_expert_width_pad_multiple is not None:
+            if not self.local_combine:
+                raise RuntimeError(
+                    "moe_expert_width_pad_multiple requires the EP=1 local combine "
+                    "(moe_hybridep_ep1_local_combine with a HybridEP group of one rank), got a "
+                    f"group of {self.group.size()} ranks."
+                )
+            self.expert_row_width = get_moe_expert_padded_width(self.config.hidden_size, config)
         if (
             self.local_combine
             and self.config.moe_hybridep_ep1_fused_residual_add
@@ -1340,7 +1354,10 @@ class _HybridEPManager(_DispatchManager):
                 [hidden_states, hidden_states.new_zeros((pad_rows, hidden_states.shape[-1]))], dim=0
             )
         dispatch_fn = hybrid_ep_dispatch
-        if self._use_local_quantized_dispatch(hidden_states):
+        if self.expert_row_width is not None and self.expert_row_width != hidden_states.shape[-1]:
+            # EP=1: gather the routed rows straight into the zero-padded expert rows.
+            dispatch_fn = partial(hybrid_ep_local_padded_dispatch, out_width=self.expert_row_width)
+        elif self._use_local_quantized_dispatch(hidden_states):
             # EP=1: gather the routed rows (and, in the combine backward, the gradient rows)
             # straight into the MXFP8 expert-GEMM operands.
             # The combine backward hands TE a pre-quantized E4M3 gradient: only without an fc2

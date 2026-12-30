@@ -2453,6 +2453,74 @@ class TestMoEModules:
             torch.utils.deterministic.fill_uninitialized_memory = prev_fill
             fused_a2a.reset_hybrid_ep_buffer()
 
+    @pytest.mark.skipif(not HAVE_TE, reason="the HybridEP layer builds TE grouped experts")
+    @pytest.mark.parametrize(
+        "fused_residual", [False, True], ids=["local_combine", "fused_residual"]
+    )
+    @pytest.mark.single_rank
+    def test_moe_layer_hybridep_ep1_padded_expert_width_replays(self, fused_residual):
+        """A MoELayer whose experts are built at padded widths (moe_expert_width_pad_multiple,
+        960 -> 1024) behind the EP=1 HybridEP padded dispatch and local combine replays its
+        output, input, residual and parameter gradients bit-exactly under contention."""
+        from megatron.core.transformer.moe import fused_a2a
+
+        if not fused_a2a.HAVE_HYBRIDEP or not fused_a2a.HAVE_TE_MOE_UNPERMUTE_RESIDUAL:
+            pytest.skip("needs HybridEP and TE's moe_unpermute with a residual")
+        if not te_ext._TE_GROUPED_LINEAR_SUPPORTS_GROUPED_TENSOR:
+            pytest.skip("the HybridEP rank capacity needs TE GroupedLinear's use_grouped_tensor")
+        self._init()
+        seeded()
+        config = _moe_config(
+            hidden_size=960,
+            ffn_hidden_size=960,
+            moe_ffn_hidden_size=960,
+            moe_token_dispatcher_type="flex",
+            moe_flex_dispatcher_backend="hybridep",
+            moe_hybridep_routing_map_mode="indices",
+            moe_expert_rank_capacity_factor=1.2,
+            moe_use_grouped_tensor=True,
+            moe_hybridep_ep1_local_combine=True,
+            moe_hybridep_ep1_fused_residual_add=fused_residual,
+            moe_expert_width_pad_multiple=128,
+            hidden_dropout=0.0,
+        )
+        mlp_spec = get_gpt_layer_with_transformer_engine_spec(
+            num_experts=8, moe_grouped_gemm=True
+        ).submodules.mlp
+        layer = MoELayer(config, get_submodules(mlp_spec)).cuda()
+        layer.set_layer_number(0)
+        assert layer.experts.expert_hidden_size == layer.experts.expert_ffn_hidden_size == 1024
+        hidden = torch.randn(2048, 2, 960, device="cuda", dtype=torch.bfloat16, requires_grad=True)
+        inputs = {"hidden_states": hidden}
+        if fused_residual:
+            residual = torch.randn(2048, 2, 960, device="cuda", dtype=torch.bfloat16)
+            inputs["residual"] = residual.requires_grad_(True)
+        padded_dispatches = []
+        padded_fn = fused_a2a.HybridEPLocalPaddedDispatch.apply
+
+        def counting(*args):
+            padded_dispatches.append(1)
+            return padded_fn(*args)
+
+        prev_fill = torch.utils.deterministic.fill_uninitialized_memory
+        fused_a2a.HybridEPLocalPaddedDispatch.apply = counting
+        try:
+            with deterministic_algorithms(True):
+                # PyTorch memory-fill kernels can race with HybridEP's kernels.
+                torch.utils.deterministic.fill_uninitialized_memory = False
+                assert_module_replays_bit_exact(
+                    layer,
+                    inputs,
+                    replays=3,
+                    contention=True,
+                    what=f"MoELayer[EP=1 HybridEP padded expert width, {fused_residual=}]",
+                )
+            assert padded_dispatches, "the padded dispatch did not engage"
+        finally:
+            fused_a2a.HybridEPLocalPaddedDispatch.apply = padded_fn
+            torch.utils.deterministic.fill_uninitialized_memory = prev_fill
+            fused_a2a.reset_hybrid_ep_buffer()
+
     @pytest.mark.parametrize("recompute", [False, True], ids=["no_recompute", "moe_recompute"])
     @pytest.mark.single_rank
     def test_moe_layer_replay_topk_idx_replays(self, recompute):
@@ -2885,6 +2953,40 @@ def test_hybridep_local_row_to_token_replay():
         )
     assert bytes_equal(out["out[0]"], rows_ref)
     assert bytes_equal(out["out[1]"], probs_ref)
+
+
+@pytest.mark.single_rank
+def test_hybridep_local_gather_rows_padded_replay():
+    """The EP=1 padded dispatch's row gather (``hybridep_local_gather_rows``,
+    moe_expert_width_pad_multiple) replays bit-exactly under contention and matches its torch
+    reference: strided source rows, zero padding columns and zero rows for -1 and out-of-range
+    tokens."""
+    from megatron.core.fusions.fused_hybridep_row_to_token import (
+        _gather_rows_padded_torch,
+        hybridep_local_gather_rows,
+    )
+
+    seeded()
+    num_tokens, hidden, out_width, num_rows = 4096, 2880, 2944, 12288
+    wide = torch.randn(num_tokens, out_width, device="cuda", dtype=torch.bfloat16)
+    src = wide[:, :hidden]
+    row_to_token = torch.randint(-1, num_tokens + 2, (num_rows,), device="cuda")
+    row_to_token = row_to_token.to(torch.int32)
+
+    def gather(src):
+        return hybridep_local_gather_rows(src, row_to_token, out_width)
+
+    out, _ = assert_replays_bit_exact(
+        gather,
+        (src,),
+        replays=3,
+        backward=False,
+        contention=True,
+        what="HybridEP EP=1 padded row gather",
+    )
+    with deterministic_algorithms(True):
+        ref = _gather_rows_padded_torch(src, row_to_token, out_width)
+    assert bytes_equal(out["out"], ref)
 
 
 @pytest.mark.parametrize("residual", [False, True], ids=["combine", "combine_residual"])

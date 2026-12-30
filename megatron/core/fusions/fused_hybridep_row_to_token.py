@@ -138,3 +138,77 @@ def hybridep_local_row_to_token(
         BLOCK_T=block_t,
     )
     return row_to_token, permuted_probs
+
+
+@triton.jit
+def _gather_rows_padded_kernel(
+    src_ptr,
+    src_stride,
+    row_to_token_ptr,
+    out_ptr,
+    num_tokens,
+    hidden,
+    out_width,
+    BLOCK_H: tl.constexpr,
+):
+    '''
+    One program per (output row p, BLOCK_H columns): out[p, :hidden] = src[row_to_token[p]] and
+    out[p, hidden:out_width] = 0; a row whose token is outside [0, num_tokens) is all zeros.
+    '''
+    p = tl.program_id(0)
+    cols = tl.program_id(1) * BLOCK_H + tl.arange(0, BLOCK_H)
+    token = tl.load(row_to_token_ptr + p)
+    valid = (token >= 0) & (token < num_tokens)
+    src_row = src_ptr + tl.maximum(token, 0).to(tl.int64) * src_stride
+    values = tl.load(src_row + cols, mask=(cols < hidden) & valid, other=0.0)
+    tl.store(out_ptr + p.to(tl.int64) * out_width + cols, values, mask=cols < out_width)
+
+
+def _gather_rows_padded_torch(src, row_to_token, out_width):
+    '''Reference implementation of hybridep_local_gather_rows (and the fallback without Triton).'''
+    num_tokens, hidden = src.shape
+    token = row_to_token.long()
+    valid = (token >= 0) & (token < num_tokens)
+    out = src.new_zeros((token.numel(), out_width))
+    out[valid, :hidden] = src[token[valid]]
+    return out
+
+
+def hybridep_local_gather_rows(src: torch.Tensor, row_to_token: torch.Tensor, out_width: int):
+    '''
+    Gather the permuted rows of an EP=1 HybridEP dispatch into a wider, zero-padded buffer
+    (moe_expert_width_pad_multiple): ``out[p, :H] = src[row_to_token[p]]``, ``out[p, H:] = 0``,
+    and rows with ``row_to_token[p] = -1`` (expert padding and unused rows) are all zeros.
+
+    Args:
+        src (torch.Tensor): [num_tokens, H] token rows (row stride may exceed H).
+        row_to_token (torch.Tensor): [num_rows] int32, from ``hybridep_local_row_to_token``.
+        out_width (int): Width of the output rows, >= H.
+
+    Returns:
+        torch.Tensor: [num_rows, out_width] with the dtype of ``src``. Pure copies, so the rows are
+        bitwise those of HybridEP's permute (whose padding rows are zero as well).
+    '''
+    assert src.dim() == 2 and src.stride(1) == 1, "src must be [num_tokens, H] with unit stride"
+    num_tokens, hidden = src.shape
+    assert out_width >= hidden, f"out_width {out_width} < hidden {hidden}"
+    assert row_to_token.dim() == 1 and row_to_token.dtype == torch.int32
+    num_rows = row_to_token.numel()
+    if not HAVE_TRITON:
+        return _gather_rows_padded_torch(src, row_to_token, out_width)
+    out = torch.empty((num_rows, out_width), dtype=src.dtype, device=src.device)
+    if num_rows == 0:
+        return out
+    block_h = 1024
+    _gather_rows_padded_kernel[(num_rows, triton.cdiv(out_width, block_h))](
+        src,
+        src.stride(0),
+        row_to_token.contiguous(),
+        out,
+        num_tokens,
+        hidden,
+        out_width,
+        BLOCK_H=block_h,
+        num_warps=4,
+    )
+    return out

@@ -1400,6 +1400,21 @@ class TransformerConfig(ModelParallelConfig):
     Requires hidden_dropout 0, no fp32 residual connection, no shared experts and no MoE latent
     projection."""
 
+    moe_expert_width_pad_multiple: Optional[int] = None
+    """Build the routed experts with their hidden width (fc1 input, fc2 output) and FFN width
+    (moe_ffn_hidden_size) each rounded up to a multiple of this value, e.g. 128 for GPT-OSS
+    (2880 -> 2944), whose expert widths are not multiples of 128 as the graph-safe grouped NVFP4
+    quantize (random Hadamard transform) requires. The padded weight rows and columns start at
+    zero and stay zero (their gradients are exactly zero, and Adam with decoupled weight decay
+    keeps zero weights at zero), and the logical weights are initialized from the same random
+    numbers as without the padding, so the model is unchanged. The EP=1 HybridEP dispatch gathers
+    the routed tokens straight into the zero-padded expert rows and the local combine reads back
+    only the logical width (also with moe_hybridep_ep1_fused_residual_add). Requires the
+    'hybridep' flex dispatcher with moe_hybridep_ep1_local_combine (an expert-parallel group of
+    one rank at run time), moe_expert_rank_capacity_factor, moe_grouped_gemm and high-precision
+    expert parameters; not compatible with moe_hybridep_ep1_quantized_dispatch. None (default)
+    disables the padding."""
+
     moe_ncclep_zero_copy: bool = False
     """For the 'ncclep' flex dispatcher: use the NCCL symmetric-memory zero-copy IO path
     (ep_bootstrap zero_copy + symm-mem-backed receive/combine buffers) instead of the default HBM
@@ -3352,6 +3367,43 @@ class TransformerConfig(ModelParallelConfig):
                     "moe_hybridep_ep1_fused_residual_add does not support shared experts or "
                     "moe_latent_size: their outputs are added to the combined rows before the "
                     "residual."
+                )
+
+        if self.moe_expert_width_pad_multiple is not None:
+            if self.moe_expert_width_pad_multiple <= 0:
+                raise ValueError("moe_expert_width_pad_multiple must be a positive integer.")
+            if not self.moe_hybridep_ep1_local_combine:
+                raise ValueError(
+                    "moe_expert_width_pad_multiple requires moe_hybridep_ep1_local_combine (the "
+                    "'hybridep' flex dispatcher): the EP=1 local dispatch and combine move the "
+                    "tokens between the logical and the padded width."
+                )
+            if self.moe_hybridep_ep1_quantized_dispatch:
+                raise ValueError(
+                    "moe_expert_width_pad_multiple is not supported with "
+                    "moe_hybridep_ep1_quantized_dispatch."
+                )
+            if self.moe_expert_rank_capacity_factor is None:
+                raise ValueError(
+                    "moe_expert_width_pad_multiple requires moe_expert_rank_capacity_factor "
+                    "(a static dispatch budget)."
+                )
+            if not self.moe_grouped_gemm:
+                raise ValueError("moe_expert_width_pad_multiple requires moe_grouped_gemm.")
+            if self.moe_pad_expert_input_to_capacity or self.moe_latent_size:
+                raise ValueError(
+                    "moe_expert_width_pad_multiple does not support "
+                    "moe_pad_expert_input_to_capacity or moe_latent_size."
+                )
+            if self.fp8_param or self.fp4_param:
+                raise ValueError(
+                    "moe_expert_width_pad_multiple requires high-precision expert parameters "
+                    "(no fp8_param / fp4_param)."
+                )
+            if self.moe_virtual_expert_load_balance:
+                raise ValueError(
+                    "moe_expert_width_pad_multiple does not support "
+                    "moe_virtual_expert_load_balance."
                 )
 
         if self.moe_flex_dispatcher_backend == "ncclep":

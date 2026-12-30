@@ -245,6 +245,7 @@ GOLDEN_CONFIG: Dict[str, Any] = {
     "moe_combine_bwd_dtype": "bf16",
     "moe_dispatch_fwd_dtype": "bf16",
     "moe_expert_rank_capacity_factor": None,
+    "moe_expert_width_pad_multiple": None,
     "moe_ffn_hidden_size": 1856,
     "moe_flex_dispatcher_backend": None,
     "moe_flex_dispatcher_num_sms": None,
