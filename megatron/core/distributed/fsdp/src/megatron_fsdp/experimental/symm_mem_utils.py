@@ -14,9 +14,13 @@
 
 """Symmetric-memory addressing helpers shared by the uneven DBuffer collectives."""
 
+import logging
+
 import torch
 import torch.distributed as dist
 import torch.distributed._symmetric_memory as symm_mem
+
+logger = logging.getLogger(__name__)
 
 _GROUP_FULL_LSA: dict[str, bool] = {}
 
@@ -58,5 +62,11 @@ def group_has_full_lsa_coverage(tensor: torch.Tensor, group: dist.ProcessGroup) 
         return cached
     handle = symm_mem.rendezvous(tensor, group=group_name)
     full_lsa = _has_full_lsa_coverage(handle)
+    if not full_lsa and dist.get_rank() == 0:
+        logger.warning(
+            "Process group %s does not have full LSA coverage; falling back to standard "
+            "NCCL collectives for uneven symmetric-memory operations.",
+            getattr(group, "group_desc", None) or group_name,
+        )
     _GROUP_FULL_LSA[group_name] = full_lsa
     return full_lsa
