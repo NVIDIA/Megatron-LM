@@ -20,7 +20,6 @@ from megatron.core.distributed.fsdp.src.megatron_fsdp.experimental import (
     FsdpContext,
     GradientFinalizationMode,
     Placements,
-    PrefetchOrder,
     RuntimePolicy,
     SchedulePolicy,
     fully_shard,
@@ -118,11 +117,7 @@ def test_recorded_execution_order(distributed_setup):
     )
     model = Model().to(device)
     unsharded_weights = {layer: layer.weight for layer in model.children()}
-    with fully_shard_context(
-        FsdpContext(
-            device=device, runtime_policy=RuntimePolicy(prefetch_order=PrefetchOrder.RECORDED)
-        )
-    ) as context:
+    with fully_shard_context(FsdpContext(device=device)) as context:
         for layer in model.children():
             fully_shard(layer, mesh, placements)
         fully_shard(model, mesh, placements)
@@ -174,15 +169,12 @@ def test_recorded_execution_order(distributed_setup):
         torch.testing.assert_close(grad, torch.full_like(grad, 12.0))
 
 
-@pytest.mark.parametrize("prefetch_order", [PrefetchOrder.REGISTRATION, PrefetchOrder.RECORDED])
-def test_repeated_evaluation_between_training_steps(distributed_setup, prefetch_order):
+def test_repeated_evaluation_between_training_steps(distributed_setup):
     """Repeated evaluation must leave the training execution order ready for backward."""
     device = distributed_setup.device
     mesh = init_device_mesh(device.type, (distributed_setup.world_size,))
     model = MultiChildModel(dim=16, num_children=2).to(device)
-    with fully_shard_context(
-        FsdpContext(device=device, runtime_policy=RuntimePolicy(prefetch_order=prefetch_order))
-    ):
+    with fully_shard_context(FsdpContext(device=device)):
         for layer in model.layers:
             fully_shard(layer, mesh, _default_placements())
         fully_shard(model, mesh, _default_placements())
@@ -200,31 +192,6 @@ def test_repeated_evaluation_between_training_steps(distributed_setup, prefetch_
     model.zero_grad(set_to_none=True)
     model(inputs).sum().backward()
     assert all(parameter.grad is not None for parameter in model.parameters())
-
-
-def test_registration_order_rejects_reordered_execution(distributed_setup):
-    """Execution must follow registration order when recording is disabled."""
-
-    class Model(nn.Module):
-        def __init__(self):
-            super().__init__()
-            self.first = nn.Linear(4, 4, bias=False)
-            self.second = nn.Linear(4, 4, bias=False)
-
-        def forward(self, x):
-            return self.first(self.second(x))
-
-    device = distributed_setup.device
-    mesh = init_device_mesh(device.type, (distributed_setup.world_size,))
-    model = Model().to(device)
-    runtime_policy = RuntimePolicy(prefetch_order=PrefetchOrder.REGISTRATION)
-    with fully_shard_context(FsdpContext(device=device, runtime_policy=runtime_policy)):
-        for layer in model.children():
-            fully_shard(layer, mesh, _default_placements())
-        fully_shard(model, mesh, _default_placements())
-
-    with pytest.raises(RuntimeError, match="diverged from the expected execution order"):
-        model(torch.ones(2, 4, device=device))
 
 
 @pytest.mark.parametrize("overlap_allgather_reduction", [False, True])

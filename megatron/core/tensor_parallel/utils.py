@@ -1,14 +1,19 @@
 # Copyright (c) 2022, NVIDIA CORPORATION. All rights reserved.
 
-from typing import List, Sequence
+from typing import TYPE_CHECKING, List, Sequence
 
 import torch
 
 from megatron.core.utils import (
     divide,
+    get_pg_rank,
+    get_pg_size,
     get_tensor_model_parallel_group_if_none,
     is_torch_min_version,
 )
+
+if TYPE_CHECKING:
+    from megatron.core.process_groups_config import ProcessGroupCollection
 
 try:
     if is_torch_min_version("1.13.0"):
@@ -17,6 +22,89 @@ try:
         dist_all_gather_func = torch.distributed._all_gather_base
 except Exception:
     dist_all_gather_func = torch.distributed._all_gather_base
+
+
+def tp_partition_dim(p: torch.Tensor) -> int | None:
+    """Return the dimension split across TP ranks, or None for a replicated parameter.
+
+    Transformer Engine can set ``partition_dim=0`` on replicated weights, so the
+    dimension is meaningful only when ``tensor_model_parallel`` is set.
+    """
+    if not getattr(p, "tensor_model_parallel", False):
+        return None
+    dim = getattr(p, "partition_dim", None)
+    return int(dim) if dim is not None and dim >= 0 else None
+
+
+def is_expert_parameter(param: torch.Tensor) -> bool:
+    """Use the expert topology before and after the optimizer sets the expert_tp tag."""
+    return bool(getattr(param, "expert_tp", False) or not getattr(param, "allreduce", True))
+
+
+def get_parameter_shard_groups(
+    param: torch.Tensor, pg_collection: "ProcessGroupCollection"
+) -> tuple[torch.distributed.ProcessGroup | None, torch.distributed.ProcessGroup | None]:
+    """Return the TP and GTP-remat groups that shard the parameter, None for replicated axes."""
+    if pg_collection is None:
+        raise ValueError("Parameter sharding requires an explicit ProcessGroupCollection")
+    is_expert = is_expert_parameter(param)
+    tp_group = gtp_group = None
+    if tp_partition_dim(param) is not None:
+        tp_group = pg_collection.expt_tp if is_expert else pg_collection.tp
+        if tp_group is None:
+            raise RuntimeError("Missing TP group for a tensor-parallel parameter")
+    if getattr(param, "is_gtp_weight_remat", False):
+        gtp_group = pg_collection.expt_gtp_remat if is_expert else pg_collection.gtp_remat
+        if gtp_group is None:
+            raise RuntimeError("Missing GTP-remat group for a GTP-sharded parameter")
+    return tp_group, gtp_group
+
+
+def logical_matrix_rows(param: torch.Tensor, pg_collection: "ProcessGroupCollection") -> int:
+    """Return the number of non-padding rows in this rank's matrix shard."""
+    _, gtp_group = get_parameter_shard_groups(param, pg_collection)
+    return _unpadded_rows(param, gtp_group)
+
+
+def _unpadded_rows(param: torch.Tensor, gtp_group: torch.distributed.ProcessGroup | None) -> int:
+    rows = param.shape[0]
+    if gtp_group is None:
+        return rows
+    logical_rows = rows * get_pg_size(gtp_group) - getattr(param, "pad_length", 0)
+    return max(0, min(rows, logical_rows - get_pg_rank(gtp_group) * rows))
+
+
+def logical_frobenius_norm(
+    tensor: torch.Tensor, param: torch.Tensor, pg_collection: "ProcessGroupCollection"
+) -> torch.Tensor:
+    """Compute the FP32 Frobenius norm of a tensor with the same shard layout as param."""
+    return logical_frobenius_inner_product(tensor, tensor, param, pg_collection).sqrt()
+
+
+def logical_frobenius_inner_product(
+    lhs: torch.Tensor,
+    rhs: torch.Tensor,
+    param: torch.Tensor,
+    pg_collection: "ProcessGroupCollection",
+) -> torch.Tensor:
+    """Sum the FP32 inner product over unique shards of param, excluding GTP padding."""
+    tp_group, gtp_group = get_parameter_shard_groups(param, pg_collection)
+    rows = _unpadded_rows(param, gtp_group)
+    inner_product = (lhs[:rows].float() * rhs[:rows].float()).sum()
+    # A group shared by both axes must contribute only once.
+    for group in (tp_group, gtp_group if gtp_group is not tp_group else None):
+        if get_pg_size(group) <= 1:
+            continue
+        reduction_input = inner_product
+        if inner_product.device.type == "cpu" and torch.distributed.get_backend(group) == "nccl":
+            reduction_input = inner_product.to(
+                device=torch.device("cuda", torch.cuda.current_device())
+            )
+        torch.distributed.all_reduce(
+            reduction_input, op=torch.distributed.ReduceOp.SUM, group=group
+        )
+        inner_product = reduction_input.to(device=lhs.device)
+    return inner_product
 
 
 def split_tensor_along_last_dim(

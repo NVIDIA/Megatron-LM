@@ -194,11 +194,39 @@ def test_moe_backend_arguments():
     parser = ArgumentParser()
     add_megatron_arguments(parser)
     args = parser.parse_args([])
-    # Unset on the CLI; TransformerConfig picks flex for MoE models.
+    # TransformerConfig picks the dispatcher based on expert parallelism.
     assert args.moe_token_dispatcher_type is None
     assert args.moe_grouped_gemm is True
     assert parser.parse_args(["--moe-grouped-gemm"]).moe_grouped_gemm is True
     assert parser.parse_args(["--no-moe-grouped-gemm"]).moe_grouped_gemm is False
+
+
+@pytest.mark.parametrize("optimizer", ["muon_h", "muon_ht"])
+def test_hyperball_cli_overrides_only_configure_optimizer(monkeypatch, optimizer):
+    args = _minimal_training_args(
+        monkeypatch,
+        flags=(
+            "--optimizer",
+            optimizer,
+            "--weight-decay",
+            "0",
+            "--muon-h-radius",
+            "2.5",
+            "--muon-h-eps",
+            "1e-12",
+        ),
+    )
+    validate_args(args)
+    cfg = pretrain_cfg_container_from_args(args)
+    assert cfg.optimizer.optimizer == optimizer
+    assert cfg.optimizer.muon_h_radius == 2.5
+    assert cfg.optimizer.muon_h_eps == 1e-12
+    assert not any(name.startswith("muon_h_") for name in vars(cfg.model.transformer))
+
+
+def test_fake_process_group_accepts_single_rank_moe(monkeypatch):
+    args = _minimal_training_args(monkeypatch, flags=("--num-experts", "2", "--fake-process-group"))
+    validate_args(args)
 
 
 def test_no_megatron_fsdp_padded_shards_flag_reaches_ddp_config():

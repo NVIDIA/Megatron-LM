@@ -44,6 +44,7 @@ from megatron.core.ssm.utils import _split_tensor_factory, _validate_dynamic_cp_
 from megatron.core.tensor_parallel import get_cuda_rng_tracker
 from megatron.core.tensor_parallel.gtp_api import HAVE_GTP
 from megatron.core.transformer import TransformerConfig
+from megatron.core.transformer.layer_interface import AuxInputs
 from megatron.core.transformer.module import MegatronModule, TwoStageAttentionLayer
 from megatron.core.transformer.spec_utils import ModuleSpec, build_module
 from megatron.core.transformer.utils import (
@@ -803,22 +804,29 @@ class MambaMixer(SSMDynamicInferenceMixin, MegatronModule, TwoStageAttentionLaye
     def forward_pre_attn_and_core_attn(
         self,
         hidden_states,
+        inference_context=None,
         *,
+        inference_params: Optional[BaseInferenceContext] = None,
         packed_seq_params: Optional[PackedSeqParams] = None,
-        packed_sequence_cp_metadata=None,
     ):
         """Run the training pre-attention and core-attention stage."""
+        inference_context = deprecate_inference_params(inference_context, inference_params)
         assert (
-            packed_sequence_cp_metadata is None
-        ), "MambaMixer does not support packed-sequence chunkwise CP metadata."
-        assert (
-            not InferenceMode.is_active()
+            inference_context is None and not InferenceMode.is_active()
         ), "Two-stage mixer execution does not support inference."
         return self._mamba_chunk(hidden_states, packed_seq_params=packed_seq_params)
 
     def forward_post_core_attn(self, y):
         """Apply the Mamba output projection to an SSM output tensor."""
         return self._out_proj(y, self._use_batch_first_ssm(inference_mode=False))
+
+    def _call_with_aux_inputs(self, forward, hidden_states: torch.Tensor, aux_inputs: AuxInputs):
+        """Pass inference state and packed sequence boundaries to the Mamba mixer."""
+        return forward(
+            hidden_states,
+            inference_context=aux_inputs.inference_context,
+            packed_seq_params=aux_inputs.packed_seq_params,
+        )
 
     def forward(
         self,

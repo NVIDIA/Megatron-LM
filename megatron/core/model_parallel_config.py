@@ -105,8 +105,9 @@ class ModelParallelConfig:
 
     gtp_storage_placement: Literal["row_shard", "whole_matrix"] = "row_shard"
     """GTP weight storage placement: ``row_shard`` splits every matrix by rows across
-    GTP ranks; ``whole_matrix`` stores complete matrices on a single owner rank (currently
-    applied to routed-expert grouped weights)."""
+    GTP ranks; ``whole_matrix`` stores complete matrices on owner ranks. Currently,
+    ``whole_matrix`` applies only to routed-expert grouped weights across EGTP ranks;
+    dense GTP weights remain row-sharded."""
 
     tensor_parallel_num_sequence_shards: Optional[int] = None
     """Number of sequence partitions within a TP x GTP_remat weight-sharding group.
