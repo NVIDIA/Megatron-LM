@@ -188,4 +188,10 @@ triage:sync_branches:
     - if: *sync_schedule
       when: on_failure
   script:
-    - python tests/test_utils/python_scripts/notify_branch_sync.py
+    - >-
+      python tests/test_utils/python_scripts/notify_slack.py
+      --channel "${MCORE_SYNC_ALERT_CHANNEL_ID:?Missing sync alert channel}"
+      --message ":warning: Megatron-LM GitHub to GitLab sync failed after retries.
+      GitLab branches may be stale.
+      <${CI_PIPELINE_URL}|Check the sync pipeline> and verify the GitLab push token if authentication failed."
+      --deduplicate-scheduled-failures
