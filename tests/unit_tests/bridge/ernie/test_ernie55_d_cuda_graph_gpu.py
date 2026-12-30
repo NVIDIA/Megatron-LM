@@ -1,0 +1,585 @@
+# Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# Copyright (c) 2026, NVIDIA CORPORATION.  All rights reserved.
+# Adapted from https://github.com/jingqiny-99/Megatron-Bridge/blob/80890a212a6e7ed76d42721323967a1c22e3cfcd/tests/unit_tests/models/ernie/test_ernie55_d_cuda_graph_gpu.py
+# Source license: Apache-2.0.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""Validate D-layer and shared MTP CUDA graph replay on four GPUs at CP2 and CP4.
+
+Compare gradients against eager, check fallback on changed document boundaries and
+exercise RoPE cache eviction. Set ERNIE55_GPU_STRICT=1 to require all dependencies."""
+
+from __future__ import annotations
+
+import contextlib
+import dataclasses
+import logging
+import os
+import time
+
+import pytest
+import torch
+
+from tests.unit_tests.bridge.ernie.ernie55_test_utils import (
+    GraphRecord,
+    assert_all_ranks,
+    capture_graphs,
+    compare_graph_tensors,
+    compare_mhc_graph_tensors,
+    eager_wrappers,
+    graph_model_config,
+    graph_row,
+    missing_graph_dependencies,
+    release_graphs,
+    run_graph_wrapper,
+    skip_unavailable_gpu,
+)
+from tests.unit_tests.test_utilities import Utils
+
+logger = logging.getLogger(__name__)
+
+_STRICT = os.environ.get("ERNIE55_GPU_STRICT") == "1"
+_WORLD_SIZE = 4
+
+pytestmark = [
+    pytest.mark.unit,
+    pytest.mark.run_only_on("GPU"),
+    pytest.mark.skipif(
+        not torch.cuda.is_available() and not _STRICT,
+        reason="the ERNIE 5.5 CUDA graph GPU tests need CUDA devices",
+    ),
+]
+
+_LOCAL_ROWS = 1024
+_STREAMS = 4
+_VOCAB = 512
+_SEED = 1234
+
+# MoE layers of the SD-MTP model (test_ernie55_stack_gpu.py's, at EP = 1).
+_MOE = dict(
+    num_moe_experts=8,
+    moe_router_topk=2,
+    moe_ffn_hidden_size=256,
+    moe_shared_expert_intermediate_size=256,
+    moe_grouped_gemm=True,
+    moe_router_score_function="sigmoid",
+    moe_router_enable_expert_bias=True,
+    moe_router_bias_update_rate=1e-4,
+    moe_router_load_balancing_type="none",
+    moe_aux_loss_coeff=0.0,
+    moe_router_dtype="fp32",
+    moe_token_dispatcher_type="alltoall",
+)
+
+
+def _device() -> torch.device:
+    return torch.device("cuda", torch.cuda.current_device())
+
+
+@contextlib.contextmanager
+def _nvtx(label: str):
+    """An NVTX range named ``dgraph <label>`` for nsys timelines of the suite (no cost without a profiler)."""
+    torch.cuda.nvtx.range_push(f"dgraph {label}")
+    try:
+        yield
+    finally:
+        torch.cuda.nvtx.range_pop()
+
+
+def _timed(label: str, function, *args):
+    """``function(*args)`` in an NVTX range, between device synchronizations; returns (result, wall time in ms)."""
+    torch.cuda.synchronize()
+    start = time.perf_counter()
+    with _nvtx(label):
+        result = function(*args)
+        torch.cuda.synchronize()
+    return result, 1e3 * (time.perf_counter() - start)
+
+
+@dataclasses.dataclass
+class _Setup:
+    cp: int
+    cp_group: object
+    cp_rank: int
+    pg_collection: object
+
+
+@pytest.fixture(scope="module")
+def distributed():
+    """Share the test session's default process group and run capture on a side stream."""
+    missing = missing_graph_dependencies(_WORLD_SIZE, require_hadamard=True)
+    if missing:
+        skip_unavailable_gpu(
+            "the ERNIE 5.5 D-layer CUDA graph GPU tests need " + "; ".join(missing)
+        )
+    # Recreating WORLD in another module can reuse stale rendezvous keys. The
+    # session fixture in tests/unit_tests/conftest.py tears it down after all modules.
+    Utils.initialize_distributed()
+    # Eager AccumulateGrad nodes and graph capture must share a non-default stream.
+    # A backward wait on the legacy default stream fails during CUDA graph capture.
+    with torch.cuda.stream(torch.cuda.Stream()):
+        yield
+
+
+@pytest.fixture(scope="module", params=[2, 4], ids=["cp2", "cp4"])
+def cp_setup(request, distributed):
+    """Megatron-Core's model-parallel state at TP = PP = EP = 1 and the parametrized CP size."""
+    from megatron.core import parallel_state
+    from megatron.core.process_groups_config import ProcessGroupCollection
+
+    cp = request.param
+    try:
+        Utils.initialize_model_parallel(context_parallel_size=cp)
+        yield _Setup(
+            cp=cp,
+            cp_group=parallel_state.get_context_parallel_group(),
+            cp_rank=parallel_state.get_context_parallel_rank(),
+            pg_collection=ProcessGroupCollection.use_mpu_process_groups(),
+        )
+    finally:
+        Utils.destroy_model_parallel()
+
+
+@pytest.fixture(autouse=True)
+def _fresh_state(request):
+    from megatron.bridge.models.ernie.modeling_ernie55 import cuda_graph
+    from megatron.core.transformer.experimental_attention_variant import dsa
+    from megatron.core.transformer.multi_token_prediction import MTPLossLoggingHelper
+
+    def reset() -> None:
+        dsa.DSAIndexerLossLoggingHelper.tracker.clear()
+        dsa.DSAIndexerLossAutoScaler.main_loss_backward_scale = None
+        MTPLossLoggingHelper.tracker.clear()
+        cuda_graph._WARNED_FALLBACKS.clear()
+
+    reset()
+    with _nvtx(request.node.name):
+        yield
+    reset()
+
+
+def _build(setup: _Setup, *, pattern: str, seed: int = _SEED, **overrides):
+    """An ERNIE 5.5 model of ``pattern`` with D-layer graphs, weights equal over the CP group, tracker initialized."""
+    import torch.distributed as dist
+    import torch.nn.functional as F
+
+    from megatron.bridge.models.ernie.ernie55_config import Ernie55TransformerConfig
+    from megatron.bridge.models.ernie.modeling_ernie55 import (
+        Ernie55HybridModel,
+        ernie55_hybrid_stack_spec,
+    )
+    from megatron.core.tensor_parallel.random import model_parallel_cuda_manual_seed
+    from megatron.core.transformer.experimental_attention_variant.dsa_logging import (
+        initialize_dsa_metric_tracker,
+    )
+
+    main_pattern, *mtp_patterns = pattern.split("/")
+    values = graph_model_config(local_rows=_LOCAL_ROWS, streams=_STREAMS)
+    values.update(
+        thd_max_packed_sequences=1,
+        ernie_graph_d_layers=True,
+        num_layers=len(main_pattern),
+        csa_compress_ratios=[0] * len(main_pattern + "".join(mtp_patterns)),
+        context_parallel_size=setup.cp,
+        activation_func=F.silu,
+    )
+    if mtp_patterns:
+        values.update(
+            _MOE,
+            mtp_num_layers=len(mtp_patterns),
+            ernie_mtp_shared_last_layer=True,
+            ernie_per_row_loss=True,
+        )
+    values.update(overrides)
+    config = Ernie55TransformerConfig(**values)
+    config.finalize()
+    torch.manual_seed(seed)
+    model_parallel_cuda_manual_seed(seed, te_rng_tracker=True, force_reset_rng=True)
+    model = Ernie55HybridModel(
+        config=config,
+        hybrid_stack_spec=ernie55_hybrid_stack_spec(config),
+        vocab_size=_VOCAB,
+        max_sequence_length=_LOCAL_ROWS * setup.cp,
+        hybrid_layer_pattern=pattern,
+        position_embedding_type="none",
+    )
+    model = model.to(_device()).train()
+    generator = torch.Generator(device=_device()).manual_seed(seed + 1)
+    source = dist.get_global_rank(setup.cp_group, 0)
+    with torch.no_grad():
+        for name, param in model.named_parameters():
+            # Move the sinks and the VHA factors away from their init so the comparison exercises them.
+            if name.endswith(("attn_sink", "vha_postmix_u", "vha_postmix_v")):
+                std = 1.0 if name.endswith("attn_sink") else 0.3
+                param.copy_(
+                    std * torch.randn(param.shape, generator=generator, device=param.device)
+                )
+            dist.broadcast(param.data, src=source, group=setup.cp_group)
+    dsa_tracker_reset()
+    initialize_dsa_metric_tracker([model], setup.pg_collection)
+    return model
+
+
+def dsa_tracker_reset() -> None:
+    from megatron.core.transformer.experimental_attention_variant import dsa
+
+    dsa.DSAIndexerLossLoggingHelper.tracker.clear()
+
+
+def _batch(setup: _Setup, lengths: tuple[int, ...], *, seed: int):
+    """A packed row of documents of ``lengths`` tokens, built as ``ernie55_step`` builds it; this rank's rows."""
+    from megatron.bridge.models.ernie.ernie55_context_parallel import (
+        IGNORE_LABEL,
+        build_ernie55_thd_cp_batch,
+    )
+
+    generator = torch.Generator().manual_seed(seed)
+    samples = []
+    for length in lengths:
+        tokens = torch.randint(1, _VOCAB, (length,), generator=generator)
+        labels = tokens.roll(-1)
+        labels[-1] = IGNORE_LABEL
+        samples.append((tokens, labels))
+    return build_ernie55_thd_cp_batch(
+        samples,
+        pad_token_id=0,
+        cp_group=setup.cp_group,
+        cp_partition_mode="contiguous",
+        device=_device(),
+    )
+
+
+def _two_document_lengths(setup: _Setup, fraction: float) -> tuple[int, int]:
+    total, multiple = _LOCAL_ROWS * setup.cp, 2 * setup.cp
+    first = max(multiple, round(total * fraction / multiple) * multiple)
+    return first, total - first
+
+
+def _run_wrapper(wrapper, hidden, grad_output, params):
+    from megatron.core.transformer.experimental_attention_variant import dsa
+
+    tracker = dsa.DSAIndexerLossLoggingHelper.tracker
+    tracker["values"].zero_()
+    tensors = run_graph_wrapper(wrapper, hidden, grad_output, params)
+    tensors["indexer_loss"] = tracker["values"].detach().clone()
+    return tensors
+
+
+def _report(label: str, **metrics) -> None:
+    import torch.distributed as dist
+
+    text = ", ".join(
+        f"{k}={v:.6g}" if isinstance(v, float) else f"{k}={v}" for k, v in metrics.items()
+    )
+    logger.info("[ernie55-d-cuda-graph-gpu rank %d] %s: %s", dist.get_rank(), label, text)
+
+
+def _graph_against_eager(
+    setup: _Setup,
+    wrapper,
+    captured: GraphRecord,
+    params,
+    *,
+    seed: int,
+    label: str,
+    expect_replay: bool = True,
+) -> list[str]:
+    """Compare replay or fallback with eager, checking graph usage on every invocation."""
+    hidden, grad_output = graph_row(setup, wrapper, seed=seed)
+    failures = []
+
+    def run(candidate):
+        before = len(captured.replays)
+        with contextlib.nullcontext() if candidate else eager_wrappers(wrapper):
+            tensors = _run_wrapper(wrapper, hidden, grad_output, params)
+        expected = int(candidate and expect_replay)
+        actual = len(captured.replays) - before
+        if actual != expected:
+            failures.append(f"{label}: expected {expected} graph calls, got {actual}")
+        return tensors
+
+    graph, graph_ms = _timed(f"{label}: candidate", run, True)
+    eager, eager_ms = _timed(f"{label}: eager", run, False)
+    rerun = run(False)
+    _report(label, candidate_ms=graph_ms, eager_ms=eager_ms)
+
+    # Hopper's atomic sparse backward can nearly cancel a local scalar gradient.
+    # Use the same paired local and CP-sum checks for replay and fallback.
+    return failures + compare_mhc_graph_tensors(
+        graph,
+        eager,
+        rerun,
+        run_candidate=lambda: run(True),
+        run_reference=lambda: run(False),
+        cp_group=setup.cp_group,
+        label=label,
+        report=_report,
+    )
+
+
+def _set_indexer_loss_scale(*, cp_size: int, num_microbatches: int) -> None:
+    """Megatron-Core's schedule publishes the indexer-loss scale (size 1, ``cp_size / num_microbatches``)."""
+    from tests.unit_tests.bridge.ernie.test_ernie55_d_cuda_graph import _publish_indexer_loss_scale
+
+    _publish_indexer_loss_scale(_device(), cp_size=cp_size, num_microbatches=num_microbatches)
+
+
+def test_d_graph_matches_eager(cp_setup):
+    """D1: the SFT recipe's shape, one document over the whole row, with the indexer loss."""
+    model = _build(cp_setup, pattern="D-")
+    wrapper = model.decoder.layers[0]
+    from megatron.bridge.models.ernie.modeling_ernie55 import Ernie55DHyperConnectionHybridLayer
+
+    assert type(wrapper) is Ernie55DHyperConnectionHybridLayer, type(wrapper).__name__
+    params = _batch(cp_setup, (_LOCAL_ROWS * cp_setup.cp,), seed=3).packed_seq_params
+    (captured,) = capture_graphs(cp_setup, [wrapper], track_indexer=True)
+    failures = []
+    try:
+        # After the capture, as the schedule does after a forward (0.5 = CP 1 x 1 / 2 micro-batches): a graph that
+        # baked in the scale's value would double the indexer gradients.
+        _set_indexer_loss_scale(cp_size=1, num_microbatches=2)
+        for seed in (11, 12):
+            failures += _graph_against_eager(
+                cp_setup,
+                wrapper,
+                captured,
+                params,
+                seed=seed,
+                label=f"D1 CP{cp_setup.cp}, row {seed}",
+            )
+    finally:
+        release_graphs([wrapper], [captured])
+    assert_all_ranks(failures, f"D1 graph vs eager at CP = {cp_setup.cp}")
+
+
+def test_d_graph_falls_back_for_other_compositions(cp_setup):
+    """D2: a two-document row runs eagerly and matches eager execution; the captured composition still replays."""
+    model = _build(cp_setup, pattern="D-")
+    wrapper = model.decoder.layers[0]
+    one = _batch(cp_setup, (_LOCAL_ROWS * cp_setup.cp,), seed=3).packed_seq_params
+    two = _batch(cp_setup, _two_document_lengths(cp_setup, 0.37), seed=4).packed_seq_params
+    (captured,) = capture_graphs(cp_setup, [wrapper], track_indexer=True)
+    failures = []
+    try:
+        failures += _graph_against_eager(
+            cp_setup,
+            wrapper,
+            captured,
+            two,
+            seed=31,
+            label=f"D2 CP{cp_setup.cp} two documents, eager fallback",
+            expect_replay=False,
+        )
+        failures += _graph_against_eager(
+            cp_setup,
+            wrapper,
+            captured,
+            one,
+            seed=32,
+            label=f"D2 CP{cp_setup.cp} one document after a fallback",
+        )
+    finally:
+        release_graphs([wrapper], [captured])
+    assert_all_ranks(failures, f"D2 fallback at CP = {cp_setup.cp}")
+
+
+def _contribution_recorder(shared: dict[int, str], store: dict[str, list[torch.Tensor]]):
+    """``wrap`` for capture_graphs: record each shared parameter's gradient as TE's ``Graphed`` node returns it."""
+
+    def wrap(wrapper, graph):
+        def call(*args, **kwargs):
+            outputs = graph(*args, **kwargs)
+            first = outputs[0] if isinstance(outputs, (tuple, list)) else outputs
+            node = first.grad_fn
+            positions = {
+                index: shared[id(function.variable)]
+                for index, (function, _) in enumerate(node.next_functions)
+                if function is not None and id(getattr(function, "variable", None)) in shared
+            }
+
+            def hook(grad_inputs, grad_outputs):
+                assert len(grad_inputs) == len(node.next_functions), (
+                    len(grad_inputs),
+                    len(node.next_functions),
+                )
+                for index, name in positions.items():
+                    if grad_inputs[index] is not None:
+                        store.setdefault(name, []).append(grad_inputs[index].detach().clone())
+
+            node.register_hook(hook)
+            return outputs
+
+        return call
+
+    return wrap
+
+
+@pytest.mark.parametrize("mtp_graphs", [True, False], ids=["mtp-graphed", "mtp-eager"])
+def test_mtp_shared_gradients(cp_setup, mtp_graphs):
+    """D3: SD-MTP's shared parameters get the eager summed gradient with the D layers graphed."""
+    from megatron.core.transformer.experimental_attention_variant import dsa
+    from megatron.core.transformer.multi_token_prediction import MTPLossAutoScaler
+
+    try:
+        model = _build(
+            cp_setup,
+            pattern="D-DE/DE",
+            deterministic_mode=True,
+            dsa_indexer_loss_coeff=0.0,
+            ernie_graph_mtp_layers=mtp_graphs,
+        )
+    except Exception as error:  # noqa: BLE001 - name what this environment lacks
+        skip_unavailable_gpu(
+            f"the deterministic SD-MTP model does not build here: {type(error).__name__}: {error}"
+        )
+    decoder_d = [model.decoder.layers[0], model.decoder.layers[2]]
+    mtp_d = model.mtp.layers[0].mtp_model_layer.layers[0]
+    wrappers = decoder_d + ([mtp_d] if mtp_graphs else [])
+    names = {id(param): name for name, param in model.named_parameters()}
+    shared = {id(param): names[id(param)] for param in mtp_d.parameters()}
+    assert set(shared) <= {
+        id(param) for param in decoder_d[1].parameters()
+    }, "the MTP D layer shares nothing"
+    batch = _batch(cp_setup, (_LOCAL_ROWS * cp_setup.cp,), seed=5)
+    MTPLossAutoScaler.set_loss_scale(torch.tensor(1.0, device=_device()))
+
+    def run() -> dict[str, torch.Tensor]:
+        model.zero_grad(set_to_none=True)
+        dsa.DSAIndexerLossLoggingHelper.clean_loss_in_tracker(preserve_groups=True)
+        losses = model(
+            input_ids=batch.tokens,
+            position_ids=batch.position_ids,
+            attention_mask=None,
+            labels=batch.labels.clamp(min=0),
+            loss_mask=batch.loss_mask,
+            packed_seq_params=batch.packed_seq_params,
+        )
+        (losses.float() * batch.loss_mask).sum().backward()
+        tensors = {"losses": losses.detach().float().clone()}
+        tensors.update(
+            {
+                name: param.grad.detach().clone()
+                for name, param in model.named_parameters()
+                if param.grad is not None
+            }
+        )
+        return tensors
+
+    label = f"D3 CP{cp_setup.cp} {'MTP graphed' if mtp_graphs else 'MTP eager'}"
+    try:
+        eager, eager_ms = _timed(f"{label}: eager model", run)
+        rerun, _ = _timed(f"{label}: eager model again", run)
+    except RuntimeError as error:
+        if "deterministic" in str(error):
+            skip_unavailable_gpu(
+                f"this environment has no deterministic DSA sparse-attention backward: {error}"
+            )
+        raise
+    store: dict[str, list[torch.Tensor]] = {}
+    captured = capture_graphs(
+        cp_setup, wrappers, track_indexer=True, wrap=_contribution_recorder(shared, store)
+    )
+    failures = []
+    try:
+        graph, graph_ms = _timed(f"{label}: graphed model", run)
+        _report(f"{label}, model forward and backward", graphed_ms=graph_ms, eager_ms=eager_ms)
+        for record, wrapper in zip(captured, wrappers):
+            if len(record.replays) != 1:
+                failures.append(
+                    f"layer {wrapper.layer_number}: {len(record.replays)} replays, expected one"
+                )
+        # The mechanism: each shared gradient is exactly what the graphs returned, summed (none overwritten).
+        # Without the indexer loss no loss reaches the indexer's parameters: they get no gradient, eagerly or from the
+        # graphs, and have nothing to sum.
+        params = dict(model.named_parameters())
+        expected_users = 2 if mtp_graphs else 1
+        trained = sorted(name for name in shared.values() if name in eager)
+        if not trained:
+            failures.append("no shared parameter gets a gradient")
+        for name in sorted(shared.values()):
+            contributions = store.get(name, [])
+            if name not in eager:
+                if contributions or name in graph:
+                    failures.append(
+                        f"{name}: no eager gradient, yet {len(contributions)} graph contributions"
+                    )
+                continue
+            if len(contributions) != expected_users:
+                failures.append(
+                    f"{name}: {len(contributions)} graph contributions, expected {expected_users}"
+                )
+                continue
+            if mtp_graphs and not torch.equal(
+                params[name].grad, contributions[0] + contributions[1]
+            ):
+                failures.append(
+                    f"{name}: the gradient is not the sum of the two graphs' returned contributions"
+                )
+        failures += compare_graph_tensors(graph, eager, rerun, label, bitwise=tuple(graph))
+        reproducible = [name for name in trained if torch.equal(eager[name], rerun[name])]
+        _report(
+            label,
+            shared=len(shared),
+            shared_with_gradient=len(trained),
+            shared_bitwise_reproducible=len(reproducible),
+        )
+        if not reproducible:
+            logger.warning(
+                "%s: no shared gradient is bitwise reproducible eagerly; only the gate applies",
+                label,
+            )
+    finally:
+        release_graphs(wrappers, captured)
+    assert_all_ranks(failures, f"D3 SD-MTP shared gradients at CP = {cp_setup.cp}")
+
+
+def test_d_graph_outlives_the_shared_rope_cache(cp_setup):
+    """D4: the graph keeps reading live RoPE tables after Megatron-Core's shared RoPE cache drops them."""
+    import gc
+    import weakref
+
+    from megatron.bridge.models.ernie.modeling_ernie55 import cuda_graph
+    from megatron.core.models.common.embeddings.rotary_pos_embedding import RotaryEmbedding
+
+    model = _build(cp_setup, pattern="D-")
+    wrapper = model.decoder.layers[0]
+    params = _batch(cp_setup, (_LOCAL_ROWS * cp_setup.cp,), seed=3).packed_seq_params
+    (captured,) = capture_graphs(cp_setup, [wrapper], track_indexer=True)
+    failures = []
+    try:
+        tables = [
+            weakref.ref(table) for table in getattr(wrapper, cuda_graph._ROPE_TABLES, {}).values()
+        ]
+        if len(tables) < 2:
+            failures.append(
+                f"the capture kept {len(tables)} RoPE tables; the attention and its indexer read one each"
+            )
+        RotaryEmbedding.forward.cache_clear()
+        gc.collect()
+        torch.cuda.synchronize()
+        torch.cuda.empty_cache()
+        shape = (_LOCAL_ROWS * cp_setup.cp, 1, 1, 64)
+        garbage = [torch.full(shape, float("nan"), device=_device()) for _ in range(8)]
+        if any(ref() is None for ref in tables):
+            failures.append("a RoPE table the graph reads was freed with the shared cache")
+        label = f"D4 CP{cp_setup.cp} after the shared RoPE cache was cleared"
+        failures += _graph_against_eager(cp_setup, wrapper, captured, params, seed=51, label=label)
+        del garbage
+    finally:
+        release_graphs([wrapper], [captured])
+    if getattr(wrapper, cuda_graph._ROPE_TABLES, None) is not None:
+        failures.append("deleting the graph did not release its RoPE tables")
+    if cuda_graph._D_GRAPH_PLAN in wrapper.__dict__:
+        failures.append("deleting the graph did not release its host plan")
+    assert_all_ranks(failures, f"D4 RoPE tables at CP = {cp_setup.cp}")

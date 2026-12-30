@@ -123,7 +123,7 @@ def test_repository_gb200_mapping_respects_recipe_and_marker_filtering(monkeypat
     monkeypatch.chdir(ROOT)
     recipe = yaml.safe_load((ROOT / "tests/test_utils/recipes/gb200/unit-tests.yaml").read_text())
     buckets = [case for product in recipe["products"] for case in product["test_case"]]
-    bucket = "tests/unit_tests/**/*.py"
+    bucket = "tests/unit_tests/distributed/mfsdp_v2/**/*.py"
     assert bucket in buckets
     finder = sys.modules["find_test_cases"]
     monkeypatch.setattr(finder, "get_test_cases", lambda _: buckets)
@@ -139,6 +139,7 @@ def test_repository_gb200_mapping_respects_recipe_and_marker_filtering(monkeypat
     assert mandatory.mandatory_files(patterns, bucket, ignored) == [
         "tests/unit_tests/distributed/mfsdp_v2/test_gradient_accumulation.py",
         "tests/unit_tests/distributed/mfsdp_v2/test_mcore_dense.py",
+        "tests/unit_tests/distributed/mfsdp_v2/test_mcore_moe.py",
         "tests/unit_tests/distributed/mfsdp_v2/test_quantization.py",
         "tests/unit_tests/distributed/mfsdp_v2/test_quantized_dbuffer.py",
     ]

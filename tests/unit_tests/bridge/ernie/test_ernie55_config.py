@@ -1,3 +1,4 @@
+# Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # Copyright (c) 2026, NVIDIA CORPORATION.  All rights reserved.
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
@@ -13,6 +14,8 @@
 # limitations under the License.
 
 # Adapted from https://github.com/NVIDIA-NeMo/Megatron-Bridge/blob/cce825743d2c6f0ae46ea9cf3dce1811d90e4d6d/tests/unit_tests/models/ernie/test_ernie55_config.py
+# Source license: Apache-2.0.
+# Adapted from https://github.com/jingqiny-99/Megatron-Bridge/blob/80890a212a6e7ed76d42721323967a1c22e3cfcd/tests/unit_tests/models/ernie/test_ernie55_config.py
 # Source license: Apache-2.0.
 
 """CPU tests of the ERNIE 5.5 transformer config, the D-layer config rewrite and the D-layer guards."""
@@ -137,19 +140,51 @@ class TestErnie55TransformerConfig:
         with pytest.raises(ValueError, match="ernie_fused_ops must be a bool"):
             _config(ernie_fused_ops=value)
 
+    def test_checkpoint_topk_requires_full_recompute(self):
+        with pytest.raises(ValueError, match="requires full-layer recomputation"):
+            _config(ernie_reuse_checkpoint_topk=True)
+
+    def test_checkpoint_topk_requires_cudnn(self):
+        with pytest.raises(ValueError, match="requires dsa_kernel_backend='cudnn'"):
+            _config(
+                ernie_reuse_checkpoint_topk=True,
+                recompute_granularity="full",
+                recompute_method="uniform",
+                recompute_num_layers=1,
+            )
+
+    @pytest.mark.parametrize("value", [0, True, 2.0])
+    def test_finalize_rejects_a_muon_batch_size_that_is_not_a_positive_int(self, value):
+        with pytest.raises(
+            ValueError, match="ernie_muon_ns_batch_size must be an int of at least 1"
+        ):
+            _config(ernie_muon_ns_batch_size=value)
+
+    def test_batched_vha_mix_needs_the_bf16_contract(self):
+        with pytest.raises(ValueError, match="needs ernie_vha_bf16_mix=True"):
+            _config(ernie_vha_batched_mix=True, ernie_vha_bf16_mix=False)
+
     def test_ernie_fields_survive_per_layer_copies(self):
         config = _config(
             ernie_vha_rank=16,
             ernie_d_rotary_base=8e6,
             ernie_output_gate_fp32=True,
             ernie_fused_ops=False,
+            ernie_fused_mhc=True,
+            ernie_cp_key_gather_inverse_grad=True,
+            ernie_overlap_latent_kv_gather=True,
+            ernie_vha_batched_mix=True,
         )
         layer_config = DSALayerConfig.from_config(config)
         assert type(layer_config) is DSALayerConfig
         assert (layer_config.ernie_vha_rank, layer_config.ernie_d_rotary_base) == (16, 8e6)
         assert layer_config.ernie_output_gate_fp32 is True
+        assert layer_config.ernie_vha_batched_mix is True
         # The RoPE dispatcher reads the flag from the per-layer config it is handed.
         assert layer_config.ernie_fused_ops is False
+        assert layer_config.ernie_fused_mhc is True
+        assert layer_config.ernie_cp_key_gather_inverse_grad is True
+        assert layer_config.ernie_overlap_latent_kv_gather is True
         validate_ernie55_config(layer_config)
 
 

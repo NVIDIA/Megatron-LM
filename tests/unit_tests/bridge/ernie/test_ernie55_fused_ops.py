@@ -1,3 +1,4 @@
+# Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # Copyright (c) 2026, NVIDIA CORPORATION.  All rights reserved.
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
@@ -14,6 +15,8 @@
 
 # Adapted from https://github.com/NVIDIA-NeMo/Megatron-Bridge/blob/cce825743d2c6f0ae46ea9cf3dce1811d90e4d6d/tests/unit_tests/models/ernie/test_ernie55_fused_ops.py
 # Source license: Apache-2.0.
+# Adapted from https://github.com/jingqiny-99/Megatron-Bridge/blob/80890a212a6e7ed76d42721323967a1c22e3cfcd/tests/unit_tests/models/ernie/test_ernie55_fused_ops.py
+# Source license: Apache-2.0.
 
 """CPU tests of the ERNIE 5.5 fused-op dispatch (``ernie_fused_ops``).
 
@@ -26,6 +29,8 @@ them. Here, on CPU:
   SiTU-GLU scales they run the kernel for;
 * the dispatch conditions of every kernel: CPU tensors run the eager code bitwise, and so does every input the
   kernel does not take; inputs it takes reach it (the kernel replaced by a recorder, the device check forced);
+* the THD-CP RoPE's explicit per-row positions (the H layers' zigzag partition) reach the kernel
+  and Megatron-Core's function, and the kernel reads the same angles from them as from ``global_start``;
 * the multimax head reads the flag when it is installed.
 
 The model-level wiring (a built model's MLPs and output layer reach the kernels) is tested with the model
@@ -35,9 +40,7 @@ builders of ``test_ernie55_mhc_mtp.py``.
 from __future__ import annotations
 
 import importlib
-import subprocess
 import sys
-import textwrap
 from types import SimpleNamespace
 
 import pytest
@@ -50,7 +53,11 @@ from megatron.bridge.models.ernie.modeling_ernie55.output_layer import (
     install_ernie55_multimax,
 )
 from megatron.core import activations
-from tests.unit_tests.bridge.ernie.ernie55_test_utils import CallRecorder, isolate_fused_dispatch
+from tests.unit_tests.bridge.ernie.ernie55_test_utils import (
+    CallRecorder,
+    assert_lazy_triton_import,
+    isolate_fused_dispatch,
+)
 
 pytestmark = pytest.mark.unit
 
@@ -86,48 +93,7 @@ def _force_kernel_support(monkeypatch, dispatch) -> None:
 
 def test_fused_ops_imports_without_triton():
     """``fused_ops`` imports only PyTorch: Triton is blocked, the module loads, and defining the kernels needs it."""
-    code = textwrap.dedent("""
-        import importlib.abc
-        import importlib.util
-        import sys
-
-        # Torch may probe or import Triton during its own initialization. Test the ERNIE
-        # module's lazy dependency separately from Torch's optional-dependency handling.
-        import torch
-
-        for name in tuple(sys.modules):
-            if name == "triton" or name.startswith("triton."):
-                del sys.modules[name]
-
-
-        class BlockTriton(importlib.abc.MetaPathFinder):
-            def find_spec(self, name, path=None, target=None):
-                if name == "triton" or name.startswith("triton."):
-                    raise ImportError(f"{name} is blocked")
-                return None
-
-
-        sys.meta_path.insert(0, BlockTriton())
-        spec = importlib.util.spec_from_file_location("ernie55_fused_ops_without_triton", sys.argv[1])
-        module = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(module)
-        loaded = sorted(name for name in sys.modules if name == "triton" or name.startswith("triton."))
-        assert not loaded, loaded
-        assert module.triton is None and not module._KERNELS_LOADED
-        try:
-            module._load_kernels()
-        except ImportError:
-            pass
-        else:
-            raise AssertionError("defining the kernels must import Triton")
-        """)
-    result = subprocess.run(
-        [sys.executable, "-c", code, fused_ops.__file__],
-        capture_output=True,
-        text=True,
-        timeout=600,
-    )
-    assert result.returncode == 0, result.stderr[-4000:]
+    assert_lazy_triton_import(fused_ops.__file__)
 
 
 def test_flag_reader(dispatch):
@@ -344,6 +310,51 @@ def test_thd_cp_local_rope_dispatch_conditions(dispatch, monkeypatch):
         "thd_cp_local_rope@forward": 3,
         "thd_cp_local_rope@inverse": 1,
     }
+
+
+def test_thd_cp_local_rope_dispatch_passes_explicit_positions(dispatch, monkeypatch):
+    """Both dispatch branches must preserve the original zigzag position tensor."""
+    cp_utils = _cp_utils()
+    unfused = CallRecorder(lambda x, *args, **kwargs: x + 1)
+    monkeypatch.setattr(cp_utils, "apply_thd_cp_local_rope_unfused", unfused)
+    install_ernie55_fused_ops(SimpleNamespace(ernie_fused_ops=True))
+    rope = cp_utils.apply_thd_cp_local_rope_unfused
+    x, table, cu_seqlens = torch.zeros(10, 2, 12), torch.zeros(32, 1, 1, 4), torch.tensor([0, 32])
+    # Two zigzag chunks of five rows: positions 0-4 and 25-29 of the one document.
+    positions = torch.cat((torch.arange(5), torch.arange(25, 30)))
+    ernie = SimpleNamespace(ernie_fused_ops=True, rotary_interleaved=False)
+
+    args = (x, table, 8, 4, cu_seqlens, None)
+    assert torch.equal(rope(*args, ernie, position_ids=positions), x + 1)
+    assert unfused.calls[-1][1]["position_ids"] is positions
+    kernel = CallRecorder(lambda x, *args, **kwargs: x - 1)
+    monkeypatch.setattr(fused_ops, "fused_thd_cp_local_rope", kernel)
+    _force_kernel_support(monkeypatch, dispatch)
+    for inverse in (False, True):
+        assert torch.equal(rope(*args, ernie, inverse=inverse, position_ids=positions), x - 1)
+        kernel_args, kwargs = kernel.calls[-1]
+        assert kernel_args[5:] == (None, inverse) and kwargs["position_ids"] is positions
+    assert dispatch.FUSED_OP_CALLS == {
+        "thd_cp_local_rope@forward": 1,
+        "thd_cp_local_rope@inverse": 1,
+    }
+    assert torch.equal(rope(*args, SimpleNamespace(), position_ids=positions), x + 1)
+    assert unfused.calls[-1][1]["position_ids"] is positions and len(kernel.calls) == 2
+
+
+def test_fused_thd_cp_local_rope_rejects_ambiguous_or_misaligned_positions():
+    x = torch.randn(6, 2, 12)
+    table = torch.randn(32, 1, 1, 4)
+    cu_seqlens = torch.tensor([0, 20, 32], dtype=torch.int32)
+    positions = torch.tensor([0, 1, 2, 29, 30, 31])
+    with pytest.raises(ValueError, match="exactly one of global_start"):
+        fused_ops.fused_thd_cp_local_rope(x, table, 8, 4, cu_seqlens, 17, position_ids=positions)
+    with pytest.raises(ValueError, match="exactly one of global_start"):
+        fused_ops.fused_thd_cp_local_rope(x, table, 8, 4, cu_seqlens, None)
+    with pytest.raises(ValueError, match=r"position_ids must have shape \(6,\)"):
+        fused_ops.fused_thd_cp_local_rope(
+            x, table, 8, 4, cu_seqlens, None, position_ids=positions[:5]
+        )
 
 
 def test_thd_cp_rope_layout_fits(dispatch):

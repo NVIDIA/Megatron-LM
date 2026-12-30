@@ -1,3 +1,4 @@
+# Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # Copyright (c) 2026, NVIDIA CORPORATION.  All rights reserved.
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
@@ -13,6 +14,8 @@
 # limitations under the License.
 
 # Adapted from https://github.com/NVIDIA-NeMo/Megatron-Bridge/blob/cce825743d2c6f0ae46ea9cf3dce1811d90e4d6d/src/megatron/bridge/models/ernie/modeling_ernie55/latent_mqa_core.py
+# Source license: Apache-2.0.
+# Adapted from https://github.com/jingqiny-99/Megatron-Bridge/blob/80890a212a6e7ed76d42721323967a1c22e3cfcd/src/megatron/bridge/models/ernie/modeling_ernie55/latent_mqa_core.py
 # Source license: Apache-2.0.
 
 """Core attention of the ERNIE 5.5 D layer (``compress_ratio == -2``).
@@ -54,7 +57,9 @@ the indexer's RoPE already applied at the rows' true document positions. The cor
 * takes the global packed position of every local row from the zigzag geometry (built on the host
   from the micro-batch's prebuilt ``cu_seqlens``, cached per micro-batch);
 * all-gathers the 576-wide latent key and the indexer key over the CP group and puts them in
-  global packed order (the backward reduce-scatters the key gradients to their owners);
+  global packed order (the backward reduce-scatters the key gradients to their owners; with
+  ``ernie_cp_key_gather_inverse_grad`` it first puts them back in rank order with one gather by the
+  inverse permutation instead of ``index_select``'s zero fill and ``index_add_``);
 * evaluates the document bounds ``[d(t), t - W]``, the window and the placeholder candidate (see
   :func:`~megatron.bridge.models.ernie.modeling_ernie55.ops.ernie55_kernel_selection_ends`) in global
   coordinates, so the indices address the gathered keys;
@@ -96,7 +101,8 @@ multiplication.
 
 The fused attention's selection and key lists:
 
-* At CP = 1 the attention's top-k is the reference implementation's own: its cuDNN
+* At CP = 1 an explicit ``dsa_indexer_topk_tie_break`` uses the cuDNN hook's selection for
+  both attention and indexer loss. By default, attention follows the reference implementation's cuDNN
   ``indexer_forward_wrapper`` call on 512-row chunks (with ``q_causal_offsets``), the remote
   bounds as a ``-inf`` mask and ``torch.topk``, which leaves the keys in descending score order.
   FlashMLA gets ``[top-k | window]`` rows without their all-invalid 128-key blocks
@@ -107,7 +113,8 @@ The fused attention's selection and key lists:
   (``PACKED_THD_GENERAL`` for packed THD rows, ``UNFUSED_BOUNDS`` otherwise); its top-k only feeds
   the loss. (A pack with tail rows past ``cu_seqlens[-1]``, which only hand-built inputs have, keeps
   ``UNFUSED_BOUNDS``, because the packed plan would leave the tail rows out of the last document.)
-* At CP > 1 the hooks' top-k (sorted by key id) goes to FlashMLA in compacted
+* At CP > 1, enabling ``ernie_dsa_preserve_cp_key_slots`` retains interior remote-key padding before the
+  window. By default the hooks' top-k (sorted by key id) goes to FlashMLA in compacted
   ``[top-k | window]`` lists with per-row lengths, the format Megatron-Core DSA uses at
   ``d_qk = 576``.
 
@@ -120,7 +127,7 @@ right. The core therefore calls the loss hook once per sample when ``b > 1``; TH
 ``b = 1`` and take one call.
 
 Known performance cliffs on the fused path (measure them with Megatron Bridge's
-``examples/models/ernie55/benchmark_d_layer_indexer.py``):
+``examples/bridge/ernie55/benchmark_d_layer_indexer.py``):
 
 * Indexer scoring of SBHD batches. Without packed metadata, ERNIE's remote bounds are neither
   causal nor reconstructible, so the loss hook scores them with Megatron-Core's generic
@@ -408,6 +415,10 @@ def _check_fused_attention_inputs(query: Tensor, key: Tensor) -> None:
         )
 
 
+def _get_key_heads(key_heads: Tensor | Callable[[], Tensor]) -> Tensor:
+    return key_heads() if callable(key_heads) else key_heads
+
+
 class _FlashMLASinkGradFallback(torch.autograd.Function):
     """FlashMLA sparse forward with a sink, cuDNN backward with an analytic sink gradient.
 
@@ -431,7 +442,9 @@ class _FlashMLASinkGradFallback(torch.autograd.Function):
     With Megatron-Core dev, a deterministic backward is requested through Megatron-Core's
     ``_deterministic_sparse_bwd_kwargs`` (``deterministic_mode`` or
     ``torch.use_deterministic_algorithms``); it raises at the first backward when the GPU, the
-    cuDNN frontend (>= 1.28) or the head count cannot provide one.
+    cuDNN frontend (>= 1.28) or the head count cannot provide one. ``cuda_graph`` requests its
+    workspace in CUDA-graph mode, as the native path does through ``csa_sparse_attn``: Megatron-Core
+    keeps one deterministic workspace per device and rejects callers that mix the two modes.
     """
 
     @staticmethod
@@ -445,6 +458,8 @@ class _FlashMLASinkGradFallback(torch.autograd.Function):
         softmax_scale: float,
         d_v: int,
         deterministic: bool,
+        cuda_graph: bool = False,
+        backward_owners: context_parallel.ContiguousBackwardOwners | None = None,
     ) -> Tensor:
         """Run FlashMLA with the sink in the denominator; save tensors for backward."""
         pad = -topk_idxs.size(-1) % _DSA_FLASH_MLA_TOPK_ALIGNMENT
@@ -466,12 +481,19 @@ class _FlashMLASinkGradFallback(torch.autograd.Function):
         ctx.save_for_backward(q, kv, attn_sink, backward_idxs, topk_length, out, lse)
         ctx.softmax_scale = softmax_scale
         ctx.deterministic = deterministic
+        ctx.cuda_graph = cuda_graph
+        ctx.backward_owners = backward_owners
         return out
 
     @staticmethod
     def backward(ctx, grad_out: Tensor):
         """cuDNN sparse backward with ``lse_full`` and a disabled sink, plus analytic ``d_sink``."""
         q, kv, attn_sink, topk_idxs, topk_length, out, lse = ctx.saved_tensors
+        owners = ctx.backward_owners
+        if owners is not None:
+            q, topk_idxs, topk_length, out, lse, grad_out = (
+                owners.to_contiguous(t) for t in (q, topk_idxs, topk_length, out, lse, grad_out)
+            )
         grad_out = grad_out.contiguous()
         lse_full = lse_with_sink(lse, attn_sink=attn_sink).to(lse.dtype).contiguous()
         disabled_sink = torch.full_like(attn_sink, float("-inf"))
@@ -480,7 +502,9 @@ class _FlashMLASinkGradFallback(torch.autograd.Function):
             fused_sparse_attention, "_deterministic_sparse_bwd_kwargs", None
         )
         if deterministic_kwargs is not None:
-            # Returns {} unless determinism was requested here or through torch's global switch.
+            # Returns {} unless determinism was requested here or through torch's global switch. Only passed when
+            # set, so the call is unchanged without it.
+            graph_kwargs = {"cuda_graph": True} if ctx.cuda_graph else {}
             backward_kwargs = deterministic_kwargs(
                 q,
                 kv,
@@ -491,6 +515,7 @@ class _FlashMLASinkGradFallback(torch.autograd.Function):
                 topk_length,
                 ctx.softmax_scale,
                 requested=ctx.deterministic,
+                **graph_kwargs,
             )
         grad_q, grad_kv, _ = fused_sparse_attention._csa_sparse_attention_backward(
             q,
@@ -507,7 +532,9 @@ class _FlashMLASinkGradFallback(torch.autograd.Function):
         grad_sink = attention_sink_grad(attn_sink=attn_sink, lse=lse, out=out, d_out=grad_out).to(
             attn_sink.dtype
         )
-        return grad_q, grad_kv, grad_sink, None, None, None, None, None
+        if owners is not None:
+            grad_q = owners.to_zigzag(grad_q)
+        return grad_q, grad_kv, grad_sink, None, None, None, None, None, None, None
 
 
 @dataclass
@@ -629,6 +656,7 @@ class Ernie55LatentMQACoreAttention(MegatronModule):
         self.index_topk = config.dsa_indexer_topk
         self.loss_coeff = config.dsa_indexer_loss_coeff or 0.0
         self.vha_bf16_mix = bool(getattr(config, "ernie_vha_bf16_mix", True))
+        self.vha_batched_mix = bool(getattr(config, "ernie_vha_batched_mix", False))
         self.output_gate_fp32 = bool(getattr(config, "ernie_output_gate_fp32", False))
         if softmax_scale is None:
             softmax_scale = 1.0 / math.sqrt(
@@ -654,16 +682,36 @@ class Ernie55LatentMQACoreAttention(MegatronModule):
         # Only the cuDNN hooks take a score scale (through dsa_cudnn_kernels); other fused backends get
         # Megatron-Core's pre-scaled weights.
         self._hooks_take_score_scale = getattr(config, "dsa_kernel_backend", None) == "cudnn"
+        self.preserve_cp_key_slots = getattr(config, "ernie_dsa_preserve_cp_key_slots", False)
         self.native_sink_grad = bool(getattr(config, "ernie_native_sink_grad", True))
+        self.contiguous_backward = getattr(config, "ernie_dsa_contiguous_backward", False)
+        # At CP > 1: the key gathers' backward gathers by the inverse permutation (off: index_select's backward).
+        self.cp_key_gather_inverse_grad = bool(
+            getattr(config, "ernie_cp_key_gather_inverse_grad", False)
+        )
+        self.overlap_latent_kv_gather = bool(
+            getattr(config, "ernie_overlap_latent_kv_gather", False)
+        )
         self.deterministic = bool(getattr(config, "deterministic_mode", False))
         self._csa_sparse_attn_kwargs = {}
         if self.use_fused:
             _check_fused_geometry(config)
-            if (
-                "deterministic"
-                in inspect.signature(fused_sparse_attention.csa_sparse_attn).parameters
-            ):
+            sparse_attn_parameters = inspect.signature(
+                fused_sparse_attention.csa_sparse_attn
+            ).parameters
+            if "deterministic" in sparse_attn_parameters:
                 self._csa_sparse_attn_kwargs["deterministic"] = self.deterministic
+            if (
+                self.deterministic
+                and "cuda_graph" in sparse_attn_parameters
+                and getattr(config, "cuda_graph_impl", "none") == "transformer_engine"
+                and getattr(config, "ernie_graph_d_layers", False)
+            ):
+                # Graphed D layers: the deterministic backward's workspace must be graph-owned, as Megatron-Core's
+                # DSv4 layers mark theirs under CUDA graphs (every MTP depth's D layer too, eager or not: Megatron-Core
+                # rejects a device mixing graph-owned and eager deterministic workspaces). The analytic sink-gradient
+                # fallback (ernie_native_sink_grad=False) requests its workspace with the same flag.
+                self._csa_sparse_attn_kwargs["cuda_graph"] = True
             if self.deterministic and not hasattr(
                 fused_sparse_attention, "_deterministic_sparse_bwd_kwargs"
             ):
@@ -808,17 +856,34 @@ class Ernie55LatentMQACoreAttention(MegatronModule):
 
         cp_group = getattr(self.pg_collection, "cp", None)
         geometry = None
+        backward_owners = None
+        pending_kv = None
+        defer_latent_kv = self.overlap_latent_kv_gather
         if get_pg_size(cp_group) > 1:
+            if self.contiguous_backward and self.use_fused and torch.is_grad_enabled():
+                backward_owners = context_parallel.ContiguousBackwardOwners.for_pack(
+                    packed_seq_params, cp_group, self.config
+                )
+                # This backward routes the latent-key gradient through contiguous CP owners.
+                defer_latent_kv = False
             geometry = context_parallel.zigzag_cp_geometry(
                 packed_seq_params,
                 cp_group=cp_group,
                 local_rows=seqlen,
                 device=query.device,
                 what="ERNIE 5.5 D-layer core attention",
+                with_inverse=self.cp_key_gather_inverse_grad,
             )
             # Every local row attends to keys anywhere before it in its document.
-            key_mqa = context_parallel.gather_cp_rows(key_mqa, geometry=geometry, cp_group=cp_group)
-            key_heads = key_mqa.unsqueeze(2)
+            if not defer_latent_kv:
+                key_mqa = context_parallel.gather_cp_rows(
+                    key_mqa,
+                    geometry=geometry,
+                    cp_group=cp_group,
+                    inverse_grad=self.cp_key_gather_inverse_grad,
+                    backward_owners=backward_owners,
+                )
+                key_heads = key_mqa.unsqueeze(2)
         positions = geometry.query_positions if geometry is not None else None
 
         doc_start = ernie55_document_starts(
@@ -836,8 +901,18 @@ class Ernie55LatentMQACoreAttention(MegatronModule):
         )
         if geometry is not None:
             k_indexer = context_parallel.gather_cp_rows(
-                k_indexer, geometry=geometry, cp_group=cp_group
+                k_indexer,
+                geometry=geometry,
+                cp_group=cp_group,
+                inverse_grad=self.cp_key_gather_inverse_grad,
             )
+            if defer_latent_kv:
+                # The indexer K collective is already queued on every rank. Its scorer can run
+                # while NCCL gathers latent KV; only the teacher and sparse attention read KV.
+                pending_kv = context_parallel.DeferredLatentKV(
+                    key_mqa, geometry, cp_group, self.cp_key_gather_inverse_grad
+                )
+                key_heads = pending_kv.key_heads
         topk, indexer_loss = self._select_topk(
             q_indexer,
             k_indexer,
@@ -852,12 +927,22 @@ class Ernie55LatentMQACoreAttention(MegatronModule):
         )
         topk = mask_topk_beyond_end(topk, ends=ends)
 
+        if pending_kv is not None:
+            key_mqa = pending_kv.wait()
         latent_out = self._sparse_attention(
-            query, key_mqa, torch.cat((topk, window), dim=-1), block_layout=geometry is None
+            query,
+            key_mqa,
+            torch.cat((topk, window), dim=-1),
+            block_layout=geometry is None,
+            backward_owners=backward_owners,
         )
         projected = torch.einsum("sbhc,hdc->sbhd", latent_out, up_v_weight.to(latent_out.dtype))
         projected = vha_postmix(
-            projected, u=self.vha_postmix_u, v=self.vha_postmix_v, bf16_mix=self.vha_bf16_mix
+            projected,
+            u=self.vha_postmix_u,
+            v=self.vha_postmix_v,
+            bf16_mix=self.vha_bf16_mix,
+            batched_mix=self.vha_batched_mix,
         )
         projected = projected.reshape(seqlen, batch, num_heads * self.v_head_dim)
         gate_logits, _ = self.linear_output_gate(qr)
@@ -906,7 +991,7 @@ class Ernie55LatentMQACoreAttention(MegatronModule):
         k_indexer: Tensor,
         w_indexer: Tensor,
         query: Tensor,
-        key_heads: Tensor,
+        key_heads: Tensor | Callable[[], Tensor],
         starts: Tensor,
         kernel_ends: Tensor,
         use_indexer_loss: bool,
@@ -944,6 +1029,10 @@ class Ernie55LatentMQACoreAttention(MegatronModule):
             if result is not None:
                 return result
             hook = "run_fused_qk_topk_with_loss" if use_indexer_loss else "run_fused_qk_topk"
+            if self.config.dsa_indexer_topk_tie_break is not None:
+                raise RuntimeError(
+                    f"dsa_indexer_topk_tie_break requires cuDNN top-k, but {hook} declined."
+                )
             seqlen, batch = query.shape[:2]
             pack_rows = batch * (geometry.num_rows if geometry is not None else seqlen)
             if pack_rows > REFERENCE_FALLBACK_MAX_TOKENS:
@@ -1009,7 +1098,7 @@ class Ernie55LatentMQACoreAttention(MegatronModule):
         )
 
     def _run_topk_hook(self, hook, *args, **hook_kwargs):
-        """Call a Megatron-Core fused top-k hook and record the scoring plan its keyword arguments select.
+        """Call a fused top-k hook and record the scoring plan its keyword arguments select.
 
         Both hooks go through here, so :attr:`requested_indexer_scoring_plan` describes the arguments
         the hook that ran actually received. The cuDNN hooks run with the reference's score scale
@@ -1066,7 +1155,7 @@ class Ernie55LatentMQACoreAttention(MegatronModule):
         k_indexer: Tensor,
         w_indexer: Tensor,
         query: Tensor,
-        key_heads: Tensor,
+        key_heads: Tensor | Callable[[], Tensor],
         starts: Tensor,
         kernel_ends: Tensor,
         use_indexer_loss: bool,
@@ -1077,9 +1166,9 @@ class Ernie55LatentMQACoreAttention(MegatronModule):
     ) -> tuple[Tensor, Tensor | None] | None:
         """Top-k (and loss) on the fused path; ``None`` when a hook declines.
 
-        At CP = 1 the attention's top-k comes from :meth:`_reference_order_topk` (when cuDNN can
-        score the inputs); the loss hook still runs for the loss, and its top-k, the same keys in
-        key-id order, is discarded. Otherwise the hooks' top-k is the attention's. ``w_indexer`` are
+        By default CP = 1 uses :meth:`_reference_order_topk` when cuDNN can score the inputs.
+        An explicit tie policy requires the hook's own selection because torch.topk can pick
+        different keys at the cutoff. The loss hook still computes the loss. ``w_indexer`` are
         the weights the hooks take, ``w_reference`` the reference-convention weights (``w * d^0.5``).
         """
         cp_size = geometry.cp_size if geometry is not None else 1
@@ -1092,8 +1181,57 @@ class Ernie55LatentMQACoreAttention(MegatronModule):
             if packed
             else {}
         )
+        if (
+            geometry is not None
+            and packed
+            and self.loss_coeff > 0
+            and getattr(self.config, "ernie_reuse_checkpoint_topk", False)
+        ):
+            from .checkpoint_topk import (
+                checkpoint_selections,
+                replay_checkpoint_topk,
+                select_for_checkpoint,
+            )
+
+            selections = checkpoint_selections(packed_seq_params)
+            if selections is not None and not use_indexer_loss:
+                if self in selections:
+                    raise RuntimeError("ERNIE D layer ran twice in the same checkpoint forward.")
+                ids, selections[self] = self._run_topk_hook(
+                    select_for_checkpoint,
+                    q_indexer,
+                    k_indexer,
+                    w_indexer,
+                    self.index_topk,
+                    starts,
+                    kernel_ends,
+                    **hook_kwargs,
+                )
+                return pad_topk(ids, self.index_topk), None
+            # Block recompute leaves some layers eager. Only replay a saved selection.
+            if selections is not None and self in selections:
+                ids, loss = self._run_topk_hook(
+                    replay_checkpoint_topk,
+                    q_indexer,
+                    k_indexer,
+                    w_indexer,
+                    self.index_topk,
+                    selection=selections[self],
+                    query=query.detach(),
+                    key=_get_key_heads(key_heads).detach(),
+                    softmax_scale=self.softmax_scale,
+                    loss_coeff=self._indexer_loss_coeff(cp_size),
+                    tp_group=self.pg_collection.tp,
+                    **hook_kwargs,
+                )
+                self.requested_indexer_loss_scoring_plan = self.requested_indexer_scoring_plan
+                return pad_topk(ids, self.index_topk), loss
         reference_topk = None
-        if geometry is None and w_reference is not None:
+        if (
+            geometry is None
+            and w_reference is not None
+            and self.config.dsa_indexer_topk_tie_break is None
+        ):
             reference_topk = self._reference_order_topk(
                 q_indexer, k_indexer, w_reference, starts, kernel_ends
             )
@@ -1202,7 +1340,7 @@ class Ernie55LatentMQACoreAttention(MegatronModule):
         k_indexer: Tensor,
         w_indexer: Tensor,
         query: Tensor,
-        key_heads: Tensor,
+        key_heads: Tensor | Callable[[], Tensor],
         starts: Tensor,
         kernel_ends: Tensor,
         cp_size: int,
@@ -1221,7 +1359,13 @@ class Ernie55LatentMQACoreAttention(MegatronModule):
         Returns:
             ``(topk [b, s, K], loss)``, or ``None`` when the hook declines.
         """
-        inputs = (q_indexer, k_indexer, w_indexer, query.detach(), key_heads.detach())
+        inputs = (
+            q_indexer,
+            k_indexer,
+            w_indexer,
+            query.detach(),
+            _get_key_heads(key_heads).detach(),
+        )
         batch = query.size(1)
         samples = zip(*(tensor.split(1, dim=1) for tensor in inputs)) if batch > 1 else (inputs,)
         topks, losses = [], []
@@ -1262,7 +1406,7 @@ class Ernie55LatentMQACoreAttention(MegatronModule):
         k_indexer: Tensor,
         w_indexer: Tensor,
         query: Tensor,
-        key_heads: Tensor,
+        key_heads: Tensor | Callable[[], Tensor],
         starts: Tensor,
         kernel_ends: Tensor,
         use_indexer_loss: bool,
@@ -1291,7 +1435,7 @@ class Ernie55LatentMQACoreAttention(MegatronModule):
                 index_scores=index_scores * self.indexer_score_scale,
                 topk_indices=topk,
                 query=query.detach(),
-                key=key_heads.detach().expand(-1, -1, query.size(2), -1),
+                key=_get_key_heads(key_heads).detach().expand(-1, -1, query.size(2), -1),
                 softmax_scale=self.softmax_scale,
                 loss_coeff=self._indexer_loss_coeff(cp_size),
                 sparse_loss=True,
@@ -1304,7 +1448,13 @@ class Ernie55LatentMQACoreAttention(MegatronModule):
         return pad_topk(topk, self.index_topk), loss
 
     def _sparse_attention(
-        self, query: Tensor, key_mqa: Tensor, indices: Tensor, *, block_layout: bool = False
+        self,
+        query: Tensor,
+        key_mqa: Tensor,
+        indices: Tensor,
+        *,
+        block_layout: bool = False,
+        backward_owners: context_parallel.ContiguousBackwardOwners | None = None,
     ) -> Tensor:
         """Sparse latent MQA with the sink over per-sample ``indices [b, s, K + W]`` into ``key_mqa``.
 
@@ -1313,7 +1463,7 @@ class Ernie55LatentMQACoreAttention(MegatronModule):
 
         On the fused path ``block_layout`` (CP = 1) hands FlashMLA the rows without their all-invalid
         key blocks (:func:`drop_invalid_key_blocks`), keeping every other block's keys and slots;
-        otherwise (CP > 1) the valid keys are compacted to the front of each row.
+        at CP > 1 the valid keys are compacted unless the configuration preserves physical slots.
 
         Returns:
             ``[s, b, H, kv_lora_rank]`` in the activation dtype.
@@ -1336,12 +1486,18 @@ class Ernie55LatentMQACoreAttention(MegatronModule):
             flat_indices, topk_length = drop_invalid_key_blocks(
                 flat_indices, block=_FLASH_MLA_KEY_BLOCK
             )
+        elif self.preserve_cp_key_slots:
+            flat_indices, _ = fused_sparse_attention.build_flat_topk_idxs(indices, batch_size=batch)
+            # An interior -1 still occupies a slot. The window after it contributes to the reduction.
+            topk_length = flat_indices.new_full(
+                (flat_indices.size(0),), flat_indices.size(1), dtype=torch.int32
+            )
         else:
             flat_indices, topk_length = fused_sparse_attention.build_flat_topk_idxs(
                 indices, batch_size=batch, compact=True
             )
         sink = self.attn_sink.float()
-        if self.native_sink_grad:
+        if self.native_sink_grad and backward_owners is None:
             out = fused_sparse_attention.csa_sparse_attn(
                 query,
                 key_mqa,
@@ -1362,6 +1518,8 @@ class Ernie55LatentMQACoreAttention(MegatronModule):
             self.softmax_scale,
             self.kv_lora_rank,
             self.deterministic,
+            self._csa_sparse_attn_kwargs.get("cuda_graph", False),
+            backward_owners,
         )
         return out.reshape(seqlen, batch, num_heads, self.kv_lora_rank)
 

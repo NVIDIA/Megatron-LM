@@ -1,4 +1,4 @@
-# Copyright (c) 2026, NVIDIA CORPORATION. All rights reserved.
+# Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 
 """Runs the ERNIE 5.5 single-process test modules in a single-process pytest when this process cannot run them.
 
@@ -43,6 +43,24 @@ _LAUNCH_VARIABLES = (
 )
 
 
+def _child_coverage_args() -> list[str]:
+    """Record the isolated pytest in a separate data file for the parent's coverage combine."""
+    # The launcher also sets COVERAGE_FILE during test selection. Only start a
+    # tracer when the parent is actually collecting coverage.
+    coverage = sys.modules.get("coverage")
+    tracer = coverage.Coverage.current() if coverage is not None else None
+    if tracer is None:
+        return []
+    data_file = Path(tracer.get_option("run:data_file")).resolve()
+    args = ["-m", "coverage", "run", "--parallel-mode", f"--data-file={data_file}"]
+    if tracer.get_option("run:branch"):
+        args.append("--branch")
+    sources = tracer.get_option("run:source")
+    if sources:
+        args.append("--source=" + ",".join(sources))
+    return args
+
+
 def test_single_process_modules_in_their_own_process(request):
     """The single-process modules pass in a single-process pytest (with this run's marker selection)."""
     if single_process_runs_here():
@@ -55,10 +73,12 @@ def test_single_process_modules_in_their_own_process(request):
     env[SINGLE_PROCESS_ENV] = "1"
     command = [
         sys.executable,
+        *_child_coverage_args(),
         "-m",
         "pytest",
         "-q",
         "-rfE",
+        "--tb=short",
         "-p",
         "no:cacheprovider",
         "-o",
@@ -75,9 +95,10 @@ def test_single_process_modules_in_their_own_process(request):
         pytest.skip("the marker selection leaves no single-process test")
     stdout = result.stdout.splitlines()
     failures = [line for line in stdout if line.startswith(("FAILED ", "ERROR "))]
-    # The failing tests and the final counts first; the output's end for a crash without a summary.
+    # Include each distinct assertion so the last traceback cannot hide earlier failures.
+    errors = list(dict.fromkeys(line[:400] for line in stdout if line.startswith("E ")))
     tail = (result.stdout + result.stderr).splitlines()[-40:]
-    report = "\n".join([*failures, *stdout[-1:], "--- end of output ---", *tail])
+    report = "\n".join([*failures, *errors[:40], *stdout[-1:], "--- end of output ---", *tail])
     assert (
         result.returncode == pytest.ExitCode.OK
     ), f"single-process modules in their own process:\n{report}"

@@ -630,6 +630,14 @@ products:
         scope: [unit-tests]
         n_repeat: [1]
         time_limit: [1800]
+  # Isolate Bridge replay tests because importing the kernel harness pins CUDA settings.
+  - test_case: [tests/unit_tests/bridge/determinism/**/*.py]
+    products:
+      - environment: [lts, dev]
+        tag: [latest]
+        scope: [unit-tests]
+        n_repeat: [1]
+        time_limit: [1800]
   - test_case: [tests/unit_tests/**/*.py]
     products:
       - environment: [lts, dev]

@@ -1,3 +1,4 @@
+# Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # Copyright (c) 2026, NVIDIA CORPORATION.  All rights reserved.
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
@@ -13,6 +14,8 @@
 # limitations under the License.
 
 # Adapted from https://github.com/NVIDIA-NeMo/Megatron-Bridge/blob/cce825743d2c6f0ae46ea9cf3dce1811d90e4d6d/src/megatron/bridge/models/ernie/modeling_ernie55/mtp.py
+# Source license: Apache-2.0.
+# Adapted from https://github.com/jingqiny-99/Megatron-Bridge/blob/80890a212a6e7ed76d42721323967a1c22e3cfcd/src/megatron/bridge/models/ernie/modeling_ernie55/mtp.py
 # Source license: Apache-2.0.
 
 """ERNIE 5.5 shared-decoder MTP (SD-MTP): the MTP body reuses the last decoder layers' parameters.
@@ -158,8 +161,10 @@ def share_mtp_body_with_last_layer(model: torch.nn.Module) -> dict[str, str]:
                 f"MTP depth {depth} layers {body_symbols!r} differ from the decoder's last layers {decoder_symbols!r}."
             )
         for offset, (body_layer, source) in enumerate(zip(body_layers, decoder_layers[-count:])):
-            source_params = dict(source.named_parameters())
-            target_params = dict(body_layer.named_parameters())
+            # MoK registers expert parameters under a second name on its backend. Tie both
+            # names so the optimizer and the backend see the same decoder-owned parameter.
+            source_params = dict(source.named_parameters(remove_duplicate=False))
+            target_params = dict(body_layer.named_parameters(remove_duplicate=False))
             if source_params.keys() != target_params.keys():
                 missing = sorted(source_params.keys() - target_params.keys())
                 extra = sorted(target_params.keys() - source_params.keys())

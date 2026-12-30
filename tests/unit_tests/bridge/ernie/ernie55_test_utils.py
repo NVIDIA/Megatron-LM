@@ -1,3 +1,4 @@
+# Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # Copyright (c) 2026, NVIDIA CORPORATION.  All rights reserved.
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
@@ -14,11 +15,21 @@
 
 # Adapted from https://github.com/NVIDIA-NeMo/Megatron-Bridge/blob/cce825743d2c6f0ae46ea9cf3dce1811d90e4d6d/tests/unit_tests/models/ernie/ernie55_test_utils.py
 # Source license: Apache-2.0.
+# Adapted from https://github.com/jingqiny-99/Megatron-Bridge/blob/80890a212a6e7ed76d42721323967a1c22e3cfcd/tests/unit_tests/models/ernie/ernie55_test_utils.py
+# Source license: Apache-2.0.
 
-"""Helpers shared by the ERNIE 5.5 CPU unit tests."""
+# Graph prerequisites and CP harness adapted from:
+# https://github.com/jingqiny-99/Megatron-Bridge/tree/80890a212a6e7ed76d42721323967a1c22e3cfcd/tests/unit_tests/models/ernie
+# Sources: test_ernie55_cuda_graph_gpu.py, test_ernie55_d_cuda_graph_gpu.py, test_ernie55_cp_model.py.
+# Also adapted from test_ernie55_step.py and test_ernie55_step_cp.py at the same revision.
+# Source license: Apache-2.0.
+
+"""Shared fixtures and numerical checks for ERNIE 5.5 tests."""
 
 from __future__ import annotations
 
+import contextlib
+import dataclasses
 import importlib
 import os
 import sys
@@ -33,13 +44,20 @@ _REAL_CURRENT_DEVICE = torch.cuda.current_device
 # Test modules written for a single process: they build ERNIE 5.5 layers on CPU in a single-process gloo world, or
 # check the files that an HF checkpoint save writes.
 SINGLE_PROCESS_MODULES = (
+    "test_ernie55_batched_muon.py",
     "test_ernie55_builder.py",
+    "test_ernie55_cuda_graph.py",
+    "test_ernie55_d_cuda_graph.py",
+    "test_ernie55_expert_load.py",
+    "test_ernie55_force_balance.py",
+    "test_ernie55_fused_situ_prob.py",
     "test_ernie55_hca.py",
     "test_ernie55_latent_mqa.py",
     "test_ernie55_mappings.py",
     "test_ernie55_mhc_mtp.py",
     "test_ernie55_moe.py",
     "test_ernie55_multimax.py",
+    "test_ernie55_step.py",
 )
 # Set by test_ernie55_single_process.py for the single-process pytest it runs those modules in.
 SINGLE_PROCESS_ENV = "ERNIE55_SINGLE_PROCESS"
@@ -137,6 +155,20 @@ def fp8_reference(
 
 # Callers that must see the real device: torch itself and the Triton runtime it drives.
 _DEVICE_AWARE_PACKAGES = ("torch", "triton")
+
+
+class CPURotaryTorch:
+    """Adapt the RoPE cache's explicit CUDA device constructor to this CPU fixture."""
+
+    def __getattr__(self, name):
+        return getattr(torch, name)
+
+    @staticmethod
+    def device(*args, **kwargs):
+        # The fixture returns "cpu" for direct allocations as well as the current-device index.
+        if args == ("cuda", "cpu") and not kwargs:
+            return torch.device("cpu")
+        return torch.device(*args, **kwargs)
 
 
 def cpu_current_device() -> int | str:
@@ -252,6 +284,58 @@ def mtp_tracked_losses() -> torch.Tensor | None:
     return tracker.get("loss_sums", tracker.get("loss_values"))
 
 
+# Rows of the routed SiTU-GLU x probability (fused_situ_prob) whose products are fp32 subnormals: they tell PyTorch's
+# IEEE multiply from libdevice's flush-to-zero mul_rn. (gate, up, probability, output gradient; None = a spread of
+# O(1) values.) a = round(situ(gate, up)) at beta 4 (beta 1 in brackets), with any linear beta:
+SITU_PROB_SUBNORMAL_ROWS: tuple[tuple[float, float, float, float | None], ...] = (
+    # a ~ -1.8e-37 (-4.5e-38), normal; a * p ~ -9e-39 (-2e-39), subnormal: the forward product.
+    (-86.0, 1.0, 0.05, None),
+    # a ~ -1.1e-38 (-2.7e-39), a bf16 subnormal; a * p ~ -2.7e-38 (-6.7e-39): a subnormal factor.
+    (-86.0, 0.06, 2.5, None),
+    # dy * p = 2^-126 - 2^-135, subnormal, whose bf16 rounding is the normal 2^-126: the activation gradient. It
+    # reaches the input gradient at beta 4.
+    (2.0, 4.0, (1 - 2**-9) * 2**-6, 2.0**-120),
+    # The same activation gradient, negative, at a gate and up whose input gradient stays normal at every beta and
+    # linear beta.
+    (0.25, 8.0, (1 - 2**-9) * 2**-6, -(2.0**-120)),
+)
+
+
+def situ_prob_subnormal_rows(
+    width: int, *, dtype: torch.dtype = torch.bfloat16, device: str | torch.device = "cpu"
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """The rows of :data:`SITU_PROB_SUBNORMAL_ROWS` as inputs of the routed activation.
+
+    Args:
+        width: Columns of the activation (half the fc1 output).
+        dtype: Dtype of the fc1 output and the output gradient.
+        device: Device of the tensors.
+
+    Returns:
+        ``x`` ``[rows, 2 * width]`` (gate half, then up half), fp32 ``probs`` ``[rows, 1]`` and the output gradient
+        ``[rows, width]``. Rows without a gradient value get ``linspace(-0.5, 2, width)``: small values give subnormal
+        probability-gradient products, and the asymmetric spread keeps their sum from cancelling.
+    """
+    gate = (
+        torch.tensor([row[0] for row in SITU_PROB_SUBNORMAL_ROWS]).unsqueeze(-1).expand(-1, width)
+    )
+    up = torch.tensor([row[1] for row in SITU_PROB_SUBNORMAL_ROWS]).unsqueeze(-1).expand(-1, width)
+    probs = torch.tensor([[row[2]] for row in SITU_PROB_SUBNORMAL_ROWS], dtype=torch.float32)
+    spread = torch.linspace(-0.5, 2.0, width)
+    out_grad = torch.stack(
+        [
+            spread if row[3] is None else torch.full((width,), row[3])
+            for row in SITU_PROB_SUBNORMAL_ROWS
+        ]
+    )
+    x = torch.cat([gate, up], dim=-1)
+    return (
+        x.to(device=device, dtype=dtype),
+        probs.to(device),
+        out_grad.to(device=device, dtype=dtype),
+    )
+
+
 class CallRecorder:
     """Stand-in for a kernel entry point: records every call and returns ``result(*args, **kwargs)``."""
 
@@ -294,3 +378,485 @@ def isolate_fused_dispatch(monkeypatch) -> types.ModuleType:
     monkeypatch.setattr(fused_dispatch, "_STATE", fused_dispatch._DispatchState())
     monkeypatch.setattr(fused_dispatch, "FUSED_OP_CALLS", collections.Counter())
     return fused_dispatch
+
+
+def record_batched_vha_mixes(monkeypatch) -> list[tuple[int, ...]]:
+    """Observe dispatch during forward and capture. Both paths can produce identical outputs."""
+    from megatron.bridge.models.ernie.modeling_ernie55 import ops
+
+    calls: list[tuple[int, ...]] = []
+    apply = ops._TokenBatchedHeadMix.apply
+
+    def recording_apply(mix, rows):
+        calls.append(tuple(rows.shape))
+        return apply(mix, rows)
+
+    monkeypatch.setattr(ops._TokenBatchedHeadMix, "apply", recording_apply)
+    return calls
+
+
+def assert_lazy_triton_import(module_path: str) -> None:
+    """Isolate the kernel module's Triton imports from PyTorch's own import-time probes."""
+    import subprocess
+    import sys
+    import textwrap
+
+    code = textwrap.dedent("""
+        import importlib.abc
+        import importlib.util
+        import sys
+
+        # Torch may probe or import Triton during its own initialization. Test the ERNIE
+        # module's lazy dependency separately from Torch's optional-dependency handling.
+        import torch
+
+        for name in tuple(sys.modules):
+            if name == "triton" or name.startswith("triton."):
+                del sys.modules[name]
+
+
+        class BlockTriton(importlib.abc.MetaPathFinder):
+            def find_spec(self, name, path=None, target=None):
+                if name == "triton" or name.startswith("triton."):
+                    raise ImportError(f"{name} is blocked")
+                return None
+
+
+        sys.meta_path.insert(0, BlockTriton())
+        spec = importlib.util.spec_from_file_location("ernie55_kernel_without_triton", sys.argv[1])
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        loaded = sorted(name for name in sys.modules if name == "triton" or name.startswith("triton."))
+        assert not loaded, loaded
+        assert module.triton is None and not module._KERNELS_LOADED
+        try:
+            module._load_kernels()
+        except ImportError:
+            pass
+        else:
+            raise AssertionError("defining the kernels must import Triton")
+        """)
+    result = subprocess.run(
+        [sys.executable, "-c", code, module_path], capture_output=True, text=True, timeout=600
+    )
+    assert result.returncode == 0, result.stderr[-4000:]
+
+
+def compare_mhc_graph_tensors(
+    candidate,
+    reference,
+    rerun,
+    *,
+    run_candidate,
+    run_reference,
+    cp_group,
+    label,
+    report,
+    bitwise=("output",),
+):
+    """Check every tensor, comparing scalar mHC gates locally and after CP reduction.
+
+    The sparse backward uses atomic reductions on Hopper. A nearly cancelled
+    one-element gradient can cross the relative gate even for two eager runs.
+    Use a fixed, balanced sample count on both paths. Other gradients, outputs
+    and the deterministic MTP comparisons keep their original one-shot checks.
+    """
+    names = (
+        "hyper_connection.alpha_pre",
+        "hyper_connection.alpha_post",
+        "hyper_connection.alpha_res",
+    )
+
+    def gates(tensors):
+        return torch.stack([tensors[name].detach().reshape(()) for name in names])
+
+    pairs = [torch.stack((gates(candidate), gates(reference)))]
+    for index in range(1, 8):
+        if index % 2:
+            y = gates(run_reference())
+            x = gates(run_candidate())
+        else:
+            x = gates(run_candidate())
+            y = gates(run_reference())
+        pairs.append(torch.stack((x, y)))
+
+    samples = torch.stack(pairs)
+    summed = samples.clone()
+    torch.distributed.all_reduce(summed, group=cp_group)
+    failures = []
+    for column, name in enumerate(names):
+        x, y = samples[:, :, column].double().unbind(1)
+        gx, gy = summed[:, :, column].double().unbind(1)
+        report(
+            f"{label} {name}",
+            samples=x.tolist(),
+            eager=y.tolist(),
+            local_delta=(x.mean() - y.mean()).abs().item(),
+            cp_delta=(gx - gy).abs().max().item(),
+        )
+        if (
+            not torch.isfinite(samples[:, :, column]).all()
+            or not torch.isfinite(summed[:, :, column]).all()
+        ):
+            failures.append(f"{name} has a nonfinite mHC gate gradient")
+        # Every CP-reduced sample must agree. A bad replay cannot be hidden by averaging.
+        if ((gx - gy).abs() > 1e-2 * gy.abs()).any():
+            failures.append(f"{name} CP sums differ: {gx.tolist()} vs {gy.tolist()}")
+        if (x.mean() - y.mean()).abs() > 1e-2 * y.mean().abs():
+            failures.append(f"{name} local means differ: {x.mean().item()} vs {y.mean().item()}")
+    for sample in (candidate, reference, rerun):
+        for name in names:
+            sample.pop(name)
+    return failures + compare_graph_tensors(candidate, reference, rerun, label, bitwise=bitwise)
+
+
+def graph_row(setup, wrapper, *, seed: int) -> tuple[torch.Tensor, torch.Tensor]:
+    """Build a reproducible global fp32 row and return this CP rank's slice."""
+    local_rows = wrapper.config.max_seqlen_per_dp_cp_rank
+    shape = (
+        local_rows * setup.cp,
+        1,
+        wrapper.config.mhc_num_residual_streams * wrapper.config.hidden_size,
+    )
+    device = torch.device("cuda", torch.cuda.current_device())
+    generator = torch.Generator(device=device).manual_seed(seed)
+    hidden = 0.02 * torch.randn(shape, device=device, generator=generator)
+    grad_output = torch.randn(shape, device=device, generator=generator)
+    rows = slice(setup.cp_rank * local_rows, (setup.cp_rank + 1) * local_rows)
+    return hidden[rows].contiguous(), grad_output[rows].contiguous()
+
+
+def run_graph_wrapper(wrapper, hidden, grad_output, params):
+    """Copy outputs and gradients before another replay overwrites the graph buffers."""
+    wrapper.zero_grad(set_to_none=True)
+    inputs = hidden.detach().clone().requires_grad_(True)
+    output, context = wrapper(hidden_states=inputs, attention_mask=None, packed_seq_params=params)
+    assert context is None
+    output.backward(grad_output)
+    # Clone everything: a replay's output and gradients live in the graph's static buffers.
+    tensors = {"output": output.detach().clone(), "input": inputs.grad.detach().clone()}
+    tensors.update(
+        {
+            name: param.grad.detach().float().clone()
+            for name, param in wrapper.named_parameters()
+            if param.grad is not None
+        }
+    )
+
+    return tensors
+
+
+@contextlib.contextmanager
+def eager_wrappers(*wrappers):
+    """Run the wrappers eagerly while they have graphs (Megatron-Core replays whenever ``te_cuda_graphs`` is set)."""
+    graphs = [wrapper.te_cuda_graphs for wrapper in wrappers]
+    for wrapper in wrappers:
+        wrapper.te_cuda_graphs = []
+    try:
+        yield
+    finally:
+        for wrapper, graph in zip(wrappers, graphs):
+            wrapper.te_cuda_graphs = graph
+
+
+@dataclasses.dataclass
+class GraphRecord:
+    graph: object
+    replays: list[int]
+
+
+def capture_graphs(setup, wrappers, *, wrap=None, track_indexer=False) -> list[GraphRecord]:
+    """Capture the TE callables as at PP1. Count replays, including optional contribution hooks."""
+    from transformer_engine.pytorch.graph import make_graphed_callables
+
+    from megatron.core.transformer import cuda_graphs
+
+    sample_args, sample_kwargs = [], []
+    for wrapper in wrappers:
+        static_inputs = wrapper.get_layer_static_inputs(
+            wrapper.config.max_seqlen_per_dp_cp_rank * setup.cp, 1
+        )
+        sample_args.append((static_inputs.pop("hidden_states"),))
+        sample_kwargs.append(static_inputs)
+    torch.cuda.synchronize()
+    cuda_graphs._set_capture_start()
+    try:
+        graphs = make_graphed_callables(
+            tuple(wrappers),
+            sample_args,
+            num_warmup_iters=2,
+            allow_unused_input=True,
+            sample_kwargs=sample_kwargs,
+            fp8_enabled=False,
+            _order=[1, -1],
+            _num_layers_per_chunk=[len(wrappers)],
+            _reuse_graph_input_output_buffers=True,
+        )
+    finally:
+        cuda_graphs._set_capture_end()
+    torch.cuda.synchronize()
+    if track_indexer:
+        from megatron.core.transformer.experimental_attention_variant import dsa
+
+        # Discard capture warmups, preserving the reduction groups.
+        dsa.DSAIndexerLossLoggingHelper.clean_loss_in_tracker(preserve_groups=True)
+    captured = []
+    for wrapper, graph in zip(wrappers, graphs):
+        record = GraphRecord(graph=graph, replays=[])
+        target = wrap(wrapper, graph) if wrap is not None else graph
+
+        def replay(*args, _record=record, _target=target, **kwargs):
+            _record.replays.append(1)
+            return _target(*args, **kwargs)
+
+        wrapper.te_cuda_graphs = [replay]
+        captured.append(record)
+    return captured
+
+
+def release_graphs(wrappers: list, captured: list[GraphRecord]) -> None:
+    """Drop the graphs as Megatron-Core's ``delete_cuda_graphs`` does: reset them, then release what they kept."""
+    for wrapper, record in zip(wrappers, captured):
+        wrapper.te_cuda_graphs = []
+        reset = getattr(record.graph, "reset", None)
+        if callable(reset):
+            reset()
+        wrapper.clear_te_cuda_graph_static_hidden_inputs()
+    torch.cuda.synchronize()
+
+
+def _cosine(a: torch.Tensor, b: torch.Tensor) -> float:
+    a, b = a.detach().double().flatten(), b.detach().double().flatten()
+    denominator = a.norm() * b.norm()
+    if denominator == 0:
+        return 1.0 if torch.equal(a, b) else 0.0
+    return (a @ b / denominator).item()
+
+
+def _rel_err(actual: torch.Tensor, expected: torch.Tensor) -> float:
+    actual, expected = actual.detach().double(), expected.detach().double()
+    return ((actual - expected).norm() / expected.norm().clamp_min(1e-300)).item()
+
+
+def compare_graph_tensors(graph, eager, rerun, label, *, bitwise=("output",)) -> list[str]:
+    """Gate replay errors against repeated eager runs, including reproducible exact outputs."""
+    failures = []
+    if set(graph) != set(eager):
+        failures.append(f"{label} tensors differ in presence: {sorted(set(graph) ^ set(eager))}")
+    for run, kind in ((graph, "graph"), (eager, "eager")):
+        if any(run[key].dtype != torch.float32 for key in ("input", "output") if key in run):
+            failures.append(f"{label} {kind}: output and input gradient must be fp32")
+    for name in sorted(set(graph) & set(eager)):
+        actual, expected = graph[name], eager[name]
+        if name not in rerun:
+            failures.append(f"{label} {name}: missing in the second eager run")
+            continue
+        if not all(torch.isfinite(t).all() for t in (actual, expected, rerun[name])):
+            failures.append(f"{label} {name}: non-finite graph or eager value")
+            continue
+        if name in bitwise and torch.equal(expected, rerun[name]):
+            if not torch.equal(actual, expected):
+                failures.append(f"{label} {name}: eager runs agree bitwise, the graph differs")
+            continue
+        if expected.abs().max() == 0:
+            if actual.abs().max() != 0:
+                failures.append(f"{label} {name}: eager gives exactly zero, the graph does not")
+            continue
+        cosine, rel_err = _cosine(actual, expected), _rel_err(actual, expected)
+        cosine_noise = max(0.0, 1.0 - _cosine(rerun[name], expected))
+        rel_noise = _rel_err(rerun[name], expected)
+        min_cosine = min(0.9999, 1.0 - 3.0 * cosine_noise)
+        max_rel_err = max(1e-2, 3.0 * rel_noise)
+        if cosine < min_cosine or rel_err > max_rel_err:
+            failures.append(
+                f"{label} {name}: cosine {cosine:.7f} (bar {min_cosine:.7f}), relative L2 {rel_err:.3e} "
+                f"(bar {max_rel_err:.3e}, eager run-to-run {rel_noise:.3e})"
+            )
+    return failures
+
+
+def graph_model_config(*, local_rows: int, streams: int) -> dict[str, Any]:
+    """Build a fresh graph configuration with the same H and D geometry in both GPU suites."""
+    return dict(
+        normalization="RMSNorm",
+        layernorm_epsilon=1e-06,
+        attention_dropout=0.0,
+        hidden_dropout=0.0,
+        add_bias_linear=False,
+        experimental_attention_variant="dsv4_hybrid",
+        apply_rope_fusion=False,
+        bias_activation_fusion=False,
+        gradient_accumulation_fusion=False,
+        bf16=True,
+        params_dtype=torch.bfloat16,
+        init_method_std=0.02,
+        cp_partition_mode="contiguous",
+        cp_comm_type="all_gather",
+        dsa_kernel_backend="cudnn",
+        dsa_indexer_loss_coeff=0.01,
+        dsa_indexer_use_sparse_loss=True,
+        dsa_indexer_k_norm_fp32=True,
+        gated_linear_unit=True,
+        ffn_hidden_size=2048,
+        enable_mhc_connections=True,
+        mhc_num_residual_streams=streams,
+        ernie_fused_mhc=True,
+        recompute_granularity="selective",
+        recompute_modules=["layernorm"],
+        cuda_graph_impl="transformer_engine",
+        cuda_graph_modules=["attn"],
+        use_te_rng_tracker=True,
+        max_seqlen_per_dp_cp_rank=local_rows,
+        # H layers use 64 heads of width 512.
+        hidden_size=1024,
+        num_attention_heads=64,
+        q_lora_rank=512,
+        v_head_dim=512,
+        qk_pos_emb_head_dim=64,
+        output_projection_groups=8,
+        output_projection_lora_rank=512,
+        csa_window_size=128,
+        csa_compress_rotary_base=160000.0,
+        ernie_vha_rank=16,
+        # D layers use absorbed MLA and a cuDNN indexer.
+        ernie_d_num_attention_heads=64,
+        ernie_d_q_lora_rank=1024,
+        ernie_d_kv_lora_rank=512,
+        ernie_d_qk_head_dim=448,
+        ernie_d_qk_pos_emb_head_dim=64,
+        ernie_d_v_head_dim=256,
+        ernie_d_rotary_base=10000.0,
+        dsa_indexer_n_heads=64,
+        dsa_indexer_head_dim=128,
+        dsa_indexer_topk=2048,
+    )
+
+
+def skip_unavailable_gpu(reason: str) -> None:
+    """A missing dependency must fail strict GPU jobs."""
+    if os.environ.get("ERNIE55_GPU_STRICT") == "1":
+        pytest.fail(
+            f"{reason} (ERNIE55_GPU_STRICT=1 turns this skip into a failure)", pytrace=False
+        )
+    pytest.skip(reason)
+
+
+def missing_graph_dependencies(world_size: int, *, require_hadamard: bool) -> tuple[str, ...]:
+    """Check all graph prerequisites, including the D layer's Hadamard transform."""
+    if not torch.cuda.is_available():
+        return ("CUDA devices",)
+    missing = []
+    if (
+        torch.cuda.device_count() < world_size
+        or int(os.environ.get("WORLD_SIZE", "1")) != world_size
+    ):
+        missing.append(
+            f"{world_size} GPUs and a {world_size}-rank launch "
+            f"(torch.distributed.run --nproc-per-node {world_size})"
+        )
+    expandable = [
+        name
+        for name in ("PYTORCH_CUDA_ALLOC_CONF", "PYTORCH_ALLOC_CONF")
+        if "expandable_segments:True" in os.environ.get(name, "")
+    ]
+    if expandable and os.environ.get("NCCL_GRAPH_REGISTER") != "0":
+        missing.append(
+            f"NCCL_GRAPH_REGISTER=0 ({expandable[0]} enables expandable segments, as Ernie55TECudaGraphHelper checks)"
+        )
+    packages = [("transformer_engine.pytorch", "Transformer Engine"), ("triton", "Triton")]
+    if require_hadamard:
+        packages.append(("fast_hadamard_transform", "fast_hadamard_transform"))
+    for module_name, label in packages:
+        try:
+            importlib.import_module(module_name)
+        except Exception as error:
+            missing.append(f"{label} ({type(error).__name__}: {error})")
+    major, minor = torch.cuda.get_device_capability()
+    if major < 9:
+        missing.append(f"an SM90+ GPU (found sm_{major}{minor})")
+    try:
+        from flash_mla import flash_mla_sparse_fwd  # noqa: F401
+    except Exception as error:
+        missing.append(f"FlashMLA flash_mla_sparse_fwd ({type(error).__name__}: {error})")
+    try:
+        from cudnn import DSA  # noqa: F401
+    except Exception as error:
+        missing.append(f"cudnn-frontend DSA ({type(error).__name__}: {error})")
+    from megatron.bridge.models.ernie.modeling_ernie55 import context_parallel
+    from megatron.core.transformer.experimental_attention_variant.csa_utils import (
+        thd_layout_kernels,
+    )
+    from megatron.core.transformer.experimental_attention_variant.deepseek_v4_hybrid_attention import (
+        DSv4HybridAttention,
+    )
+
+    if not getattr(thd_layout_kernels, "_CUTE_AVAILABLE", False):
+        missing.append("CuTe DSL (nvidia-cutlass-dsl) for DSv4's THD CP kernels")
+    if not callable(getattr(DSv4HybridAttention, "_post_o_group_proj", None)):
+        missing.append("Megatron-Core's DSv4 _post_o_group_proj hook (dev f78809f6d or later)")
+    if context_parallel.load_cp_layout_api() is None:
+        missing.append("Megatron-Core's CP partition converter (dev)")
+    return tuple(missing)
+
+
+def assert_all_ranks(failures: list[str], label: str) -> None:
+    """Fail on every rank if any rank failed, so no rank waits in a later collective."""
+    import torch.distributed as dist
+
+    gathered = [None] * dist.get_world_size()
+    dist.all_gather_object(gathered, failures)
+    problems = [
+        f"rank {rank}: {failure}" for rank, items in enumerate(gathered) for failure in items
+    ]
+    assert not problems, f"{label}:\n" + "\n".join(problems[:40])
+
+
+@pytest.fixture(scope="module", params=[2, 4], ids=["cp2", "cp4"])
+def cp_results(request, tmp_path_factory):
+    """Run a module's CASES together under one Gloo launch per CP size."""
+    from megatron.bridge.models.ernie.modeling_ernie55 import context_parallel
+    from tests.unit_tests.bridge.ernie.ernie55_cp_harness import run_cases
+
+    if context_parallel.load_cp_layout_api() is None:
+        pytest.skip("ERNIE 5.5 requires the CP partition converter for CP > 1")
+    return run_cases(
+        world_size=request.param,
+        module_name=request.module.__name__,
+        setup_name="setup_rank",
+        case_names=request.module.CASES,
+        workdir=tmp_path_factory.mktemp(f"ernie55_cp{request.param}"),
+    )
+
+
+def assert_cp_case(results: dict) -> None:
+    """Report every failed rank of a distributed comparison."""
+    assert len(results) > 1, "no rank reported"
+    failures = [
+        f"--- rank {rank} ---\n{result['error']}"
+        for rank, result in results.items()
+        if not result["ok"]
+    ]
+    assert not failures, "\n".join(failures)
+
+
+def install_step_context(monkeypatch, record_lengths):
+    """Supply timers and mutable iteration state to the real forward step in CPU tests."""
+    from unittest.mock import MagicMock
+
+    from megatron.bridge.models.ernie import ernie55_step
+    from megatron.training import training
+    from megatron.training.config import RerunStateMachineConfig
+
+    state = types.SimpleNamespace(iteration=0)
+    cfg = types.SimpleNamespace(
+        profiling=None,
+        rerun_state_machine=RerunStateMachineConfig(
+            check_for_nan_in_loss=True, check_for_spiky_loss=False, spiky_loss_factor=10.0
+        ),
+    )
+    monkeypatch.setattr(training, "update_seqlen_stats_from_cu_seqlens", record_lengths)
+    monkeypatch.setattr(ernie55_step, "get_run_config", lambda: cfg)
+    monkeypatch.setattr(ernie55_step, "get_train_state", lambda: state)
+    monkeypatch.setattr(ernie55_step, "get_timers", MagicMock())
+    monkeypatch.setattr(ernie55_step, "_stimer", MagicMock())
+    return state

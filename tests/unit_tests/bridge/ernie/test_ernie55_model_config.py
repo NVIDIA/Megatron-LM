@@ -1,3 +1,4 @@
+# Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # Copyright (c) 2026, NVIDIA CORPORATION.  All rights reserved.
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
@@ -14,6 +15,8 @@
 
 # Adapted from https://github.com/NVIDIA-NeMo/Megatron-Bridge/blob/cce825743d2c6f0ae46ea9cf3dce1811d90e4d6d/tests/unit_tests/models/ernie/test_ernie55_model_config.py
 # Source license: Apache-2.0.
+# Adapted from https://github.com/jingqiny-99/Megatron-Bridge/blob/80890a212a6e7ed76d42721323967a1c22e3cfcd/tests/unit_tests/models/ernie/test_ernie55_model_config.py
+# Source license: Apache-2.0.
 
 """CPU tests of :class:`Ernie55ModelConfig` and the ERNIE 5.5 hybrid layout helpers."""
 
@@ -28,7 +31,11 @@ from megatron.bridge.models.ernie.ernie55_config import (
     ernie55_pipeline_layer_pattern,
     parse_ernie55_hybrid_pattern,
 )
-from megatron.bridge.models.ernie.modeling_ernie55 import context_parallel, mtp_loss
+from megatron.bridge.models.ernie.modeling_ernie55 import (
+    context_parallel,
+    mtp_loss,
+    validate_ernie55_hca_config,
+)
 from megatron.core.transformer.experimental_attention_variant import (
     deepseek_v4_hybrid_attention as dsv4,
 )
@@ -37,6 +44,16 @@ from tests.unit_tests.bridge.ernie.test_ernie55_bridge_config import _hf
 from tests.unit_tests.bridge.ernie.test_ernie55_mhc_mtp import needs_hook
 
 pytestmark = pytest.mark.unit
+
+_requires_cp = pytest.mark.skipif(
+    context_parallel.load_cp_layout_api() is None, reason="requires CP partition conversion"
+)
+_CP = dict(
+    context_parallel_size=2,
+    cp_comm_type="all_gather",
+    ernie_per_row_loss=True,
+    calculate_per_token_loss=False,
+)
 
 
 def _config(**overrides) -> Ernie55ModelConfig:
@@ -214,24 +231,43 @@ class TestFinalize:
         single_stage.finalize()
         assert single_stage.transformer.variable_seq_lengths is False
 
-    @pytest.mark.skipif(
-        context_parallel.load_cp_layout_api() is None,
-        reason="no CP partition converter (MCore main)",
-    )
-    def test_context_parallel_stack_is_contiguous(self):
-        with pytest.raises(ValueError, match="contiguous"):
-            _config(context_parallel_size=2, cp_partition_mode="zigzag").finalize()
-        # MTP included: the per-row MTP loss normalizes each depth over the CP group.
-        config = _config(
-            context_parallel_size=2,
-            cp_partition_mode="contiguous",
-            cp_comm_type="all_gather",
-            ernie_per_row_loss=True,
-            calculate_per_token_loss=False,
-        )
+    @_requires_cp
+    @pytest.mark.parametrize("layout", ["contiguous", "zigzag"])
+    def test_context_parallel_stack_uses_attention_layout(self, layout):
+        """The H, D and MTP layers share the finalized data partition."""
+        config = _config(**_CP, attention_cp_layout=layout, thd_max_packed_sequences=2)
         config.finalize()
-        assert config.cp_partition_mode == "contiguous"
-        assert config.mtp_num_layers == 1
+        transformer = config.transformer
+        assert transformer.cp_partition_mode == transformer.attention_cp_layout == layout
+        assert transformer.linear_cp_layout == layout
+        assert transformer.mtp_num_layers == 1 and transformer.thd_max_packed_sequences == 2
+
+    def test_zigzag_rejects_legacy_fused_compressor(self):
+        """Old layer configs must reject unsupported fused compression."""
+        from types import SimpleNamespace
+
+        config = _config(**_CP, attention_cp_layout="zigzag")
+        config.finalize()
+        legacy = SimpleNamespace(**vars(config.transformer), ernie_hca_fused_compressor=True)
+        with pytest.raises(ValueError, match="ernie_hca_fused_compressor is not validated"):
+            validate_ernie55_hca_config(legacy)
+
+    @_requires_cp
+    @pytest.mark.parametrize(
+        "overrides, message",
+        [
+            (dict(cuda_graph_impl="transformer_engine"), "CUDA graphs"),
+            (
+                dict(dynamic_context_parallel=True, max_seqlen_per_dp_cp_rank=512),
+                "dynamic_context_parallel",
+            ),
+            (dict(delay_wgrad_compute=True), "delay_wgrad_compute"),
+        ],
+        ids=["cuda-graphs", "dynamic-context-parallel", "delay-wgrad"],
+    )
+    def test_zigzag_stack_fails_closed(self, overrides, message):
+        with pytest.raises(ValueError, match=message):
+            _config(**_CP, attention_cp_layout="zigzag", **overrides).finalize()
 
     @pytest.mark.skipif(
         context_parallel.load_cp_layout_api() is None,
@@ -282,3 +318,13 @@ def test_serialization_round_trip():
     assert isinstance(restored, Ernie55ModelConfig)
     assert restored.as_dict() == config.as_dict()
     assert restored.get_builder_cls().__name__ == "Ernie55ModelBuilder"
+
+
+@needs_hook
+def test_cp_key_gather_flag_reaches_the_transformer_config():
+    """``model.ernie_cp_key_gather_inverse_grad`` (a flat override) lands on the transformer config and round-trips."""
+    config = _config(ernie_cp_key_gather_inverse_grad=True)
+    config.finalize()
+    assert config.transformer.ernie_cp_key_gather_inverse_grad is True
+    restored = Ernie55ModelConfig.from_dict(config.as_dict())
+    assert restored.transformer.ernie_cp_key_gather_inverse_grad is True

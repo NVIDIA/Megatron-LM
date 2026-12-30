@@ -1,3 +1,4 @@
+# Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # Copyright (c) 2026, NVIDIA CORPORATION.  All rights reserved.
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
@@ -13,6 +14,8 @@
 # limitations under the License.
 
 # Adapted from https://github.com/NVIDIA-NeMo/Megatron-Bridge/blob/cce825743d2c6f0ae46ea9cf3dce1811d90e4d6d/src/megatron/bridge/models/ernie/modeling_ernie55/output_layer.py
+# Source license: Apache-2.0.
+# Adapted from https://github.com/jingqiny-99/Megatron-Bridge/blob/80890a212a6e7ed76d42721323967a1c22e3cfcd/src/megatron/bridge/models/ernie/modeling_ernie55/output_layer.py
 # Source license: Apache-2.0.
 
 """ERNIE 5.5 multimax output head.
@@ -55,6 +58,7 @@ Contract:
 
 from __future__ import annotations
 
+from types import MethodType
 from typing import Any
 
 import torch
@@ -277,3 +281,7 @@ def install_ernie55_multimax(output_layer: torch.nn.Module, config: object) -> N
     # the output layer class differs between Megatron-Core versions.
     base = type(output_layer)
     output_layer.__class__ = type(base.__name__, (_Ernie55MultimaxOutputLayer, base), {})
+    if getattr(config, "ernie_chunked_head_rows", 0):
+        from .chunked_head import chunked_training_loss
+
+        output_layer.chunked_training_loss = MethodType(chunked_training_loss, output_layer)

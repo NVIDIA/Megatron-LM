@@ -1,3 +1,4 @@
+# Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # Copyright (c) 2026, NVIDIA CORPORATION.  All rights reserved.
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
@@ -13,6 +14,8 @@
 # limitations under the License.
 
 # Adapted from https://github.com/NVIDIA-NeMo/Megatron-Bridge/blob/cce825743d2c6f0ae46ea9cf3dce1811d90e4d6d/src/megatron/bridge/models/ernie/modeling_ernie55/moe.py
+# Source license: Apache-2.0.
+# Adapted from https://github.com/jingqiny-99/Megatron-Bridge/blob/80890a212a6e7ed76d42721323967a1c22e3cfcd/src/megatron/bridge/models/ernie/modeling_ernie55/moe.py
 # Source license: Apache-2.0.
 
 """ERNIE 5.5 MoE layer (hybrid symbol ``E``) on Megatron-Core's ``MoELayer``.
@@ -44,10 +47,8 @@ Precision contract (the reference implementation's):
   ``keep_in_fp32``; ``weight`` and ``weight_1`` stay 2-D and are tagged ``use_muon=False`` under
   ``moe_router_skip_muon`` (which the ERNIE 5.5 bridge sets), so AdamW updates them like the reference
   (``muon_exclude_patterns`` ``"mlp.gate"``) does.
-* ``expert_bias`` is marked ``keep_in_fp32`` too, as in the reference. Bridge's model provider
-  already restores it around the ``Float16Module`` wrap (``model_provider._apply_mixed_precision_wrapper``);
-  the mark also covers code that wraps a router with ``Float16Module`` directly, where Megatron-Core's
-  ``_maintain_float32_expert_bias`` would only restore the dtype of a bias already rounded to bf16.
+* ``expert_bias`` is marked ``keep_in_fp32`` so ``Float16Module`` preserves its values. Restoring
+  only its dtype after rounding to bf16 would alter later routing decisions.
 * Gating, z-loss, selection, normalization and scaling run in fp32; ``moe_router_dtype`` is
   ignored, as in the reference. Experts compute in the activation dtype.
 * Tokens are counted only while autograd is enabled, so full activation recompute (no-grad forward,
@@ -98,13 +99,46 @@ that Megatron-Core's MLP modules call, so the Megatron-Core blocks stay; the MLP
 (``use_te_activation_func=True``) is not usable, because Megatron-Core rejects it together with
 ``activation_func_tanh_clamp_scale``.
 
+Routed SiTU-GLU fused with the probability multiply (``ernie_fused_situ_prob``, off by default, needs
+``ernie_fused_ops``). Megatron-Core's ``TEGroupedMLP`` runs the routed activation as ``situ_glu``, a product with
+the fp32 probabilities and a cast back to bf16: three kernels forward and six backward, with the two roundings the
+reference has. With the flag, :class:`Ernie55MoELayer` turns its ``TEGroupedMLP`` into :class:`Ernie55GroupedMLP`,
+which computes the same two roundings in one Bridge Triton kernel per direction
+(:mod:`~megatron.bridge.models.ernie.modeling_ernie55.fused_situ_prob`): output and input gradient bitwise equal to
+the unfused path, the probability gradient summed over each row in the kernel's order. ``bias_activation_fusion``
+stays ``False``; Megatron-Core's fused bias-SiTU kernels round once and are not used. Megatron-Core's activation is a
+closure inside ``TEGroupedMLP._unfused_forward``, so :class:`Ernie55GroupedMLP` carries a copy of that method; the
+copy is tied to Megatron-Core's source by a fingerprint (:data:`TE_GROUPED_MLP_FORWARD_FINGERPRINTS`), and converting
+the experts under an unknown version raises instead of running a stale copy.
+
+Forced-balance benchmark routing (``ernie_router_force_balance``, off by default; BENCHMARK ONLY: it changes the
+training math, and every rank logs a warning). Megatron-Core's MoE benchmarks force a balanced load with
+``moe_router_force_load_balancing``, which replaces the router logits with random ones. That knob stays rejected here:
+the split-feature scores are the gate values, and standard-normal gates could be negative, with a normalization sum
+near zero. The flag replaces only the selection of step 2: ``I = top_k(r)`` with ``r = apply_random_logits(s)``,
+Megatron-Core's ``RandomSTE`` and the knob's own draw, a fresh standard-normal ``[tokens, experts]`` tensor from the
+expert-parallel RNG tracker on every call (seeded per expert-parallel rank). Every token gets ``k`` distinct experts
+drawn uniformly, so an expert's load over ``N`` tokens is Binomial(``N``, ``k / E``). Neither the scores nor the expert
+bias select. Everything else is unchanged: the gate values are still the unbiased ``s[I]``, normalized and scaled
+(finite and non-negative), so ``W``, ``W_1`` and ``rho`` get their usual gradients; the z-loss is taken on ``s``; the
+forced routing map is counted and ``finalize_model_grads`` updates the bias with the usual collective, so the bias
+random-walks by ``moe_router_bias_update_rate`` per step without selecting anything.
+
+``RandomSTE`` caches nothing. A recompute (``"moe"`` in ``recompute_modules``, or full recompute; both through
+Megatron-Core's ``precision_aware_checkpoint``) replays the forward's experts only because the checkpoint restores the
+RNG tracker's expert-parallel state before the replay. In BF16 that is ``tensor_parallel.checkpoint``, which snapshots
+every tracker state. The states of a graph-safe tracker (Transformer Engine's, or Megatron-Core's with CUDA-graph RNG)
+are generator objects that advance in place, so only a copy of their contents can be restored: Megatron-Core dev takes
+one since 2f2f8ebae (#5841). In FP8 and FP4 it is Transformer Engine's checkpoint,
+which keeps live handles. :func:`validate_ernie55_moe_config` rejects the flag where a replay would draw from an
+advanced state.
+
 Known differences from the reference implementation (not bugs):
 
-* Expert token counts are exact int64 in Megatron-Core. The reference implementation registers an fp32
-  buffer that ``Float16Module`` casts to bf16, so its counts are rounded while they accumulate (the
-  spacing is 8 between 1024 and 2048 tokens). The first bias update can then differ for an expert whose
-  count is within rounding of the mean, so routing can differ from the second iteration on. Bridge does
-  not emulate this rounding.
+* Megatron-Core counts tokens in int64 by default. Set ``moe_router_bias_bf16_counts``
+  to reproduce the reference's bf16 microbatch rounding and expert-bias update. With packed
+  zigzag CP, ``ernie_router_bias_contiguous_cp_counts`` also restores the contiguous CP
+  ownership of each microbatch's counts before accumulation.
 * Random initialization only: the reference rounds ``weight`` to bf16 at init (Megatron-Core casts it
   to ``params_dtype`` before ERNIE re-casts it to fp32) and initializes ``fc2_latent_proj`` with
   ``init_method``; Bridge draws ``weight`` in fp32 and keeps Megatron-Core's
@@ -115,22 +149,49 @@ Known differences from the reference implementation (not bugs):
 
 from __future__ import annotations
 
+import ast
+import functools
+import hashlib
+import inspect
+import io
+import logging
 import math
+import textwrap
+import tokenize
+from collections.abc import Callable
 
 import torch
 import torch.nn.functional as F
+from torch import Tensor
 
+from megatron.bridge.models.ernie.modeling_ernie55 import fused_dispatch
+from megatron.bridge.models.ernie.modeling_ernie55.expert_load import (
+    attach_expert_load_probe,
+    expert_load_logging_enabled,
+)
 from megatron.bridge.models.ernie.modeling_ernie55.latent_mqa_core import _param_device
+from megatron.bridge.models.ernie.modeling_ernie55.norm import (
+    Ernie55RMSNorm,
+    uses_reference_rmsnorm,
+)
+from megatron.core.tensor_parallel import random as tensor_parallel_random
 from megatron.core.transformer.module import MegatronModule, mark_keep_in_fp32
+from megatron.core.transformer.moe import experts as mcore_experts
+from megatron.core.transformer.moe.experts import TEGroupedMLP
 from megatron.core.transformer.moe.moe_layer import MoELayer
+from megatron.core.transformer.moe.moe_utils import apply_random_logits
 from megatron.core.transformer.moe.router import TopKRouter
 from megatron.core.transformer.transformer_config import TransformerConfig
 
 __all__ = [
+    "TE_GROUPED_MLP_FORWARD_FINGERPRINTS",
+    "Ernie55GroupedMLP",
     "Ernie55LatentProjection",
     "Ernie55MoELayer",
     "Ernie55SplitFeatureRouter",
     "ernie55_topk_routing",
+    "te_grouped_mlp_forward_fingerprint",
+    "use_ernie55_fused_situ_prob",
     "validate_ernie55_moe_config",
 ]
 
@@ -142,6 +203,39 @@ _UNSUPPORTED_BALANCING = ("sinkhorn", "quantile_balancing")
 
 def _as_list(value: object) -> list:
     return list(value) if isinstance(value, (list, tuple)) else [value]
+
+
+def _recompute_replays_router(config: TransformerConfig) -> bool:
+    """Whether activation recompute runs the MoE router again in the backward (MoE or full recompute)."""
+    granularity = config.recompute_granularity
+    return granularity == "full" or (
+        granularity == "selective" and "moe" in (config.recompute_modules or ())
+    )
+
+
+def _graph_safe_rng_tracker(config: TransformerConfig) -> bool:
+    """Whether training builds a graph-safe RNG tracker, whose states are generator objects that advance in place.
+
+    Training builds Transformer Engine's tracker for ``rng.te_rng_tracker``, which its config keeps
+    equal to ``use_te_rng_tracker``, and Megatron-Core's with CUDA-graph RNG for any ``cuda_graph_impl`` other than
+    ``"none"``.
+    """
+    return bool(getattr(config, "use_te_rng_tracker", False)) or getattr(
+        config, "cuda_graph_impl", None
+    ) not in (None, "none")
+
+
+def _checkpoint_rewinds_graph_safe_rng() -> bool:
+    """Whether Megatron-Core's ``tensor_parallel.checkpoint`` rewinds a graph-safe RNG tracker before the recompute.
+
+    Since dev 2f2f8ebae (#5841), ``_get_all_rng_states`` copies the contents of graph-safe states (``clone_state``) and
+    tags the snapshot, and ``_set_all_rng_states`` takes the tag (``kind``). Earlier versions keep
+    the generator handles, which the forward has advanced by the time the recompute restores them.
+    """
+    try:
+        return "kind" in inspect.signature(tensor_parallel_random._set_all_rng_states).parameters
+    except (AttributeError, TypeError, ValueError):
+        return False
 
 
 def validate_ernie55_moe_config(config: TransformerConfig) -> None:
@@ -161,9 +255,17 @@ def validate_ernie55_moe_config(config: TransformerConfig) -> None:
       ``moe_router_topk_scaling_factor`` (or ``None`` for 1.0) and a boolean
       ``ernie_norm_topk_prob``. The benchmark knobs ``moe_router_force_load_balancing`` and
       ``moe_router_force_biased`` are rejected: they replace the scores with random logits before
-      routing, and this router uses the scores directly as gate values.
+      routing, and this router uses the scores directly as gate values. ``ernie_router_force_balance``
+      (a bool) is the supported way to force balanced routing. With it, a recompute that replays the
+      router (MoE or full) under a graph-safe RNG tracker (``use_te_rng_tracker`` or CUDA graphs) needs
+      BF16 and a Megatron-Core whose checkpoint rewinds that tracker (dev 2f2f8ebae, #5841), or the
+      replay would select other experts than the forward.
     * Dropless experts (``moe_expert_capacity_factor=None``) without biases, an ungated shared
       expert, and no fused RMSNorm-linear latent up-projection.
+    * With ``ernie_fused_situ_prob``: ``ernie_fused_ops=True``, SiTU-GLU (``activation_func_tanh_clamp_scale``
+      set), and the unfused routed activation it replaces: ``bias_activation_fusion=False``,
+      ``use_te_activation_func=False``, contiguous gate and up halves (``moe_mlp_glu_interleave_size=None``) and the
+      probabilities applied after the activation (``moe_apply_probs_on_input=False``).
 
     Args:
         config: Transformer config of the MoE layers.
@@ -229,8 +331,32 @@ def validate_ernie55_moe_config(config: TransformerConfig) -> None:
     require(
         not config.moe_router_force_load_balancing and config.moe_router_force_biased is None,
         "moe_router_force_load_balancing and moe_router_force_biased are not supported; they replace the "
-        "split-feature scores, which are the gate values, with random logits.",
+        "split-feature scores, which are the gate values, with random logits. For a benchmark with balanced expert "
+        "load, set ernie_router_force_balance=True, which takes only the expert selection from random logits.",
     )
+    force_balance = getattr(config, "ernie_router_force_balance", False)
+    require(
+        isinstance(force_balance, bool),
+        f"ernie_router_force_balance must be a bool, got {force_balance!r}.",
+    )
+    if force_balance and _recompute_replays_router(config) and _graph_safe_rng_tracker(config):
+        # RandomSTE draws anew on every call: the recompute selects the forward's experts only if its checkpoint
+        # rewinds the expert-parallel RNG state, which a graph-safe tracker advances in place.
+        require(
+            not (config.fp8 or config.fp4),
+            "ernie_router_force_balance=True with the MoE or full recompute and a graph-safe RNG tracker "
+            "(use_te_rng_tracker or CUDA graphs) needs BF16: in FP8/FP4 the recompute runs Transformer Engine's "
+            "checkpoint, which restores live handles of the tracker states, so the replayed router would draw new "
+            "random logits and select other experts than the forward. Use BF16, or turn off the MoE/full recompute.",
+        )
+        require(
+            _checkpoint_rewinds_graph_safe_rng(),
+            "ernie_router_force_balance=True with the MoE or full recompute and a graph-safe RNG tracker "
+            "(use_te_rng_tracker or CUDA graphs) needs a Megatron-Core whose checkpoint rewinds that tracker: this "
+            "one restores live handles of the tracker states, so the replayed router would draw new random logits "
+            "and select other experts than the forward. Use Megatron-Core dev 2f2f8ebae (#5841) or later, or turn "
+            "off the MoE/full recompute or the graph-safe tracker.",
+        )
     require(
         config.moe_router_dtype in (None, "fp32"),
         f"the router always computes in fp32; moe_router_dtype must be None or 'fp32', got {config.moe_router_dtype!r}.",
@@ -257,6 +383,35 @@ def validate_ernie55_moe_config(config: TransformerConfig) -> None:
         not getattr(config, "moe_latent_up_projection_rmsnorm", False),
         "moe_latent_up_projection_rmsnorm is not supported; use moe_use_norm_before_up_proj for the latent norm.",
     )
+    if getattr(config, "ernie_fused_situ_prob", False):
+        require(
+            getattr(config, "ernie_fused_ops", False),
+            "ernie_fused_situ_prob=True fuses the SiTU-GLU kernel of ernie_fused_ops with the probability multiply; "
+            "set ernie_fused_ops=True.",
+        )
+        require(
+            getattr(config, "activation_func_tanh_clamp_scale", None) is not None,
+            "ernie_fused_situ_prob=True needs SiTU-GLU (activation_func_tanh_clamp_scale set, hidden_act='situ').",
+        )
+        require(
+            not getattr(config, "bias_activation_fusion", False),
+            "ernie_fused_situ_prob=True replaces the unfused routed activation and keeps its two roundings; "
+            "bias_activation_fusion must be False.",
+        )
+        require(
+            not getattr(config, "use_te_activation_func", False),
+            "ernie_fused_situ_prob=True replaces the unfused routed activation; use_te_activation_func must be False.",
+        )
+        require(
+            getattr(config, "moe_mlp_glu_interleave_size", None) is None,
+            "ernie_fused_situ_prob=True reads contiguous gate and up halves; moe_mlp_glu_interleave_size must be "
+            "None.",
+        )
+        require(
+            not getattr(config, "moe_apply_probs_on_input", False),
+            "ernie_fused_situ_prob=True applies the probabilities after the activation; moe_apply_probs_on_input "
+            "must be False.",
+        )
 
 
 def ernie55_topk_routing(
@@ -266,6 +421,7 @@ def ernie55_topk_routing(
     *,
     topk: int,
     normalize: bool,
+    top_indices: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Select the experts on the biased scores and weight them with the unbiased, scaled ones.
 
@@ -280,12 +436,14 @@ def ernie55_topk_routing(
         topk: Experts per token.
         normalize: Divide the selected scores by their sum (``ernie_norm_topk_prob``); applies only when
             ``topk > 1``.
+        top_indices: Already selected logical experts for forced routing or CP counts.
 
     Returns:
         ``(probs, routing_map)``: fp32 probabilities ``[tokens, num_experts]`` with ``topk`` non-zero
         entries per row, and the matching boolean map.
     """
-    top_indices = torch.topk(scores + expert_bias, k=topk, dim=-1).indices
+    if top_indices is None:
+        top_indices = torch.topk(scores + expert_bias, k=topk, dim=-1).indices
     probs = scores.gather(-1, top_indices)
     if normalize and topk > 1:
         probs = probs / (probs.sum(dim=-1, keepdim=True) + _TOPK_NORM_EPS)
@@ -309,12 +467,31 @@ class Ernie55SplitFeatureRouter(TopKRouter):
     scores, and its ``router_scores`` observation (the configured score function applied to those
     values) is not meaningful for this router.
 
+    With ``ernie_router_force_balance`` (``force_balance``; benchmark only) ``routing`` selects
+    ``top_k`` of Megatron-Core's random logits (``apply_random_logits``, its ``RandomSTE``) instead of
+    ``scores + expert_bias``; the gates are still the gathered scores, and the forced selection is
+    counted for the bias update. A recompute replays the same draw because its checkpoint restores
+    the RNG tracker (see the module docstring). Every rank logs a warning once when such a router is
+    built.
+
     Positional and keyword arguments after ``config`` are passed through unchanged to ``TopKRouter``.
     """
 
     def __init__(self, config: TransformerConfig, *args, **kwargs) -> None:
         validate_ernie55_moe_config(config)
         super().__init__(config, *args, **kwargs)
+        self.force_balance = getattr(config, "ernie_router_force_balance", False)
+        if self.force_balance:
+            fused_dispatch.log_once(
+                "router_force_balance",
+                "ERNIE 5.5 MoE (rank %d): ernie_router_force_balance=True, BENCHMARK ONLY. Every MoE router selects "
+                "its top-k experts from Megatron-Core's random logits (RandomSTE) instead of the split-feature scores "
+                "plus the expert bias. This forces a balanced expert load and CHANGES THE TRAINING MATH. Do not use "
+                "this run for convergence, parity or checkpoints.",
+                torch.distributed.get_rank() if torch.distributed.is_initialized() else 0,
+                level=logging.WARNING,
+                all_ranks=True,
+            )
         num_experts, hidden_size = config.num_moe_experts, config.hidden_size
         # Allocated like Megatron-Core's ``weight``: fp32, on its device (CPU until the model moves).
         self.weight_1 = torch.nn.Parameter(
@@ -327,8 +504,16 @@ class Ernie55SplitFeatureRouter(TopKRouter):
             setattr(self.weight_1, "use_muon", False)
         self._reset_split_feature_parameters()
         mark_keep_in_fp32(self.expert_bias)
+        if config.moe_router_bias_bf16_counts:
+            # This router always produces a boolean map. Core sums its unmasked rows
+            # in int64 before adding each microbatch to this nonpersistent buffer.
+            self.local_tokens_per_expert = self.local_tokens_per_expert.bfloat16()
         # A zero update rate freezes the bias: no token counting and no update collective.
         self.frozen_expert_bias = config.moe_router_bias_update_rate == 0
+        if config.ernie_router_bias_contiguous_cp_counts and config.context_parallel_size > 1:
+            # Cleared at the same step boundary as local_tokens_per_expert.
+            self._ernie_cp_bias_histograms = []
+
         if self._dense_route_indices_dtype() is not None:
             raise ValueError(
                 "ERNIE 5.5 MoE: the split-feature router returns a [tokens, experts] routing map, but this "
@@ -393,31 +578,55 @@ class Ernie55SplitFeatureRouter(TopKRouter):
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Select experts on the biased scores and weight them with the unbiased ones.
 
+        With ``force_balance`` (benchmark only), the experts are the top-k of Megatron-Core's random logits instead;
+        the weights are the unbiased scores of those experts, normalized and scaled the same way.
+
         Args:
             logits: Scores from :meth:`gating`, ``[..., num_experts]``.
             padding_mask: Optional ``True``-is-padding mask over the tokens; padding is excluded from
                 the z-loss and from the token counts, as in ``TopKRouter``.
             input_ids: Unused (no hash routing).
-            packed_seq_params: Unused; ERNIE routing does not depend on sequence boundaries.
+            packed_seq_params: Physical row geometry for optional contiguous-owner bias accumulation.
 
         Returns:
             ``(probs, routing_map)``: fp32 probabilities ``[tokens, num_experts]`` with ``k`` non-zero
             entries per row, and the matching boolean map.
         """
-        del input_ids, packed_seq_params
+        del input_ids
         scores = logits.reshape(-1, self.config.num_moe_experts).float()
         if padding_mask is not None:
             padding_mask = padding_mask.reshape(-1)
         scores = self.apply_z_loss(scores, padding_mask=padding_mask)
-        # noaux_tc: the expert bias selects the experts but never enters the gate values.
+        count_by_cp_owner = (
+            self.config.ernie_router_bias_contiguous_cp_counts
+            and self.config.context_parallel_size > 1
+        )
+        top_indices = None
+        if self.force_balance:
+            # RandomSTE only selects logical experts. Their gates still use the unbiased scores.
+            top_indices = torch.topk(
+                apply_random_logits(scores.detach()), k=self.topk, dim=-1
+            ).indices
+        elif count_by_cp_owner:
+            top_indices = torch.topk(scores + self.expert_bias, k=self.topk, dim=-1).indices
         routing_probs, routing_map = ernie55_topk_routing(
             scores,
             self.expert_bias,
             self.routed_scaling_factor_param,
             topk=self.topk,
             normalize=self.config.ernie_norm_topk_prob,
+            top_indices=top_indices,
         )
-        if not self.frozen_expert_bias:
+        if count_by_cp_owner:
+            if self.training and not self.frozen_expert_bias and torch.is_grad_enabled():
+                from .router_bias_counts import contiguous_owner_histogram
+
+                self._ernie_cp_bias_histograms.append(
+                    contiguous_owner_histogram(
+                        top_indices, padding_mask, packed_seq_params, self.cp_group, scores.size(1)
+                    )
+                )
+        elif self.training and not self.frozen_expert_bias:
             # Megatron-Core counts only while autograd is enabled (once per token under full recompute).
             self._apply_expert_bias(routing_map, padding_mask=padding_mask)
         return routing_probs, routing_map
@@ -459,14 +668,285 @@ class Ernie55LatentProjection(MegatronModule):
         """No delayed weight-gradient computation."""
 
 
+TE_GROUPED_MLP_FORWARD_FINGERPRINTS: dict[str, str] = {
+    "d3fc97c39397908b55f73c970fd57e9ea98e11c827039fcee5ddc605f6ac4068": "Megatron-Core dev e2148f486d"
+}
+"""Fingerprints (:func:`te_grouped_mlp_forward_fingerprint`) of the Megatron-Core ``TEGroupedMLP._unfused_forward``
+versions that :meth:`Ernie55GroupedMLP._unfused_forward` reproduces, with the commit each was taken from."""
+
+
+def _normalized_source_text(source: str) -> str:
+    """Python source as a token string without comments, docstrings and line breaks inside statements.
+
+    Tokens keep their text; ``INDENT``, ``DEDENT`` and ``NEWLINE`` keep the block structure. Line breaks inside
+    statements, comments and docstrings do not change the result; any change to the other tokens does.
+    """
+    source = textwrap.dedent(source)
+    docstrings = set()
+    for node in ast.walk(ast.parse(source)):
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)) and node.body:
+            first = node.body[0]
+            if isinstance(first, ast.Expr) and isinstance(first.value, ast.Constant):
+                if isinstance(first.value.value, str):
+                    docstrings.add((first.lineno, first.col_offset))
+    tokens = []
+    for token in tokenize.generate_tokens(io.StringIO(source).readline):
+        if (
+            token.type in (tokenize.COMMENT, tokenize.NL, tokenize.ENDMARKER)
+            or token.start in docstrings
+        ):
+            continue
+        if token.type in (tokenize.INDENT, tokenize.DEDENT, tokenize.NEWLINE):
+            tokens.append(tokenize.tok_name[token.type])
+        else:
+            tokens.append(token.string)
+    return " ".join(tokens)
+
+
+def _source_fingerprint(function: Callable[..., object]) -> str:
+    """SHA-256 of ``function``'s source without comments, docstrings and layout (:func:`_normalized_source_text`)."""
+    return hashlib.sha256(_normalized_source_text(inspect.getsource(function)).encode()).hexdigest()
+
+
+@functools.cache
+def te_grouped_mlp_forward_fingerprint() -> str:
+    """Fingerprint of Megatron-Core's ``TEGroupedMLP._unfused_forward``: SHA-256 of its source without layout.
+
+    :class:`Ernie55GroupedMLP` carries a copy of that method, so any change to its code changes the fingerprint and
+    makes :func:`use_ernie55_fused_situ_prob` raise until the copy is checked against the new source.
+
+    Returns:
+        The hex digest; ``"unavailable"`` if the source cannot be read.
+    """
+    try:
+        return _source_fingerprint(TEGroupedMLP._unfused_forward)
+    except (AttributeError, OSError, TypeError):
+        return "unavailable"
+
+
+class Ernie55GroupedMLP(TEGroupedMLP):
+    """Megatron-Core's ``TEGroupedMLP`` with the routed SiTU-GLU and probability multiply fused into one kernel.
+
+    :class:`Ernie55MoELayer` switches its routed experts to this class with ``ernie_fused_situ_prob``
+    (:func:`use_ernie55_fused_situ_prob`); no parameter, buffer, hook or checkpoint key changes.
+
+    :meth:`forward` is Megatron-Core's own. :meth:`_unfused_forward` is Megatron-Core's
+    ``TEGroupedMLP._unfused_forward`` (:data:`TE_GROUPED_MLP_FORWARD_FINGERPRINTS`) with one change: the activation,
+    Megatron-Core's ``bias_act_func`` closure, is :meth:`_situ_glu_prob`. For the ERNIE 5.5 configuration that
+    closure computes ``(situ_glu(fc1_output) * probs).to(dtype)``; :meth:`_situ_glu_prob` hands the same computation
+    to one fused kernel per direction. Everything around it is Megatron-Core's code: the fine-grained offloading
+    groups, ``moe_act`` recompute, fc1, fc2 and the bias; padding, paged stashing and the op-fuser path
+    (``_with_fused_impl``, FP8 and FP4 only) stay in Megatron-Core's ``forward``. Probabilities applied on the input
+    (``moe_apply_probs_on_input``) run Megatron-Core's ``_unfused_forward``.
+    """
+
+    def _unfused_forward(
+        self,
+        permuted_local_hidden_states: Tensor,
+        tokens_per_expert: Tensor | list[int],
+        permuted_probs: Tensor,
+    ) -> Tensor:
+        """Megatron-Core's ``TEGroupedMLP._unfused_forward`` with :meth:`_situ_glu_prob` as the activation.
+
+        Args:
+            permuted_local_hidden_states: The permuted (and padded) input rows of the local experts.
+            tokens_per_expert: Rows per local expert.
+            permuted_probs: The routing probability of every row, ``[rows, 1]``.
+
+        Returns:
+            The local experts' output.
+        """
+        if self.config.moe_apply_probs_on_input:
+            return super()._unfused_forward(
+                permuted_local_hidden_states, tokens_per_expert, permuted_probs
+            )
+
+        # From here on Megatron-Core's TEGroupedMLP._unfused_forward, statement for statement, except the activation.
+        off_interface = mcore_experts.off_interface
+        apply_module = mcore_experts.apply_module
+        setup_activation_checkpoint = self.activation_recompute and torch.is_grad_enabled()
+        offload_group_mlp = self.offload_expert_fc1 and self.offload_moe_act
+        group_includes_fc1 = offload_group_mlp and not self._use_grouped_tensor
+        offload_expert_fc1 = self.offload_expert_fc1 and not offload_group_mlp
+        offload_moe_act = (self.offload_moe_act and not offload_group_mlp) or (
+            offload_group_mlp and not group_includes_fc1
+        )
+        moe_act_group_name = "fused_group_mlp" if offload_group_mlp else "moe_act"
+        group_mlp_manager = off_interface(
+            group_includes_fc1, permuted_local_hidden_states, "fused_group_mlp"
+        )
+        with group_mlp_manager as permuted_local_hidden_states:
+            expert_fc1_manager = off_interface(
+                offload_expert_fc1, permuted_local_hidden_states, "expert_fc1"
+            )
+            with expert_fc1_manager as permuted_local_hidden_states:
+                fc1_output, bias_parallel = apply_module(self.linear_fc1)(
+                    permuted_local_hidden_states, tokens_per_expert
+                )
+            fc1_output = expert_fc1_manager.group_offload(
+                fc1_output,
+                forced_released_tensors=[permuted_local_hidden_states],
+                delay_offload=self.config.delay_offload_until_cuda_graph,
+            )
+
+            moe_act_manager = off_interface(offload_moe_act, fc1_output, moe_act_group_name)
+
+            if setup_activation_checkpoint:
+                self.activation_checkpoint = mcore_experts.tensor_parallel.CheckpointWithoutOutput()
+                with moe_act_manager as fc1_output:
+                    bias_act_output = self.activation_checkpoint.checkpoint(
+                        self._situ_glu_prob, fc1_output, bias_parallel, permuted_probs
+                    )
+            else:
+                with moe_act_manager as fc1_output:
+                    bias_act_output = self._situ_glu_prob(fc1_output, bias_parallel, permuted_probs)
+        output, output_bias = apply_module(self.linear_fc2)(bias_act_output, tokens_per_expert)
+        if setup_activation_checkpoint:
+            self.activation_checkpoint.discard_output_and_register_recompute(output)
+
+        output = moe_act_manager.group_offload(
+            output,
+            forced_released_tensors=[fc1_output],
+            delay_offload=self.config.delay_offload_until_cuda_graph,
+        )
+        output = group_mlp_manager.group_offload(
+            output,
+            forced_released_tensors=[permuted_local_hidden_states, fc1_output],
+            delay_offload=self.config.delay_offload_until_cuda_graph,
+        )
+        return self._apply_bias(output, output_bias, tokens_per_expert, permuted_probs)
+
+    def _situ_glu_prob(
+        self, fc1_output: Tensor, bias_parallel: Tensor | None, permuted_probs: Tensor
+    ) -> Tensor:
+        """The routed activation ``(situ_glu(fc1_output) * permuted_probs).to(dtype)``, fused where it can be.
+
+        Takes the place of Megatron-Core's ``bias_act_func(intermediate_parallel, bias_parallel, permuted_probs)``,
+        whose SiTU-GLU branch it reproduces. The fused kernel runs for the calls that
+        :func:`~megatron.bridge.models.ernie.modeling_ernie55.fused_dispatch.situ_glu_prob_unfit_reason` accepts:
+        those whose SiTU-GLU Megatron-Core's ``situ_glu`` binding would hand to Bridge's SiTU-GLU kernel, with fp32
+        probabilities. Every other call runs Megatron-Core's operations; a CUDA call among them logs its reason once
+        per process on its rank.
+
+        Args:
+            fc1_output: The fc1 output ``[rows, 2 * moe_ffn_hidden_size]``.
+            bias_parallel: The fc1 bias, always ``None`` for ERNIE 5.5 (``add_bias_linear=False``).
+            permuted_probs: The probabilities ``[rows, 1]``.
+
+        Returns:
+            The activation ``[rows, moe_ffn_hidden_size]`` in the dtype of ``fc1_output``.
+        """
+        if bias_parallel is not None:
+            raise RuntimeError(
+                "ERNIE 5.5 routed experts have no fc1 bias; add_bias_linear must be False."
+            )
+        if self.config.moe_paged_stash:
+            mcore_experts._mark_te_grouped_tensor(fc1_output, permuted_probs)
+        gate_scale = self.config.activation_func_tanh_clamp_scale
+        linear_scale = self.config.activation_func_tanh_clamp_scale_linear
+        linear_offset = self.config.glu_linear_offset
+        reason = fused_dispatch.situ_glu_prob_unfit_reason(
+            fc1_output, permuted_probs, gate_scale, linear_scale, linear_offset
+        )
+        if reason is None:
+            return fused_dispatch.fused_situ_glu_prob(
+                fc1_output, permuted_probs, gate_scale, linear_scale
+            )
+        if fc1_output.is_cuda:
+            fused_dispatch.log_once(
+                f"situ_glu_prob_fallback:{reason}",
+                "ERNIE 5.5 fused SiTU x prob (rank %d): ernie_fused_situ_prob=True, but the routed activation runs "
+                "unfused: %s.",
+                torch.distributed.get_rank() if torch.distributed.is_initialized() else 0,
+                reason,
+                level=logging.WARNING,
+                all_ranks=True,
+            )
+        # Megatron-Core's bias_act_func on this path: situ_glu through the module's binding, then the probabilities.
+        intermediate_parallel = mcore_experts.situ_glu(
+            fc1_output, gate_scale, linear_scale, linear_offset
+        )
+        original_dtype = intermediate_parallel.dtype
+        intermediate_parallel = intermediate_parallel * permuted_probs
+        return intermediate_parallel.to(original_dtype)
+
+
+def use_ernie55_fused_situ_prob(moe_layer: torch.nn.Module) -> bool:
+    """Switch ``moe_layer.experts`` from Megatron-Core's ``TEGroupedMLP`` to :class:`Ernie55GroupedMLP` (in place).
+
+    Only the class changes; no parameter, buffer, hook or checkpoint key does. Idempotent. Experts that are not a
+    ``TEGroupedMLP`` (``SequentialMLP`` without Transformer Engine or grouped GEMMs) keep their class and the unfused
+    activation, and every rank that holds them logs one warning.
+
+    Args:
+        moe_layer: An MoE layer (anything with an ``experts`` module).
+
+    Returns:
+        Whether the experts are an :class:`Ernie55GroupedMLP` afterwards.
+
+    Raises:
+        TypeError: If the experts are a ``TEGroupedMLP`` subclass this function does not know.
+        RuntimeError: If Megatron-Core's ``TEGroupedMLP._unfused_forward`` is not a version
+            :class:`Ernie55GroupedMLP` copies (its fingerprint is not in :data:`TE_GROUPED_MLP_FORWARD_FINGERPRINTS`).
+    """
+    experts = moe_layer.experts
+    if type(experts) is Ernie55GroupedMLP:
+        return True
+    if not isinstance(experts, TEGroupedMLP):
+        fused_dispatch.log_once(
+            f"situ_glu_prob_experts:{type(experts).__name__}",
+            "ERNIE 5.5 fused SiTU x prob (rank %d): ernie_fused_situ_prob=True, but the routed experts are %s; only "
+            "Megatron-Core's TEGroupedMLP takes the fused kernel, so they run the unfused activation.",
+            torch.distributed.get_rank() if torch.distributed.is_initialized() else 0,
+            type(experts).__name__,
+            level=logging.WARNING,
+            all_ranks=True,
+        )
+        return False
+    if type(experts) is not TEGroupedMLP:
+        raise TypeError(
+            f"ERNIE 5.5 cannot fuse the routed SiTU-GLU of {type(experts).__name__}; ernie_fused_situ_prob converts "
+            "Megatron-Core's TEGroupedMLP only."
+        )
+    fingerprint = te_grouped_mlp_forward_fingerprint()
+    if fingerprint not in TE_GROUPED_MLP_FORWARD_FINGERPRINTS:
+        raise RuntimeError(
+            "ernie_fused_situ_prob=True: Megatron-Core's TEGroupedMLP._unfused_forward is not a version that "
+            f"Ernie55GroupedMLP._unfused_forward copies (fingerprint {fingerprint}; known: "
+            f"{TE_GROUPED_MLP_FORWARD_FINGERPRINTS}). Compare the copy in modeling_ernie55/moe.py with this "
+            "Megatron-Core's method and add the fingerprint, or set ernie_fused_situ_prob=False."
+        )
+    experts.__class__ = Ernie55GroupedMLP
+    fused_dispatch.log_once(
+        "situ_glu_prob_on",
+        "ERNIE 5.5 fused SiTU x prob: on (ernie_fused_situ_prob=True); the routed experts run SiTU-GLU and the "
+        "probability multiply as one Triton kernel per direction on CUDA.",
+    )
+    if experts._with_fused_impl:
+        fused_dispatch.log_once(
+            "situ_glu_prob_op_fuser",
+            "ERNIE 5.5 fused SiTU x prob (rank %d): these routed experts run Megatron-Core's op-fuser path "
+            "(use_transformer_engine_op_fuser with FP8 or FP4), which keeps its own activation.",
+            torch.distributed.get_rank() if torch.distributed.is_initialized() else 0,
+            level=logging.WARNING,
+            all_ranks=True,
+        )
+    return True
+
+
 class Ernie55MoELayer(MoELayer):
     """Megatron-Core ``MoELayer`` with the ERNIE 5.5 router and fp32 latent projections.
 
     The routing, dispatch, expert, shared-expert and combine code is Megatron-Core's. The constructor
     checks that the spec installed :class:`Ernie55SplitFeatureRouter` and, for latent MoE, replaces
     ``fc1_latent_proj`` (``init_method``) and ``fc2_latent_proj`` (``output_layer_init_method``) with
-    :class:`Ernie55LatentProjection`. ``fc2_norm`` (``moe_use_norm_before_up_proj``) stays
-    Megatron-Core's ``TENorm``.
+    :class:`Ernie55LatentProjection`. Under ``ernie_reference_rmsnorm``, the optional routed latent
+    norm uses :class:`Ernie55RMSNorm` before its up projection. With ``ernie_fused_situ_prob``, the routed ``TEGroupedMLP`` becomes
+    :class:`Ernie55GroupedMLP` (:func:`use_ernie55_fused_situ_prob`).
+
+    With ``ERNIE55_LOG_EXPERT_LOAD=1`` (a diagnostic, off by default) the constructor also attaches the layer to
+    :mod:`~megatron.bridge.models.ernie.modeling_ernie55.expert_load`, which records the tokens its router sends to
+    every expert and its local experts receive.
 
     Arguments after ``config`` are passed through to ``MoELayer``.
     """
@@ -492,3 +972,14 @@ class Ernie55MoELayer(MoELayer):
                 self.config.hidden_size,
                 init_method=self.config.output_layer_init_method,
             )
+            if self.config.moe_use_norm_before_up_proj and uses_reference_rmsnorm(self.config):
+                # Preserve Megatron-Core's parameter, including its distributed optimizer attributes.
+                weight = self.fc2_norm.weight
+                self.fc2_norm = Ernie55RMSNorm(
+                    self.config, latent_size, eps=self.config.layernorm_epsilon
+                )
+                self.fc2_norm.weight = weight
+        if getattr(self.config, "ernie_fused_situ_prob", False):
+            use_ernie55_fused_situ_prob(self)
+        if expert_load_logging_enabled():
+            attach_expert_load_probe(self)

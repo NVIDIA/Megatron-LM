@@ -2,5 +2,7 @@ include megatron/core/requirements.txt
 include megatron/core/README.md
 include megatron/core/package_info.py
 recursive-include megatron/core/tuning/tables *.json
+include megatron/bridge/models/ernie/ernie55_chat_template.jinja
+include megatron/bridge/models/ernie/modeling_ernie55/chunked_multimax_cuda.cu
 global-exclude LICENSE
 recursive-include requirements *

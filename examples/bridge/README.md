@@ -3,9 +3,11 @@
 This directory provides Hugging Face import/export examples backed by
 `megatron.bridge` inside Megatron-LM. It does not include a second training loop.
 
+[ERNIE 5.5 Flash](ernie55/README.md) also provides training recipes that use Megatron-LM’s native training loop.
+
 ## Supported models and scope
 
-The registered families are DeepSeek-V3 (including checkpoints that declare its architecture,
+The registered families are ERNIE 5.5 Flash, DeepSeek-V3 (including checkpoints that declare its architecture,
 such as Kimi-K2 and Moonlight), GPT-OSS, Llama (including Llama 3.1 RoPE scaling), Nemotron-H
 (including Nemotron 3.5 Lightning), Nemotron 3.5 Super VL, and the Qwen 3.5 family's dense/MoE
 text and vision-language models, including Qwen 3.8 checkpoints such as the dense

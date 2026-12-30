@@ -298,6 +298,14 @@ MASTER_PORT=${MASTER_PORT:-29500}
 NUM_NODES=${NUM_NODES:-${SLURM_NNODES:-1}}
 GPUS_PER_NODE=${GPUS_PER_NODE:-8}
 NODE_RANK=${SLURM_NODEID:-${SLURM_NODEID:-0}}
+# The catch-all and dedicated Bridge suites also exercise the in-tree Bridge package.
+coverage_sources=megatron/core
+extra_coverage=()
+if [[ "$BUCKET" == 'tests/unit_tests/**/*.py' || "$BUCKET" == tests/unit_tests/bridge/* ]]; then
+    coverage_sources+=,megatron/bridge
+    extra_coverage+=(--cov=megatron/bridge)
+fi
+
 # Nodes can share the checkout. Keep their coverage inputs and combined files
 # separate so one node cannot consume or overwrite another node's results.
 export COVERAGE_FILE=${COVERAGE_FILE:-.coverage}
@@ -364,7 +372,7 @@ run_sharded() {
             uv run --no-sync python -m torch.distributed.run \
             --standalone --nproc_per_node "$world" \
             --log-dir "$LOG_DIR/shard-$world-$shard" --tee "0:3" --redirects "3" \
-            -m coverage run --data-file=${COVERAGE_FILE}.unit_tests --source=megatron/core \
+            -m coverage run --data-file=${COVERAGE_FILE}.unit_tests --source="${coverage_sources:-megatron/core}" \
             -m pytest "$@" &
         pids+=("$!")
     done
@@ -615,7 +623,7 @@ run_prod_tests() {
         args+=(-m "not experimental and ${MARKER_ARG}")
     fi
     run_test_cmd uv run --no-sync python -m torch.distributed.run "${DISTRIBUTED_ARGS[@]}" \
-        -m coverage run --data-file=${COVERAGE_FILE}.unit_tests --source=megatron/core \
+        -m coverage run --data-file=${COVERAGE_FILE}.unit_tests --source="${coverage_sources:-megatron/core}" \
         -m pytest "${args[@]}" "$@" || rc=$?
     # The single_rank lane can take every test, which leaves the full-width launch nothing.
     [[ "$rc" -eq 0 || ( "$rc" -eq 5 && "$PACK_SINGLE_RANK" == true ) ]] || return "$rc"
@@ -699,7 +707,7 @@ run_full_tests() {
         for phase in prod experimental; do
             [[ "$phase" != experimental || "$TAG" == latest ]] || continue
             if [[ "$phase" == prod ]]; then
-                launch=(-m coverage run --data-file=${COVERAGE_FILE}.unit_tests --source=megatron/core
+                launch=(-m coverage run --data-file=${COVERAGE_FILE}.unit_tests --source="${coverage_sources:-megatron/core}"
                     -m pytest -vs "${IGNORE_ARGS[@]}" -m "not experimental and ${MARKER_ARG}")
             else
                 launch=(-m pytest -vs --experimental "${IGNORE_ARGS[@]}"
@@ -765,7 +773,7 @@ run_baseline_tests() {
     # Testmon pauses an outer `coverage run` tracer, so collect production
     # coverage through pytest-cov, which Testmon forwards recorded lines to.
     run_testmon_phase baseline prod \
-        --cov=megatron/core --cov-config=pyproject.toml --cov-report= \
+        --cov=megatron/core "${extra_coverage[@]}" --cov-config=pyproject.toml --cov-report= \
         -vs "${IGNORE_ARGS[@]}" -m "not experimental and ${MARKER_ARG}" "$target"
     run_testmon_phase baseline experimental \
         -vs --experimental "${IGNORE_ARGS[@]}" -m "experimental and ${MARKER_ARG}" "$target"
@@ -830,7 +838,7 @@ run_selected_phase() {
         launch=(
             -m coverage run
             --data-file=${COVERAGE_FILE}.unit_tests
-            --source=megatron/core
+            --source="${coverage_sources:-megatron/core}"
             -m pytest
             -vs
             "${IGNORE_ARGS[@]}"

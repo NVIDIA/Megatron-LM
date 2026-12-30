@@ -1,3 +1,4 @@
+# Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # Copyright (c) 2026, NVIDIA CORPORATION.  All rights reserved.
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
@@ -13,6 +14,8 @@
 # limitations under the License.
 
 # Adapted from https://github.com/NVIDIA-NeMo/Megatron-Bridge/blob/cce825743d2c6f0ae46ea9cf3dce1811d90e4d6d/src/megatron/bridge/models/ernie/ernie55_mappings.py
+# Source license: Apache-2.0.
+# Adapted from https://github.com/jingqiny-99/Megatron-Bridge/blob/80890a212a6e7ed76d42721323967a1c22e3cfcd/src/megatron/bridge/models/ernie/ernie55_mappings.py
 # Source license: Apache-2.0.
 
 """Hugging Face <-> Megatron weight mappings for ERNIE 5.5 (``Ernie5_5_MoeForCausalLM``).
@@ -125,6 +128,7 @@ __all__ = [
     "Ernie55HFLayout",
     "Ernie55WeightConversionMixin",
     "check_ernie55_checkpoint_keys",
+    "dequantize_ernie55_fp8",
     "ernie55_hf_param_dtypes",
     "ernie55_mapping_registry",
     "ernie55_mtp_body_copy_keys",
@@ -1129,6 +1133,45 @@ def ernie55_hf_param_dtypes(hf_config: Any) -> dict[str, torch.dtype]:
 
 
 _FP8_SCALE_SUFFIX = "_scale_inv"
+
+
+def dequantize_ernie55_fp8(
+    weight: torch.Tensor,
+    scale_inv: torch.Tensor,
+    *,
+    name: str = "",
+    block: tuple[int, int] = (128, 128),
+    dtype: torch.dtype = torch.bfloat16,
+) -> torch.Tensor:
+    """Dequantize a block-scaled FP8 E4M3 matrix: ``out[r, c] = weight[r, c] * scale_inv[r // br, c // bc]``.
+
+    ``scale_inv`` must have one entry per (possibly partial) block, ``[ceil(R / br), ceil(C / bc)]``. The
+    product is formed in fp32 and cast once to ``dtype``; with power-of-two (ue8m0) scales it is exact in
+    bf16, since an E4M3 value has 4 significant bits.
+
+    Raises:
+        TypeError: If ``weight`` is not ``float8_e4m3fn``.
+        ValueError: If ``weight`` is not 2-D or ``scale_inv`` does not have one entry per block.
+    """
+    if weight.dtype != torch.float8_e4m3fn:
+        raise TypeError(
+            f"ERNIE 5.5 FP8 dequant: {name} is {weight.dtype}, not torch.float8_e4m3fn."
+        )
+    rows_block, cols_block = block
+    if rows_block <= 0 or cols_block <= 0:
+        raise ValueError(f"ERNIE 5.5 FP8 dequant: block sizes must be positive, got {block}.")
+    if weight.ndim != 2:
+        raise ValueError(f"ERNIE 5.5 FP8 dequant: {name} must be 2-D, got {tuple(weight.shape)}.")
+    rows, cols = weight.shape
+    expected = (-(-rows // rows_block), -(-cols // cols_block))
+    if tuple(scale_inv.shape) != expected:
+        raise ValueError(
+            f"ERNIE 5.5 FP8 dequant: {name}{_FP8_SCALE_SUFFIX} is {tuple(scale_inv.shape)}, but a "
+            f"{rows} x {cols} weight in {rows_block} x {cols_block} blocks needs {expected}."
+        )
+    return quantization_utils.dequantize_fp8_scale_inv(
+        weight, scale_inv.to(device=weight.device), block_size=block, name=name
+    ).to(dtype)
 
 
 def ernie55_fp8_block_size(hf_config: Any) -> int | None:

@@ -182,6 +182,14 @@ products:
         scope: [unit-tests]
         n_repeat: [1]
         time_limit: [1800]
+  # Keep CUDA multicast separate from the NCCL symmetric-memory backend.
+  - test_case: [tests/unit_tests/bridge/ernie/test_ernie55_mok_virtual_experts.py]
+    products:
+      - environment: [dev]
+        tag: [latest]
+        scope: [unit-tests]
+        n_repeat: [1]
+        time_limit: [1800]
   - test_case: [tests/unit_tests/**/*.py]
     products:
       - environment: [dev]
