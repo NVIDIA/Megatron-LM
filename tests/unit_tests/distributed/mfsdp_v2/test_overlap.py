@@ -2,6 +2,7 @@
 
 """Communication-overlap tests for the minimal Megatron-FSDP path."""
 
+import time
 from itertools import chain
 
 import pytest
@@ -341,3 +342,38 @@ def test_prefetch_size_zero_disables_allgather_overlap(distributed_setup):
         not any(event_groups_overlap(allgather, gemm) for gemm in gemm_groups)
         for allgather in allgather_groups
     ), "All-gathers overlapped GEMM compute despite zero prefetch budgets."
+
+
+def test_release_does_not_hold_later_gathers_behind_compute(distributed_setup):
+    """A gather issued after another unit's release runs while that unit's compute is in flight.
+
+    Deferring the release's event wait and deallocation on allgather_stream until after the
+    next gather lets subsequent gathers overlap the releasing unit's compute without
+    record_stream().
+    """
+    if distributed_setup.world_size < 2:
+        pytest.skip("Requires sharded parameters on at least 2 ranks.")
+    device = distributed_setup.device
+    mesh = init_device_mesh(device.type, (distributed_setup.world_size,))
+    model = MultiChildModel(dim=64, num_children=2).to(device)
+    with fully_shard_context(FsdpContext(device=device)) as context:
+        for layer in model.layers:
+            fully_shard(layer, mesh=mesh, placements=_default_placements())
+    first, second = model.layers
+    first.unshard()
+    torch.cuda.synchronize(device)
+
+    # About a second of compute that still reads first's gathered weights.
+    torch.cuda._sleep(2_000_000_000)
+    compute_done = torch.cuda.current_stream(device).record_event()
+    first.reshard()
+    second.unshard()
+    gathered = context.allgather_stream.record_event()
+    deadline = time.monotonic() + 0.5
+    while not gathered.query() and time.monotonic() < deadline:
+        time.sleep(0.001)
+    assert gathered.query(), "The gather waited for compute that preceded another unit's release."
+    assert not compute_done.query(), "Compute finished too early to show the gather did not wait."
+    torch.cuda.synchronize(device)
+    second.reshard()
+    context.finish_grad_sync()

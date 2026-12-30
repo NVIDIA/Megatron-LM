@@ -311,6 +311,7 @@ class FsdpModule:
         self.unshard(Phase.FORWARD, wait=True)
         if prefetch:
             self._prefetch_parameter_groups(order, self._schedule_policy.forward_prefetch_size)
+        context.flush_pending_releases()
 
     def unshard(self, phase: Phase | None = None, *, wait: bool = True) -> None:
         """Enqueue this module's all-gather and optionally make compute wait for it.
@@ -333,9 +334,14 @@ class FsdpModule:
             gather_phase = phase
             if phase is Phase.BACKWARD and self._schedule_policy.unshard_all_planes_in_backward:
                 gather_phase = None
+            # Flush any pending release of this module before re-gathering it, without
+            # stalling this gather behind other modules' deferred releases.
+            self.context.flush_pending_releases(module=self)
             with torch.cuda.stream(self.context.allgather_stream):
                 for group in self._parameter_groups:
                     group.unshard_parameters(gather_phase)
+            if not self._schedule_policy.register_hooks:
+                self.context.flush_pending_releases()
 
             if not wait:
                 return
@@ -402,6 +408,8 @@ class FsdpModule:
             self._release_unsharded_storage(rowwise_only=True)
         else:
             self.reshard()
+        if self.is_root():
+            self.context.flush_pending_releases()
         if self.phase is Phase.FORWARD:
             self.phase = Phase.RESTING
         torch.cuda.nvtx.range_pop()
@@ -432,13 +440,24 @@ class FsdpModule:
             groups_to_release = self._parameter_groups
         if not groups_to_release:
             return
-        allgather_stream = self.context.allgather_stream
-        allgather_stream.wait_stream(self.context.current_stream())
-        # Release on the all-gather stream where unsharded storage was allocated,
-        # so no record_stream() call is required for the storage.
-        with torch.cuda.stream(allgather_stream):
-            for group in groups_to_release:
-                group.release_unsharded_storage(rowwise_only=rowwise_only)
+        policy = self._schedule_policy
+        if policy.forward_prefetch_size == policy.backward_prefetch_size == 0:
+            allgather_stream = self.context.allgather_stream
+            allgather_stream.wait_stream(self.context.current_stream())
+            # Release on the all-gather stream where unsharded storage was allocated,
+            # so no record_stream() call is required for the storage.
+            with torch.cuda.stream(allgather_stream):
+                for group in groups_to_release:
+                    group.release_unsharded_storage(rowwise_only=rowwise_only)
+            return
+        # Defer deallocation until after the next unshard/prefetch on allgather_stream
+        # so waiting for this unit's compute does not stall gathers queued right after.
+        # Both allocation and deallocation stay on allgather_stream, avoiding record_stream().
+        # https://github.com/NVIDIA/Megatron-LM/blob/main/megatron/core/distributed/fsdp/src/docs/runtime_schedule.md#deferred-weight-release
+        compute_done = self.context.current_stream().record_event()
+        self.context.defer_release(
+            self, groups_to_release, rowwise_only=rowwise_only, compute_done=compute_done
+        )
 
     def pre_backward(self) -> None:
         """Prepare full parameters and prefetch the next FsdpModule in backward order."""
@@ -480,6 +499,7 @@ class FsdpModule:
         self.unshard(Phase.BACKWARD, wait=True)
         if not recording:
             self._prefetch_parameter_groups(order, self._schedule_policy.backward_prefetch_size)
+        context.flush_pending_releases()
 
         # The previous module in backward order allocated this module's fused partial_grads;
         # the first module allocates its own. Wait even when the previous module is this one's
@@ -513,6 +533,8 @@ class FsdpModule:
             self.release_unsharded_storage()
         else:
             self.reshard()
+        if self.is_root():
+            self.context.flush_pending_releases()
         self.phase = Phase.RESTING
         torch.cuda.nvtx.range_pop()
 

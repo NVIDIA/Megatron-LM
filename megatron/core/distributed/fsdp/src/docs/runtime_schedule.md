@@ -60,6 +60,24 @@ with a record-and-replay mechanism.
 3. Different input sizes may require different runtime orders for efficiency. We could
    capture or compute multiple orders for the runtime to choose from.
 
+## Deferred Weight Release
+
+![MFSDP forward runtime schedule with deferred weight release][mfsdp-deferred-release-schedule]
+
+When a layer releases its gathered weights immediately in `post_forward` or `post_backward`,
+`DO_i` waits for `Fwd_i` (or `Bwd_i`) on `allgather_stream`. Any gather enqueued right after
+that release, such as the next layer's prefetched `AO_{i+2}` / `AG_{i+2}`, then stalls behind
+`Fwd_i` even when `allgather_stream` is otherwise idle.
+
+MFSDP avoids `record_stream` by keeping both `AO_i` and `DO_i` on `allgather_stream`, and
+instead defers `DO_i` until after the next hook's unshard and prefetch. At release, the
+default stream records a completion event and queues `DO_i`; after the next hook issues its
+prefetch (`AO_{i+2}`, `AG_{i+2}`), `allgather_stream` waits on that event and runs `DO_i`.
+Re-unsharding the same module flushes its own pending release first, and root `post_forward`,
+`post_backward`, `post_microbatch`, and `finish_grad_sync` drain any remaining releases so
+resting memory and peak buffer counts stay bounded. When both prefetch budgets are zero,
+`DO_i` runs immediately to keep at most one unit gathered.
+
 ## Fused Weight Gradients
 
 ![MFSDP backward runtime schedule with fused weight gradients][mfsdp-fused-wgrad-backward-schedule]
@@ -160,6 +178,8 @@ overlap.
 [mfsdp-forward-schedule]: images/runtime_schedule/mfsdp_forward_schedule.png
 
 [mfsdp-backward-schedule]: images/runtime_schedule/mfsdp_backward_schedule.png
+
+[mfsdp-deferred-release-schedule]: images/runtime_schedule/mfsdp_deferred_release_schedule.svg
 
 [mfsdp-fused-wgrad-backward-schedule]: images/runtime_schedule/mfsdp_fused_wgrad_backward_schedule.svg
 

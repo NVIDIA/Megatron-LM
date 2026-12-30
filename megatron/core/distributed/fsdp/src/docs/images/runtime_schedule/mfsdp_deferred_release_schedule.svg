@@ -1,0 +1,34 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1420" height="145" viewBox="0 0 1420 145" font-family="Helvetica, Arial, sans-serif" font-size="18">
+<defs>
+<marker id="head" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#1e1e1e"/></marker>
+<marker id="head-purple" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#7048e8"/></marker>
+</defs>
+<rect width="1420" height="145" fill="#ffffff"/>
+<line x1="10" y1="70" x2="1410" y2="70" stroke="#1e1e1e" stroke-width="1.5" stroke-dasharray="10,8"/>
+<text x="24" y="34" fill="#1e1e1e">allgather stream</text>
+<text x="24" y="112" fill="#1e1e1e">default stream</text>
+<text x="235" y="34" fill="#1e1e1e" text-anchor="middle">AO_0</text>
+<text x="305" y="34" fill="#e03131" text-anchor="middle">AG_0</text>
+<text x="385" y="34" fill="#1e1e1e" text-anchor="middle">AO_1</text>
+<text x="455" y="34" fill="#e03131" text-anchor="middle">AG_1</text>
+<text x="545" y="34" fill="#1e1e1e" text-anchor="middle">AO_2</text>
+<text x="615" y="34" fill="#e03131" text-anchor="middle">AG_2</text>
+<text x="720" y="34" fill="#7048e8" text-anchor="middle">DO_0</text>
+<text x="815" y="34" fill="#1e1e1e" text-anchor="middle">AO_3</text>
+<text x="885" y="34" fill="#e03131" text-anchor="middle">AG_3</text>
+<text x="990" y="34" fill="#7048e8" text-anchor="middle">DO_1</text>
+<text x="1220" y="34" fill="#7048e8" text-anchor="middle">DO_2</text>
+<text x="1345" y="34" fill="#7048e8" text-anchor="middle">DO_3</text>
+<text x="415" y="112" fill="#2f9e44" text-anchor="middle">Fwd_0</text>
+<text x="720" y="112" fill="#2f9e44" text-anchor="middle">Fwd_1</text>
+<text x="990" y="112" fill="#2f9e44" text-anchor="middle">Fwd_2</text>
+<text x="1230" y="112" fill="#2f9e44" text-anchor="middle">Fwd_3</text>
+<line x1="323" y1="42" x2="395" y2="92" stroke="#1e1e1e" stroke-width="1.6" marker-end="url(#head)"/>
+<line x1="478" y1="40" x2="690" y2="95" stroke="#1e1e1e" stroke-width="1.6" marker-end="url(#head)"/>
+<line x1="445" y1="98" x2="694" y2="41" stroke="#7048e8" stroke-width="1.6" marker-end="url(#head-purple)"/>
+<line x1="638" y1="39" x2="960" y2="95" stroke="#1e1e1e" stroke-width="1.6" marker-end="url(#head)"/>
+<line x1="750" y1="98" x2="964" y2="41" stroke="#7048e8" stroke-width="1.6" marker-end="url(#head-purple)"/>
+<line x1="908" y1="39" x2="1200" y2="95" stroke="#1e1e1e" stroke-width="1.6" marker-end="url(#head)"/>
+<line x1="1020" y1="98" x2="1194" y2="41" stroke="#7048e8" stroke-width="1.6" marker-end="url(#head-purple)"/>
+<line x1="1256" y1="95" x2="1325" y2="43" stroke="#7048e8" stroke-width="1.6" marker-end="url(#head-purple)"/>
+</svg>
