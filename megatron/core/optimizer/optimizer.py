@@ -1,4 +1,4 @@
-# Copyright (c) 2024, NVIDIA CORPORATION. All rights reserved.
+# Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 
 """Megatron optimizer."""
 
@@ -1271,6 +1271,20 @@ class Float16OptimizerWithFloat16Params(MixedPrecisionOptimizer):
         # Handle main parameters.
 
         if optimizer:
+            if config.use_precision_aware_optimizer_no_fp8_or_ds_fp8:
+                from ..quantization.fake_quant import MOE_EXPERT_FAKE_QUANT_ATTR
+
+                if any(
+                    getattr(p, MOE_EXPERT_FAKE_QUANT_ATTR, None) is not None
+                    for group in optimizer.param_groups
+                    for p in group["params"]
+                ):
+                    raise ValueError(
+                        "moe_expert_fake_quant is not supported with "
+                        "use_precision_aware_optimizer when FusedAdam manages master "
+                        "weights in place: rounding model parameters would corrupt the "
+                        "master weights."
+                    )
             # Three groups of parameters:
             #   float16_groups: original float16 parameters
             #   fp32_from_float16_groups: fp32 copy of float16 parameters
@@ -1411,14 +1425,33 @@ class Float16OptimizerWithFloat16Params(MixedPrecisionOptimizer):
                 model_param.grad = model_param.main_grad
 
     def _copy_main_params_to_model_params(self):
+        from ..fp8_utils import copy_tensor_to_quantized_param, is_grouped_mxfp8tensor
+        from ..quantization.fake_quant import (
+            convert_main_param_to_model_param,
+            is_moe_expert_fake_quant_param,
+        )
+
         if self.quantize_from_bf16_master:
             self._copy_main_params_to_model_params_via_bf16()
             return
         # Only needed for the float16 params.
-        model_data, main_data = self._get_model_and_main_params_data_float16()
-        _multi_tensor_copy_this_to_that(
-            this=main_data, that=model_data, overflow_buf=self._dummy_overflow_buf
-        )
+        model_data, main_data = [], []
+        for model_group, main_group in zip(self.float16_groups, self.fp32_from_float16_groups):
+            for model_param, main_param in zip(model_group, main_group):
+                if is_mxfp8tensor(model_param) or is_grouped_mxfp8tensor(model_param):
+                    copy_tensor_to_quantized_param(model_param, main_param.data)
+                    continue
+                if is_moe_expert_fake_quant_param(model_param):
+                    convert_main_param_to_model_param(
+                        main_param.data, model_param.data, param=model_param
+                    )
+                    continue
+                model_data.append(model_param.data)
+                main_data.append(main_param.data)
+        if model_data:
+            _multi_tensor_copy_this_to_that(
+                this=main_data, that=model_data, overflow_buf=self._dummy_overflow_buf
+            )
 
     def _copy_main_params_to_model_params_via_bf16(self):
         """Master-to-model copy of a LayerWise child on the compact layout.
@@ -1428,13 +1461,30 @@ class Float16OptimizerWithFloat16Params(MixedPrecisionOptimizer):
         gather overwrites them); a param no rank gathers (a single-rank data-parallel group) gets
         the same Q(bf16(master)) here. Other params are copied as usual.
         """
+        from ..quantization.fake_quant import (
+            convert_main_param_to_model_param,
+            is_moe_expert_fake_quant_param,
+        )
+
         model_data, main_data, quantized_params, values = [], [], [], []
         for model_group, main_group in zip(self.float16_groups, self.fp32_from_float16_groups):
             for model_param, main_param in zip(model_group, main_group):
                 if is_mxfp8tensor(model_param) or is_blockwise_float8tensor(model_param):
                     if not getattr(model_param, 'requantized_by_layer_wise_gather', False):
                         quantized_params.append(model_param)
-                        values.append(main_param.detach().to(torch.bfloat16))
+                        if is_moe_expert_fake_quant_param(model_param):
+                            values.append(
+                                convert_main_param_to_model_param(
+                                    main_param.detach(), param=model_param, out_dtype=torch.bfloat16
+                                )
+                            )
+                        else:
+                            values.append(main_param.detach().to(torch.bfloat16))
+                    continue
+                if is_moe_expert_fake_quant_param(model_param):
+                    convert_main_param_to_model_param(
+                        main_param.data, model_param.data, param=model_param
+                    )
                     continue
                 model_data.append(model_param.data)
                 main_data.append(main_param.data)

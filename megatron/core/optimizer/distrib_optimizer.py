@@ -684,12 +684,19 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
         bucket_params = set()
         bucket_id = 0
 
+        from ..quantization.fake_quant import MXFP4_BLOCK_SIZE, is_moe_expert_fake_quant_param
+
+        min_shard_divisor = (
+            MXFP4_BLOCK_SIZE if any(is_moe_expert_fake_quant_param(p) for p in params) else 1
+        )
+
         def _finalize_bucket(param_end_index, bucket_start_index, bucket_id):
             per_bucket_numel_unpadded.append(param_end_index - bucket_start_index)
             bucket_end_index = pad_bucket_end(
                 param_end_index,
                 data_parallel_world_size,
                 ddp_config.pad_buckets_for_high_nccl_busbw,
+                min_shard_divisor=min_shard_divisor,
             )
             bucket_indices.append((bucket_start_index, bucket_end_index))
             return bucket_end_index, bucket_id + 1
@@ -833,6 +840,35 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
         self.ddp_config = self.model_chunks[0].ddp_config
         for model_chunk in self.model_chunks:
             assert self.ddp_config == model_chunk.ddp_config
+        fp8_ag_without_reuse = (
+            self.ddp_config.fp8_param_gather
+            and not self.ddp_config.reuse_grad_buf_for_mxfp8_param_ag
+        )
+        if (
+            config.use_precision_aware_optimizer_no_fp8_or_ds_fp8
+            or self.ddp_config.use_megatron_fsdp
+            or fp8_ag_without_reuse
+        ):
+            from ..quantization.fake_quant import is_moe_expert_fake_quant_param
+
+            if any(
+                is_moe_expert_fake_quant_param(p)
+                for chunk in self.model_chunks
+                for p in chunk.parameters()
+            ):
+                if self.ddp_config.use_megatron_fsdp:
+                    raise ValueError("moe_expert_fake_quant is not supported with Megatron-FSDP.")
+                if fp8_ag_without_reuse:
+                    raise ValueError(
+                        "moe_expert_fake_quant with fp8_param_gather=True requires "
+                        "reuse_grad_buf_for_mxfp8_param_ag=True, which the training CLI sets "
+                        "for --fp8-recipe mxfp8 with --fp8-param-gather."
+                    )
+                raise ValueError(
+                    "moe_expert_fake_quant is not supported with "
+                    "use_precision_aware_optimizer when FusedAdam manages master weights "
+                    "in place: rounding model parameters would corrupt the master weights."
+                )
         _check_reuse_grad_buf_config(self.ddp_config, config)
         self.distributed_optimizer_instance_id = distributed_optimizer_instance_id
         self._param_norm_plan = None
@@ -3329,6 +3365,11 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
         else:
             pass
 
+        from ..quantization.fake_quant import (
+            convert_main_param_to_model_param,
+            is_moe_expert_fake_quant_param,
+        )
+
         # Utility method for copying group params.
         def copy_group_params(shard_main_groups, model_groups):
             for shard_main_group, model_group in zip(shard_main_groups, model_groups):
@@ -3353,6 +3394,13 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
                         # NVFP4 params are quantized in the above "quantize_nvfp4_param_shard"
                         # function.
                         continue
+                    elif is_moe_expert_fake_quant_param(model_param):
+                        convert_main_param_to_model_param(
+                            shard_main_param,
+                            shard_model_param.data,
+                            param=model_param,
+                            shard_start=param_range_map["param"].start,
+                        )
                     else:
                         rounding.round(
                             shard_model_param.data,
@@ -3420,6 +3468,11 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
                 "optimizer in this precision mode (use_precision_aware_optimizer without an "
                 "FP8 recipe other than delayed, non-FP32 main params, or optimizer CPU offload)."
             )
+        from ..quantization.fake_quant import (
+            convert_main_param_to_model_param,
+            is_moe_expert_fake_quant_param,
+        )
+
         for shard_main_group, model_group in zip(
             self.shard_fp32_from_float16_groups, self.model_float16_groups
         ):
@@ -3438,7 +3491,15 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
                 # Get the correct slice of param buffer
                 shard_param_buffer = param_buffer.view(-1)[world_range.start : world_range.end]
 
-                shard_param_buffer.copy_(shard_main_param)
+                if is_moe_expert_fake_quant_param(model_param):
+                    convert_main_param_to_model_param(
+                        shard_main_param,
+                        shard_param_buffer,
+                        param=model_param,
+                        shard_start=param_range_map["param"].start,
+                    )
+                else:
+                    shard_param_buffer.copy_(shard_main_param)
 
         if self.ddp_config.fp4_param_gather:
             # Quantize FP32 master shards back to the NVFP4 model params (rowwise only), whose

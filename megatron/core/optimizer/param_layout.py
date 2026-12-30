@@ -1,4 +1,4 @@
-# Copyright (c) 2026, NVIDIA CORPORATION. All rights reserved.
+# Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 
 """Parameter layout dataclasses for optimizer-driven buffer layout.
 
@@ -26,19 +26,33 @@ def pad_param_start(param_start_index: int) -> int:
     return pad_to_divisor(param_start_index, 64)
 
 
-def bucket_end_divisor(data_parallel_world_size: int, pad_for_high_nccl_busbw: bool) -> int:
-    """Divisor used to pad bucket ends for DP-divisibility (and optional NCCL busbw)."""
+def bucket_end_divisor(
+    data_parallel_world_size: int, pad_for_high_nccl_busbw: bool, min_shard_divisor: int = 1
+) -> int:
+    """Divisor used to pad bucket ends for DP-divisibility (and optional NCCL busbw).
+
+    When ``min_shard_divisor > 1``, also guarantees that each DP rank's shard size
+    (``bucket_numel // data_parallel_world_size``) is divisible by ``min_shard_divisor``
+    (e.g. ``32`` for block-32 MXFP4 fake quantization before parameter all-gather).
+    """
+    dp_aligned = data_parallel_world_size * min_shard_divisor
     if pad_for_high_nccl_busbw:
-        return math.lcm(data_parallel_world_size, 128, 2**16)
-    return math.lcm(data_parallel_world_size, 128)
+        return math.lcm(dp_aligned, 128, 2**16)
+    return math.lcm(dp_aligned, 128)
 
 
 def pad_bucket_end(
-    bucket_end_index: int, data_parallel_world_size: int, pad_for_high_nccl_busbw: bool
+    bucket_end_index: int,
+    data_parallel_world_size: int,
+    pad_for_high_nccl_busbw: bool,
+    min_shard_divisor: int = 1,
 ) -> int:
     """Pad bucket end for DP-divisibility (and optionally high NCCL bus bandwidth)."""
     return pad_to_divisor(
-        bucket_end_index, bucket_end_divisor(data_parallel_world_size, pad_for_high_nccl_busbw)
+        bucket_end_index,
+        bucket_end_divisor(
+            data_parallel_world_size, pad_for_high_nccl_busbw, min_shard_divisor=min_shard_divisor
+        ),
     )
 
 

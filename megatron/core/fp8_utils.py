@@ -1,4 +1,4 @@
-# Copyright (c) 2023, NVIDIA CORPORATION. All rights reserved.
+# Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 
 """Utility functions related to FP8 that are used throughout Megatron core"""
 
@@ -245,7 +245,13 @@ def get_grouped_tensor_members(
     return members
 
 
-def copy_tensor_to_quantized_param(param: torch.Tensor, src: torch.Tensor) -> None:
+def copy_tensor_to_quantized_param(
+    param: torch.Tensor,
+    src: torch.Tensor,
+    *,
+    apply_fake_quant: bool = True,
+    mutate_src_for_fake_quant: bool = False,
+) -> None:
     """Copy high-precision values into TE quantized parameter storage."""
     dst = _unwrap_parameter_data(param)
 
@@ -259,6 +265,11 @@ def copy_tensor_to_quantized_param(param: torch.Tensor, src: torch.Tensor) -> No
             raise NotImplementedError(
                 "Copying into grouped quantized parameters requires uniform member shapes."
             )
+
+        if apply_fake_quant:
+            from megatron.core.quantization.fake_quant import maybe_fake_quantize_expert_weight
+
+            src = maybe_fake_quantize_expert_weight(param, src, in_place=mutate_src_for_fake_quant)
 
         # Grouped quantized tensors cannot use GroupedTensor.copy_ here because
         # the generic grouped path can rebuild member tensors through
@@ -276,12 +287,25 @@ def copy_tensor_to_quantized_param(param: torch.Tensor, src: torch.Tensor) -> No
             dst.quantizer.update_quantized(src_member, dst_member)
         return
 
+    src_view = src.view(dst.shape)
+    if apply_fake_quant:
+        from megatron.core.quantization.fake_quant import maybe_fake_quantize_expert_weight
+
+        src_view = maybe_fake_quantize_expert_weight(
+            param, src_view, in_place=mutate_src_for_fake_quant
+        )
     # Plain TE quantized tensors override copy_ to requantize into their
     # backing storage.
-    dst.copy_(src.view(dst.shape))
+    dst.copy_(src_view)
 
 
-def copy_tensors_to_quantized_params(params: List[torch.Tensor], srcs: List[torch.Tensor]) -> None:
+def copy_tensors_to_quantized_params(
+    params: List[torch.Tensor],
+    srcs: List[torch.Tensor],
+    *,
+    apply_fake_quant: bool = False,
+    mutate_src_for_fake_quant: bool = False,
+) -> None:
     """List form of :func:`copy_tensor_to_quantized_param`, for a whole bucket of params.
 
     Same values, minus the per-param ``copy_`` and tensor-subclass dispatch: the quantizer is
@@ -292,6 +316,11 @@ def copy_tensors_to_quantized_params(params: List[torch.Tensor], srcs: List[torc
     Args:
         params: quantized model params to write into.
         srcs: high-precision source values, one per param, in the same order.
+        apply_fake_quant: If True, run fake quantization for tagged MoE expert params before
+            MXFP8 quantization. Defaults to False because pre-gather staging paths already
+            apply FP32-first fake quantization on owning ranks before all-gather.
+        mutate_src_for_fake_quant: When ``apply_fake_quant=True``, rounds contiguous ``srcs``
+            in place (safe for temporary gather buffers; must stay False for master weights).
     """
     if len(params) == 0:
         return
@@ -309,9 +338,21 @@ def copy_tensors_to_quantized_params(params: List[torch.Tensor], srcs: List[torc
         if quantizer is None:
             # Grouped storage quantizes per member; a missing quantizer has to be built. Both
             # cases are handled by the single-param path.
-            copy_tensor_to_quantized_param(param, src)
+            copy_tensor_to_quantized_param(
+                param,
+                src,
+                apply_fake_quant=apply_fake_quant,
+                mutate_src_for_fake_quant=mutate_src_for_fake_quant,
+            )
             continue
-        srcs_to_cast.append(src.view(dst.shape))
+        src_view = src.view(dst.shape)
+        if apply_fake_quant:
+            from megatron.core.quantization.fake_quant import maybe_fake_quantize_expert_weight
+
+            src_view = maybe_fake_quantize_expert_weight(
+                param, src_view, in_place=mutate_src_for_fake_quant
+            )
+        srcs_to_cast.append(src_view)
         dsts_to_cast.append(dst)
         quantizers.append(quantizer)
 

@@ -1,4 +1,4 @@
-# Copyright (c) 2024, NVIDIA CORPORATION. All rights reserved.
+# Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 
 import logging
 import math
@@ -109,7 +109,9 @@ class DistributedDataParallel(_BaseDataParallel):
 
     @staticmethod
     def _validate_config(
-        config: TransformerConfig, ddp_config: DistributedDataParallelConfig
+        config: TransformerConfig,
+        ddp_config: DistributedDataParallelConfig,
+        module: Optional[torch.nn.Module] = None,
     ) -> None:
         """Validate resolved buffer policy and model settings before wrapper setup."""
         if not is_torch_min_version("2.6.0"):
@@ -141,6 +143,18 @@ class DistributedDataParallel(_BaseDataParallel):
                     "MoonEP with MXFP8 requires reuse_grad_buf_for_mxfp8_param_ag=True, which "
                     "the training CLI sets for --fp8-recipe mxfp8 with --fp8-param-gather."
                 )
+        if ddp_config.fp8_param_gather and not ddp_config.reuse_grad_buf_for_mxfp8_param_ag:
+            has_fake_quant = config.moe_expert_fake_quant is not None
+            if not has_fake_quant and module is not None:
+                from ..quantization.fake_quant import is_moe_expert_fake_quant_param
+
+                has_fake_quant = any(is_moe_expert_fake_quant_param(p) for p in module.parameters())
+            if has_fake_quant:
+                raise ValueError(
+                    "moe_expert_fake_quant with fp8_param_gather=True requires "
+                    "reuse_grad_buf_for_mxfp8_param_ag=True, which the training CLI sets "
+                    "for --fp8-recipe mxfp8 with --fp8-param-gather."
+                )
 
     def __init__(
         self,
@@ -152,7 +166,7 @@ class DistributedDataParallel(_BaseDataParallel):
         full_param_layout: Optional[FullParamLayout] = None,
     ):
         ddp_config.finalize()
-        self._validate_config(config, ddp_config)
+        self._validate_config(config, ddp_config, module=module)
         super().__init__(config=config, module=module)
         if has_config_logger_enabled(config):
             log_config_to_disk(config, locals(), prefix=type(self).__name__)
