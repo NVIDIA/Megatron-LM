@@ -392,13 +392,13 @@ def test_full_iteration_residency_and_validation_replay_bit_exact(monkeypatch):
     weight.main_grad = torch.zeros_like(weight, dtype=torch.float32)
 
     gather_calls = []
-    orig_gather = gtp.gather_along_first_dim
+    orig_gather = gtp_placements.gather_along_first_dim
 
     def observed_gather(*args, **kwargs):
         gather_calls.append(torch.cuda.is_current_stream_capturing())
         return orig_gather(*args, **kwargs)
 
-    monkeypatch.setattr(gtp, "gather_along_first_dim", observed_gather)
+    monkeypatch.setattr(gtp_placements, "gather_along_first_dim", observed_gather)
 
     def train_step():
         outs = [weight.all_gather_and_prefetch(fwd=True).detach().clone() for _ in range(3)]
