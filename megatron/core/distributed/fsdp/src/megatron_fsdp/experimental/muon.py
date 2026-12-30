@@ -304,23 +304,18 @@ class FsdpMuon(Muon):
         self._group_pipelines = [
             _GroupPipeline(assignment) for assignment in self._fsdp_group_assignments
         ]
-        self._warmed_syrk_keys: set[tuple[Any, ...]] = set()
+        self._warmed_syrk: set[tuple[torch.device, tuple[int, ...]]] = set()
         if getattr(self, "use_syrk", False):
             syrk_fn = self.scaled_orthogonalize_fn
 
             def scaled_orthogonalize_fn(grad: torch.Tensor) -> torch.Tensor:
-                if min(grad.size(-2), grad.size(-1)) < _SYRK_MIN_DIM:
-                    orth = muon_utils.newton_schulz(
-                        grad,
-                        steps=self.num_ns_steps,
-                        coefficient_type=self.coefficient_type,
-                        use_syrk=False,
-                    )
-                    scale = get_muon_scale_factor(
-                        grad.size(-2), grad.size(-1), mode=self.scale_mode
-                    )
-                    return orth * scale * self.extra_scale_factor
-                return syrk_fn(grad)
+                if min(grad.shape) >= _SYRK_MIN_DIM:
+                    return syrk_fn(grad)
+                orth = muon_utils.newton_schulz(
+                    grad, steps=self.num_ns_steps, coefficient_type=self.coefficient_type
+                )
+                scale = get_muon_scale_factor(*grad.shape, mode=self.scale_mode)
+                return orth * scale * self.extra_scale_factor
 
             self.scaled_orthogonalize_fn = scaled_orthogonalize_fn
 
@@ -418,25 +413,20 @@ class FsdpMuon(Muon):
         """Warm each owned SYRK shape before pipelined P2P to avoid autotune deadlocks."""
         if not getattr(self, "use_syrk", False):
             return
-        for pipeline in pipelines:
-            assignment = pipeline.assignment
-            buffer: DBuffer = assignment.fsdp_group.main_weight
-            rank = assignment.fsdp_group.mesh.get_rank()
-            for i, group_index in assignment.tensor_to_optimizer_group_index.items():
-                if (
-                    assignment.tensor_to_owner_rank.get(i) != rank
-                    or assignment.fsdp_group.fsdp_parameters[i].sharded.grad is None
-                ):
-                    continue
-                shape = tuple(buffer.layout.tensor_shapes[i])
-                if min(shape[-2], shape[-1]) < _SYRK_MIN_DIM:
-                    continue
-                key = (buffer.device, buffer.dtype, shape, group_index)
-                if key in self._warmed_syrk_keys:
-                    continue
-                sample = torch.zeros(shape, dtype=buffer.dtype, device=buffer.device)
-                self._orthogonalize_updates(assignment, {i: sample})
-                self._warmed_syrk_keys.add(key)
+        with eo_utils.fp32_matmul_precision(self.fp32_matmul_prec):
+            for pipeline in pipelines:
+                group = pipeline.assignment.fsdp_group
+                buffer = group.main_weight
+                rank = group.mesh.get_rank()
+                for i, owner in pipeline._active_owners().items():
+                    shape = buffer.layout.tensor_shapes[i]
+                    key = (buffer.device, shape)
+                    if owner != rank or min(shape) < _SYRK_MIN_DIM or key in self._warmed_syrk:
+                        continue
+                    self.scaled_orthogonalize_fn(
+                        torch.zeros(shape, dtype=torch.float32, device=buffer.device)
+                    )
+                    self._warmed_syrk.add(key)
 
     def _orthogonalize_updates(
         self, assignment: _FsdpGroupAssignment, full_inputs: dict[int, torch.Tensor]
