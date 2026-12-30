@@ -17,6 +17,7 @@ import torch
 import torch.nn as nn
 
 from megatron.core import tensor_parallel
+from megatron.core.context_parallel.groups import get_valid_dynamic_context_parallel_group_sizes
 from megatron.core.fp8_utils import get_fp8_align_size, get_fp8_disabled_context
 from megatron.core.inference.contexts import BaseInferenceContext
 from megatron.core.jit import jit_fuser
@@ -302,6 +303,24 @@ class _GDNBase(MegatronModule, TwoStageAttentionLayer):
             )
             self._validate_runtime_cp_size(self.cp_size)
 
+        # Validate chunkwise CP against the implementation selected by this GDN
+        # variant. GDN supports it through FLA, while GDN2 remains headwise-only.
+        if config.linear_cp_mode == "chunkwise" and not self._supports_chunkwise_cp():
+            dynamic_cp_sizes = ()
+            if config.dynamic_context_parallel:
+                dynamic_cp_groups = getattr(self.pg_collection, "dynamic_cp", None)
+                dynamic_cp_sizes = (
+                    dynamic_cp_groups
+                    if dynamic_cp_groups
+                    else get_valid_dynamic_context_parallel_group_sizes(
+                        self.pg_collection.dp_cp.size()
+                    )
+                )
+            self._validate_chunkwise_cp_size(self.cp_size)
+            for size in dynamic_cp_sizes:
+                if size >= max(2, config.min_dynamic_context_parallel_size):
+                    self._validate_chunkwise_cp_size(size)
+
         attrs_to_check = (
             "dt_bias_dim",
             "a_log_dim",
@@ -456,6 +475,25 @@ class _GDNBase(MegatronModule, TwoStageAttentionLayer):
                     f"GDN TP-local {name} head count {count} must be positive and "
                     f"divisible by runtime CP size {cp_size}"
                 )
+
+    def _supports_chunkwise_cp(self) -> bool:
+        """Whether this variant implements chunkwise context parallelism."""
+        return isinstance(self.config, KDALayerConfig)
+
+    def _validate_chunkwise_cp_size(self, cp_size: int) -> None:
+        """Reject unsupported chunkwise CP for the requested process-group size."""
+        if (
+            cp_size > 1
+            and self.config.linear_cp_mode == "chunkwise"
+            and not self._supports_chunkwise_cp()
+        ):
+            raise ValueError(
+                f"linear_cp_mode='chunkwise' is not supported for "
+                f"{type(self).__name__}: only headwise linear CP is "
+                "supported. Keep sequence-sharded inputs; the mixer gathers "
+                "sequence shards and partitions heads internally (see #9731). "
+                "Use linear_cp_mode='headwise' with linear_cp_layout='zigzag'."
+            )
 
     def _setup_variant_attrs(self):
         """Set variant specifics on the module. Called once from ``__init__``.
