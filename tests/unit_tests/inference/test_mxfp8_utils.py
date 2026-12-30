@@ -1318,6 +1318,45 @@ def _make_te_mxfp8_expert_linear(quantizer, out_features, in_features):
 
 
 @pytest.mark.launch_on_gb200
+@pytest.mark.parametrize("case", ["missing_op", "strided", "misaligned", "cast", "alias"])
+@torch.no_grad()
+def test_mxfp8_output_fallback(case, monkeypatch):
+    """Keep copy_ semantics when writing directly would be unsupported or unsafe."""
+    from megatron.core.inference.quantization import utils
+
+    if torch.cuda.get_device_capability()[0] != 10 or not utils.HAVE_TORCH_SCALED_MM:
+        pytest.skip("requires Blackwell and torch.nn.functional.scaled_mm")
+
+    x = MXFP8Tensor.from_bf16(
+        torch.randn(12, 256, device="cuda", dtype=torch.bfloat16), backend="triton"
+    )
+    weight = MXFP8Tensor.from_bf16(
+        torch.randn(128, 256, device="cuda", dtype=torch.bfloat16), backend="triton"
+    )
+    expected = utils.mm_mxfp8(x, weight)
+    out = torch.empty_like(expected.squeeze(1))
+    if case == "strided":
+        out = out.t().contiguous().t()
+    elif case == "misaligned":
+        out = out.new_empty(out.numel() + 1)[1:].view_as(out)
+    elif case == "cast":
+        out = out.float()
+    elif case == "alias":
+        out = x.data.view(torch.bfloat16)
+
+    def unexpected_direct_write(*args, **kwargs):
+        pytest.fail("unsafe direct GEMM write")
+
+    monkeypatch.setattr(
+        utils, "_SCALED_MM_OUT", None if case == "missing_op" else unexpected_direct_write
+    )
+    result = utils.mm_mxfp8(x, weight, out=out)
+    assert result.data_ptr() == out.data_ptr()
+    assert result.dtype == out.dtype
+    assert torch.equal(result, expected.to(out.dtype))
+
+
+@pytest.mark.launch_on_gb200
 @pytest.mark.skipif(
     not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] < 10,
     reason="MXFP8 parameter storage requires Blackwell",
