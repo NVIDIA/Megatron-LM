@@ -137,10 +137,6 @@ class FsdpParameterGroup:
     # When allocated for inner reduction, partial_grad holds unscaled gradients.
     # For fused local accumulation, it aliases main_grad.
     partial_grad: DBuffer | None
-    # Intermediate DP-inner-reduced view into main_grad storage when both DP-inner
-    # and DP-outer reductions are deferred to the final microbatch (e.g. hybrid ZeRO-1).
-    # Aliases main_grad when at most one reduction axis remains.
-    inner_reduced_main_grad: DBuffer | None
     # Optimizer-layout view into main_grad storage, avoiding a second allocation.
     # This is None exactly when main_grad is None.
     pre_optimizer_main_grad: DBuffer | None
@@ -413,7 +409,6 @@ class FsdpParameterGroup:
 
         self.main_grad = None
         self.partial_grad = None
-        self.inner_reduced_main_grad = None
         self.pre_optimizer_main_grad = None
         grad_dtype = mixed_precision_policy.main_grads_dtype or parameters[0].dtype
         self.grad_comm_dtype = mixed_precision_policy.grad_comm_dtype or grad_dtype
@@ -434,24 +429,6 @@ class FsdpParameterGroup:
         )
         # main_grad is uninitialized, so the first backward must overwrite it, not add to it.
         self._main_grad_is_fresh_if_grads = False
-        deferred_reduction_axes = [
-            axis
-            for axis, (old, new) in enumerate(
-                zip(self.main_grad.placements, main_weight_placements)
-            )
-            if old != new
-        ]
-        if len(deferred_reduction_axes) == 2 and all(
-            isinstance(self.main_grad.placements[axis], Partial)
-            and isinstance(main_weight_placements[axis], (Replicate, Shard))
-            for axis in deferred_reduction_axes
-        ):
-            inner_placements = list(self.main_grad.placements)
-            inner_axis = deferred_reduction_axes[-1]
-            inner_placements[inner_axis] = main_weight_placements[inner_axis]
-            self.inner_reduced_main_grad = self.main_grad.view(inner_placements)
-        else:
-            self.inner_reduced_main_grad = self.main_grad
         self.pre_optimizer_main_grad = self.main_grad.view(main_weight_placements)
 
     def _build_fsdp_parameters(
@@ -856,22 +833,36 @@ class FsdpParameterGroup:
             self._install_sharded_grads()
         self.partial_grad = None
 
-    def reduce_deferred_inner_gradients(self) -> None:
-        """Finalize a deferred DP-inner reduction in-place into ``inner_reduced_main_grad``.
+    def reduce_deferred_inner_gradients(self) -> DBuffer:
+        """Finalize any deferred inner-axis reductions in-place before DP-outer.
 
         Used on the last microbatch when DP-inner gradients were accumulated locally
-        (e.g. hybrid ZeRO-1), so DP-inner runs on ``inner_reduction_stream`` before
-        ``reduce_outer_gradients()`` runs DP-outer on ``outer_reduction_stream``.
+        (e.g. hybrid ZeRO-1), so inner reductions run on ``inner_reduction_stream``
+        before ``reduce_outer_gradients()`` runs DP-outer on ``outer_reduction_stream``.
+        Returns the reduced view into ``main_grad`` (or ``main_grad`` unchanged when
+        at most one reduction axis remains).
         """
         assert self.main_grad is not None
-        assert self.inner_reduced_main_grad is not None
-        if self.inner_reduced_main_grad is self.main_grad:
-            return
-        self.main_grad.redistribute(
-            self.inner_reduced_main_grad.placements, out=self.inner_reduced_main_grad
-        )
+        assert self.pre_optimizer_main_grad is not None
+        target_placements = self.pre_optimizer_main_grad.placements
+        changed_axes = [
+            axis
+            for axis, (old, new) in enumerate(zip(self.main_grad.placements, target_placements))
+            if old != new
+        ]
+        reduced = self.main_grad
+        if len(changed_axes) > 1 and all(
+            isinstance(self.main_grad.placements[axis], Partial)
+            and isinstance(target_placements[axis], (Replicate, Shard))
+            for axis in changed_axes
+        ):
+            for axis in reversed(changed_axes[1:]):
+                placements = list(reduced.placements)
+                placements[axis] = target_placements[axis]
+                reduced = reduced.redistribute(placements, out=reduced.view(placements))
+        return reduced
 
-    def reduce_outer_gradients(self) -> None:
+    def reduce_outer_gradients(self, source: DBuffer | None = None) -> None:
         """Finalize the deferred DP-outer reduction into the optimizer-layout view.
 
         All-reduce (HSDP) or reduce-scatter (HFSDP) the accumulator across DP-outer
@@ -884,13 +875,11 @@ class FsdpParameterGroup:
         cross-stream free.
         """
         assert self.main_grad is not None
-        assert self.inner_reduced_main_grad is not None
         assert self.pre_optimizer_main_grad is not None
-        if self.pre_optimizer_main_grad is self.inner_reduced_main_grad:
+        source = self.main_grad if source is None else source
+        if self.pre_optimizer_main_grad is source:
             return
-        self.inner_reduced_main_grad.redistribute(
-            self.main_weight.placements, out=self.pre_optimizer_main_grad
-        )
+        source.redistribute(self.main_weight.placements, out=self.pre_optimizer_main_grad)
         # When pre_optimizer_main_grad is narrower than main_grad, zero_grad(set_to_none=False)
         # clears only the optimizer shard. Overwrite all of main_grad on the next step.
         self._main_grad_is_fresh_if_grads = False
