@@ -413,75 +413,51 @@ class QuantizedDBuffer:
         selected_out = out.planes_for(rowwise=rowwise, columnwise=columnwise)
         axes = tuple(
             ax
-            for ax, (old, new) in enumerate(
-                zip(selected_in[0].placements, selected_out[0].placements)
-            )
+            for ax, (old, new) in enumerate(zip(self.rowwise_data.placements, new_placements))
             if old != new
         )
-        if self._try_coalesced_allgather(selected_in, selected_out, axes):
+        if (
+            selected_in
+            and axes
+            and all(
+                self.rowwise_data.placements[ax].is_shard() and new_placements[ax].is_replicate()
+                for ax in axes
+            )
+        ):
+            self._coalesced_allgather(selected_in, selected_out, axes)
             return out
         for plane, out_plane in zip(selected_in, selected_out):
             plane.redistribute(out_plane.placements, out=out_plane)
         return out
 
-    def _try_coalesced_allgather(
+    def _coalesced_allgather(
         self, planes: tuple[DBuffer, ...], out_planes: tuple[DBuffer, ...], axes: tuple[int, ...]
-    ) -> bool:
-        """Coalesce equal-size multi-plane NCCL all-gathers per axis when eligible."""
-        if (
-            len(planes) < 2
-            or not axes
-            or (torch.cuda.is_available() and torch.cuda.is_current_stream_capturing())
-        ):
-            return False
-        for plane, out_plane in zip(planes, out_planes):
-            if (
-                not plane.layout.has_equal_shard_sizes
-                or plane.is_symmetric_memory
-                or out_plane.is_symmetric_memory
-                or plane.mesh != self.mesh
-                or out_plane.mesh != self.mesh
-                or plane.device != planes[0].device
-                or out_plane.device != plane.device
-            ):
-                return False
-            changed = tuple(
-                ax
-                for ax, (old, new) in enumerate(zip(plane.placements, out_plane.placements))
-                if old != new
+    ) -> None:
+        """All-gather selected planes per axis, coalescing equal-size NCCL launches."""
+        can_coalesce = (
+            len(planes) > 1
+            and all(
+                p.layout.has_equal_shard_sizes
+                and not p.is_symmetric_memory
+                and not o.is_symmetric_memory
+                for p, o in zip(planes, out_planes)
             )
-            if changed != axes or not all(
-                plane.placements[ax].is_shard() and out_plane.placements[ax].is_replicate()
-                for ax in axes
-            ):
-                return False
+            and not (torch.cuda.is_available() and torch.cuda.is_current_stream_capturing())
+        )
         inps = list(planes)
-        placements_list = [list(plane.placements) for plane in planes]
-        out_validated = [
-            plane._create_or_validate_out(out_plane, placements=out_plane.placements)
-            for plane, out_plane in zip(planes, out_planes)
-        ]
-        for axis in axes:
+        placements = [list(plane.placements) for plane in planes]
+        for i, axis in enumerate(axes):
             group = self.mesh.get_group(axis)
-            next_inps = []
-            ops = []
-            for inp, out_buf, pl in zip(inps, out_validated, placements_list):
-                pl[axis] = Replicate()
-                view = out_buf.view(pl)
-                ops.append((view.local_buffer, inp.local_buffer))
-                next_inps.append(view)
             cm = (
                 dist._coalescing_manager(group, async_ops=False)
-                if dist.get_backend(group) == "nccl"
+                if can_coalesce and dist.get_backend(group) == "nccl"
                 else contextlib.nullcontext()
             )
             with cm:
-                for dst_buf, src_buf in ops:
-                    dist.all_gather_into_tensor(
-                        output_tensor=dst_buf, input_tensor=src_buf, group=group
-                    )
-            inps = next_inps
-        return True
+                for idx, (inp, out_plane, pl) in enumerate(zip(inps, out_planes, placements)):
+                    pl[axis] = Replicate()
+                    dst = out_plane if i == len(axes) - 1 else out_plane.view(pl)
+                    inps[idx] = inp.allgather(axis, out=dst)
 
     def allgather(
         self, mesh_axis: int | Iterable[int], *, out: "QuantizedDBuffer | None" = None
@@ -492,12 +468,16 @@ class QuantizedDBuffer:
             mesh_axis = tuple(mesh_axis)
         if out is None:
             return self._from_planes(*(plane.allgather(mesh_axis) for plane in self.planes))
-        raw_axes = (mesh_axis,) if isinstance(mesh_axis, int) else mesh_axis
+        axes = (mesh_axis,) if isinstance(mesh_axis, int) else tuple(sorted(mesh_axis))
         if (
-            len(raw_axes) == len(set(raw_axes))
-            and all(0 <= ax < self.mesh.ndim for ax in raw_axes)
-            and self._try_coalesced_allgather(self.planes, out.planes, tuple(sorted(raw_axes)))
+            axes
+            and len(set(axes)) == len(axes)
+            and all(
+                0 <= ax < self.mesh.ndim and self.rowwise_data.placements[ax].is_shard()
+                for ax in axes
+            )
         ):
+            self._coalesced_allgather(self.planes, out.planes, axes)
             return out
         for plane, out_plane in zip(self.planes, out.planes):
             plane.allgather(mesh_axis, out=out_plane)
