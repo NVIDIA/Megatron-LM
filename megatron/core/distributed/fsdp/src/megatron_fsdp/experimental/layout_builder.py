@@ -273,20 +273,9 @@ def build_for_row_atomic_hybrid(
     compact = build_for_row_atomic_unpadding(
         tensor_shapes, outer_size * inner_size, block_size=block_size
     )
-    # Skip padding if there is no outer axis, any tensor is empty (padded layout
-    # does not pack mixed empty and nonempty tensors), or compact is already equal
-    # on the inner axis (which also covers inner_size == 1 and empty layouts).
-    if (
-        outer_size == 1
-        or any(shape.numel() == 0 for shape in compact.tensor_shapes)
-        or (
-            compact.size % inner_size == 0
-            and all(
-                offset == i * (compact.size // inner_size)
-                for i, offset in enumerate(compact.rank_to_offset[::outer_size])
-            )
-        )
-    ):
+    # Skip padding if there is no inner sharding or any tensor is empty (padded
+    # layout does not pack mixed empty and nonempty tensors).
+    if inner_size == 1 or any(shape.numel() == 0 for shape in compact.tensor_shapes):
         return compact
 
     # Pad only for equal inner shards (which run every microbatch); fall back to
@@ -295,12 +284,11 @@ def build_for_row_atomic_hybrid(
     if inner.size > compact.size * (1.0 + _HYBRID_MAX_PADDING_RATIO):
         return compact
 
-    # Index each nonempty tensor's (start, end, row/block stride) in buffer order
-    # so outer cuts that fall inside a tensor can snap to a valid row/block boundary.
+    # Index each tensor's (start, end, row/block stride) in buffer order so
+    # outer cuts that fall inside a tensor can snap to a valid row/block boundary.
     spans = sorted(
         (start, start + shape.numel(), block_size * non_leading_numel(shape))
         for start, shape in zip(inner.tensor_to_offset, inner.tensor_shapes)
-        if shape.numel()
     )
     starts = [span[0] for span in spans]
 
