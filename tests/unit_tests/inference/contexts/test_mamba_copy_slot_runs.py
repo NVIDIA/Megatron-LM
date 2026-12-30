@@ -1,10 +1,13 @@
 # Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 """Recurrent-state copies and clears match indexed assignment for both state tensors."""
 
+from types import SimpleNamespace
+
 import pytest
 import torch
 
 from megatron.core.inference.contexts.mamba_slot_allocator import (
+    MambaSlotAllocator,
     _copy_slot_runs,
     _slot_runs,
     _zero_slot_runs,
@@ -68,14 +71,43 @@ def test_fragmented_rows_still_use_slices():
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
-def test_fragmented_slots_do_not_allocate_device_storage():
+@pytest.mark.parametrize("rows", [1, 8, 32, 128])
+@pytest.mark.parametrize("fragmented", [False, True])
+def test_slot_updates_do_not_allocate_device_storage(rows, fragmented):
+    """Include index bookkeeping and both state tensors in the allocation check."""
     if torch.cuda.get_allocator_backend() != "native":
         pytest.skip("requires native CUDA allocator counters")
-    live = tuple(t.cuda() for t in _states(8))
-    cache = tuple(t.cuda() for t in _states(12))
-    slots = [7, 1, 4, 9]
-    rows = [3, 0, 5, 1]
-    before = torch.cuda.memory_stats()["allocation.all.allocated"]
-    _copy_slot_runs(cache, slots, live, rows)
-    _zero_slot_runs(live, rows)
-    assert torch.cuda.memory_stats()["allocation.all.allocated"] == before
+    live = tuple(t.cuda() for t in _states(2 * rows))
+    cache = tuple(t.cuda() for t in _states(2 * rows))
+    indices = list(range(rows))
+    slots = [2 * i for i in indices] if fragmented else indices
+    mapping = torch.arange(rows, dtype=torch.int32, device="cpu")
+    if fragmented:
+        mapping = 2 * mapping.flip(0)
+    allocator = SimpleNamespace(
+        conv_states=cache[0],
+        ssm_states=cache[1],
+        context=SimpleNamespace(
+            mamba_conv_states=live[0],
+            mamba_ssm_states=live[1],
+            mamba_metadata=SimpleNamespace(request_to_mamba_state_idx=mapping),
+        ),
+    )
+    expected = tuple(t.clone() for t in cache)
+    for dst, src in zip(expected, live):
+        dst[:, slots] = src[:, mapping.tolist()]
+
+    clear = mapping.tolist()
+    expected_live = tuple(t.clone() for t in live)
+    for state in expected_live:
+        state[:, clear] = 0
+
+    with torch.device("cuda"):
+        before = torch.cuda.memory_stats()["allocation.all.allocated"]
+        MambaSlotAllocator.store_from_live_batch(allocator, slots, indices)
+        _zero_slot_runs(live, clear)
+        assert torch.cuda.memory_stats()["allocation.all.allocated"] == before
+    for dst, reference in zip(cache, expected):
+        assert torch.equal(dst, reference)
+    for src, reference in zip(live, expected_live):
+        assert torch.equal(src, reference)

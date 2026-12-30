@@ -397,8 +397,8 @@ class MambaSlotAllocator:
         """
         if not slots:
             return
-        # Lookup mamba indices from CPU bookkeeping.
-        req_tensor_cpu = torch.tensor(request_indices, dtype=torch.int64)
+        # The lookup table lives on the CPU even when the default device is CUDA.
+        req_tensor_cpu = torch.tensor(request_indices, dtype=torch.int64, device="cpu")
         mamba_indices = self.context.mamba_metadata.request_to_mamba_state_idx[
             req_tensor_cpu
         ].tolist()

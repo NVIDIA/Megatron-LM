@@ -361,6 +361,24 @@ def test_make_viewless_tensor_preserves_storage_and_gradients(keep_graph, empty)
         assert torch.equal(out.grad, torch.ones_like(view))
 
 
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+@pytest.mark.parametrize("keep_graph", [False, True])
+def test_make_viewless_tensor_avoids_temporary_cuda_storage(keep_graph):
+    if torch.cuda.get_allocator_backend() != "native":
+        pytest.skip("requires native CUDA allocator counters")
+    with torch.cuda.stream(torch.cuda.Stream()):
+        base = torch.randn(4, 6, device="cuda")
+        view = base[1:3, ::2]
+        before = torch.cuda.memory_stats()["allocation.all.allocated"]
+        out = util.make_viewless_tensor(view, requires_grad=False, keep_graph=keep_graph)
+        assert torch.cuda.memory_stats()["allocation.all.allocated"] == before
+        assert not out.requires_grad
+        assert out._base is None
+        assert out.data_ptr() == view.data_ptr()
+        assert out.stride() == view.stride()
+        assert torch.equal(out, view)
+
+
 def test_safely_set_viewless_tensor_data():
     tensor = torch.zeros((3, 4))
     new_data_tensor = torch.tensor(np.random.rand(3, 4))
