@@ -8,6 +8,10 @@ from typing import TYPE_CHECKING, NamedTuple
 
 import torch
 
+from megatron.core.transformer.moe.megakernel.parameter_bridge import (
+    main_grad_buffer as _main_grad_buffer,
+)
+
 if TYPE_CHECKING:
     from megatron.core.transformer.moe.megakernel.mok.backend import MoKMegakernel
 
@@ -200,7 +204,7 @@ class _MoKAutograd(torch.autograd.Function):
         if shared_output_gate_weight is not None:
             gate_kwargs = {
                 "shared_output_gate_weight": shared_output_gate_weight,
-                "shared_output_gate_main_grad": ctx.module.weight_grad_buffer(
+                "shared_output_gate_main_grad": _main_grad_buffer(
                     ctx.module.shared_output_gate_weight
                 ),
             }
