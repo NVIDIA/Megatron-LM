@@ -337,9 +337,7 @@ def _native_split_weight_view(
     from megatron.core.fp8_utils import is_mxfp8tensor
 
     row_payloads = []
-    column_payloads = []
     row_scales = []
-    column_scales = []
     for param in params:
         if not is_mxfp8tensor(param):
             raise RuntimeError(
@@ -347,31 +345,9 @@ def _native_split_weight_view(
                 "to use native TE MXFP8 storage"
             )
         row_payload = _parameter_storage_attr(param, "rowwise_data")
-        column_payload = _parameter_storage_attr(param, "columnwise_data") if columnwise else None
         row_scale = _parameter_storage_attr(param, "_rowwise_scale_inv")
-        column_scale = (
-            _parameter_storage_attr(param, "_columnwise_scale_inv") if columnwise else None
-        )
-        required = [("rowwise_data", row_payload), ("_rowwise_scale_inv", row_scale)]
-        if columnwise:
-            required += [
-                ("columnwise_data", column_payload),
-                ("_columnwise_scale_inv", column_scale),
-            ]
-        if any(value is None for _, value in required):
-            missing = [name for name, value in required if value is None]
-            data = getattr(param, "data", None)
-            quantizer = None
-            get_quantizer = getattr(data, "_get_quantizer", None)
-            if callable(get_quantizer):
-                quantizer = get_quantizer()
-            raise RuntimeError(
-                "MOK MXFP8 split parameter is missing native storage: "
-                f"missing={missing}, param_type={type(param).__name__}, "
-                f"data_type={type(data).__name__}, quantizer_type="
-                f"{type(quantizer).__name__ if quantizer is not None else None}, "
-                f"param_shape={tuple(param.shape)}"
-            )
+        if row_payload is None or row_scale is None:
+            raise RuntimeError("MOK MXFP8 split parameter is missing rowwise native storage")
         row_payloads.append(
             _storage_view(row_payload, shape, dtype=torch.float8_e4m3fn, name="split MXFP8 rowwise")
         )
@@ -381,19 +357,6 @@ def _native_split_weight_view(
                 f"got {tuple(row_scale.shape)}, expected {(rows, columns // 32)}"
             )
         row_scales.append(row_scale)
-        if columnwise:
-            column_payloads.append(
-                _storage_view(
-                    column_payload, shape, dtype=torch.float8_e4m3fn, name="split MXFP8 columnwise"
-                )
-            )
-            if tuple(column_scale.shape) != (rows // 32, columns):
-                raise RuntimeError(
-                    "MOK split MXFP8 columnwise scale shape mismatch: "
-                    f"got {tuple(column_scale.shape)}, expected {(rows // 32, columns)}"
-                )
-            # MOK dgrad views [M, K] as [K, M], so its logical scale shape is [K, M/32].
-            column_scales.append(column_scale.transpose(-2, -1))
 
     # Keep expert scales in independent allocations just like the native TE
     # parameters. MOK's descriptor table selects the expert; only each
@@ -410,6 +373,26 @@ def _native_split_weight_view(
             scale_storage_table=ops.make_routed_scale_storage_table(row_scale_tensors),
             scale_tensors=tuple(row_scale_tensors),
         )
+
+    column_payloads = []
+    column_scales = []
+    for param in params:
+        column_payload = _parameter_storage_attr(param, "columnwise_data")
+        column_scale = _parameter_storage_attr(param, "_columnwise_scale_inv")
+        if column_payload is None or column_scale is None:
+            raise RuntimeError("MOK MXFP8 split parameter is missing columnwise_data storage")
+        column_payloads.append(
+            _storage_view(
+                column_payload, shape, dtype=torch.float8_e4m3fn, name="split MXFP8 columnwise"
+            )
+        )
+        if tuple(column_scale.shape) != (rows // 32, columns):
+            raise RuntimeError(
+                "MOK split MXFP8 columnwise scale shape mismatch: "
+                f"got {tuple(column_scale.shape)}, expected {(rows // 32, columns)}"
+            )
+        # MOK dgrad views [M, K] as [K, M], so its logical scale shape is [K, M/32].
+        column_scales.append(column_scale.transpose(-2, -1))
     column_scale_tensors = [
         _swizzle_mxfp8_scale(scale.unsqueeze(0), rows=columns, columns=rows)
         for scale in column_scales

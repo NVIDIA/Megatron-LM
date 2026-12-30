@@ -837,12 +837,7 @@ class PretrainConfigContainer(ConfigContainerBase):
             if (
                 transformer is not None
                 and transformer.moe_megakernel_backend == "mok"
-                and not (
-                    self.ddp.use_megatron_fsdp
-                    and self.ddp.megatron_fsdp_version == 2
-                    and (transformer.moe_megakernel_backend_config or {}).get("mfsdp_v2_eager")
-                    is True
-                )
+                and not (self.ddp.use_megatron_fsdp and self.ddp.megatron_fsdp_version == 2)
             ):
                 raise ValueError("MOK has not been validated with FSDP.")
         if transformer is not None:

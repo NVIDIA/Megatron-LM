@@ -31,7 +31,7 @@ class MegakernelBackend(nn.Module, ABC):
             )
             # Call the module so the expert forward hooks also run during recompute.
             megakernel = apply_module(self)
-            if getattr(self, "runs_in_routed_experts", False):
+            if getattr(self, "use_mfsdp_v2", False):
                 # Megatron-FSDP v2 shards the routed weights with the experts module, so
                 # run the megakernel inside that module's call to get its unshard and
                 # gradient-reduction hooks.

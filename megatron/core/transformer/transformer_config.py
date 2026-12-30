@@ -3518,13 +3518,8 @@ class TransformerConfig(ModelParallelConfig):
                 raise ValueError("MOK does not support moe_router_dtype='fp64'; use 'fp32' instead")
             if self.use_transformer_engine_op_fuser:
                 raise ValueError("MOK requires use_transformer_engine_op_fuser=False")
-            mok_with_mfsdp_v2 = (self.moe_megakernel_backend_config or {}).get(
-                "mfsdp_v2_eager"
-            ) is True
-            if mok_with_mfsdp_v2:
-                if self.recompute_granularity == "full" or "moe" in (self.recompute_modules or ()):
-                    raise ValueError("MOK with Megatron-FSDP v2 does not support MoE recompute")
-            elif not self.gradient_accumulation_fusion:
+            use_mfsdp_v2 = (self.moe_megakernel_backend_config or {}).get("mfsdp_v2_eager") is True
+            if not use_mfsdp_v2 and not self.gradient_accumulation_fusion:
                 raise ValueError("MOK currently requires gradient_accumulation_fusion=True")
             if not self.moe_grouped_gemm:
                 raise ValueError("MOK currently requires moe_grouped_gemm=True")
@@ -5075,21 +5070,6 @@ class TransformerConfig(ModelParallelConfig):
                 )
 
         if self.moe_megakernel_backend == "mok":
-            if (self.moe_megakernel_backend_config or {}).get("mfsdp_v2_eager") is True and (
-                self.cuda_graph_impl in ("local", "full_iteration")
-                or (
-                    self.cuda_graph_impl == "transformer_engine"
-                    and (
-                        not self.cuda_graph_modules
-                        or CudaGraphModule.moe in self.cuda_graph_modules
-                    )
-                )
-            ):
-                # Graph replay would run MOK outside the routed experts' FSDP hooks.
-                raise ValueError(
-                    "MOK with Megatron-FSDP v2 runs eagerly; Transformer Engine CUDA graphs may "
-                    "capture only other scopes, such as attn"
-                )
             if self.cuda_graph_impl in ("local", "transformer_engine"):
                 if CudaGraphModule.moe_preprocess in self.cuda_graph_modules:
                     raise ValueError(

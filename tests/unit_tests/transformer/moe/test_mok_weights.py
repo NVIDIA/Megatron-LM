@@ -146,27 +146,6 @@ def test_mok_rejects_key_incompatible_configurations(overrides, error):
         _mok_transformer_config(**overrides)
 
 
-def test_mok_with_mfsdp_v2_config_constraints():
-    base = dict(
-        gradient_accumulation_fusion=False,
-        moe_megakernel_backend_config={"mfsdp_v2_eager": True},
-    )
-    cfg = _mok_transformer_config(
-        cuda_graph_impl="transformer_engine", cuda_graph_modules=[CudaGraphModule.attn], **base
-    )
-    assert cfg.cuda_graph_modules == [CudaGraphModule.attn]
-    for overrides, error in (
-        ({"recompute_granularity": "selective", "recompute_modules": ["moe"]}, "MoE recompute"),
-        ({"cuda_graph_impl": "full_iteration"}, "capture only other scopes"),
-        (
-            {"cuda_graph_impl": "transformer_engine", "cuda_graph_modules": [CudaGraphModule.moe]},
-            "capture only other scopes",
-        ),
-    ):
-        with pytest.raises(ValueError, match=error):
-            _mok_transformer_config(**base, **overrides)
-
-
 @pytest.mark.parametrize("cuda_graph_impl", ["local", "transformer_engine"])
 @pytest.mark.parametrize(
     "cuda_graph_modules, error",

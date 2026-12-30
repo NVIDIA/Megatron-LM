@@ -139,7 +139,7 @@ class _MoKAutograd(torch.autograd.Function):
         # With FSDP, backward rebuilds the views from the weights it regathers, so the forward
         # views need only the rowwise planes; otherwise backward reuses these views.
         fc1_weight_view, fc2_weight_view = module.quantized_routed_weights(
-            columnwise=not module.runs_in_routed_experts
+            columnwise=not module.use_mfsdp_v2
         )
         if module.use_mxfp8_weights and module.native_single_grouped_weights:
             # Single-weight MXFP8 forward consumes only rowwise data and scale.
@@ -186,7 +186,7 @@ class _MoKAutograd(torch.autograd.Function):
 
         # Shared FC1 stays saved for autograd's version check; MOK reads it through cached views.
         x, router_weights, shared_output_gate_weight, _, shared_fc2 = ctx.saved_tensors
-        if ctx.module.runs_in_routed_experts:
+        if ctx.module.use_mfsdp_v2:
             # FSDP released the forward gather and regathered the routed weights for backward.
             fc1_weight_view, fc2_weight_view = ctx.module.quantized_routed_weights()
         else:
@@ -227,7 +227,7 @@ class _MoKAutograd(torch.autograd.Function):
             **_backward_options(functional.backward),
         )
 
-        if ctx.module.runs_in_routed_experts:
+        if ctx.module.use_mfsdp_v2:
             routed_parameter_grads = (None,) * len(ctx.module.autograd_routed_parameters)
             d_shared_fc1 = d_shared_fc2 = d_output_gate = None
         else:

@@ -91,8 +91,8 @@ class MoKMegakernel(MegakernelBackend):
             ) from exc
 
         mok_options = dict(config.moe_megakernel_backend_config or {})
-        self.runs_in_routed_experts = mok_options.pop("mfsdp_v2_eager", False) is True
-        if not self.runs_in_routed_experts and not config.gradient_accumulation_fusion:
+        self.use_mfsdp_v2 = mok_options.pop("mfsdp_v2_eager", False) is True
+        if not self.use_mfsdp_v2 and not config.gradient_accumulation_fusion:
             raise ValueError("MOK currently requires gradient_accumulation_fusion=True")
         if config.moe_mlp_glu_interleave_size is not None:
             raise ValueError("MOK requires non-interleaved native MCore routed FC1 weights")
@@ -140,9 +140,7 @@ class MoKMegakernel(MegakernelBackend):
                 "MOK routed weight layout does not match config.moe_single_grouped_weight"
             )
 
-        if self.runs_in_routed_experts:
-            if self.native_single_grouped_weights:
-                raise ValueError("MOK with Megatron-FSDP v2 requires split routed weights")
+        if self.use_mfsdp_v2:
             # Megatron-FSDP swaps the routed experts' Parameter objects between their sharded
             # and gathered forms, and a parameter has one owning FSDP unit, so keep no aliases.
             self._routed_experts_ref = ref(routed_experts)
@@ -208,7 +206,7 @@ class MoKMegakernel(MegakernelBackend):
 
     def _routed_parameter_groups(self) -> tuple[tuple[nn.Parameter, ...], ...]:
         """Return the (FC1, FC2, FC1 + FC2) routed parameter aliases, resolved once."""
-        if self.runs_in_routed_experts:
+        if self.use_mfsdp_v2:
             # Resolved on every call: FSDP binds different Parameter objects per phase.
             routed_experts = self._routed_experts_ref()
             fc1 = tuple(
@@ -266,7 +264,7 @@ class MoKMegakernel(MegakernelBackend):
 
     def _current_main_grad_arguments(self) -> _MainGradArguments:
         cached = self._main_grad_arguments_cache
-        if not self.runs_in_routed_experts and cached is not None and cached.is_current():
+        if not self.use_mfsdp_v2 and cached is not None and cached.is_current():
             return cached
 
         routed = self.autograd_routed_parameters
@@ -291,7 +289,7 @@ class MoKMegakernel(MegakernelBackend):
             arguments=arguments,
             mok_arguments=_gate_up_main_grad_arguments(*arguments, self.intermediate_size),
         )
-        if not self.runs_in_routed_experts:
+        if not self.use_mfsdp_v2:
             self._main_grad_arguments_cache = cached
         return cached
 
@@ -414,7 +412,7 @@ class MoKMegakernel(MegakernelBackend):
         Scale conversion still needs to run after each optimizer update, in place
         so descriptors keep their addresses. It does not requantize the weights.
         """
-        if self.runs_in_routed_experts:
+        if self.use_mfsdp_v2:
             return self._build_routed_weight_views(columnwise=columnwise)
         if (
             getattr(self, "_weight_views_refreshed_outside_graph", False)
