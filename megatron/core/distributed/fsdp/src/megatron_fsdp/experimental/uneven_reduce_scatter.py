@@ -19,7 +19,7 @@ import torch.distributed as dist
 import torch.distributed._symmetric_memory as symm_mem
 
 from . import multi_mem_kernel
-from .symm_mem_utils import has_full_lsa_coverage, window_offset
+from .symm_mem_utils import window_offset
 
 
 def _pull_from_peers(handle, src: torch.Tensor, out: torch.Tensor, start: int) -> None:
@@ -67,11 +67,6 @@ def symmetric_reduce_scatter(
             groups, so groups that reduce from the same allocation need different channels.
     """
     handle = symm_mem.rendezvous(src, group=group.group_name)
-    if not has_full_lsa_coverage(handle):
-        raise NotImplementedError(
-            "Symmetric-memory uneven reduce_scatter() requires all peers in the process group "
-            "to be LSA-accessible (within one NVLink domain)."
-        )
     handle.barrier(channel=channel)
     # Each rank reads every peer's partial of its own range and writes only that range,
     # so out may alias src. The second barrier keeps peers from overwriting src while
