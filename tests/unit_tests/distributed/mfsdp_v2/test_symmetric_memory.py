@@ -7,9 +7,10 @@ from itertools import chain
 import pytest
 import torch
 import torch.distributed as dist
+import torch.distributed._symmetric_memory as symm_mem
 from torch import nn
 from torch.distributed.device_mesh import DeviceMesh, init_device_mesh
-from torch.distributed.tensor import Shard
+from torch.distributed.tensor import Partial, Shard
 
 from megatron.core.distributed.fsdp.src.megatron_fsdp import MixedPrecisionPolicy
 from megatron.core.distributed.fsdp.src.megatron_fsdp.experimental import (
@@ -18,6 +19,7 @@ from megatron.core.distributed.fsdp.src.megatron_fsdp.experimental import (
     RuntimePolicy,
     fully_shard,
     fully_shard_context,
+    symm_mem_utils,
 )
 from tests.unit_tests.distributed.mfsdp_v2.profiler_utils import collect_linked_event_groups
 
@@ -246,3 +248,88 @@ def test_fully_shard_zero_cta_moves_all_gather_to_copy_engine(distributed_setup)
         "Expected all zero-CTA reduce-scatter events to be ncclSymk kernels. "
         f"Observed reduce-scatter events: {reduce_scatter_groups[:20]}"
     )
+
+
+def test_fully_shard_2d_hfsdp_symmetric_memory_falls_back_on_non_lsa_outer_axis(
+    distributed_setup, monkeypatch
+):
+    """2D HFSDP keeps symmetric memory on the LSA inner axis and falls back on non-LSA outer."""
+    world_size = distributed_setup.world_size
+    if world_size < 4 or world_size % 2 != 0:
+        pytest.skip("Requires an even world size >= 4 for a 2D mesh.")
+
+    device = distributed_setup.device
+    mesh = init_device_mesh(device.type, (2, world_size // 2))
+    for axis in range(mesh.ndim):
+        dist.barrier(group=mesh.get_group(axis), device_ids=[device.index])
+    outer_group = mesh.get_group(0)
+    inner_group = mesh.get_group(1)
+
+    outer_coord = mesh.get_coordinate()[0]
+    monkeypatch.setattr(symm_mem_utils, "_GROUP_FULL_LSA", {})
+    monkeypatch.setattr(
+        symm_mem_utils, "_local_nvlink_domain_id", lambda _dev: f"domain-{outer_coord}"
+    )
+
+    rendezvous_groups: set[str] = set()
+    real_rendezvous = symm_mem.rendezvous
+
+    def _checked_rendezvous(tensor, group, *args, **kwargs):
+        group_name = group.group_name if isinstance(group, dist.ProcessGroup) else group
+        assert group_name != outer_group.group_name, "Unexpected rendezvous on non-LSA outer axis."
+        rendezvous_groups.add(group_name)
+        return real_rendezvous(tensor, group, *args, **kwargs)
+
+    monkeypatch.setattr(symm_mem, "rendezvous", _checked_rendezvous)
+
+    hfsdp_placements = Placements(
+        dp_axes=[0, 1],
+        parameter=[Shard(0), Shard(0)],
+        gradient=[Partial("avg"), Shard(0)],
+        optimizer=[Shard(0), Shard(0)],
+    )
+
+    def train(use_symmetric_memory: bool) -> list[torch.Tensor]:
+        torch.manual_seed(1234)
+        model = nn.Sequential(nn.Linear(128, 128), nn.ReLU(), nn.Linear(128, 128)).to(
+            device=device, dtype=torch.bfloat16
+        )
+        mixed_precision_policy = MixedPrecisionPolicy(main_params_dtype=torch.float32)
+        with fully_shard_context(
+            FsdpContext(
+                device=device,
+                runtime_policy=RuntimePolicy(use_symmetric_memory=use_symmetric_memory),
+            )
+        ):
+            fully_shard(
+                model[0],
+                mesh=mesh,
+                placements=hfsdp_placements,
+                mixed_precision_policy=mixed_precision_policy,
+            )
+            fully_shard(
+                model[2],
+                mesh=mesh,
+                placements=hfsdp_placements,
+                mixed_precision_policy=mixed_precision_policy,
+            )
+        optimizer = torch.optim.SGD(model.parameters(), lr=0.05, foreach=False)
+        torch.manual_seed(5678 + distributed_setup.rank)
+        x = torch.randn(2, 128, device=device, dtype=torch.bfloat16)
+        target = torch.randn(2, 128, device=device, dtype=torch.bfloat16)
+
+        losses = []
+        for _ in range(3):
+            optimizer.zero_grad()
+            loss = torch.nn.functional.mse_loss(model(x), target)
+            losses.append(loss.detach())
+            loss.backward()
+            optimizer.step()
+        return losses
+
+    losses_regular = train(use_symmetric_memory=False)
+    losses_symmetric = train(use_symmetric_memory=True)
+
+    torch.testing.assert_close(torch.stack(losses_symmetric), torch.stack(losses_regular))
+    assert inner_group.group_name in rendezvous_groups
+    assert outer_group.group_name not in rendezvous_groups
