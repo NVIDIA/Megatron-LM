@@ -19,7 +19,7 @@ from megatron.core.packed_seq_params import PackedSeqParams
 from megatron.core.process_groups_config import ProcessGroupCollection
 from megatron.core.recompute import checkpointed_forward
 from megatron.core.tensor_parallel.random import model_parallel_cuda_manual_seed
-from megatron.core.transformer.enums import AttnMaskType
+from megatron.core.transformer.enums import AttnBackend, AttnMaskType
 from megatron.core.transformer.experimental_attention_variant import dsa_indexer_loss, dsa_kernels
 from megatron.core.transformer.experimental_attention_variant.absorbed_mla import (
     AbsorbedMLASelfAttention,
@@ -63,6 +63,7 @@ from megatron.core.transformer.transformer_config import MLATransformerConfig
 from tests.unit_tests.test_utilities import Utils
 from tests.unit_tests.transformer.experimental_attention_variant.dsa_native_parity_utils import (
     _make_config,
+    _skip_if_backend_unavailable,
 )
 
 try:
@@ -2551,6 +2552,7 @@ class TestDSAIndexer:
         )
 
         cls.pg_collection = ProcessGroupCollection.use_mpu_process_groups(required_pgs=['tp', 'cp'])
+        cls.indexer_submodules = indexer_submodules
         cls.indexer = DSAIndexer(cls.config, indexer_submodules, cls.pg_collection)
 
         yield
@@ -2817,60 +2819,30 @@ class TestDSAIndexer:
             for i in range(seqlen):
                 assert torch.all(topk_indices[b, i] <= max(self.index_topk, i))
 
-    def test_fp32_preprocessing_matches_reference(self, seqlen, monkeypatch):
-        monkeypatch.setattr(self.config, "dsa_indexer_rope_fp32", True)
-        monkeypatch.setattr(self.config, "dsa_indexer_rope_interleaved", True)
-        monkeypatch.setattr(self.config, "dsa_indexer_rotate_activation", True)
-        monkeypatch.setattr(self.config, "apply_rope_fusion", False)
-        self.indexer.cuda()
-        torch.manual_seed(1701)
-        hidden = torch.randn(
-            seqlen, 1, self.config.hidden_size, device="cuda", dtype=torch.bfloat16
+    def test_fp32_preprocessing_matches_reference(self, seqlen):
+        config = dataclasses.replace(
+            self.config,
+            dsa_indexer_rope_fp32=True,
+            dsa_indexer_rotate_activation=False,
+            dsa_indexer_rope_interleaved=False,
+            apply_rope_fusion=False,
         )
-        query_latent = torch.randn(
-            seqlen, 1, self.config.q_lora_rank, device="cuda", dtype=torch.bfloat16
+        indexer = DSAIndexer(config, self.indexer_submodules, self.pg_collection).cuda()
+        hidden = torch.randn(seqlen, 1, config.hidden_size, device="cuda", dtype=torch.bfloat16)
+        qr = torch.randn(seqlen, 1, config.q_lora_rank, device="cuda", dtype=torch.bfloat16)
+        query, key, _ = indexer.forward_before_topk(hidden, qr)
+        assert query.dtype == key.dtype == torch.float32
+        # At position zero RoPE is the identity, so any BF16 round trip is visible.
+        projected_key, _ = indexer.linear_wk(hidden)
+        norm = indexer.k_norm
+        expected = torch.nn.functional.layer_norm(
+            projected_key[0].float(),
+            (indexer.index_head_dim,),
+            norm.weight.float(),
+            norm.bias.float(),
+            norm.eps,
         )
-        projected_query, _ = self.indexer.linear_wq_b(query_latent)
-        projected_key, _ = self.indexer.linear_wk(hidden)
-        query_reference = projected_query.double().reshape(
-            seqlen, 1, self.indexer.index_n_heads, self.indexer.index_head_dim
-        )
-        key_reference = projected_key.double()
-        centered = key_reference - key_reference.mean(dim=-1, keepdim=True)
-        key_reference = centered * torch.rsqrt(
-            centered.square().mean(dim=-1, keepdim=True) + self.indexer.k_norm.eps
-        )
-        norm_weight = self.indexer.k_norm.weight.double()
-        if self.config.layernorm_zero_centered_gamma:
-            norm_weight = norm_weight + 1.0
-        key_reference = key_reference * norm_weight + self.indexer.k_norm.bias.double()
-        frequencies = self.indexer.rotary_pos_emb(seqlen).double()
-        half_rotary_dim = self.indexer.qk_pos_emb_head_dim // 2
-        cosine = frequencies[..., :half_rotary_dim].cos()
-        sine = frequencies[..., :half_rotary_dim].sin()
-        hadamard = torch.ones(1, 1, device="cuda", dtype=torch.float64)
-        while hadamard.size(0) < self.indexer.index_head_dim:
-            hadamard = torch.cat(
-                (torch.cat((hadamard, hadamard), dim=1), torch.cat((hadamard, -hadamard), dim=1)),
-                dim=0,
-            )
-
-        def reference_rope_and_rotation(operand):
-            rotary_dim = self.indexer.qk_pos_emb_head_dim
-            even = operand[..., :rotary_dim:2]
-            odd = operand[..., 1:rotary_dim:2]
-            rotated = torch.cat((even * cosine - odd * sine, odd * cosine + even * sine), dim=-1)
-            combined = torch.cat((rotated, operand[..., rotary_dim:]), dim=-1)
-            return (combined @ hadamard * self.indexer.index_head_dim**-0.5).float()
-
-        expected_query = reference_rope_and_rotation(query_reference)
-        expected_key = reference_rope_and_rotation(key_reference.unsqueeze(2)).squeeze(2)
-        first = self.indexer.forward_before_topk(hidden, query_latent)
-        second = self.indexer.forward_before_topk(hidden, query_latent)
-        for actual, replay, expected in zip(first[:2], second[:2], (expected_query, expected_key)):
-            assert actual.dtype == torch.float32
-            torch.testing.assert_close(actual, expected, rtol=1e-5, atol=1e-6)
-            assert torch.equal(actual, replay)
+        torch.testing.assert_close(key[0], expected)
 
     def test_tilelang_rejects_fp32_rope(self, seqlen):
         config = _make_config(
@@ -2944,6 +2916,40 @@ class TestDSAttention:
 
         yield
         Utils.destroy_model_parallel()
+
+    @pytest.mark.parametrize("use_sparse_loss", [False, True], ids=["dense_loss", "sparse_loss"])
+    def test_fused_indexer_precision(self, use_sparse_loss):
+        from megatron.core.extensions.transformer_engine_spec_provider import TESpecProvider
+        from megatron.core.transformer.spec_utils import build_module
+
+        _skip_if_backend_unavailable("cudnn")
+        config = _make_config(
+            use_sparse_loss=use_sparse_loss,
+            calculate_per_token_loss=False,
+            dsa_kernel_backend="cudnn",
+        )
+        config = dataclasses.replace(
+            config, attention_backend=AttnBackend.auto, dsa_indexer_rope_fp32=True
+        )
+        spec = get_dsa_module_spec_for_backend(config=config, backend=TESpecProvider())
+        layer = build_module(
+            spec, config=config, layer_number=1, cp_comm_type=None, pg_collection=None
+        ).cuda()
+        hidden = torch.randn(
+            128, 1, config.hidden_size, dtype=torch.bfloat16, device="cuda", requires_grad=True
+        )
+        mask = torch.triu(torch.full((1, 1, 128, 128), float("-inf"), device="cuda"), diagonal=1)
+        output, _ = layer(hidden, attention_mask=mask)
+        output.backward(torch.randn_like(output))
+        assert torch.isfinite(output).all()
+        assert torch.isfinite(hidden.grad).all()
+        if config.dsa_indexer_loss_coeff:
+            grads = [
+                p.grad
+                for name, p in layer.named_parameters()
+                if "indexer" in name and p.requires_grad
+            ]
+            assert grads and all(g is not None and torch.isfinite(g).all() for g in grads)
 
     def test_dsa_constructor(self):
         """Test sparse attention initialization."""

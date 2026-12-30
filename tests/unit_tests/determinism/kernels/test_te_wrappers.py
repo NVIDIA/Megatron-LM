@@ -630,13 +630,19 @@ class TestTEWrappers:
 
     @pytest.mark.parametrize("use_relu", [False, True], ids=["no-relu", "relu"])
     @pytest.mark.parametrize("grad", [False, True], ids=["no-grad", "grad"])
-    def test_dsa_indexer_compute_index_scores_replays(self, grad, use_relu):
+    @pytest.mark.parametrize(
+        "input_dtype,weight_dtype",
+        [(torch.bfloat16, torch.bfloat16), (torch.float32, torch.bfloat16)],
+    )
+    def test_dsa_indexer_compute_index_scores_replays(
+        self, grad, use_relu, input_dtype, weight_dtype
+    ):
         """Replay the chunked DSA index-score path (no-grad in-place vs grad-collect)."""
         seeded()
         sq, batch, n_heads, head_dim, sk = 9, 2, 4, 8, 7
-        q = torch.randn(sq, batch, n_heads, head_dim, device="cuda", dtype=torch.bfloat16)
-        k = torch.randn(sk, batch, head_dim, device="cuda", dtype=torch.bfloat16)
-        weights = torch.randn(sq, batch, n_heads, device="cuda", dtype=torch.bfloat16)
+        q = torch.randn(sq, batch, n_heads, head_dim, device="cuda", dtype=input_dtype)
+        k = torch.randn(sk, batch, head_dim, device="cuda", dtype=input_dtype)
+        weights = torch.randn(sq, batch, n_heads, device="cuda", dtype=weight_dtype)
         if grad:
             q.requires_grad_(True)
             weights.requires_grad_(True)
@@ -657,9 +663,9 @@ class TestTEWrappers:
                 what=f"DSA index scores[relu={use_relu}, grad={grad}]",
             )
             assert outputs["out"].dtype is torch.float32
-            assert gradients["in[0]"].dtype is torch.bfloat16
-            assert gradients["in[1]"].dtype is torch.bfloat16
-            assert gradients["in[2]"].dtype is torch.bfloat16
+            assert gradients["in[0]"].dtype is input_dtype
+            assert gradients["in[1]"].dtype is weight_dtype
+            assert gradients["in[2]"].dtype is input_dtype
         else:
             outputs, _ = assert_replays_bit_exact(
                 score,
@@ -686,32 +692,6 @@ class TestTEWrappers:
         )
         assert outputs["out"].dtype == torch.float32
         assert gradients["in[0]"].dtype == torch.float32
-
-    @pytest.mark.parametrize("use_relu", [False, True], ids=["no-relu", "relu"])
-    def test_dsa_indexer_fp32_carrier_index_scores_replays(self, use_relu):
-        """Replay index scoring on FP32 q/k carriers (as dsa_indexer_rope_fp32 produces).
-
-        dsa_indexer_rope_fp32 keeps the indexer query/key in FP32 end-to-end; this covers the
-        determinism of scoring those FP32 carriers rather than the BF16 inputs above.
-        """
-        seeded()
-        sq, batch, n_heads, head_dim, sk = 9, 2, 4, 8, 7
-        q = torch.randn(sq, batch, n_heads, head_dim, device="cuda", dtype=torch.float32)
-        k = torch.randn(sk, batch, head_dim, device="cuda", dtype=torch.float32)
-        weights = torch.randn(sq, batch, n_heads, device="cuda", dtype=torch.bfloat16)
-
-        def score(query, head_w, key):
-            return _compute_index_scores(query, head_w, key, use_relu=use_relu)
-
-        outputs, _ = assert_replays_bit_exact(
-            score,
-            (q, weights, k),
-            replays=3,
-            backward=False,
-            contention=True,
-            what=f"DSA FP32-carrier index scores[relu={use_relu}]",
-        )
-        assert outputs["out"].dtype is torch.float32
 
     @pytest.mark.internal
     @pytest.mark.launch_on_gb200

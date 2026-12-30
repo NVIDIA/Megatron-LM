@@ -2435,6 +2435,22 @@ class DSAIndexer(MegatronModule):
             for param in self.parameters():
                 param.requires_grad_(False)
 
+    def _apply_k_norm(self, k: torch.Tensor) -> torch.Tensor:
+        """Normalize keys and keep FP32 output when RoPE also runs in FP32."""
+        if not (self.config.dsa_indexer_k_norm_fp32 or self.config.dsa_indexer_rope_fp32):
+            return self.k_norm(k)
+
+        # TE LayerNorm casts inputs to the parameter dtype, even for FP32 inputs.
+        ensure_params_ready([self.k_norm.weight, self.k_norm.bias])
+        weight = self.k_norm.weight.float()
+        if self.config.layernorm_zero_centered_gamma:
+            weight = weight + 1.0
+        with torch.autocast(device_type=k.device.type, enabled=False):
+            normed = torch.nn.functional.layer_norm(
+                k.float(), (self.index_head_dim,), weight, self.k_norm.bias.float(), self.k_norm.eps
+            )
+        return normed if self.config.dsa_indexer_rope_fp32 else normed.to(k.dtype)
+
     def _project_indexer_weights(self, x: torch.Tensor) -> torch.Tensor:
         """Run ``linear_weights_proj`` according to the DSA-specific precision contract."""
         weights_proj_context = (
@@ -2561,27 +2577,7 @@ class DSAIndexer(MegatronModule):
         with self._projection_quantization_context():
             # [seqlen, batch, hidden_size] -> [seqlen, batch, index_head_dim]
             k, _ = self.linear_wk(x)
-            if self.config.dsa_indexer_rope_fp32 or self.config.dsa_indexer_k_norm_fp32:
-                k_dtype = k.dtype
-                # TE LayerNorm casts its input to the parameter dtype, so passing
-                # k.float() to the BF16 module does not guarantee FP32 math.
-                ensure_params_ready([self.k_norm.weight, self.k_norm.bias])
-                k_norm_weight = self.k_norm.weight.float()
-                if self.config.layernorm_zero_centered_gamma:
-                    k_norm_weight = k_norm_weight + 1.0
-                with torch.autocast(device_type=k.device.type, enabled=False):
-                    k = torch.nn.functional.layer_norm(
-                        k.float(),
-                        (self.index_head_dim,),
-                        k_norm_weight,
-                        self.k_norm.bias.float(),
-                        self.k_norm.eps,
-                    )
-                # rope_fp32 keeps LayerNorm -> RoPE in FP32 with no intermediate BF16 round-trip.
-                if not self.config.dsa_indexer_rope_fp32:
-                    k = k.to(dtype=k_dtype)
-            else:
-                k = self.k_norm(k)
+            k = self._apply_k_norm(k)
             # [seqlen, batch, index_head_dim] -> [seqlen, batch, 1, index_head_dim]
             k = k.reshape(seqlen, bsz, 1, self.index_head_dim)
             k = self._apply_rope(

@@ -189,22 +189,28 @@ def test_dsa_indexer_scoring_replays(monkeypatch):
     key_carrier = k.float() + 2**-10
     weights_carrier = w.float() * (h**-0.5) * (d**-0.5)
 
+    q_bshd, k_bsd, w_bsh = kern._sbhd_to_bshd_indexer_inputs(
+        query_carrier.transpose(0, 1),
+        key_carrier.squeeze(2).transpose(0, 1),
+        weights_carrier.transpose(0, 1),
+    )
+    operands = (q_bshd, k_bsd.unsqueeze(2), w_bsh)
     monkeypatch.setattr(kern, "_indexer_score_chunk_rows", lambda *_args: 64)
     sequence_lengths = torch.arange(1, sq + 1, device="cuda", dtype=torch.int32)
     assert_replays_bit_exact(
         lambda query, key, weights: kern._indexer_topk_from_score_chunks(
             query, key, weights, sequence_lengths, 32, True
         ),
-        (query_carrier, key_carrier, weights_carrier),
+        operands,
         backward=False,
         contention=True,
         what="DSA BF16 cached-key chunked top-k",
     )
     outputs, _ = assert_replays_bit_exact(
-        lambda query, key, weights: kern._indexer_forward(
+        lambda query, key, weights: kern._cudnn_dsa.indexer_forward_wrapper(
             query, key, weights, ratio=kern._INDEXER_RATIO, sm_scale=kern._INDEXER_SOFTMAX_SCALE
         )["scores"],
-        (query_carrier, key_carrier, weights_carrier),
+        operands,
         replays=3,
         backward=False,
         contention=True,

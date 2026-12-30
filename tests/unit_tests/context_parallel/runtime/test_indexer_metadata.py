@@ -51,7 +51,6 @@ def test_dsa_runtime_cp_groups_are_forward_local():
         config=SimpleNamespace(
             rope_type="rope",
             sequence_parallel=False,
-            dsa_indexer_k_norm_fp32=False,
             dsa_indexer_rope_fp32=False,
             dsa_indexer_rotate_activation=False,
         ),
@@ -66,7 +65,7 @@ def test_dsa_runtime_cp_groups_are_forward_local():
         linear_wk=lambda value: (value.new_zeros(3, 1, 4), None),
         _project_indexer_weights=lambda value: value.new_zeros(3, 1, 2),
         _projection_quantization_context=nullcontext,
-        k_norm=lambda value: value,
+        _apply_k_norm=lambda value: value,
     )
     indexer.rotary_pos_emb = lambda *args, **kwargs: torch.empty(3, 1, 1, 4)
     indexer.rotary_pos_emb.get_rotary_seq_len = lambda *args: 3
