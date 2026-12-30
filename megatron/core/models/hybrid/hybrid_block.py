@@ -37,6 +37,7 @@ from megatron.core.models.hybrid.shortcut_block import (
 from megatron.core.packed_seq_params import PackedSeqParams, resolve_cp_group
 from megatron.core.process_groups_config import ProcessGroupCollection
 from megatron.core.recompute import checkpointed_forward
+from megatron.core.shared_prefix import check_shared_prefix_stack_call
 from megatron.core.ssm.context_parallel.chunkwise import build_packed_sequence_cp_metadata
 from megatron.core.tensor_observation import observe_layer_residuals
 from megatron.core.tensor_parallel.random import CheckpointWithoutOutputManager
@@ -756,6 +757,7 @@ class HybridStack(MegatronModule, LayerInterface):
         runtime_cp_group = resolve_cp_group(self.cp_group, packed_seq_params)
         assert runtime_cp_group is not None, "HybridStack requires a CP group"
 
+        caller_params = packed_seq_params
         if (
             packed_seq_params is not None
             and packed_seq_params.cp_layout_views is None
@@ -767,6 +769,7 @@ class HybridStack(MegatronModule, LayerInterface):
                 packed_seq_params_by_layout, cp_layout_plan
             )
             packed_seq_params = packed_seq_params_by_layout[self.boundary_layout]
+        check_shared_prefix_stack_call(self, packed_seq_params, runtime_cp_group, caller_params)
 
         packed_sequence_cp_metadata = None
         if (

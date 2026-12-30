@@ -32,7 +32,7 @@ from megatron.core.models.hybrid.hybrid_block import HybridStack
 from megatron.core.models.hybrid.hybrid_layer_specs import (
     hybrid_stack_spec as default_hybrid_stack_spec,
 )
-from megatron.core.packed_seq_params import PackedSeqParams
+from megatron.core.packed_seq_params import PackedSeqParams, require_flat
 from megatron.core.transformer.experimental_attention_variant.dsa import (
     DSAIndexerLossAutoScaler,
     DSAIndexerLossLoggingHelper,
@@ -162,6 +162,8 @@ class DeepSeekV41Stack(HybridStack):
             otherwise the packed tensor for the next stage.
         """
         del attention_mask, rotary_pos_emb, kwargs
+        # The document layout reads only the stored boundaries of a pack.
+        require_flat(packed_seq_params, "DeepSeek-V4.1")
         if inference_context is not None or inference_params is not None:
             raise NotImplementedError("DeepSeek-V4.1 does not support cached inference.")
         if not self.pre_process:

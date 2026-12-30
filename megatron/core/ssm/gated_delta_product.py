@@ -30,6 +30,7 @@ from megatron.core.pipeline_parallel.fine_grained_activation_offload import (
     FineGrainedActivationOffloadingInterface as off_interface,
 )
 from megatron.core.process_groups_config import ProcessGroupCollection
+from megatron.core.shared_prefix import ensure_shared_prefix_support
 from megatron.core.ssm.causal_conv1d import assert_causal_conv1d_deterministic, causal_conv1d_cp
 from megatron.core.ssm.context_parallel.chunkwise import PackedSequenceCPMetadata
 from megatron.core.ssm.context_parallel.gdp_common import gdp_chunkwise_context_parallel
@@ -555,6 +556,7 @@ class GatedDeltaProductMixer(SSMDynamicInferenceMixin, MegatronModule, TwoStageA
         packed_sequence_cp_metadata: PackedSequenceCPMetadata | None = None,
     ):
         """Run the training pre-attention and core-attention stage."""
+        ensure_shared_prefix_support(self, packed_seq_params)
         inference_context = deprecate_inference_params(inference_context, inference_params)
         assert inference_context is None, "Two-stage mixer execution does not support inference."
         return self._gdp_chunk_forward(
@@ -646,6 +648,7 @@ class GatedDeltaProductMixer(SSMDynamicInferenceMixin, MegatronModule, TwoStageA
     ):
         """Run GDP's recurrence followed by its output projection."""
         inference_context = deprecate_inference_params(inference_context, inference_params)
+        ensure_shared_prefix_support(self, packed_seq_params)
         runtime_cp = self._resolve_runtime_cp(packed_seq_params)
 
         if runtime_cp.chunkwise and inference_context is not None:

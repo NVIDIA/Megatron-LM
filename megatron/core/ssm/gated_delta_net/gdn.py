@@ -20,6 +20,7 @@ from megatron.core.inference.contexts.attention_context.triton.tensor_ops import
 from megatron.core.inference.utils import InferenceMode
 from megatron.core.jit import jit_fuser
 from megatron.core.packed_seq_params import PackedSeqParams, resolve_cp_group
+from megatron.core.shared_prefix import ensure_shared_prefix_support
 from megatron.core.ssm.gated_delta_net.common import (
     _GDNBase,
     a2a_cp_to_hp,
@@ -231,6 +232,7 @@ class GatedDeltaNet(SSMDynamicInferenceMixin, _GDNBase):
         Return:
             torch.Tensor: Normalized recurrence output.
         """
+        ensure_shared_prefix_support(self, packed_seq_params)
         # Training-only. Inference is dispatched by forward() before this stage, because
         # ssm_dynamic_inference already applies the output projection while this method must
         # return the tensor before it. Both conditions are checked: a stray context would be

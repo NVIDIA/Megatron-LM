@@ -16,6 +16,7 @@ from megatron.core.inference.contexts import BaseInferenceContext
 from megatron.core.jit import jit_fuser
 from megatron.core.packed_seq_params import PackedSeqParams, resolve_cp_group
 from megatron.core.process_groups_config import ProcessGroupCollection
+from megatron.core.shared_prefix import ensure_shared_prefix_support
 from megatron.core.ssm.gated_delta_net.common import (
     HAVE_FLA,
     GatedDeltaNetSubmodules,
@@ -307,6 +308,7 @@ class KimiDeltaAttention(_GDNBase):
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
         """Run KDA on the compute-branch view selected by the shared CP adapter."""
 
+        ensure_shared_prefix_support(self, packed_seq_params)
         active_pg_collection = pg_collection if pg_collection is not None else self.pg_collection
         base_cp_group = active_pg_collection.cp
         cp_group = resolve_cp_group(base_cp_group, packed_seq_params)

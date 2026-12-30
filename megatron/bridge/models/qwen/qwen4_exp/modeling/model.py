@@ -28,7 +28,7 @@ from megatron.core import tensor_parallel
 from megatron.core.inference.contexts import BaseInferenceContext
 from megatron.core.models.hybrid.hybrid_block import HybridStack, HybridStackSubmodules
 from megatron.core.models.hybrid.hybrid_model import HybridModel
-from megatron.core.packed_seq_params import PackedSeqParams
+from megatron.core.packed_seq_params import PackedSeqParams, require_flat
 from megatron.core.ssm.gated_delta_net import GatedDeltaNet
 from megatron.core.transformer.identity_op import IdentityOp
 from megatron.core.transformer.module import estimate_layer_flops
@@ -200,6 +200,8 @@ class Qwen4ExpHybridModel(HybridModel):
         **kwargs: object,
     ) -> torch.Tensor:
         """Execute the language decoder, retaining raw IDs for PLE with VLM embeddings."""
+        # The per-layer embeddings and the sparse attention read only the stored boundaries.
+        require_flat(packed_seq_params, "Qwen4-Exp")
         if padding_mask is not None:
             raise NotImplementedError(
                 "Qwen4-Exp padding masks are not supported yet; use packed inputs."

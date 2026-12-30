@@ -112,6 +112,9 @@ navigation:
       - page: "Megatron RL"
         path: ./user-guide/features/megatron_rl.md
         slug: megatron-rl
+      - page: "Shared-Prefix Packed Batches"
+        path: ./developer/shared_prefix.md
+        slug: shared-prefix
       - page: "Tokenizers"
         path: ./user-guide/features/tokenizers.md
         slug: tokenizers

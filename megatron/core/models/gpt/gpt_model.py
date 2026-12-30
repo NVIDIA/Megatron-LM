@@ -31,6 +31,7 @@ from megatron.core.pipeline_parallel.fine_grained_activation_offload import (
 )
 from megatron.core.process_groups_config import ProcessGroupCollection
 from megatron.core.quantization.utils import get_quant_config_or_none
+from megatron.core.shared_prefix import check_shared_prefix_model_call
 from megatron.core.tensor_observation import observe_tensor
 from megatron.core.tensor_parallel import gather_from_sequence_parallel_region
 from megatron.core.transformer.enums import InferenceCudaGraphScope, ModelType
@@ -727,6 +728,7 @@ class GPTModel(LanguageModule, GraphableMegatronModule):
             cp_batch (ContextParallelBatch, optional): Producer-owned layout views, as passed
                 by MIMO. Input tensors must already use this batch's boundary layout.
         """
+        caller_params = packed_seq_params
         if cp_batch is not None:
             if cp_batch.boundary_layout != self.config.global_cp_layout:
                 raise ValueError("CP batch boundary must match global_cp_layout")
@@ -739,6 +741,7 @@ class GPTModel(LanguageModule, GraphableMegatronModule):
             self.preprocess_for_paged_stash()
 
         inference_context = deprecate_inference_params(inference_context, inference_params)
+        check_shared_prefix_model_call(self, packed_seq_params, inference_context, caller_params)
 
         preproc_output = self._preprocess(
             input_ids=input_ids,
@@ -1079,6 +1082,8 @@ class GPTModel(LanguageModule, GraphableMegatronModule):
             self.preprocess_for_fine_grained_offloading()
         if self.config.moe_paged_stash:
             self.preprocess_for_paged_stash()
+        # The schedule plan runs the layers without the forward of the model.
+        check_shared_prefix_model_call(self, packed_seq_params)
 
         from ..common.model_chunk_schedule_plan import TransformerModelChunkSchedulePlan
 

@@ -17,6 +17,7 @@ from megatron.core import tensor_parallel
 from megatron.core.inference.contexts import BaseInferenceContext
 from megatron.core.jit import jit_fuser
 from megatron.core.packed_seq_params import PackedSeqParams, resolve_cp_group
+from megatron.core.shared_prefix import ensure_shared_prefix_support
 from megatron.core.ssm.gated_delta_net.common import (
     _GDNBase,
     a2a_cp_to_hp,
@@ -188,6 +189,7 @@ class GatedDeltaNet2(_GDNBase):
         Return:
             torch.Tensor: Normalized recurrence output.
         """
+        ensure_shared_prefix_support(self, packed_seq_params)
 
         cp_group = resolve_cp_group(self.pg_collection.cp, packed_seq_params)
         cp_size = get_pg_size(cp_group)

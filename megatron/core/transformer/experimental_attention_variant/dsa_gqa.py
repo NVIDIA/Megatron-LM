@@ -14,7 +14,7 @@ from megatron.core.models.common.embeddings import (
     YarnRotaryEmbedding,
     apply_rotary_pos_emb,
 )
-from megatron.core.packed_seq_params import PackedSeqParams, resolve_cp_group
+from megatron.core.packed_seq_params import PackedSeqParams, require_flat, resolve_cp_group
 from megatron.core.process_groups_config import ProcessGroupCollection
 from megatron.core.tensor_parallel.mappings import gather_from_sequence_parallel_region
 from megatron.core.transformer.attention import SelfAttention
@@ -906,6 +906,8 @@ class DSGQACoreAttention(MegatronModule):
         sequence_parallel: bool = False,
     ) -> torch.Tensor:
         """Minimum-activation DSA-GQA path for SBHD and packed THD (CP=1 and all-gather CP)."""
+        # This path cuts a pack at its stored boundaries.
+        require_flat(packed_seq_params, "DSGQACoreAttention")
         dsa_kernel_backend = getattr(self.config, "dsa_kernel_backend", "reference")
         use_triton = dsa_kernel_backend == "min-memory-triton"
         dense_warmup = getattr(self.config, "dsa_fwd_use_dense_attn", False)
