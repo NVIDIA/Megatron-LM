@@ -737,3 +737,52 @@ class TestConfigAndArgumentValidation:
                     data_parallel_group_idx=0,
                     distributed_optimizer_instance_id=0,
                 )
+
+    def test_per_layer_fake_quant_rejects_fp8_param_gather_without_reuse_grad_buf(self):
+        """Per-layer hybrid fake quant (root config None) with fp8_param_gather=True and
+        reuse_grad_buf_for_mxfp8_param_ag=False is rejected by DDP, DistributedOptimizer,
+        and PretrainConfigContainer."""
+        ddp_no_reuse = DistributedDataParallelConfig(
+            fp8_param_gather=True, reuse_grad_buf_for_mxfp8_param_ag=False
+        )
+        root_cfg_no_fq = self._cfg(moe_expert_fake_quant=None)
+        chunk = torch.nn.Module()
+        chunk.ddp_config = ddp_no_reuse
+        chunk.weight = _tagged_param(torch.zeros(4, 64, dtype=torch.bfloat16))
+
+        with pytest.raises(ValueError, match="reuse_grad_buf_for_mxfp8_param_ag=True"):
+            DistributedDataParallel._validate_config(root_cfg_no_fq, ddp_no_reuse, module=chunk)
+
+        with patch(
+            "megatron.core.optimizer.distrib_optimizer.MixedPrecisionOptimizer.__init__",
+            return_value=None,
+        ):
+            with pytest.raises(ValueError, match="reuse_grad_buf_for_mxfp8_param_ag=True"):
+                DistributedOptimizer(
+                    optimizer=None,
+                    config=OptimizerConfig(bf16=True),
+                    grad_scaler=None,
+                    init_state_fn=None,
+                    model_chunks=[chunk],
+                    per_model_buffers={},
+                    data_parallel_group=None,
+                    data_parallel_group_gloo=None,
+                    data_parallel_group_idx=0,
+                    distributed_optimizer_instance_id=0,
+                )
+
+        stub = SimpleNamespace(
+            ddp=ddp_no_reuse,
+            optimizer=OptimizerConfig(optimizer="adam", use_distributed_optimizer=True),
+            model=SimpleNamespace(
+                transformer=SimpleNamespace(
+                    moe_shortcut_connection=False,
+                    moe_megakernel_backend="none",
+                    moe_expert_fake_quant=None,
+                    fp8="e4m3",
+                ),
+                hybrid_layer_config_list=[SimpleNamespace(moe_expert_fake_quant="mxfp4")],
+            ),
+        )
+        with pytest.raises(ValueError, match="reuse_grad_buf_for_mxfp8_param_ag=True"):
+            PretrainConfigContainer._validate_ddp_config(stub)

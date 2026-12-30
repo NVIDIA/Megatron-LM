@@ -840,9 +840,14 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
         self.ddp_config = self.model_chunks[0].ddp_config
         for model_chunk in self.model_chunks:
             assert self.ddp_config == model_chunk.ddp_config
+        fp8_ag_without_reuse = (
+            self.ddp_config.fp8_param_gather
+            and not self.ddp_config.reuse_grad_buf_for_mxfp8_param_ag
+        )
         if (
             config.use_precision_aware_optimizer_no_fp8_or_ds_fp8
             or self.ddp_config.use_megatron_fsdp
+            or fp8_ag_without_reuse
         ):
             from ..quantization.fake_quant import is_moe_expert_fake_quant_param
 
@@ -853,6 +858,12 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
             ):
                 if self.ddp_config.use_megatron_fsdp:
                     raise ValueError("moe_expert_fake_quant is not supported with Megatron-FSDP.")
+                if fp8_ag_without_reuse:
+                    raise ValueError(
+                        "moe_expert_fake_quant with fp8_param_gather=True requires "
+                        "reuse_grad_buf_for_mxfp8_param_ag=True, which the training CLI sets "
+                        "for --fp8-recipe mxfp8 with --fp8-param-gather."
+                    )
                 raise ValueError(
                     "moe_expert_fake_quant is not supported with "
                     "use_precision_aware_optimizer when FusedAdam manages master weights "
