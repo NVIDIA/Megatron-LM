@@ -155,6 +155,42 @@ def test_loss_uses_the_supplied_tensor_group(mocker, explicit_groups):
 
 
 @pytest.mark.parametrize(
+    'pp_size, pre, post, tied, mtp, expected',
+    [
+        (1, True, True, True, False, True),
+        (2, True, True, True, False, True),
+        (2, True, False, True, False, False),
+        (2, False, True, True, False, False),
+        (2, True, True, False, False, False),
+        (2, True, True, False, True, False),
+        (2, True, True, True, True, True),
+    ],
+)
+def test_same_stage_zero_out_wgrad(
+    mocker, explicit_groups, pp_size, pre, post, tied, mtp, expected
+):
+    """The decoder can own both ends of a tied weight on a non-first pipeline stage."""
+    mocker.patch('torch.distributed.is_initialized', return_value=True)
+    explicit_groups.pp = mocker.Mock()
+    explicit_groups.pp.rank.return_value = pp_size - 1 if post else 0
+    explicit_groups.pp.size.return_value = pp_size
+    model = LanguageModule(config(), pg_collection=explicit_groups)
+    model.config.pipeline_model_parallel_size = pp_size
+    model.config.mtp_num_layers = int(mtp)
+    model.mtp_process = mtp
+    model.pre_process = pre
+    model.post_process = post
+    model.share_embeddings_and_output_weights = tied
+    weight = torch.nn.Parameter(torch.ones(2))
+    mocker.patch.object(model, 'shared_embedding_or_output_weight', return_value=weight)
+    mocker.patch.object(model, '_is_in_embd_group', return_value=False)
+
+    model.setup_embeddings_and_output_layer()
+
+    assert getattr(weight, 'zero_out_wgrad', False) is expected
+
+
+@pytest.mark.parametrize(
     'supplied, initialized, pp_size, tied, mtp_layers, pre, post, mtp_process, embd_none, warns',
     [
         # Tied output layer on the last stage and the embedding on the first, without embd.

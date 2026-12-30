@@ -12,6 +12,7 @@ from pytest_mock import mocker
 import megatron.core.parallel_state as ps
 from megatron.core import process_groups_config
 from megatron.core.datasets.t5_dataset import T5MaskedWordPieceDataset
+from megatron.core.distributed import DistributedDataParallel, DistributedDataParallelConfig
 from megatron.core.models.T5.t5_model import T5Model
 from megatron.core.models.T5.t5_spec import (
     get_t5_decoder_with_local_block_spec,
@@ -320,6 +321,67 @@ def test_pipeline_tied_embeddings_use_supplied_group(mocker):
         torch.distributed.all_gather(endpoint_weights, weight, group=pg_collection.embd)
         for endpoint_weight in endpoint_weights:
             torch.testing.assert_close(endpoint_weight, weight, rtol=0, atol=0)
+    finally:
+        Utils.destroy_model_parallel()
+
+
+@pytest.mark.usefixtures("clean_nvte_env")
+def test_single_stage_decoder_tied_embedding_grad():
+    """A fused decoder head and an unfused lookup must both contribute to main_grad."""
+    if Utils.world_size < 2 or Utils.world_size % 2:
+        pytest.skip('requires a world size divisible by two')
+    Utils.initialize_model_parallel(pipeline_model_parallel_size=2)
+    try:
+        groups = ProcessGroupCollection.use_mpu_process_groups(
+            required_pgs=['tp', 'cp', 'pp', 'embd', 'gtp_remat']
+        )
+        decoder = groups.pp.rank() == 1
+        config = TransformerConfig(
+            num_layers=2,
+            hidden_size=16,
+            num_attention_heads=4,
+            pipeline_model_parallel_size=2,
+            pipeline_dtype=torch.float32,
+            use_cpu_initialization=True,
+            embedding_init_method=torch.nn.init.zeros_ if decoder else torch.nn.init.ones_,
+            gradient_accumulation_fusion=True,
+            # Indexing gives autograd a real lookup gradient even on the unfixed code.
+            deterministic_mode=True,
+        )
+        # Exercise the real embedding and head without building any transformer blocks.
+        model = T5Model(
+            config=config,
+            encoder_config=config,
+            transformer_encoder_layer_spec=None,
+            transformer_decoder_layer_spec=None,
+            vocab_size=16,
+            max_sequence_length=2,
+            pre_process=True,
+            post_process=decoder,
+            add_encoder=False,
+            add_decoder=False,
+            share_embeddings_and_output_weights=True,
+            pg_collection=groups,
+        )
+        weight = model.shared_embedding_or_output_weight()
+        # Both stages must still participate in the embedding all-reduce.
+        assert torch.all(weight == 1)
+        if not decoder:
+            return
+
+        ddp = DistributedDataParallel(config, DistributedDataParallelConfig(), model.cuda())
+        ddp.zero_grad_buffer()
+        ids = torch.tensor([[1], [2]], device=weight.device)
+        for _ in range(2):
+            hidden = model.embedding.word_embeddings(ids)
+            model.lm_head(hidden, weight).sum().backward()
+
+        # Each token adds one to every output row and vocab_size to its input row.
+        expected = torch.full_like(weight, 2 * ids.numel())
+        expected[1:3] += 2 * model.vocab_size
+        assert weight.grad_added_to_main_grad
+        assert weight.grad is None
+        assert torch.allclose(weight.main_grad, expected, rtol=0, atol=0)
     finally:
         Utils.destroy_model_parallel()
 
