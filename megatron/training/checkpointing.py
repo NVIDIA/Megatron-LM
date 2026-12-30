@@ -13,7 +13,7 @@ import sys
 import threading
 import types
 from argparse import Namespace
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from datetime import datetime
 from enum import Enum, auto
 from logging import DEBUG, getLogger
@@ -71,6 +71,7 @@ from megatron.training.global_vars import get_run_config, get_tokenizer, get_tra
 from megatron.training.utils.checkpoint_utils import (
     file_exists,
     get_checkpoint_train_state_filename,
+    is_checkpoint_iteration_directory,
     join_paths,
     read_train_state,
 )
@@ -265,43 +266,118 @@ def resolve_checkpoint_load_dir(
     if load_dir is _UNSET:
         load_dir = checkpoint.load
     pretrained_dir = checkpoint.pretrained_checkpoint
-    if pretrained_dir is not None and not checkpoint_exists(load_dir):
+    if pretrained_dir is not None and not checkpoint_exists(
+        load_dir, ckpt_step=checkpoint.ckpt_step
+    ):
         if not checkpoint_exists(pretrained_dir):
             raise FileNotFoundError('No checkpoint found in load directory or pretrained directory')
         return pretrained_dir, True
     return load_dir, False
 
 
-def _resolve_load_iteration(
-    load_dir: Optional[str], *, ckpt_step: Optional[int] = None
-) -> tuple[int, bool, str]:
-    """The iteration and release flag a load directory points at: ``latest_train_state.pt`` when
-    present (the authoritative tracker since the train state owns the resume facts), the legacy
-    ``latest_checkpointed_iteration.txt`` otherwise; ``(-1, False, ...)`` when neither exists. The
-    third item names the legacy tracker, for the message of a missing checkpoint. An explicit
-    ``ckpt_step`` overrides the tracked iteration."""
-    iteration, release = -1, False
-    tracker_filename = 'because load directory is not defined'
-    if load_dir is not None:
-        latest_state_filename = get_checkpoint_train_state_filename(load_dir, prefix="latest")
-        if file_exists(latest_state_filename):
-            latest_ckpt_state = read_train_state(latest_state_filename)
-            iteration, release = latest_ckpt_state.iteration, latest_ckpt_state.release
-        else:
-            tracker_filename = get_checkpoint_tracker_filename(load_dir)
-            if maybe_msc.os.path.isfile(tracker_filename):
-                iteration, release = read_metadata(tracker_filename)
-    if ckpt_step:
-        iteration = ckpt_step
-    return iteration, release, tracker_filename
+def _ckpt_step_for(load_dir: Optional[str], checkpoint: CheckpointConfig) -> Optional[int]:
+    """``ckpt_step`` names an iteration of the run's load directory. A pretrained fallback
+    selects its own iteration."""
+    if (
+        load_dir is not None
+        and load_dir == checkpoint.pretrained_checkpoint
+        and load_dir != checkpoint.load
+    ):
+        return None
+    return checkpoint.ckpt_step
+
+
+@dataclass(frozen=True)
+class CheckpointSelection:
+    """The checkpoint iteration a load path selects (see ``resolve_checkpoint_iteration``).
+
+    ``root`` holds the ``iter_*`` directories; ``iteration`` is -1 when the root has no
+    checkpoint. ``explicit`` is True when the path or ``ckpt_step`` named the iteration rather
+    than a tracker. ``tracker_filename`` names the tracker, for the message of a missing one.
+    """
+
+    root: Optional[str]
+    iteration: int
+    release: bool
+    explicit: bool
+    tracker_filename: str
+
+    @property
+    def found(self) -> bool:
+        return self.iteration >= 0
+
+    @property
+    def path(self) -> Optional[str]:
+        """The selected iteration directory; None when nothing was found."""
+        if not self.found:
+            return None
+        return get_checkpoint_name(self.root, self.iteration, self.release, return_base_dir=True)
+
+
+def resolve_checkpoint_iteration(
+    path: Optional[str], *, ckpt_step: Optional[int] = None, collective: bool = True
+) -> CheckpointSelection:
+    """Select the checkpoint iteration that ``path`` names.
+
+    ``path`` is either a checkpoint root or one iteration directory (``iter_NNNNNNN`` or
+    ``release``, recognized by the files every iteration holds). For a root, ``ckpt_step`` names
+    the iteration when given, including 0; otherwise ``latest_train_state.pt`` does (the
+    authoritative tracker, since the train state owns the resume facts), and the legacy
+    ``latest_checkpointed_iteration.txt`` without it. An iteration directory selects itself, and
+    ``ckpt_step`` must then agree with it.
+
+    ``collective`` reads the trackers once and shares them across ranks, so every rank must call
+    it; False reads them on the calling rank alone.
+    """
+    if is_checkpoint_iteration_directory(path):
+        directory = os.fspath(path).rstrip('/')
+        root, name = os.path.dirname(directory), os.path.basename(directory)
+        release = name == 'release'
+        match = re.fullmatch(r'iter_(\d+)', name)
+        iteration = 0 if release else int(match.group(1)) if match else -1
+        if iteration < 0 or get_checkpoint_name(
+            root, iteration, release, return_base_dir=True
+        ) != os.path.join(root, name):
+            raise ValueError(
+                f'{path} is a checkpoint iteration directory, but its name is neither '
+                '"iter_NNNNNNN" nor "release", so its iteration is unknown'
+            )
+        if ckpt_step is not None and (release or ckpt_step != iteration):
+            raise ValueError(
+                f'ckpt_step={ckpt_step} conflicts with the checkpoint iteration directory {path}'
+            )
+        return CheckpointSelection(root, iteration, release, True, '')
+
+    if path is None:
+        return CheckpointSelection(None, -1, False, False, 'because load directory is not defined')
+    if ckpt_step is not None:
+        if ckpt_step < 0:
+            raise ValueError(f'ckpt_step must be non-negative, got {ckpt_step}')
+        return CheckpointSelection(path, ckpt_step, False, True, '')
+    tracker_filename = get_checkpoint_train_state_filename(path, prefix=_TRACKER_PREFIX)
+    if file_exists(tracker_filename):
+        train_state = read_train_state(tracker_filename, broadcast=collective)
+        return CheckpointSelection(
+            path, train_state.iteration, train_state.release, False, tracker_filename
+        )
+    tracker_filename = get_checkpoint_tracker_filename(path)
+    if maybe_msc.os.path.isfile(tracker_filename):
+        iteration, release = read_metadata(tracker_filename, all_reduce=collective)
+        return CheckpointSelection(path, iteration, release, False, tracker_filename)
+    return CheckpointSelection(path, -1, False, False, tracker_filename)
 
 
 def get_load_checkpoint_path(load_dir: str, checkpoint: CheckpointConfig) -> str:
-    """The base directory a load reads: the tracked iteration of ``load_dir`` (the directory the
-    load resolved, after a pretrained-checkpoint fallback), or ``checkpoint.ckpt_step``.
+    """The base directory a load reads: ``load_dir`` itself when it is an iteration directory,
+    otherwise ``checkpoint.ckpt_step`` or the tracked iteration of that root (the directory the
+    load resolved; a pretrained-checkpoint fallback uses its own tracker).
     Does not check whether that directory exists."""
-    iteration, release, _ = _resolve_load_iteration(load_dir, ckpt_step=checkpoint.ckpt_step)
-    return get_checkpoint_name(load_dir, iteration, release, return_base_dir=True)
+    selection = resolve_checkpoint_iteration(
+        load_dir, ckpt_step=_ckpt_step_for(load_dir, checkpoint)
+    )
+    return get_checkpoint_name(
+        selection.root, selection.iteration, selection.release, return_base_dir=True
+    )
 
 
 def check_checkpoint_args(
@@ -559,18 +635,28 @@ def get_checkpoint_tracker_filename(checkpoints_path):
     return os.path.join(checkpoints_path, 'latest_checkpointed_iteration.txt')
 
 
-def checkpoint_exists(checkpoints_path):
-    """Return whether a persistent root has a train-state or legacy text tracker."""
+def checkpoint_exists(checkpoints_path, *, ckpt_step=None):
+    """Return whether a path is a checkpoint iteration directory, or a persistent root with a
+    train-state or legacy text tracker or, when ``ckpt_step`` is given, that iteration."""
     if checkpoints_path is None:
         return False
+    if is_checkpoint_iteration_directory(checkpoints_path):
+        return True
+    if ckpt_step is not None and is_checkpoint_iteration_directory(
+        get_checkpoint_name(checkpoints_path, ckpt_step, return_base_dir=True)
+    ):
+        return True
     return file_exists(
         get_checkpoint_train_state_filename(checkpoints_path, prefix="latest")
     ) or maybe_msc.os.path.isfile(get_checkpoint_tracker_filename(checkpoints_path))
 
 
-def read_metadata(tracker_filename):
-    # Read the tracker file and either set the iteration or
-    # mark it as a release checkpoint.
+def read_metadata(tracker_filename, *, all_reduce=True):
+    """Read the legacy text tracker: an iteration number, or ``release``.
+
+    ``all_reduce`` takes the maximum iteration across ranks on CPU for Gloo and CUDA otherwise;
+    False reads the file on the calling rank alone.
+    """
     iteration = -1
     release = False
 
@@ -581,15 +667,17 @@ def read_metadata(tracker_filename):
         except ValueError:
             release = metastring == 'release'
             if not release:
-                print_rank_0('ERROR: Invalid metadata file {}. Exiting'.format(tracker_filename))
-                sys.exit()
-            else:
-                # Set iteration to 0 for release checkpoints
-                iteration = 0
-    assert iteration > -1 or release, 'error parsing metadata file {}'.format(tracker_filename)
+                raise ValueError(
+                    f'Invalid checkpoint tracker {tracker_filename}: {metastring!r} is neither '
+                    'an iteration number nor "release"'
+                )
+            # Set iteration to 0 for release checkpoints
+            iteration = 0
+    if iteration < 0:
+        raise ValueError(f'Invalid checkpoint iteration in {tracker_filename}: {metastring}')
 
     # Get the max iteration retrieved across the ranks.
-    if torch.distributed.is_initialized():
+    if all_reduce and torch.distributed.is_initialized():
         # Gloo, as in the checkpoint converter's single-process group, reduces CPU tensors.
         device = "cpu" if torch.distributed.get_backend() == "gloo" else "cuda"
         iters = torch.tensor([iteration], dtype=torch.long, device=device)
@@ -2498,17 +2586,29 @@ def _load_base_checkpoint(
     checkpoint = get_run_config().checkpoint if checkpoint is None else checkpoint
     if finetune is None:
         finetune = checkpoint.finetune
-    # Try to load non-persistent checkpoint first
+    selection = resolve_checkpoint_iteration(
+        load_dir, ckpt_step=_ckpt_step_for(load_dir, checkpoint)
+    )
+    iteration, release, tracker_filename = (
+        selection.iteration,
+        selection.release,
+        selection.tracker_filename,
+    )
+    # An iteration directory names the root it belongs to, from which the readers below build
+    # every path.
+    load_dir = selection.root
+    # Try to load non-persistent checkpoint first, unless the iteration was named explicitly.
     non_persistent_global_dir = (
         checkpoint.non_persistent_global_ckpt_dir
         if checkpoint.non_persistent_global_ckpt_dir or load_dir is None
         else os.path.join(load_dir, _NON_PERSISTENT_CKPT_SUBDIR)
     )
-    non_persistent_iteration = _get_non_persistent_iteration(
-        non_persistent_global_dir, checkpoint, checkpointing_context
-    )
-    iteration, release, tracker_filename = _resolve_load_iteration(
-        load_dir, ckpt_step=checkpoint.ckpt_step
+    non_persistent_iteration = (
+        -1
+        if selection.explicit
+        else _get_non_persistent_iteration(
+            non_persistent_global_dir, checkpoint, checkpointing_context
+        )
     )
 
     # Record the iteration loaded (stored separately from args to avoid
@@ -3915,14 +4015,14 @@ def load_checkpoint(
                 and not is_torch_dist
                 and ckpt_format not in ['torch_dcp', 'fsdp_dtensor']
             ):
-                # NOTE: this is a manual read of the trackers (the train-state file first, the
-                # legacy text tracker otherwise).
+                # NOTE: this re-resolves the iteration the base load selected.
                 # This code should not be reached when reading from a non_persistent checkpoint
                 assert not is_torch_dist
-                iteration, release, _ = _resolve_load_iteration(
-                    load_dir, ckpt_step=checkpoint.ckpt_step
+                selection = resolve_checkpoint_iteration(
+                    load_dir, ckpt_step=_ckpt_step_for(load_dir, checkpoint)
                 )
-                model_checkpoint_name = get_checkpoint_name(load_dir, iteration, release)
+                iteration, release = selection.iteration, selection.release
+                model_checkpoint_name = get_checkpoint_name(selection.root, iteration, release)
                 optim_checkpoint_name = get_distributed_optimizer_checkpoint_name(
                     model_checkpoint_name
                 )

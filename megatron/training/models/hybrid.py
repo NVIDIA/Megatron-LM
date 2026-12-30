@@ -29,7 +29,7 @@ from megatron.core.transformer.module import Float16Module, MegatronModule
 from megatron.core.transformer.spec_utils import ModuleSpec
 from megatron.core.transformer.transformer_config import TransformerConfig
 from megatron.core.utils import unwrap_model
-from megatron.training.models.base import ModelBuilder, ModelConfig, compose_hooks
+from megatron.training.models.base import ModelBuilder, ModelConfig, ModelInitializer, compose_hooks
 from megatron.training.models.dist_utils import unimodal_build_distributed_models
 from megatron.training.models.transforms import ModelTransformConfig
 from megatron.training.vocab_utils import calculate_padded_vocab_size
@@ -361,6 +361,7 @@ class HybridModelBuilder(ModelBuilder[HybridModel, HybridModelConfig]):
         use_layer_wise_distributed_optimizer: bool = False,
         layer_wise_param_layout: str = "padded",
         device: torch.device | str | None = None,
+        model_initializer: ModelInitializer | None = None,
     ) -> list[HybridModel]:
         """Build model stages and wrap for distributed training.
 
@@ -379,6 +380,7 @@ class HybridModelBuilder(ModelBuilder[HybridModel, HybridModelConfig]):
             use_layer_wise_distributed_optimizer: Whether the layerwise wiring runs.
             layer_wise_param_layout: See
                 ``OptimizerConfig.layer_wise_param_layout``.
+            model_initializer: Initialize materialized chunks before distributed wrapping.
 
         Returns:
             List of model stages.
@@ -401,6 +403,7 @@ class HybridModelBuilder(ModelBuilder[HybridModel, HybridModelConfig]):
             use_layer_wise_distributed_optimizer=use_layer_wise_distributed_optimizer,
             layer_wise_param_layout=layer_wise_param_layout,
             device=device,
+            model_initializer=model_initializer,
         )
 
         composed_post_wrap_hook = compose_hooks(self._model_config.post_wrap_hooks)

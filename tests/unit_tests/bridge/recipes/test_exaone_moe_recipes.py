@@ -13,16 +13,34 @@ from megatron.bridge.models.exaone.exaone_moe.exaone_moe_config import ExaoneMoe
 from megatron.bridge.models.exaone.exaone_moe.recipes.h100 import exaone_moe
 from megatron.core.datasets.gpt_dataset import MockGPTDataset
 from megatron.training.config import PretrainConfigContainer, container
+from megatron.training.config.utils import apply_config_overrides
 from megatron.training.datasets.utils import get_training_data_sequence_length
+from megatron.training.peft import LoRAConfig
+from megatron.training.peft.utils import selected_components
 
 HF_ID = "LGAI-EXAONE/K-EXAONE-2.0-750B-A37B"
 RECIPE = "exaone_moe_2_0_750b_a37_pretrain_512gpu_h100_bf16_config"
 SFT_RECIPE = "exaone_moe_2_0_750b_a37_sft_512gpu_h100_bf16_config"
-RECIPES = [RECIPE, SFT_RECIPE]
+PEFT_RECIPE = "exaone_moe_2_0_750b_a37_peft_128gpu_h100_bf16_config"
+RECIPES = [RECIPE, SFT_RECIPE, PEFT_RECIPE]
+FINE_TUNING_RECIPES = [SFT_RECIPE, PEFT_RECIPE]
 SFT_SEQUENCE_LENGTH = 2048
 WORLD_SIZE = 512
+WORLD_SIZES = {RECIPE: WORLD_SIZE, SFT_RECIPE: WORLD_SIZE, PEFT_RECIPE: 128}
+# LoRA trains adapters on a frozen base checkpoint, which the launch names.
+BASE_CHECKPOINT = "/checkpoints/k-exaone-2.0"
+LAUNCH_OVERRIDES = {PEFT_RECIPE: [f"checkpoint.pretrained_checkpoint={BASE_CHECKPOINT}"]}
 TEXT_FORWARD_STEP = "megatron.training.forward_steps.llm_step:forward_step"
 NUM_LAYERS = 78
+# Bridge's balanced split of the 78 decoder layers and the 4 MTP steps, by pipeline size.
+PIPELINE_LAYOUTS = {
+    16: [["embedding"] + ["decoder"] * 6]
+    + [["decoder"] * 5] * 14
+    + [["decoder"] * 2 + ["mtp"] * 4 + ["loss"]],
+    8: [["embedding"] + ["decoder"] * 11]
+    + [["decoder"] * 10] * 6
+    + [["decoder"] * 7 + ["mtp"] * 4 + ["loss"]],
+}
 # Full attention on layer 0 and on every fourth layer from layer 5; the other layers attend over
 # 128-token windows, except layer 1 with a 4096-token window.
 FULL_ATTENTION_LAYERS = [0, *range(5, NUM_LAYERS, 4)]
@@ -95,10 +113,22 @@ def hf_config_reads(monkeypatch):
     return reads
 
 
+def _launched_recipe(name: str) -> PretrainConfigContainer:
+    """Build a recipe with the command-line overrides its launch passes, as the runner does."""
+    cfg = getattr(exaone_moe, name)()
+    apply_config_overrides(cfg, LAUNCH_OVERRIDES.get(name, []))
+    return cfg
+
+
 @pytest.fixture
 def launch_size(monkeypatch):
-    """Finalize against the 512 GPUs the recipe is written for, not this test's ranks."""
-    monkeypatch.setattr(container, "safe_get_world_size", lambda: WORLD_SIZE)
+    """Finalize against the GPUs a recipe is written for (512 unless set), not this test's ranks."""
+
+    def launch(world_size=WORLD_SIZE):
+        monkeypatch.setattr(container, "safe_get_world_size", lambda: world_size)
+
+    launch()
+    return launch
 
 
 def test_recipe_validates_serializes_and_finalizes(launch_size, tmp_path, monkeypatch):
@@ -152,13 +182,12 @@ def test_finalized_recipe_keeps_the_per_layer_schedules(launch_size):
 
 @pytest.mark.parametrize("name", RECIPES)
 def test_pipeline_layout_puts_mtp_and_loss_on_the_last_stage(name, launch_size):
-    cfg = getattr(exaone_moe, name)()
+    launch_size(WORLD_SIZES[name])
+    cfg = _launched_recipe(name)
     cfg.finalize()
-    # Bridge's balanced split of the 78 decoder layers and the 4 MTP steps over 16 stages.
-    assert cfg.model.transformer.pipeline_model_parallel_layout.input_data == (
-        [["embedding"] + ["decoder"] * 6]
-        + [["decoder"] * 5] * 14
-        + [["decoder"] * 2 + ["mtp"] * 4 + ["loss"]]
+    transformer = cfg.model.transformer
+    assert transformer.pipeline_model_parallel_layout.input_data == (
+        PIPELINE_LAYOUTS[transformer.pipeline_model_parallel_size]
     )
 
 
@@ -167,9 +196,12 @@ def test_pipeline_layout_puts_mtp_and_loss_on_the_last_stage(name, launch_size):
 def test_runner_dry_run_validates_recipe(name, rank, launch_size, monkeypatch, capsys):
     from examples.bridge.recipes import run_recipe
 
+    launch_size(WORLD_SIZES[name])
     # Every rank validates the recipe and only rank 0 prints it; pin the rank the runner sees.
     monkeypatch.setattr("megatron.core._rank_utils.safe_get_rank", lambda: rank)
-    run_recipe.main(["--recipe", f"{exaone_moe.__name__}:{name}", "--dry-run"])
+    run_recipe.main(
+        ["--recipe", f"{exaone_moe.__name__}:{name}", "--dry-run", *LAUNCH_OVERRIDES.get(name, [])]
+    )
     printed = "Recipe config (not finalized)" in capsys.readouterr().out
     assert printed == (rank == 0)
 
@@ -209,8 +241,9 @@ def test_sft_recipe_validates_serializes_and_finalizes(launch_size, tmp_path, mo
     assert not (tmp_path / "megatron_experiments").exists()
 
 
-def test_sft_recipe_keeps_the_checkpoint_vocabulary(hf_config_reads):
-    cfg = exaone_moe.exaone_moe_2_0_750b_a37_sft_512gpu_h100_bf16_config()
+@pytest.mark.parametrize("name", FINE_TUNING_RECIPES)
+def test_sft_recipe_keeps_the_checkpoint_vocabulary(name, hf_config_reads):
+    cfg = getattr(exaone_moe, name)()
     assert hf_config_reads == [(HF_ID, False, None)]
     assert cfg.tokenizer.tokenizer_type == "HuggingFaceTokenizer"
     assert cfg.tokenizer.tokenizer_model == HF_ID
@@ -219,10 +252,73 @@ def test_sft_recipe_keeps_the_checkpoint_vocabulary(hf_config_reads):
     assert cfg.model.vocab_size == _k_exaone_2_0_hf_config().vocab_size
 
 
-def test_offline_packed_sft_recipe_feeds_one_pack_per_micro_batch(launch_size):
+@pytest.mark.parametrize("name", FINE_TUNING_RECIPES)
+def test_offline_packed_sft_recipe_feeds_one_pack_per_micro_batch(name, launch_size):
     """Core joins a micro batch's packed rows as if each row's boundaries reached the full width,
     so offline packs need micro_batch_size 1; Bridge rejects anything else at config time."""
-    cfg = exaone_moe.exaone_moe_2_0_750b_a37_sft_512gpu_h100_bf16_config()
+    launch_size(WORLD_SIZES[name])
+    cfg = _launched_recipe(name)
     cfg.finalize()
     assert cfg.data.dataset.enable_offline_packing
     assert cfg.train.micro_batch_size == 1
+
+
+def test_peft_recipe_validates_serializes_and_finalizes(launch_size, tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    launch_size(WORLD_SIZES[PEFT_RECIPE])
+    cfg = exaone_moe.exaone_moe_2_0_750b_a37_peft_128gpu_h100_bf16_config()
+    assert type(cfg.model) is ExaoneMoeModelConfig
+    assert cfg.forward_step == TEXT_FORWARD_STEP
+    built = deepcopy(cfg.to_dict())
+    # Every call builds fresh config sections, adapter settings included.
+    assert exaone_moe.exaone_moe_2_0_750b_a37_peft_128gpu_h100_bf16_config().to_dict() == built
+    # The adapters train on a frozen base, which the launch has to name.
+    with pytest.raises(ValueError, match="pretrained_checkpoint"):
+        cfg.validate()
+    cfg.checkpoint.pretrained_checkpoint = BASE_CHECKPOINT
+    before = deepcopy(cfg.to_dict())
+    cfg.validate()
+    assert cfg.to_dict() == before
+
+    restored = PretrainConfigContainer.from_dict(before)
+    assert isinstance(restored.model.peft, LoRAConfig)
+    assert restored.to_dict() == before
+    restored.finalize()
+    assert restored.get_data_parallel_size() == 4
+    assert isinstance(restored.data.dataset, GPTSFTDatasetConfig) and restored.data.has_cu_seqlens()
+    assert get_training_data_sequence_length(restored) == SFT_SEQUENCE_LENGTH
+    assert restored.model.transformer.max_seq_length_per_sample == SFT_SEQUENCE_LENGTH
+    assert restored.model.transformer.bf16 and restored.optimizer.bf16
+    # Adapter checkpoints resume from where they are saved.
+    assert restored.checkpoint.load == restored.checkpoint.save
+    assert not restored.checkpoint.finetune
+    assert not (tmp_path / "megatron_experiments").exists()
+
+
+def test_peft_recipe_adapts_attention_in_every_decoder_layer_and_the_mtp_layer():
+    """As in Bridge, the adapter targets match module names anywhere in the model, so the MTP
+    layer's attention gets adapters too; MLPs, experts, the router and the heads stay frozen."""
+    peft = exaone_moe.exaone_moe_2_0_750b_a37_peft_128gpu_h100_bf16_config().model.peft
+    peft.validate()
+    adapted = [
+        f"{prefix}.self_attention.{projection}"
+        for prefix in ("decoder.layers.0", "decoder.layers.77", "mtp.layers.0.mtp_model_layer")
+        for projection in ("linear_qkv", "linear_proj")
+    ]
+    frozen = [
+        "embedding.word_embeddings",
+        "decoder.layers.0.mlp.linear_fc1",
+        "decoder.layers.0.mlp.linear_fc2",
+        "decoder.layers.2.mlp.router",
+        "decoder.layers.2.mlp.experts.linear_fc1",
+        "decoder.layers.2.mlp.experts.linear_fc2",
+        "decoder.layers.2.mlp.shared_experts.linear_fc1",
+        "decoder.layers.2.mlp.shared_experts.linear_fc2",
+        "mtp.layers.0.eh_proj",
+        "mtp.layers.0.mtp_model_layer.mlp.linear_fc1",
+        "output_layer",
+    ]
+    for path in adapted:
+        assert selected_components(peft, path)[0] == {path.rsplit(".", 1)[-1]}, path
+    for path in frozen:
+        assert selected_components(peft, path) == (set(), set()), path

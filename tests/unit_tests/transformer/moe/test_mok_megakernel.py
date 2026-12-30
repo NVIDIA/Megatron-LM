@@ -24,6 +24,7 @@ from megatron.core.transformer.transformer_layer import TransformerLayer
 def test_megakernel_forward_preserves_packed_routing_metadata(monkeypatch, recompute):
     from megatron.core.packed_seq_params import PackedSeqParams
     from megatron.core.transformer.moe import moe_layer
+    from megatron.core.transformer.moe.megakernel import backend
 
     layer = moe_layer.MoELayer.__new__(moe_layer.MoELayer)
     torch.nn.Module.__init__(layer)
@@ -39,10 +40,11 @@ def test_megakernel_forward_preserves_packed_routing_metadata(monkeypatch, recom
     probs = torch.ones(4, 2)
     routes = torch.ones(4, 2, dtype=torch.bool)
     layer.route = Mock(return_value=(probs, routes))
-    layer.megakernel_experts = torch.nn.Identity()
+    layer.megakernel_experts = mok_backend.MoKMegakernel.__new__(mok_backend.MoKMegakernel)
+    torch.nn.Module.__init__(layer.megakernel_experts)
     layer.megakernel_experts.forward = Mock(return_value=hidden)
     checkpoint = Mock(side_effect=lambda fn, config, group, *args: fn(*args))
-    monkeypatch.setattr(moe_layer, "precision_aware_checkpoint", checkpoint)
+    monkeypatch.setattr(backend, "precision_aware_checkpoint", checkpoint)
 
     output, bias = layer(
         hidden,
