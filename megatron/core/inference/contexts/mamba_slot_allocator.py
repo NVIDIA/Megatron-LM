@@ -44,8 +44,9 @@ def _copy_slot_runs(dst_states, dst_rows, src_states, src_rows) -> None:
     dst_rows = _slot_rows(dst_rows, dst_states[0].shape[1])
     src_rows = _slot_rows(src_rows, src_states[0].shape[1])
     runs = _slot_runs(dst_rows, src_rows)
-    # Even fragmented copies must avoid a device-side gather. It allocates a
-    # temporary as large as the selected states on the serving stream.
+    # Consecutive rows need only one copy per state. For scattered rows, launching
+    # one copy per run can be slower than indexing, but avoids a gather temporary
+    # as large as the selected state on the serving stream.
     for dst, src in zip(dst_states, src_states):
         for dst_row, src_row, length in runs:
             dst.narrow(1, dst_row, length).copy_(src.narrow(1, src_row, length))
@@ -53,6 +54,8 @@ def _copy_slot_runs(dst_states, dst_rows, src_states, src_rows) -> None:
 
 def _zero_slot_runs(states, rows) -> None:
     """Clear each slot once, coalescing even when the original order is scattered."""
+    # Unlike copies, clears have no source order to preserve. Sorting lets us
+    # clear a consecutive range in one launch even if the requests arrived out of order.
     rows = sorted(set(_slot_rows(rows, states[0].shape[1])))
     runs = _slot_runs(rows, rows)
     for state in states:
