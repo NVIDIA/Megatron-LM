@@ -10,6 +10,9 @@ from megatron.core.enums import ModelType
 from megatron.core.process_groups_config import ProcessGroupCollection
 from megatron.core.transformer import MegatronModule
 from megatron.core.transformer.module import Float16Module
+from megatron.training.peft import LoRAConfig
+
+ModelInitializer = Callable[[list[MegatronModule], ProcessGroupCollection], None]
 
 
 @runtime_checkable
@@ -37,7 +40,7 @@ class ModelConfig:
     Builder-backed subclasses define:
         - ``builder``: a ``ClassVar[str]`` with the full import path to the
           associated ``ModelBuilder`` (e.g.
-          ``'megatron.bridge.models.hybrid.HybridModelBuilder'``).
+          ``'megatron.bridge.models.common.hybrid.HybridModelBuilder'``).
 
     Subclasses may also embed nested configs (e.g. ``TransformerConfig``) and
     proxy attribute access to them via ``__getattr__``/``__setattr__`` overrides.
@@ -57,6 +60,9 @@ class ModelConfig:
     """Class variable with full path to builder class (e.g.,
     'megatron.bridge.builders.GPTModelBuilder').
     """
+
+    peft: LoRAConfig | None = None
+    """Optional low-rank adapter settings; None leaves the base model unchanged."""
 
     # === ModelOpt ===
     restore_modelopt_state: bool = False
@@ -80,6 +86,11 @@ class ModelConfig:
     """List of functions that are executed after model initialization is complete.
     Should take the model as the only argument and return a new model as the only return value.
     """
+
+    def validate(self) -> None:
+        """Check adapter settings without changing them or requiring a runtime."""
+        if self.peft is not None:
+            self.peft.validate()
 
     def get_builder_cls(self) -> type:
         """Get the appropriate builder type for this config.
@@ -241,6 +252,7 @@ class ModelBuilder(abc.ABC, Generic[ModelT, BuildConfigT]):
         use_layer_wise_distributed_optimizer: bool = False,
         layer_wise_param_layout: str = "padded",
         device: Any | None = None,
+        model_initializer: ModelInitializer | None = None,
     ) -> list[ModelT]:
         """Build model stages and wrap for distributed training.
 
@@ -258,6 +270,8 @@ class ModelBuilder(abc.ABC, Generic[ModelT, BuildConfigT]):
             layer_wise_param_layout: See
                 ``OptimizerConfig.layer_wise_param_layout``.
             device: Explicit model placement requested by the run configuration.
+            model_initializer: Initialize materialized chunks in place using their process
+                groups before distributed wrapping, if parameter initialization is enabled.
 
         Returns:
             List of model stages. If the model does not support virtual pipeline parallelism,

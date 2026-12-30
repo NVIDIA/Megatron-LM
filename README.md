@@ -19,7 +19,7 @@ This repository contains two components: **Megatron-LM** and **Megatron Core**.
 
 **Megatron Core** is a composable library with GPU-optimized building blocks for custom training frameworks. It provides transformer building blocks, advanced parallelism strategies (TP, PP, DP, EP, and CP), mixed precision support (FP16, BF16, FP8, and FP4), and model architectures, ideal for framework developers and ML engineers building custom training pipelines.
 
-**[Megatron Bridge](https://github.com/NVIDIA-NeMo/Megatron-Bridge)** provides bidirectional Hugging Face ↔ Megatron checkpoint conversion with production-ready recipes.
+**Megatron Bridge** provides bidirectional Hugging Face ↔ Megatron checkpoint conversion with production-ready recipes.
 
 ## Getting Started
 
@@ -50,38 +50,56 @@ For NVIDIA GPU Cloud (NGC) container setup and all installation options, review 
 
 # Latest News
 
+- **[2026/12]** **[Generalized Tensor Parallelism: Powering Trillion-Parameter LLM Training at 10+ EFLOP/s](https://arxiv.org/abs/2611.32057)** - Unifies DP, TP, SP, CP, and FSDP with per-GEMM rematerialization, reaching 13.0 EFLOP/s on 12,288 GB300 GPUs. Supports BF16/MXFP8/NVFP4, CUDA Graphs, Adam/Muon, and Dynamic CP; see the [GTP guide](docs/api-guide/core/generalized_tensor_parallel.md).
+- **[2026/12]** **Megatron Bridge contributions are now welcome in Megatron-LM!** Please submit new features and improvements directly to this repository. Explore the [`megatron/bridge/`](megatron/bridge/) folder and see the [migration guide](https://docs.nvidia.com/nemo/megatron-bridge/nightly/unified-megatron.html) for details.
 - **[2026/11]** **Megatron Bridge will be merged into the Megatron-LM repository.** See [Unified Megatron-LM](https://docs.nvidia.com/nemo/megatron-bridge/nightly/unified-megatron.html) for more details.
+- **[2026/11]** **[The Ultimate MoE Training Handbook](https://huggingface.co/spaces/huggingface/moe-blogpost)** - Hugging Face's hands-on guide to training MoE models with Megatron, covering routing, load balancing, expert parallelism, and training-to-serving workflows.
 - **[2026/10]** **[Scale Bitwise-Deterministic Pretraining with NVIDIA Megatron Core](https://developer.nvidia.com/blog/scale-bitwise-deterministic-pretraining-with-nvidia-megatron-core/)** - A guide to reproducing training runs, validating checkpoint resume, and reducing determinism overhead at scale with Megatron Core.
 - **[2026/08]** **[Megatron Core 0.19](https://github.com/NVIDIA/Megatron-LM/releases/tag/core_v0.19.0)** - Introduces HybridModel, quantile-based MoE router balancing, packed-sequence MoE dispatch, and CUDA Graph-compatible activation offloading.
 - **[2026/07]** **[DeepSeek-V3 pretraining on GB300 NVL72](https://developer.nvidia.com/blog/setting-a-world-record-for-moe-pre-training-on-nvidia-gb300-nvl72/)** - Megatron Core achieves 1,648 TFLOPs/s per GPU for DeepSeek-V3 671B on 256 GPUs.
-- **[2026/05]** **[DeepSeek-V4 initial support](https://github.com/NVIDIA/Megatron-LM/issues/4468)** - Megatron Core's `dev` branch includes the initial DeepSeek-V4 implementation; Megatron Bridge provides [conversion, inference, and pretraining recipes](https://github.com/NVIDIA-NeMo/Megatron-Bridge/tree/main/examples/models/deepseek_v4).
+- **[2026/05]** **[DeepSeek-V4 initial support](https://github.com/NVIDIA/Megatron-LM/issues/4468)** - Megatron Core's `dev` branch includes the initial DeepSeek-V4 implementation; Megatron Bridge provides [conversion, inference, and pretraining recipes](https://github.com/NVIDIA/Megatron-LM/tree/main/megatron/bridge/models/deepseek/deepseek_v4).
 - **[2026/04]** **[Advancing Emerging Optimizers for Accelerated LLM Training with NVIDIA Megatron](https://developer.nvidia.com/blog/advancing-emerging-optimizers-for-accelerated-llm-training-with-nvidia-megatron/)** - Muon and other emerging optimizers are now supported in Megatron Core via the new **[Emerging-Optimizers](https://github.com/NVIDIA-NeMo/Emerging-Optimizers)** library.
 
 [Previous News](docs/discussions/README.md#previous-news)
 
 # Project Structure
 
-```
+```text
 Megatron-LM/
 ├── megatron/
-│   ├── core/                    # Megatron Core (kernels, parallelism, building blocks)
+│   ├── core/                    # Megatron Core (GPU-optimized building blocks)
 │   │   ├── models/              # Transformer, hybrid, and multimodal models
 │   │   ├── transformer/         # Transformer building blocks
+│   │   ├── ops/                 # Operations, kernels, and backend adapters
 │   │   ├── tensor_parallel/     # Tensor parallelism
 │   │   ├── pipeline_parallel/   # Pipeline parallelism
 │   │   ├── context_parallel/    # Context parallelism
-│   │   ├── distributed/         # Distributed training (Megatron FSDP, DDP)
-│   │   ├── dist_checkpointing/  # Distributed checkpoint saving, loading, and resharding
+│   │   ├── distributed/         # Distributed data parallelism (DDP, FSDP)
+│   │   ├── dist_checkpointing/  # Distributed checkpointing and resharding
 │   │   ├── optimizer/           # Optimizers
-│   │   ├── datasets/            # Dataset loaders
-│   │   ├── inference/           # Inference engines and server
-│   │   └── export/              # Model export (example: TensorRT-LLM)
-│   ├── training/                # Training scripts
-│   └── post_training/           # Post-training (quantization, distillation, pruning, etc.)
-└── examples/                    # Ready-to-use training examples
+│   │   ├── datasets/            # Dataset loaders and builders
+│   │   ├── tokenizers/          # Tokenizer implementations
+│   │   ├── inference/           # Inference engines and serving
+│   │   └── export/              # TensorRT-LLM model export
+│   ├── bridge/                  # Megatron Bridge
+│   │   ├── models/              # Model implementations, weight mappings, and recipes
+│   │   ├── conversion/          # Hugging Face checkpoint import and export
+│   │   ├── data/                # Text and multimodal data pipelines
+│   │   ├── hf_pretrained/       # Hugging Face model and configuration loaders
+│   │   ├── decorators/          # Dispatch and torchrun decorators
+│   │   └── utils/               # Shared model and training utilities
+│   ├── training/                # Training loop, configuration, and checkpointing
+│   ├── inference/               # Inference utilities and Dynamo integration
+│   ├── post_training/           # ModelOpt integration for quantization and distillation
+│   ├── rl/                      # Reinforcement learning and rollout generation
+│   └── elastification/          # Flextron elastic model training
+├── examples/                    # Training, inference, and post-training examples
+└── tools/                       # Data preprocessing and checkpoint utilities
 ```
 
 # Performance Benchmarking
+
+*We are currently [migrating Megatron-Bridge into Megatron-LM](https://docs.nvidia.com/nemo/megatron-bridge/nightly/unified-megatron.html). This section will be updated soon.*
 
 The [NVIDIA Megatron Bridge Performance Summary](https://docs.nvidia.com/nemo/megatron-bridge/latest/performance-summary.html) publishes training throughput, system configurations, parallelism settings, and links to [performance recipes and reproduction instructions](https://github.com/NVIDIA-NeMo/Megatron-Bridge/tree/main/scripts/performance). Use the container and matching code version specified by those instructions when reproducing a result.
 

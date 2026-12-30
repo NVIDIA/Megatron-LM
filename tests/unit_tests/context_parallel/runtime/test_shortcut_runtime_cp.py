@@ -10,6 +10,7 @@ import torch
 
 from megatron.core.models.hybrid.shortcut_block import ShortcutMoEBlock
 from megatron.core.packed_seq_params import PackedSeqParams
+from megatron.core.transformer.layer_interface import AuxInputs
 
 pytestmark = pytest.mark.launch_on_gb200
 
@@ -39,6 +40,7 @@ def test_shortcut_router_receives_runtime_cp_metadata():
         return value, value
 
     block = SimpleNamespace(
+        fused_shortcut_read=False,
         recompute_shortcut_pre_mlp_layernorm=False,
         shortcut_pre_mlp_layernorm=torch.nn.Identity(),
         moe_layer=SimpleNamespace(
@@ -46,47 +48,34 @@ def test_shortcut_router_receives_runtime_cp_metadata():
             mlp=SimpleNamespace(route=route, preprocess=preprocess),
         ),
     )
-    result, _ = ShortcutMoEBlock._moe_router_preprocess(block, hidden, mask, packed)
+    result, _ = ShortcutMoEBlock._moe_router_preprocess(
+        block, hidden, AuxInputs(padding_mask=mask, packed_seq_params=packed)
+    )
     assert result is hidden
     assert calls == [packed]
 
 
-@pytest.mark.parametrize("with_layout", [False, True])
-def test_shortcut_uses_moe_layout_mask_for_routed_and_shared_paths(with_layout):
+def test_shortcut_preserves_boundary_mask_for_routed_and_shared_paths():
     input_mask = torch.tensor([[False, True]])
-    moe_mask = torch.tensor([[True, False]])
-    masks_by_layout = {"zigzag": moe_mask}
-    input_packed, attn_packed, moe_packed = object(), object(), object()
-    calls = []
+    input_packed = object()
 
-    def prepare(layer_idx, hidden):
-        calls.append(("prepare", layer_idx))
-        return hidden, attn_packed if layer_idx == 4 else moe_packed
-
-    def mask_for_layer(layer_idx, padding_mask, padding_mask_by_layout):
-        assert layer_idx == 5
-        assert padding_mask is input_mask and padding_mask_by_layout is masks_by_layout
-        return moe_mask
-
-    def route(shortcut_hidden, padding_mask, packed_seq_params, recompute_context=None):
-        assert recompute_context is None
-        assert padding_mask is (moe_mask if with_layout else input_mask)
-        assert packed_seq_params is (moe_packed if with_layout else input_packed)
+    def route(shortcut_hidden, aux_inputs):
+        assert aux_inputs.recompute.residual_stream_context is None
+        assert aux_inputs.padding_mask is input_mask
+        assert aux_inputs.packed_seq_params is input_packed
         return shortcut_hidden, shortcut_hidden
 
-    def shared(hidden_states, padding_mask, packed_seq_params, recompute_context=None):
-        route(hidden_states, padding_mask, packed_seq_params, recompute_context)
+    def shared(hidden_states, aux_inputs):
+        route(hidden_states, aux_inputs)
         return torch.zeros_like(hidden_states), None, hidden_states, ()
 
-    def attention(hidden_states, packed_seq_params, **kwargs):
-        assert packed_seq_params is (attn_packed if with_layout else input_packed)
+    def attention(hidden_states, aux_inputs):
+        assert aux_inputs.packed_seq_params is input_packed
         return (hidden_states,)
 
     block = SimpleNamespace(
         compute_layer=SimpleNamespace(
-            config=object(),
-            forward_pre_attn_and_core_attn=attention,
-            forward_post_core_attn=lambda value: value,
+            config=object(), core_interface=attention, forward_post_core_attn=lambda value: value
         ),
         moe_layer=SimpleNamespace(
             config=object(),
@@ -108,24 +97,13 @@ def test_shortcut_uses_moe_layout_mask_for_routed_and_shared_paths(with_layout):
         _launch_combine=lambda value, **kwargs: value,
         _postprocess=lambda residual, *args, **kwargs: residual,
     )
-    layout = SimpleNamespace(
-        prepare_layer=prepare,
-        get_layer_padding_mask=mask_for_layer,
-        finalize_layer=lambda layer_idx, value: value,
-    )
     hidden = torch.randn(2, 1, 2)
-    output = ShortcutMoEBlock.forward(
+    output, _ = ShortcutMoEBlock.forward(
         block,
         hidden_states=hidden,
-        attention_mask=None,
-        inference_context=None,
-        rotary_pos_emb=None,
-        sequence_len_offset=None,
-        packed_seq_params=input_packed,
-        padding_mask=input_mask,
+        aux_inputs=AuxInputs(packed_seq_params=input_packed, padding_mask=input_mask),
+        attn_recompute_context=None,
+        moe_recompute_context=None,
         quant_context_factory=lambda *args: nullcontext(),
-        cp_layout_state=layout if with_layout else None,
-        padding_mask_by_layout=masks_by_layout,
     )
     torch.testing.assert_close(output, hidden)
-    assert calls == ([("prepare", 4), ("prepare", 5), ("prepare", 5)] if with_layout else [])

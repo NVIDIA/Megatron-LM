@@ -1,5 +1,6 @@
 # Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 
+import hashlib
 import warnings
 from unittest import mock
 
@@ -19,6 +20,7 @@ from megatron.core.inference.inference_request import (
     OffloadedRequestPayload,
     ResumedGeneration,
     Status,
+    _serialize_inference_value,
     compute_block_hashes_batched,
     compute_media_cache_key,
     deserialize_ndarray,
@@ -28,7 +30,9 @@ from megatron.core.inference.inference_request import (
     serialize_multimodal_data,
     serialize_ndarray,
     serialize_tensor,
+    split_packed_media_items,
     unwrap_serialized_tensors,
+    update_inference_hash,
 )
 from megatron.core.inference.sampling_params import SamplingParams
 
@@ -126,15 +130,35 @@ def test_serialization_helpers_round_trip():
     assert out["tokens"] == [4, 5, 6]
 
 
+@pytest.mark.parametrize(
+    "value, python_value",
+    [
+        (np.int64(3), 3),
+        (np.float32(1.5), 1.5),
+        (np.bool_(True), True),
+        ([np.int64(0), np.int64(1)], [0, 1]),
+        ({"fps": [np.float32(30.0)]}, {"fps": [30.0]}),
+    ],
+)
+def test_numpy_scalars_hash_and_serialize_like_python_values(value, python_value):
+    def digest(data):
+        hash_obj = hashlib.sha256()
+        update_inference_hash(hash_obj, data)
+        return hash_obj.digest()
+
+    assert digest(value) == digest(python_value)
+    assert _serialize_inference_value(value) == _serialize_inference_value(python_value)
+
+
 def test_prepared_multimodal_data_protects_computed_identity():
     prepared = prepare_multimodal_data({"image": [b"image"]})
     wire = serialize_multimodal_data(prepared)
-    expected_key = wire["media_cache_key"]
-    wire["media_cache_key"] = "forged"
+    expected_key = wire["media_hash_keychain"]
+    wire["media_hash_keychain"] = "forged"
     wire["image"].append(b"different-image")
 
     fresh_wire = serialize_multimodal_data(prepared)
-    assert fresh_wire["media_cache_key"] == expected_key
+    assert fresh_wire["media_hash_keychain"] == expected_key
     assert fresh_wire["image"] == [b"image"]
 
 
@@ -149,7 +173,7 @@ def test_preexpanded_multimodal_request_round_trip():
 
     resolved = resolve_multimodal_data_for_engine(wire)
     assert resolved["media_tokens_preexpanded"] is True
-    assert resolved["media_cache_key"] == wire["media_cache_key"]
+    assert resolved["media_hash_keychain"] == wire["media_hash_keychain"]
     assert torch.equal(resolved["imgs"], media["image"]["imgs"])
     assert torch.equal(resolved["imgs_sizes"], media["image"]["imgs_sizes"])
 
@@ -172,6 +196,44 @@ def test_preprocessed_video_timing_metadata_round_trip():
     assert resolved["video_fps"] == [29.97]
 
 
+def test_nested_multimodal_values_round_trip_through_msgpack():
+    media = {
+        "image": {
+            "imgs": torch.ones(1, 2, 4),
+            "imgs_sizes": torch.tensor([[2, 2]]),
+            "metadata": {
+                "array": np.array([1, 2], dtype=np.int32),
+                "parts": (torch.tensor([3]), bytearray(b"raw"), None),
+            },
+        }
+    }
+
+    wire = serialize_multimodal_data(media)
+    unpacked = msgpack.unpackb(msgpack.packb(wire, use_bin_type=True), raw=False)
+    resolved = resolve_multimodal_data_for_engine(unpacked)
+
+    assert np.array_equal(resolved["metadata"]["array"], np.array([1, 2], dtype=np.int32))
+    assert isinstance(resolved["metadata"]["parts"], tuple)
+    assert torch.equal(resolved["metadata"]["parts"][0], torch.tensor([3]))
+    assert resolved["metadata"]["parts"][1:] == (b"raw", None)
+
+
+def test_tag_shaped_lists_round_trip_as_lists():
+    media = {
+        "image": {
+            "imgs": torch.ones(1, 2, 4),
+            "imgs_sizes": torch.tensor([[2, 2]]),
+            "metadata": [["tuple", [1, 2]], ["tensor", {"user": "data"}]],
+        }
+    }
+
+    wire = serialize_multimodal_data(media)
+    unpacked = msgpack.unpackb(msgpack.packb(wire, use_bin_type=True), raw=False)
+    resolved = resolve_multimodal_data_for_engine(unpacked)
+
+    assert resolved["metadata"] == [["tuple", [1, 2]], ["tensor", {"user": "data"}]]
+
+
 def test_gym_style_compact_multimodal_request_omits_preexpanded_flag():
     wire = serialize_multimodal_data(
         {"image": {"imgs": torch.ones(1, 2, 4), "imgs_sizes": torch.tensor([[2, 2]])}}
@@ -184,8 +246,8 @@ def test_multimodal_serialization_generates_stable_content_keys():
     raw_a = serialize_multimodal_data({"image": [b"same-image"]})
     raw_b = serialize_multimodal_data({"image": [b"same-image"]})
     raw_c = serialize_multimodal_data({"image": [b"different-image"]})
-    assert raw_a["media_cache_key"] == raw_b["media_cache_key"]
-    assert raw_a["media_cache_key"] != raw_c["media_cache_key"]
+    assert raw_a["media_hash_keychain"] == raw_b["media_hash_keychain"]
+    assert raw_a["media_hash_keychain"] != raw_c["media_hash_keychain"]
 
     tensor_a = serialize_multimodal_data(
         {
@@ -211,9 +273,90 @@ def test_multimodal_serialization_generates_stable_content_keys():
             }
         }
     )
-    assert tensor_a["media_cache_key"] == tensor_b["media_cache_key"]
+    assert tensor_a["media_hash_keychain"] == tensor_b["media_hash_keychain"]
     # Shape participates in identity even when the flattened bytes are equal.
-    assert tensor_a["media_cache_key"] != tensor_c["media_cache_key"]
+    assert tensor_a["media_hash_keychain"] != tensor_c["media_hash_keychain"]
+
+
+def test_two_raw_images_get_one_ordered_key_each():
+    keychain = serialize_multimodal_data({"image": [b"first", b"second"]})["media_hash_keychain"]
+    reordered = serialize_multimodal_data({"image": [b"second", b"first"]})["media_hash_keychain"]
+
+    assert keychain == (
+        compute_media_cache_key("image", b"first"),
+        compute_media_cache_key("image", b"second"),
+    )
+    assert reordered == keychain[::-1]
+
+
+def _packed_media(modality):
+    """Two packed images or videos; with patch_dim 2 a 4x4 frame is 4 patches, a 2x4 frame is 2."""
+    if modality == "static":
+        return {"imgs": torch.arange(24.0).reshape(3, 1, 2, 4), "num_tiles": torch.tensor([2, 1])}
+    imgs = torch.arange(30.0).reshape(1, 10, 3)
+    if modality == "image":
+        return {"imgs": imgs[:, :6], "imgs_sizes": torch.tensor([[4, 4], [2, 4]])}
+    return {
+        "imgs": imgs,
+        "imgs_sizes": torch.tensor([[4, 4], [4, 4], [2, 4]]),
+        "num_frames": torch.tensor([2, 1]),
+        "video_frame_indices": [[0, 1], [0]],
+        "video_fps": [30.0, 24.0],
+    }
+
+
+def _packed_media_items(modality):
+    packed = _packed_media(modality)
+    if modality == "static":
+        imgs, num_tiles = packed["imgs"], packed["num_tiles"]
+        return [
+            {"imgs": imgs[:2], "num_tiles": num_tiles[:1]},
+            {"imgs": imgs[2:], "num_tiles": num_tiles[1:]},
+        ]
+    imgs, sizes = packed["imgs"], packed["imgs_sizes"]
+    if modality == "image":
+        return [
+            {"imgs": imgs[:, :4], "imgs_sizes": sizes[:1]},
+            {"imgs": imgs[:, 4:], "imgs_sizes": sizes[1:]},
+        ]
+    return [
+        {
+            "imgs": imgs[:, :8],
+            "imgs_sizes": sizes[:2],
+            "num_frames": packed["num_frames"][:1],
+            "video_frame_indices": [[0, 1]],
+            "video_fps": [30.0],
+        },
+        {
+            "imgs": imgs[:, 8:],
+            "imgs_sizes": sizes[2:],
+            "num_frames": packed["num_frames"][1:],
+            "video_frame_indices": [[0]],
+            "video_fps": [24.0],
+        },
+    ]
+
+
+@pytest.mark.parametrize("modality", ["static", "image", "video"])
+def test_packed_media_gets_one_key_per_image_or_video(modality):
+    wire_modality = "video" if modality == "video" else "image"
+    keychain = serialize_multimodal_data({wire_modality: _packed_media(modality)})[
+        "media_hash_keychain"
+    ]
+    items = _packed_media_items(modality)
+
+    assert keychain == tuple(compute_media_cache_key(wire_modality, item) for item in items)
+    # Each key equals the key of that item sent on its own.
+    for key, item in zip(keychain, items):
+        assert serialize_multimodal_data({wire_modality: item})["media_hash_keychain"] == (key,)
+
+
+def test_split_packed_media_items_keeps_single_items_and_unpacked_input_whole():
+    single = {"imgs": torch.ones(1, 4, 3), "imgs_sizes": torch.tensor([[4, 4]])}
+    no_sizes = {"imgs": torch.ones(1, 4, 3)}
+
+    assert split_packed_media_items(single) == [single]
+    assert split_packed_media_items(no_sizes) == [no_sizes]
 
 
 def test_prepared_multimodal_data_reuses_computed_content_key():
@@ -232,7 +375,7 @@ def test_prepared_multimodal_data_reuses_computed_content_key():
 
 def test_multimodal_serialization_rejects_user_media_cache_key():
     with pytest.raises(ValueError, match="computed automatically"):
-        serialize_multimodal_data({"image": [b"image"], "media_cache_key": "user-provided"})
+        serialize_multimodal_data({"image": [b"image"], "media_hash_keychain": ["user-provided"]})
 
 
 def test_compute_block_hashes_batched():
@@ -253,10 +396,67 @@ def test_compute_block_hashes_batched():
         compute_block_hashes_batched(torch.arange(8, dtype=torch.int64), block_size=4)[1] != h_b[1]
     )
     tokens = torch.arange(8, dtype=torch.int64)
-    media_a = compute_block_hashes_batched(tokens, block_size=4, cache_salt="media-a")
-    media_b = compute_block_hashes_batched(tokens, block_size=4, cache_salt="media-b")
+    media_a = compute_block_hashes_batched(tokens, block_size=4, cache_salt={0: "media-a"})
+    media_b = compute_block_hashes_batched(tokens, block_size=4, cache_salt={0: "media-b"})
     assert media_a != media_b
-    assert media_a == compute_block_hashes_batched(tokens, block_size=4, cache_salt="media-a")
+    assert media_a == compute_block_hashes_batched(tokens, block_size=4, cache_salt={0: "media-a"})
+
+    # Salt payloads are length-framed, so embedded position bytes cannot make
+    # one salt entry encode identically to two entries in the same block.
+    combined_salt = "a" + (1).to_bytes(8, "big").decode() + "b"
+    assert compute_block_hashes_batched(
+        tokens, block_size=4, cache_salt={0: "a", 1: "b"}
+    ) != compute_block_hashes_batched(tokens, block_size=4, cache_salt={0: combined_salt})
+
+
+def _salted_hashes(salt, num_tokens=16, block_size=4):
+    tokens = torch.arange(num_tokens, dtype=torch.int64)
+    return compute_block_hashes_batched(tokens, block_size=block_size, cache_salt=salt)
+
+
+@pytest.mark.parametrize("salt", [None, {}])
+def test_block_hash_without_salt_is_the_plain_token_chain(salt):
+    """Text-only prompts (no media salt) hash exactly as before positional salting."""
+    tokens = torch.arange(16, dtype=torch.int64)
+    parent, expected = b"", []
+    for i in range(4):
+        parent = hashlib.sha256(parent + tokens[i * 4 : (i + 1) * 4].numpy().tobytes()).digest()
+        expected.append((int.from_bytes(parent[:8], "little") % (2**63 - 1)) + 1)
+
+    assert _salted_hashes(salt) == expected
+
+
+@pytest.mark.parametrize("salt_position", [0, 3, 4, 7, 8, 12])
+def test_block_hash_salt_changes_only_its_block_and_later_blocks(salt_position):
+    """A salt at token position p leaves every block before p // block_size untouched."""
+    plain = _salted_hashes(None)
+    salted = _salted_hashes({salt_position: "media"})
+    salt_block = salt_position // 4
+
+    assert salted[:salt_block] == plain[:salt_block]
+    assert all(a != b for a, b in zip(salted[salt_block:], plain[salt_block:]))
+
+
+def test_block_hash_salt_changes_with_the_media_and_its_position():
+    base = _salted_hashes({4: "media-a"})
+
+    assert _salted_hashes({4: "media-b"}) != base
+    # The same media starting in another block is a different prefix.
+    assert _salted_hashes({8: "media-a"}) != base
+    # The offset inside the block matters: the media starts at a different token.
+    assert _salted_hashes({5: "media-a"}) != base
+
+
+def test_block_hash_salt_is_independent_of_dict_insertion_order():
+    assert _salted_hashes({4: "a", 12: "b"}) == _salted_hashes({12: "b", 4: "a"})
+    # Two media in one block are merged in position order.
+    assert _salted_hashes({5: "a", 6: "b"}) == _salted_hashes({6: "b", 5: "a"})
+    assert _salted_hashes({5: "a", 6: "b"}) != _salted_hashes({5: "b", 6: "a"})
+
+
+def test_block_hash_salt_in_the_incomplete_trailing_block_is_ignored():
+    """Position 16 is outside the four complete blocks of a 17-token prompt."""
+    assert _salted_hashes({16: "media"}, num_tokens=17) == _salted_hashes(None, num_tokens=17)
 
 
 def test_inference_parameters_alias_warns_and_copies():
@@ -609,6 +809,26 @@ def test_dynamic_inference_request_serialize_strips_event_add_engine():
     assert out.events[0].type == DynamicInferenceEventType.FINISH
 
 
+def test_dynamic_vlm_request_serialize_omits_integer_keyed_engine_salts():
+    request = DynamicVLMInferenceRequest(
+        request_id=1,
+        prompt_tokens=torch.tensor([1, 2, 3, 4]),
+        sampling_params=SamplingParams(),
+        block_hash_salt={1: "media"},
+        media_block_hash_index={1: "media"},
+        num_img_embeddings_per_tile=0,
+        imgs=None,
+        num_tiles=None,
+        decoder_seq_length=0,
+    )
+
+    serialized = request.serialize()
+
+    assert "block_hash_salt" not in serialized
+    assert "media_block_hash_index" not in serialized
+    msgpack.unpackb(msgpack.packb(serialized, use_bin_type=True), raw=False)
+
+
 @pytest.mark.parametrize(
     (
         "return_prompt_tokens",
@@ -795,7 +1015,7 @@ def test_weight_scoped_salt_is_inert_before_the_first_resume():
     from megatron.core.inference.engines.dynamic.requests import _weight_scoped_salt
 
     assert _weight_scoped_salt(0, None) is None
-    assert _weight_scoped_salt(0, "img-1") == "img-1"
+    assert _weight_scoped_salt(0, {0: "img-1"}) == {0: "img-1"}
 
     tokens = torch.arange(8, dtype=torch.int64)
     assert compute_block_hashes_batched(
@@ -809,10 +1029,10 @@ def test_weight_scoped_salt_keeps_media_identity_distinct():
 
     tokens = torch.arange(8, dtype=torch.int64)
     a = compute_block_hashes_batched(
-        tokens, block_size=4, cache_salt=_weight_scoped_salt(3, "img-a")
+        tokens, block_size=4, cache_salt=_weight_scoped_salt(3, {0: "img-a"})
     )
     b = compute_block_hashes_batched(
-        tokens, block_size=4, cache_salt=_weight_scoped_salt(3, "img-b")
+        tokens, block_size=4, cache_salt=_weight_scoped_salt(3, {0: "img-b"})
     )
     text = compute_block_hashes_batched(
         tokens, block_size=4, cache_salt=_weight_scoped_salt(3, None)
@@ -863,7 +1083,7 @@ def test_supplied_block_hashes_are_not_re_salted():
         block_size_tokens=4,
         enable_prefix_caching=True,
         precomputed_block_hashes=[11, 22],
-        block_hash_salt="w9",
+        block_hash_salt={0: "w9"},
     )
     assert request.precomputed_block_hashes == [11, 22]
 

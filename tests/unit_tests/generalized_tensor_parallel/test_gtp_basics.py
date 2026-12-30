@@ -466,12 +466,12 @@ def _worker_ops_grouped_linear(rank, world_size, port, num_gemms):
         w = getattr(op, f"weight{i}")
         w.main_grad = torch.zeros(w.shape, dtype=dtype, device="cuda")
         # DDP initializes this on every param; the backward wgrad-fusion path sets it True and
-        # returns a throwaway dummy .grad (real grad is reduce-scattered into main_grad).
+        # returns None to autograd (real grad is reduce-scattered into main_grad).
         w.grad_added_to_main_grad = False
     out.sum().backward()
     assert inp.grad is not None and inp.grad.shape == inp.shape
     # The wgrad reduce-scatter wrote each per-expert shard's gradient into main_grad (the gradient
-    # of record for GTP), and flagged it so DDP won't double-add the dummy .grad.
+    # of record for GTP), and flagged it as accumulated for DDP readiness.
     for i in range(num_gemms):
         w = getattr(op, f"weight{i}")
         assert w.grad_added_to_main_grad is True
@@ -1457,6 +1457,59 @@ class TestWaitAsyncCommsFallback:
         ), "_already_finalized must stay False — no finalize happened for a pure-AG param"
 
 
+def _worker_finalize_depth_invariance(rank, world_size, port):
+    """Verify wgrad_finalize_depth accumulates once per backward and is bitwise invariant."""
+    torch.manual_seed(0)
+    in_f, out_f, dtype = 32, 64, torch.bfloat16
+    group = dist.new_group(list(range(world_size)))
+    layers = [_make_gtp_linear(in_f, out_f, group, dtype) for _ in range(6)]
+    inp = torch.randn(8, in_f, dtype=dtype, device="cuda", requires_grad=True)
+    dist.broadcast(inp, src=0)
+    for lyr in layers:
+        lyr.weight.main_grad = torch.zeros(lyr.weight.shape, dtype=dtype, device="cuda")
+
+    def _run_bwd(is_first=True):
+        out = sum(
+            (lyr(inp, is_first_microbatch=is_first) for lyr in layers[1:]),
+            layers[0](inp, is_first_microbatch=is_first),
+        )
+        out.sum().backward()
+        gtp_module.wait_for_gtp_grad_reduction_on_current_stream()
+        torch.cuda.synchronize()
+        assert all(not q for q in gtp_module._INFLIGHT_WGRAD_RS.values())
+        return [lyr.weight.main_grad.detach().clone() for lyr in layers]
+
+    # Two identical backwards at default depth must double main_grad (no dropped/double adds).
+    g1 = _run_bwd(True)
+    g2 = _run_bwd(False)
+    for idx, (a, b) in enumerate(zip(g1, g2)):
+        assert torch.isfinite(a).all() and a.abs().max() > 0, f"layer{idx} invalid grad"
+        torch.testing.assert_close(b.float(), 2.0 * a.float(), rtol=2e-2, atol=1e-3)
+
+    # Bitwise invariance across depths 1, 2, 4.
+    saved = gtp_module.GTP_CONFIG.wgrad_finalize_depth
+    try:
+
+        def _at_depth(d):
+            gtp_module.GTP_CONFIG.wgrad_finalize_depth = d
+            for lyr in layers:
+                lyr.weight.main_grad.zero_()
+            return _run_bwd(True)
+
+        ref = _at_depth(1)
+        for depth in (2, 4):
+            for idx, (r, cur) in enumerate(zip(ref, _at_depth(depth))):
+                assert torch.equal(r, cur), f"depth={depth} diverged on layer{idx}"
+    finally:
+        gtp_module.GTP_CONFIG.wgrad_finalize_depth = saved
+
+
+class TestGTPWgradFinalizeDepth:
+    def test_finalize_depth_invariance(self):
+        _requires_multi_gpu(4)
+        _run_distributed(_worker_finalize_depth_invariance, 4)
+
+
 # ---------------------------------------------------------------------------
 # GTP_remat DDP bucket alignment: distributed optimizer bucket-end assertion
 # ---------------------------------------------------------------------------
@@ -2057,21 +2110,27 @@ class TestGTPGraphWgradRing:
 
 
 class TestActivationRecomputePhaseFlag:
-    """GTP's forward-only readiness gate rests on TE's recompute flag being dtype-agnostic."""
+    """Both MCore and TE checkpoint paths must report replay under BF16."""
 
-    def test_recompute_phase_flag_is_set_under_bf16(self):
-        """``in_activation_recompute_phase`` must be True for BF16 recompute, not just FP8.
-
-        GTP aliases TE's ``in_fp8_activation_recompute_phase`` under a name without ``fp8``
-        because TE assigns the underlying global unconditionally. ``_all_gather_weight`` uses it
-        to skip publishing during recompute (see
-        ``test_gtp_ddp_param_sync_race.py::test_recompute_forward_does_not_request_publication``).
-        If TE ever made it FP8-only, BF16 recompute would start asking DDP to publish inside
-        backward -- silently, since the failure is a wrong-buffer gather rather than an error.
-        """
+    @pytest.mark.parametrize(
+        "checkpoint_kind,nested",
+        [
+            ("native", False),
+            ("cwo", False),
+            ("cwo_no_te", False),
+            ("te", False),
+            ("te_raw", False),
+            ("te", True),
+        ],
+    )
+    def test_recompute_phase_flag_is_set_under_bf16(self, checkpoint_kind, nested):
+        """Replay must skip forward-only DDP publication and ordinary forward prefetch."""
         _requires_multi_gpu(1)
         import transformer_engine.pytorch as te
         from transformer_engine.pytorch.fp8 import FP8GlobalStateManager
+
+        from megatron.core.extensions.transformer_engine import te_checkpoint
+        from megatron.core.tensor_parallel.random import CheckpointWithoutOutput, checkpoint
 
         assert not FP8GlobalStateManager.is_fp8_enabled(), "must run outside fp8_autocast"
 
@@ -2085,22 +2144,41 @@ class TestActivationRecomputePhaseFlag:
 
             def forward(self, x):
                 observed.append(gtp_module.in_activation_recompute_phase())
-                return self.lin(x)
+                if nested:
+                    # The inner checkpoint exits TE's forward context during outer replay.
+                    inner = CheckpointWithoutOutput()
+                    out = torch.nn.functional.gelu(inner.checkpoint(self.lin, x))
+                    inner.discard_output_and_register_recompute(out)
+                else:
+                    out = self.lin(x)
+                observed.append(gtp_module.in_activation_recompute_phase())
+                return out
 
         x = torch.randn(8, hidden, dtype=dtype, device="cuda", requires_grad=True)
-        out = te.checkpoint(
-            _Probe(),
-            x,
-            distribute_saved_activations=False,
-            get_rng_state_tracker=None,
-            tp_group=None,
-        )
-        out.sum().backward()  # replays the forward -> second observation
+        probe = _Probe()
+        if checkpoint_kind == "native":
+            out = checkpoint(probe, False, x)
+        elif checkpoint_kind in ("cwo", "cwo_no_te"):
+            ckpt = CheckpointWithoutOutput(fp8=None if checkpoint_kind == "cwo_no_te" else False)
+            out = torch.nn.functional.gelu(ckpt.checkpoint(probe, x))
+            ckpt.discard_output_and_register_recompute(out)
+        elif checkpoint_kind == "te":
+            out = te_checkpoint(probe, False, None, None, x)
+        else:
+            out = te.checkpoint(
+                probe,
+                x,
+                distribute_saved_activations=False,
+                get_rng_state_tracker=None,
+                tp_group=None,
+            )
+        out.sum().backward()  # Replays the forward for the second pair of observations.
 
-        assert observed == [False, True], (
-            f"expected [original fwd=False, recompute fwd=True], got {observed}: "
+        assert observed == [False, False, True, True], (
+            f"expected False throughout original forward and True throughout replay, got {observed}: "
             "in_activation_recompute_phase no longer tracks BF16 activation recompute"
         )
+        assert not gtp_module.in_activation_recompute_phase()
 
 
 class TestGTPCaptureParamReadiness:
@@ -2121,16 +2199,14 @@ class TestGTPCaptureParamReadiness:
                 self.rs_states.append(state)
 
         param = Param()
-        dummy_wgrad = object()
-        monkeypatch.setattr(gtp_module, "get_dummy_wgrad", lambda *args, **kwargs: dummy_wgrad)
 
         with gtp_cuda_graphs.track_gtp_capture_comms() as capture:
-            assert GTPShardedParam._handle_megatron_grad_accum(param) is dummy_wgrad
-            assert GTPShardedParam._handle_megatron_grad_accum(param) is dummy_wgrad
+            assert GTPShardedParam._handle_megatron_grad_accum(param) is None
+            assert GTPShardedParam._handle_megatron_grad_accum(param) is None
             param.chain_id = GTPChain.UNGRAPHED.value
-            assert GTPShardedParam._handle_megatron_grad_accum(param) is dummy_wgrad
+            assert GTPShardedParam._handle_megatron_grad_accum(param) is None
             param._grad_accum_hook = None
-            assert GTPShardedParam._handle_megatron_grad_accum(param) is dummy_wgrad
+            assert GTPShardedParam._handle_megatron_grad_accum(param) is None
 
         assert capture.finalized_params == [param, param]
         assert hook_calls == [param, param, param]
@@ -2648,3 +2724,154 @@ class TestWgradAccumBatchSchedule:
     )
     def test_accumulation_enabled(self, monkeypatch, schedule, pipeline_size, enabled):
         assert self._tag_output_layer(monkeypatch, schedule, pipeline_size) is enabled
+
+
+def test_overlapping_backwards_drain_independently_per_chain(monkeypatch):
+    """Nested/overlapping eager backwards on different chains drain independently."""
+    from collections import defaultdict
+    from types import SimpleNamespace
+
+    staged = {}
+    monkeypatch.setattr(gtp_module.GTP_CONFIG, "async_reduction", True)
+    monkeypatch.setattr(gtp_module.GTP_CONFIG, "wgrad_finalize_depth", 2)
+    monkeypatch.setattr(gtp_module, "_INFLIGHT_WGRAD_RS", defaultdict(list))
+    monkeypatch.setattr(gtp_module, "_INFLIGHT_WGRAD_RS_AT_FENCE", [])
+    monkeypatch.setattr(gtp_module, "_inflight_comm_params", set())
+    monkeypatch.setattr(gtp_module, "_chain_is_graphed", lambda _cid: False)
+    monkeypatch.setattr(gtp_module, "_chain_is_grouped", lambda _cid: False)
+    monkeypatch.setattr(gtp_module, "get_rs_stream", lambda _cid, _g: None)
+    monkeypatch.setattr(gtp_module, "register_capture_comm", lambda *a, **kw: None)
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
+    monkeypatch.setattr(
+        gtp_module,
+        "get_global_GTP_cache",
+        lambda: SimpleNamespace(get=staged.__getitem__, release=lambda t: staged.pop(t, None)),
+    )
+
+    class _Stub(SimpleNamespace):
+        __hash__ = object.__hash__
+
+    def _make_stub(name, chain_id):
+        s = _Stub(
+            _debug_name=name,
+            chain_id=chain_id,
+            group=None,
+            prev_w=object(),
+            _wgrad_accum_buf=None,
+            _wgrad_input_bufs=None,
+            _wgrad_rs_handle=None,
+            _rs_ticket=f"t_{name}",
+            main_grad=torch.zeros(4),
+            rs_event=SimpleNamespace(record=lambda: None, wait=lambda: None),
+            _wait_reduce_scatter=lambda: True,
+            _handle_megatron_grad_accum=lambda _p: None,
+        )
+        s._weights = [s]
+        for attr in (
+            "_drain_own_reduce_scatter",
+            "_max_inflight_wgrad_rs",
+            "_finalize_pending_wgrad_rs",
+        ):
+            setattr(s, attr, lambda fn=getattr(gtp_module.GTPShardedParam, attr): fn(s))
+
+        def _fake_rs(grads, **_kw):
+            staged[s._rs_ticket] = grads[0].clone()
+            return [staged[s._rs_ticket]], object(), None
+
+        s._reduce_scatter = _fake_rs
+        return s
+
+    param_a, param_b = _make_stub("w_a", "chain_a"), _make_stub("w_b", "chain_b")
+    obs = {}
+
+    class _Inner(torch.autograd.Function):
+        @staticmethod
+        def forward(ctx, x):
+            return x.clone()
+
+        @staticmethod
+        def backward(ctx, g):
+            gtp_module.GTPShardedParam.wgrad_reduce_scatter(param_b, torch.ones(4))
+            return g
+
+    class _Outer(torch.autograd.Function):
+        @staticmethod
+        def forward(ctx, x):
+            return x.clone()
+
+        @staticmethod
+        def backward(ctx, g):
+            gtp_module.GTPShardedParam.wgrad_reduce_scatter(param_a, torch.full((4,), 2.0))
+            with torch.enable_grad():
+                _Inner.apply(torch.ones(4, requires_grad=True)).sum().backward()
+            obs["b"], obs["a"] = param_b.main_grad.clone(), param_a.main_grad.clone()
+            obs["qb"] = list(gtp_module._INFLIGHT_WGRAD_RS["chain_b"])
+            obs["qa"] = list(gtp_module._INFLIGHT_WGRAD_RS["chain_a"])
+            return g
+
+    _Outer.apply(torch.ones(4, requires_grad=True)).sum().backward()
+    torch.testing.assert_close(obs["b"], torch.ones(4))
+    torch.testing.assert_close(obs["a"], torch.zeros(4))
+    assert obs["qb"] == [] and obs["qa"] == [param_a]
+    torch.testing.assert_close(param_a.main_grad, torch.full((4,), 2.0))
+    assert gtp_module._INFLIGHT_WGRAD_RS["chain_a"] == []
+
+
+def test_recycle_inflight_symm_wgrad_buf_order_and_full_iteration_depth(monkeypatch):
+    """Verify send-buffer recycling ordering (stops behind larger RS) and chain depth policy."""
+    from collections import defaultdict
+    from types import SimpleNamespace
+
+    group, chain_id, released = object(), gtp_module.GTPChain.GRAPHED.value, []
+    monkeypatch.setattr(gtp_module.GTP_CONFIG, "wgrad_finalize_depth", 3)
+    monkeypatch.setattr(gtp_module, "_INFLIGHT_WGRAD_RS", defaultdict(list))
+
+    def _entry(shape):
+        e = SimpleNamespace(
+            chain_id=chain_id,
+            _unsharded_shape_padded=shape,
+            main_grad=torch.zeros(1, dtype=torch.bfloat16),
+            group=group,
+            _rs_completion_recorded=True,
+            rs_event=object(),
+            _wgrad_input_bufs=[object()],
+        )
+        e._weights = [e]
+
+        def _release(attrs, ready_event=None):
+            released.append((e, attrs, ready_event))
+            e._wgrad_input_bufs = None
+
+        e._release_wgrad_scratch = _release
+        return e
+
+    big, small = _entry((64, 64)), _entry((16, 16))
+    gtp_module._INFLIGHT_WGRAD_RS[chain_id] = [big, small]
+
+    # Smaller shape behind larger unrecycled RS is skipped; larger recycles; then smaller recycles.
+    gtp_module.GTPShardedParam._recycle_inflight_symm_wgrad_buf(_entry((16, 16)))
+    assert released == []
+    gtp_module.GTPShardedParam._recycle_inflight_symm_wgrad_buf(_entry((64, 64)))
+    assert released == [(big, ("_wgrad_input_bufs",), big.rs_event)]
+    gtp_module.GTPShardedParam._recycle_inflight_symm_wgrad_buf(_entry((16, 16)))
+    assert released[-1] == (small, ("_wgrad_input_bufs",), small.rs_event)
+    assert gtp_module._INFLIGHT_WGRAD_RS[chain_id] == [big, small]
+
+    # Depth policy: dense eager/full-CG, grouped eager (default 1, opt-in > 1), graphed grouped (1).
+    def _depth_of(cid):
+        return gtp_module.GTPShardedParam._max_inflight_wgrad_rs(SimpleNamespace(chain_id=cid))
+
+    dense_u, dense_g = gtp_module.GTPChain.UNGRAPHED.value, gtp_module.GTPChain.GRAPHED.value
+    grp_u = f"{gtp_module._GTP_REMAT_GROUPED_FC1}_ungraphed"
+    grp_g = f"{gtp_module._GTP_REMAT_GROUPED_FC1}_graphed"
+    monkeypatch.setattr(gtp_module, "_FULL_ITERATION", False)
+    assert (_depth_of(dense_u), _depth_of(grp_u), _depth_of(dense_g), _depth_of(grp_g)) == (
+        3,
+        1,
+        1,
+        1,
+    )
+    monkeypatch.setattr(gtp_module.GTP_CONFIG, "grouped_wgrad_finalize_depth", 2)
+    assert (_depth_of(grp_u), _depth_of(grp_g)) == (2, 1)
+    monkeypatch.setattr(gtp_module, "_FULL_ITERATION", True)
+    assert (_depth_of(dense_g), _depth_of(grp_g)) == (3, 1)

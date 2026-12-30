@@ -24,6 +24,7 @@ from megatron.core.transformer.transformer_layer import TransformerLayer
 def test_megakernel_forward_preserves_packed_routing_metadata(monkeypatch, recompute):
     from megatron.core.packed_seq_params import PackedSeqParams
     from megatron.core.transformer.moe import moe_layer
+    from megatron.core.transformer.moe.megakernel import backend
 
     layer = moe_layer.MoELayer.__new__(moe_layer.MoELayer)
     torch.nn.Module.__init__(layer)
@@ -39,10 +40,11 @@ def test_megakernel_forward_preserves_packed_routing_metadata(monkeypatch, recom
     probs = torch.ones(4, 2)
     routes = torch.ones(4, 2, dtype=torch.bool)
     layer.route = Mock(return_value=(probs, routes))
-    layer.megakernel_experts = torch.nn.Identity()
+    layer.megakernel_experts = mok_backend.MoKMegakernel.__new__(mok_backend.MoKMegakernel)
+    torch.nn.Module.__init__(layer.megakernel_experts)
     layer.megakernel_experts.forward = Mock(return_value=hidden)
     checkpoint = Mock(side_effect=lambda fn, config, group, *args: fn(*args))
-    monkeypatch.setattr(moe_layer, "precision_aware_checkpoint", checkpoint)
+    monkeypatch.setattr(backend, "precision_aware_checkpoint", checkpoint)
 
     output, bias = layer(
         hidden,
@@ -829,7 +831,7 @@ def test_output_gate_autograd_preserves_native_main_grad(monkeypatch, gated, mai
     x = torch.zeros((4, 8), dtype=torch.bfloat16, requires_grad=True)
     probs = torch.zeros((4, 2), requires_grad=True)
     experts = torch.zeros((4, 2), dtype=torch.int32)
-    monkeypatch.setattr(mok_backend, "routing_map_to_mok_inputs", lambda *_: (probs, experts))
+    monkeypatch.setattr(mok_backend, "routing_map_to_indices", lambda *_: (probs, experts))
     # MCore DDP consumes the hook-only sentinel and clears .grad; numerical
     # gradients must remain in the original main_grad buffer across microbatches.
     handles = [
@@ -1346,7 +1348,7 @@ def test_gate_autograd_accumulation_and_ddp_hooks(
     x = torch.zeros((2, 2, 8), dtype=torch.bfloat16, requires_grad=True)
     probs = torch.zeros((4, 2), dtype=torch.float32, requires_grad=True)
     experts = torch.zeros((4, 2), dtype=torch.int32)
-    monkeypatch.setattr(mok_backend, "routing_map_to_mok_inputs", lambda *_: (probs, experts))
+    monkeypatch.setattr(mok_backend, "routing_map_to_indices", lambda *_: (probs, experts))
     monkeypatch.setattr(ddp_module, "is_graph_capturing", lambda: False)
     waited, ready = [], []
     bucket = SimpleNamespace(register_grad_ready=lambda param, force: ready.append((param, force)))
@@ -1423,7 +1425,7 @@ def test_runtime_passes_supported_backward_options(monkeypatch):
     x = torch.zeros((4, 8), dtype=torch.bfloat16, requires_grad=True)
     probs = torch.zeros((4, 2), dtype=torch.float32, requires_grad=True)
     experts = torch.zeros((4, 2), dtype=torch.int32)
-    monkeypatch.setattr(mok_backend, "routing_map_to_mok_inputs", lambda *_: (probs, experts))
+    monkeypatch.setattr(mok_backend, "routing_map_to_indices", lambda *_: (probs, experts))
 
     module(x, probs, experts).sum().backward()
 

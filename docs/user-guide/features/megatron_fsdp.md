@@ -260,6 +260,14 @@ Megatron-FSDP checkpointing supports [PyTorch Distributed Checkpoint (DCP)](http
 
 #### Converting Torch DCP to Torch Save (Non-Distributed) Checkpoints
 
+> **Security warning:** In PyTorch 2.14.1 and 2.15.0, `torch_save_to_dcp`
+> and the `torch_to_dcp` CLI mode load checkpoints with `weights_only=False`.
+> A malicious checkpoint can execute arbitrary code during conversion
+> ([CVE-2026-136433](https://www.zerodayinitiative.com/advisories/ZDI-26-1059/)).
+> Use these conversions only with checkpoints from trusted sources whose
+> provenance and integrity you have verified. Converting the output to
+> SafeTensors afterward does not protect the initial load.
+
 PyTorch has utilities to convert Torch DCP checkpoints to and from regular Torch checkpoints:
 ```shell
 python -m torch.distributed.checkpoint.format_utils --help

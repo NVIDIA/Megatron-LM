@@ -20,7 +20,7 @@ def _mixer(clamp_value, *, backend="fla", chunkwise_cp=True):
     # Exercise gate math without constructing CUDA kernels or distributed layers.
     mixer = gdp.GatedDeltaProductMixer.__new__(gdp.GatedDeltaProductMixer)
     torch.nn.Module.__init__(mixer)
-    mixer.config = SimpleNamespace(gdp_g_clamp_value=clamp_value)
+    mixer.config = SimpleNamespace(gdp_g_clamp_value=clamp_value, batch_invariant_mode=False)
     mixer.gdp_backend = backend
     mixer.nheads_local_cp = 2
     mixer.num_householder = 3

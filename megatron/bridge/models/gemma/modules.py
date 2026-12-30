@@ -14,7 +14,8 @@
 
 # Adapted from https://github.com/NVIDIA-NeMo/Megatron-Bridge/blob/98c67c6336235e790d7cd3c5b48b58f8b57baf32/src/megatron/bridge/models/gemma/modules.py
 # and https://github.com/NVIDIA-NeMo/Megatron-Bridge/blob/98c67c6336235e790d7cd3c5b48b58f8b57baf32/src/megatron/bridge/models/gemma/gemma3_provider.py
-# (Gemma3LanguageModelEmbedding, _is_local_attn_layer).
+# (Gemma3LanguageModelEmbedding, renamed Gemma4LanguageModelEmbedding here, and
+# _is_local_attn_layer).
 # Source license: Apache-2.0.
 
 """Modules shared by the Gemma 4 language and vision-language models."""
@@ -33,14 +34,14 @@ def extend_instance(obj, mixin):
     )  # mixin needs to go first for our forward() logic to work
 
 
-class Gemma3LanguageModelEmbedding(LanguageModelEmbedding):
-    """Gemma3 language token embedding.
+class Gemma4LanguageModelEmbedding(LanguageModelEmbedding):
+    """Gemma 4 language token embedding.
 
-    Adds a normalization to the embedding.
+    Scales the token embeddings by sqrt(hidden_size).
     """
 
     def forward(self, input_ids: Tensor, position_ids: Tensor, tokentype_ids: int = None) -> Tensor:
-        """Calculate embedding and normalize"""
+        """Calculate the embeddings and scale them by sqrt(hidden_size)."""
         embeddings = super().forward(input_ids, position_ids, tokentype_ids)
         embeddings = embeddings * (self.config.hidden_size**0.5)
         return embeddings

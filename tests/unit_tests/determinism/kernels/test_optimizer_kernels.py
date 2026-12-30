@@ -7,20 +7,36 @@ whole trajectory even when the model kernels are deterministic.
 """
 
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 import torch
 
+from megatron.core.distributed import DistributedDataParallelConfig, FullyShardedDataParallel
 from megatron.core.optimizer import (
     Adam,
     OptimizerConfig,
     _get_param_groups,
+    fully_sharded_optimizer,
+    get_megatron_optimizer,
     get_standard_config_overrides,
 )
 from megatron.core.optimizer.clip_grads import clip_grad_by_total_norm_fp32, get_grad_norm_fp32
 from megatron.core.optimizer.cpu_offloading import HybridDeviceOptimizer
 from megatron.core.optimizer.distrib_optimizer import DistributedOptimizer
+from megatron.core.optimizer.emerging_optimizers import (
+    HAVE_EMERGING_OPTIMIZERS,
+    TensorParallelMuonH,
+    TensorParallelMuonHT,
+)
+from megatron.core.optimizer.param_norm_constraints import (
+    EmbeddingMinNorm,
+    ParamNormConstraint,
+    ParamNormPlan,
+)
 from megatron.core.optimizer_param_scheduler import OptimizerParamScheduler
+from megatron.core.process_groups_config import ProcessGroupCollection
+from megatron.core.transformer import TransformerConfig
 from megatron.training.tensor_metrics.definitions import L2NormMetric, _fused_l2_norm_impl
 from megatron.training.utils.common_utils import _get_param_data
 from tests.unit_tests.determinism.kernels.harness import (
@@ -49,8 +65,10 @@ class TestGradNormAndClip:
 
     @pytest.mark.parametrize("bf16", [False, True])
     @pytest.mark.parametrize("expert", [False, True])
-    def test_param_norm_uses_model_precision(self, run_config, bf16, expert):
-        """Config-owned precision selects the same weights as the legacy norm path."""
+    @pytest.mark.parametrize("duplicate", [False, True])
+    @pytest.mark.single_rank
+    def test_param_norm_uses_model_precision(self, run_config, bf16, expert, duplicate):
+        """Precision selects the weights; replicas contribute only on their owning rank."""
         from megatron.training.utils import common_utils
 
         run_config.model.transformer.bf16 = bf16
@@ -58,7 +76,8 @@ class TestGradNormAndClip:
         model.weight.data.fill_(3)
         model.weight.main_param = torch.full_like(model.weight, 4, dtype=torch.float32)
         model.weight.allreduce = not expert
-        expected = (2 * (4 if bf16 else 3) ** 2) ** 0.5
+        model.weight.shared = duplicate
+        expected = 0 if duplicate else (2 * (4 if bf16 else 3) ** 2) ** 0.5
         norms = [common_utils.calc_params_l2_norm(model) for _ in range(3)]
         assert norms == [norms[0]] * 3
         assert norms[0] == pytest.approx(expected)
@@ -75,6 +94,43 @@ class TestGradNormAndClip:
 
         assert_replays_bit_exact(
             fn, tuple(grads), replays=8, backward=False, contention=True, what="get_grad_norm_fp32"
+        )
+
+    @pytest.mark.parametrize(
+        "main_grads_dtype", [torch.float32, torch.bfloat16], ids=["fp32", "bf16"]
+    )
+    def test_fully_sharded_grad_norm_replays(self, main_grads_dtype):
+        """Replay the fused Megatron-FSDP v2 gradient norm under side-stream contention."""
+        if fully_sharded_optimizer._te_l2_norm is None:
+            pytest.skip("Requires Transformer Engine multi-tensor L2")
+        seeded()
+        config = TransformerConfig(num_layers=1, hidden_size=1024, num_attention_heads=1)
+        ddp_config = DistributedDataParallelConfig(
+            use_megatron_fsdp=True,
+            megatron_fsdp_version=2,
+            data_parallel_sharding_strategy="optim_grads_params",
+            megatron_fsdp_main_grads_dtype=main_grads_dtype,
+        )
+        pg_collection = ProcessGroupCollection.use_mpu_process_groups()
+        model = FullyShardedDataParallel(
+            config=config,
+            ddp_config=ddp_config,
+            module=torch.nn.Sequential(*(torch.nn.Linear(1024, 1024) for _ in range(4))).cuda(),
+            pg_collection=pg_collection,
+        )
+        optimizer = get_megatron_optimizer(
+            OptimizerConfig(optimizer="sgd", lr=0.1), [model], pg_collection=pg_collection
+        )
+        model(torch.randn(8, 1024, device="cuda")).sum().backward()
+        model.finish_grad_sync()
+
+        assert_replays_bit_exact(
+            optimizer.get_grad_norm,
+            (),
+            replays=8,
+            backward=False,
+            contention=True,
+            what="FullyShardedOptimizer.get_grad_norm",
         )
 
     def test_clip_grad_by_total_norm_replays(self):
@@ -103,6 +159,7 @@ class TestGradNormAndClip:
 
 
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float32])
+@pytest.mark.single_rank
 def test_tensor_metric_l2_replays(monkeypatch, dtype):
     """Replay TE's per-tensor norm outputs through the actual batched metric path."""
     if _fused_l2_norm_impl() is None:
@@ -129,6 +186,7 @@ def test_tensor_metric_l2_replays(monkeypatch, dtype):
 
 
 @pytest.mark.parametrize("rmsnorm_weight_decay_mult", [None, 0.0, 0.5, 1.0])
+@pytest.mark.single_rank
 def test_fused_adam_step_replays(monkeypatch, rmsnorm_weight_decay_mult):
     """Replay params and moments with actual RMSNorm grouping and scheduled weight decay."""
     seeded()
@@ -199,9 +257,60 @@ def test_fused_adam_step_replays(monkeypatch, rmsnorm_weight_decay_mult):
             assert bytes_equal(a, b), f"Adam tensor {j} differs on replay {i}"
 
 
+@pytest.mark.skipif(
+    not HAVE_EMERGING_OPTIMIZERS, reason="emerging_optimizers package is not installed"
+)
+@pytest.mark.parametrize("optimizer_cls", [TensorParallelMuonH, TensorParallelMuonHT])
+@pytest.mark.parametrize("configured_radius", [None, 2.5])
+def test_hyperball_muon_update_replays(optimizer_cls, configured_radius):
+    """MuonH/HT projection, normalization, update, and retraction are bit-exact."""
+    seeded()
+    radius = 2.5
+    parameter = torch.randn(2048, 1024, device="cuda", dtype=torch.float32)
+    parameter.mul_(radius / parameter.norm())
+    update = torch.randn_like(parameter)
+    pg_collection = ProcessGroupCollection(
+        tp=None, expt_tp=None, gtp_remat=None, expt_gtp_remat=None
+    )
+    optimizer = optimizer_cls(
+        params=[torch.nn.Parameter(parameter.clone())],
+        lr=0.1,
+        momentum=0.0,
+        nesterov=False,
+        weight_decay=0.0,
+        hyperball_radius=configured_radius,
+        pg_collection=pg_collection,
+        tp_mode="duplicated",
+    )
+
+    def hyperball_update(weight, raw_update):
+        # Replay starts with fresh weights; exercise lazy radius discovery each time.
+        optimizer.reset_parameter_cache()
+        if optimizer_cls is TensorParallelMuonHT:
+            raw_update = optimizer._project_gradient_to_tangent(weight, raw_update)
+        optimizer.pre_weight_update_fn_inplace(weight, raw_update)
+        weight.add_(raw_update, alpha=-optimizer.param_groups[0]["lr"])
+        optimizer.post_weight_update_fn_inplace(weight)
+        return weight, raw_update
+
+    outputs, _ = assert_replays_bit_exact(
+        hyperball_update,
+        (parameter, update),
+        replays=4,
+        backward=False,
+        contention=True,
+        what=optimizer_cls.__name__,
+    )
+    torch.testing.assert_close(
+        outputs["out[0]"].norm(), torch.tensor(radius, device="cuda"), rtol=1e-6, atol=1e-6
+    )
+
+
 @pytest.mark.parametrize("gradient_dtype", [torch.float32, torch.bfloat16])
-def test_hybrid_adam_step_replays(gradient_dtype: torch.dtype) -> None:
-    """Replay both owners, mixed dtypes and a skipped update with transfer overlap."""
+@pytest.mark.parametrize("rounding_mode", ["nearest", "stochastic"])
+@pytest.mark.single_rank
+def test_hybrid_adam_step_replays(gradient_dtype: torch.dtype, rounding_mode: str) -> None:
+    """Replay mixed-dtype Adam steps and BF16 writeback with transfer overlap."""
     seeded()
     initial = [
         torch.randn(65536, device="cuda", dtype=dtype)
@@ -209,7 +318,7 @@ def test_hybrid_adam_step_replays(gradient_dtype: torch.dtype) -> None:
     ]
     gradients = [torch.randn_like(value, dtype=gradient_dtype) for value in initial]
 
-    def run_steps():
+    def run_steps(seed: int = 1234):
         params = [torch.nn.Parameter(value.clone()) for value in initial]
         optimizer = HybridDeviceOptimizer(
             params,
@@ -218,6 +327,8 @@ def test_hybrid_adam_step_replays(gradient_dtype: torch.dtype) -> None:
             gpu_optimizer_cls=Adam,
             param_update_in_fp32=True,
             overlap_cpu_optimizer_d2h_h2d=True,
+            main_params_rounding=rounding_mode,
+            main_params_rounding_seed=seed,
             lr=0.01,
         )
         assert len(optimizer.gpu_params_map_cpu_copy) == 2
@@ -245,8 +356,18 @@ def test_hybrid_adam_step_replays(gradient_dtype: torch.dtype) -> None:
                 left, right
             ), f"Hybrid Adam tensor {index} differs on replay {replay}"
 
+    if rounding_mode == "stochastic":
+        # A different seed must affect BF16 writeback on both owners.
+        different_seed = run_steps(seed=1235)
+        for index, value in enumerate(initial):
+            if value.dtype == torch.bfloat16:
+                assert not bytes_equal(
+                    reference[index], different_seed[index]
+                ), f"BF16 parameter {index} did not change with the rounding seed"
+
 
 @pytest.mark.parametrize("non_owner_has_main_param", [False, True])
+@pytest.mark.single_rank
 def test_sharded_param_norm_owner_selection_replays(non_owner_has_main_param):
     """Stale BF16 replicas must not change a norm sourced from owner FP32 masters."""
     owner = torch.nn.Parameter(torch.ones(257, device="cuda", dtype=torch.bfloat16))
@@ -281,6 +402,7 @@ def test_sharded_param_norm_owner_selection_replays(non_owner_has_main_param):
 
 
 @pytest.mark.parametrize("end_in_padding", [False, True], ids=["ends_in_row", "ends_in_padding"])
+@pytest.mark.single_rank
 def test_embedding_min_norm_projection_replays(monkeypatch, end_in_padding):
     """The post-step input-embedding floor is bit-exact on a shard that splits rows.
 
@@ -303,27 +425,25 @@ def test_embedding_min_norm_projection_replays(monkeypatch, end_in_padding):
     end = (full_master.numel() if end_in_padding else valid_numel) - row_width // 5
     shard = full_master.flatten()[start:end].clone()
 
-    embedding = torch.nn.Parameter(
-        torch.zeros_like(full_master, dtype=torch.bfloat16), requires_grad=False
-    )
-    optimizer = SimpleNamespace(
-        config=SimpleNamespace(embedding_min_norm=min_norm),
-        _word_embedding_params=[embedding],
-        _embedding_min_norm_stats=None,
-        model_param_gbuf_map={embedding: object()},
-        data_parallel_group=SimpleNamespace(rank=lambda: 0),
-        distributed_optimizer_instance_id=0,
-        _get_model_param_range_map=lambda _: {"param": SimpleNamespace(start=start, end=end)},
-    )
-    # A single data-parallel rank owns the whole shard, so the row-sum all-reduce is identity.
+    embedding = torch.nn.Parameter(torch.zeros_like(full_master, dtype=torch.bfloat16))
+    # Replay the local shard with an identity reduction across data-parallel ranks.
     monkeypatch.setattr(torch.distributed, "all_reduce", lambda *_args, **_kwargs: None)
-    monkeypatch.setattr(
-        "megatron.core.optimizer.distrib_optimizer.tensor_parallel.gtp_local_pad_zero_count",
-        lambda *_: padding_rows * row_width,
+    embedding.is_word_embedding_parameter = True
+    embedding.is_gtp_weight_remat = True
+    embedding.group = Mock(spec=torch.distributed.ProcessGroup, rank=lambda: 1, size=lambda: 2)
+    embedding.pad_length = padding_rows
+    chunk = torch.nn.ParameterList([embedding])
+    chunk.config = SimpleNamespace(tensor_model_parallel_size=1, gtp_weight_remat_size=2)
+    plan = ParamNormPlan.build(
+        [ParamNormConstraint.rows(embedding, EmbeddingMinNorm(min_norm))],
+        [chunk],
+        local_range=lambda _: (start, end),
+        data_parallel_group=Mock(
+            spec=torch.distributed.ProcessGroup, rank=lambda: 0, size=lambda: 2
+        ),
+        report_metrics=True,
     )
-    optimizer._embedding_min_norm_states = DistributedOptimizer._build_embedding_min_norm_states(
-        optimizer
-    )
+    optimizer = SimpleNamespace(_param_norm_plan=plan)
 
     def fn(master):
         embedding.main_param = master.clone()
@@ -341,6 +461,8 @@ def test_embedding_min_norm_projection_replays(monkeypatch, end_in_padding):
     )
     projected, stats = fn(shard)
     assert stats[0].item() == num_rows - 4  # Every nonzero row below the threshold.
+    # Row 2 has one positive element, so its projected value equals the target norm.
+    assert projected[2 * row_width + row_width // 2 - start].item() == 2 * min_norm
     unchanged = torch.zeros(num_rows + padding_rows, dtype=torch.bool, device="cuda")
     unchanged[[0, 1, 3, 4]] = True
     unchanged[num_rows:] = True

@@ -43,6 +43,7 @@ def fresh_packed_compile_cache():
     torch.compiler.reset()
 
 
+@pytest.mark.single_rank
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires compiled CUDA metadata")
 @pytest.mark.parametrize("cu_values", [(0, 128, 256), (0, 0, 128, 128, 256), (0, 96, 256)])
 @pytest.mark.parametrize("ratio", [4, 128])
@@ -113,6 +114,7 @@ class _CP1:
 
 
 @pytest.mark.parametrize("deterministic", [False, True])
+@pytest.mark.single_rank
 def test_packed_deterministic_mode_preserves_layout_validation(deterministic):
     """The deterministic path supports packed inputs without weakening layout checks."""
     cu = torch.tensor([0, 4], dtype=torch.int32)
@@ -428,6 +430,7 @@ def test_packed_cp_matches_full_attention_and_gradients(
         Utils.destroy_model_parallel()
 
 
+@pytest.mark.single_rank
 @pytest.mark.parametrize("rotate", [False, True])
 @pytest.mark.parametrize("deterministic", [False, True])
 @pytest.mark.parametrize("with_indexer", [False, True])

@@ -26,12 +26,12 @@ import torch
 import torch.nn.functional as F
 from transformers import LlamaConfig, LlamaForCausalLM
 
+from megatron.bridge.conversion.model_bridge import MegatronModelBridge
+from megatron.bridge.conversion.transformers_compat import rope_theta_from_hf
 from megatron.bridge.models import AutoBridge
-from megatron.bridge.models.conversion.model_bridge import MegatronModelBridge
-from megatron.bridge.models.conversion.transformers_compat import rope_theta_from_hf
-from megatron.bridge.models.gpt.model_config import BridgeGPTModelConfig
+from megatron.bridge.models.common.gpt.model_config import BridgeGPTModelConfig
+from megatron.bridge.models.common.transformer_config import TransformerConfig
 from megatron.bridge.models.llama.llama_bridge import LlamaBridge
-from megatron.bridge.models.transformer_config import TransformerConfig
 from tests.unit_tests.dist_checkpointing import TempNamedDir
 from tests.unit_tests.test_utilities import Utils
 
@@ -517,7 +517,7 @@ class TestLlamaAutoBridge:
 
         with (
             patch(
-                "megatron.bridge.models.conversion.checkpoint.temporary_distributed_context",
+                "megatron.bridge.conversion.checkpoint.temporary_distributed_context",
                 return_value=nullcontext(),
             ),
             patch.object(AutoBridge, "get_model", return_value=megatron_model) as mock_get_model,

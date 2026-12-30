@@ -17,6 +17,11 @@ import torch
 from torch.optim.optimizer import ParamsT
 
 from megatron.core.process_groups_config import ProcessGroupCollection, resolve_gtp_remat_group
+from megatron.core.tensor_parallel.utils import (
+    logical_frobenius_inner_product,
+    logical_frobenius_norm,
+    logical_matrix_rows,
+)
 from megatron.core.utils import (
     get_emerging_optimizers_version,
     get_pg_rank,
@@ -26,7 +31,16 @@ from megatron.core.utils import (
 )
 
 from ..transformer.qkv_layout import QKVLayout
-from .optimizer_config import OptimizerConfig, ParamKey, ParamPredicate
+from .optimizer import Float16OptimizerWithFloat16Params, FP32Optimizer
+from .optimizer_config import (
+    OptimizerConfig,
+    ParamKey,
+    ParamPredicate,
+    is_muon_parameter,
+    muon_effective_dense_mode,
+    muon_effective_expert_tp_mode,
+    validate_muon_h_radius,
+)
 
 try:
     from emerging_optimizers import registry
@@ -134,18 +148,33 @@ class EmergingOptimizerEntry:
     )
 
 
-def _create_emerging_optimizer(config, param_groups, eopt_name, model_chunks, pg_collection):
-    """Instantiate an emerging optimizer and return it with its init_state_fn."""
+def _create_emerging_optimizer(
+    config, param_groups, eopt_name, model_chunks, pg_collection, *, is_expert_bucket: bool = False
+):
+    """Instantiate an emerging optimizer and return it with its init_state_fn.
+
+    ``is_expert_bucket`` marks the expert bucket of a hybrid dense/expert Muon configuration (see
+    ``_get_megatron_emerging_optimizer``). Only the ``muon`` entry produces such buckets, and
+    its builders take the flag so the bucket gets the class, mode and process-group axes of
+    the expert weight family. Every other bucket goes through the entry's registered
+    builders unchanged.
+    """
     entry = _EMERGING_OPTIMIZERS[eopt_name]
-    if entry.config_to_kwargs is not None:
-        eopt_kwargs = entry.config_to_kwargs(config, model_chunks, pg_collection)
-    else:
-        eopt_kwargs = _default_adam_based_eopt_config_to_kwargs(
-            eopt_name, config, model_chunks, pg_collection
+    if is_expert_bucket and eopt_name == 'muon':
+        eopt_kwargs = _muon_registry_config_to_kwargs(
+            config, model_chunks, pg_collection, is_expert_bucket=True
         )
-    optimizer_cls = (
-        entry.config_to_cls(config) if entry.config_to_cls is not None else entry.optimizer_cls
-    )
+        optimizer_cls = _muon_config_to_cls(config, is_expert_bucket=True)
+    else:
+        if entry.config_to_kwargs is not None:
+            eopt_kwargs = entry.config_to_kwargs(config, model_chunks, pg_collection)
+        else:
+            eopt_kwargs = _default_adam_based_eopt_config_to_kwargs(
+                eopt_name, config, model_chunks, pg_collection
+            )
+        optimizer_cls = (
+            entry.config_to_cls(config) if entry.config_to_cls is not None else entry.optimizer_cls
+        )
     optimizer = optimizer_cls(param_groups, **eopt_kwargs)
     return optimizer, entry.init_state_fn
 
@@ -170,8 +199,8 @@ def _is_nonlinear_or_embedding(param):
 
 
 def _is_muon_excluded(param):
-    """True for parameters that should use the scalar optimizer instead of Muon."""
-    return not getattr(param, 'use_muon', True) or _is_nonlinear_or_embedding(param)
+    """Exclude parameters not managed by Muon from its matrix parameter groups."""
+    return not is_muon_parameter(param)
 
 
 def _get_qkv_split_shapes(model_cfg, split_qkv_per_head: bool = False) -> list[int]:
@@ -722,6 +751,175 @@ class TensorParallelMuon(OrthogonalizedOptimizer):
         return grad
 
 
+class TensorParallelMuonH(TensorParallelMuon):
+    """Tensor-parallel Muon with Hyperball-style weight and update normalization.
+
+    Applies ``W_next = R * normalize(W - lr * R * normalize(update))`` through
+    Emerging Optimizers' pre- and post-weight-update extension points. Megatron model
+    initialization samples N(0, 1/d_in) by default, and each matrix retains its own sampled
+    radius. An explicit radius instead rescales the existing initialization. Norms exclude
+    padding and replicas, reducing across TP, expert-TP, and GTP-remat shard groups. Radii
+    are cached outside optimizer state, discovered on the first update, and invalidated
+    on checkpoint load. Restored weights reconstruct radii within checkpoint precision;
+    no scalar distributed-checkpoint entries are introduced.
+
+    This matches Emerging Optimizers' ``MuonHyperball``, often called MuonH. Unlike
+    :class:`TensorParallelMuonHT`, it does not project the raw gradient onto the sphere's
+    tangent space before momentum and Muon orthogonalization.
+
+    Args:
+        params: Iterable of parameters to optimize or dicts defining parameter groups.
+        hyperball_eps: Minimum norm used for numerical stability.
+        hyperball_radius: Optional common Frobenius radius. None preserves each matrix's
+            initial/restored logical norm, following https://arxiv.org/abs/2606.16899.
+        pg_collection: Explicit model-parallel process groups used for sharded norms.
+        **kwargs: Arguments passed to :class:`TensorParallelMuon`.
+    """
+
+    def __init__(
+        self,
+        params: ParamsT,
+        *,
+        hyperball_radius: float | None = None,
+        pg_collection: ProcessGroupCollection,
+        hyperball_eps: float = 1e-15,
+        **kwargs: Any,
+    ) -> None:
+        validate_muon_h_radius(hyperball_eps, hyperball_radius)
+        if pg_collection is None:
+            raise ValueError("TensorParallelMuonH requires an explicit ProcessGroupCollection")
+
+        self.hyperball_eps = hyperball_eps
+        self.hyperball_radius = hyperball_radius
+        self._hyperball_radii: dict[torch.Tensor, torch.Tensor] = {}
+        super().__init__(params, pg_collection=pg_collection, **kwargs)
+        self._validate_weight_decay()
+
+    def _validate_weight_decay(self) -> None:
+        """Check all matrix groups before Emerging Optimizers can decay any weights."""
+        for group in self.param_groups:
+            if group["weight_decay"] != 0.0:
+                raise ValueError(
+                    "TensorParallelMuonH replaces weight decay with Hyperball norm control; "
+                    "set weight_decay=0.0 and disable scheduled decay for these parameters"
+                )
+
+    def step(self, closure: Optional[Callable] = None) -> Optional[float]:
+        """Reject nonzero decay introduced by a scheduler or a restored parameter group."""
+        self._validate_weight_decay()
+        return super().step(closure)
+
+    def reset_parameter_cache(self) -> None:
+        """Discard derived radii after restoring model weights or optimizer state."""
+        self._hyperball_radii.clear()
+
+    def load_state_dict(self, state_dict: dict) -> None:
+        """Restore momentum while leaving radii to be discovered from restored weights."""
+        super().load_state_dict(state_dict)
+        self.reset_parameter_cache()
+
+    @torch.no_grad()
+    def _radius_for_parameter(self, p: torch.Tensor) -> torch.Tensor:
+        """Resolve a fixed radius only after model/master-weight restoration has finished."""
+        if self.hyperball_radius is not None:
+            return p.new_tensor(self.hyperball_radius, dtype=torch.float32)
+        if p not in self._hyperball_radii:
+            self._hyperball_radii[p] = logical_frobenius_norm(p, p, self.pg_collection)
+        return self._hyperball_radii[p]
+
+    def pre_weight_update_fn_inplace(self, p: torch.Tensor, update: torch.Tensor) -> None:
+        """Scale the logical update norm to the parameter's fixed radius."""
+        radius = self._radius_for_parameter(p)
+        update[logical_matrix_rows(p, self.pg_collection) :].zero_()
+        update_norm = logical_frobenius_norm(update, p, self.pg_collection)
+        is_numerical_zero = update_norm < self.hyperball_eps
+        scale = torch.where(
+            is_numerical_zero,
+            torch.zeros_like(update_norm),
+            radius / update_norm.clamp_min(self.hyperball_eps),
+        )
+        update.mul_(scale.to(dtype=update.dtype))
+
+    def post_weight_update_fn_inplace(self, p: torch.Tensor) -> None:
+        """Retract to the radius captured before the first update, excluding padding."""
+        if self.hyperball_radius is None and p not in self._hyperball_radii:
+            raise RuntimeError("Muon Hyperball post-update requires a preceding pre-update call")
+        radius = self._radius_for_parameter(p)
+        p[logical_matrix_rows(p, self.pg_collection) :].zero_()
+        p_norm = logical_frobenius_norm(p, p, self.pg_collection)
+        is_numerical_zero = p_norm < self.hyperball_eps
+        scale = torch.where(
+            is_numerical_zero,
+            torch.zeros_like(p_norm),
+            radius / p_norm.clamp_min(self.hyperball_eps),
+        )
+        p.mul_(scale.to(dtype=p.dtype))
+
+
+class MuonHFloat16Optimizer(Float16OptimizerWithFloat16Params):
+    """Recompute sampled radii from restored master weights on the next update."""
+
+    def reload_model_params(self, state_dict=None):
+        """Refresh the master weights used to sample the next radius."""
+        super().reload_model_params(state_dict)
+        self.optimizer.reset_parameter_cache()
+
+
+class MuonHFP32Optimizer(FP32Optimizer):
+    """Recompute sampled radii after an in-place model-only restore."""
+
+    def reload_model_params(self, state_dict=None):
+        """Invalidate cached radii for the restored FP32 parameters."""
+        self.optimizer.reset_parameter_cache()
+
+
+class TensorParallelMuonHT(TensorParallelMuonH):
+    """MuonH with a tangent-space projection of the raw gradient.
+
+    MuonH normalizes the orthogonalized update and retracts the updated weight to the
+    fixed-radius Frobenius sphere. MuonHT additionally computes
+    ``G_tangent = G - <W, G>_F / <W, W>_F * W`` before momentum accumulation and Muon
+    orthogonalization, as proposed in https://github.com/marin-community/marin/issues/2434.
+    Inner products and norms use FP32 accumulation and reduce across the applicable TP,
+    expert-TP, and GTP-remat shard groups. Both variants use Megatron initialization to
+    sample fan-in-scaled weights (or apply an explicit radius override). Derived radii
+    are cached outside checkpoint state and reconstructed from restored weights.
+    """
+
+    def _project_gradient_to_tangent(self, p: torch.Tensor, grad: torch.Tensor) -> torch.Tensor:
+        """Return the global Frobenius-sphere tangent projection of ``grad``."""
+        weight_squared_norm = logical_frobenius_inner_product(p, p, p, self.pg_collection)
+        weight_gradient_inner_product = logical_frobenius_inner_product(
+            p, grad, p, self.pg_collection
+        )
+        squared_eps = self.hyperball_eps * self.hyperball_eps
+        projection_scale = torch.where(
+            weight_squared_norm < squared_eps,
+            torch.zeros_like(weight_gradient_inner_product),
+            weight_gradient_inner_product / weight_squared_norm.clamp_min(squared_eps),
+        )
+        return grad - p.to(dtype=grad.dtype) * projection_scale.to(dtype=grad.dtype)
+
+    @torch.no_grad()  # type: ignore[misc]
+    def step(self, closure: Optional[Callable] = None) -> Optional[float]:
+        """Project raw gradients before running the standard MuonH step."""
+        if closure is not None:
+            raise ValueError("closure is not supported")
+
+        original_gradients = []
+        try:
+            for group in self.param_groups:
+                for p in group["params"]:
+                    if p.grad is None:
+                        continue
+                    original_gradients.append((p, p.grad))
+                    p.grad = self._project_gradient_to_tangent(p, p.grad)
+            return super().step()
+        finally:
+            for p, grad in original_gradients:
+                p.grad = grad
+
+
 class TensorParallelAdaptiveMuon(TensorParallelMuon, AdaptiveMuon):
     """Tensor Parallel Adaptive Muon optimizer.
 
@@ -835,13 +1033,28 @@ def _kwargs_from_config(optimizer_cls: type, prefix: str, config) -> Dict[str, A
     return kwargs
 
 
-def _muon_config_to_cls(config) -> type:
+def _muon_bucket_tp_mode(config, is_expert_bucket: bool) -> str:
+    """NS mode of one Muon bucket: ``muon_tp_mode`` for the dense bucket, the effective expert
+    mode (:func:`muon_effective_expert_tp_mode`) for the expert bucket.
+
+    The bucket flag is the single input every ``muon`` builder keys on, so class, kwargs and
+    process-group axes cannot disagree.
+    """
+    if is_expert_bucket:
+        return muon_effective_expert_tp_mode(config)
+    return muon_effective_dense_mode(config)
+
+
+def _muon_config_to_cls(config, is_expert_bucket: bool = False) -> type:
     """The ``muon`` registry entry's class.
 
-    ``LayerShardedMuon`` when ``muon_tp_mode == 'layer_sharded'`` (a registry-level class
-    selector, not a TensorParallelMuon runtime mode), ``TensorParallelMuon`` otherwise.
+    ``LayerShardedMuon`` when the bucket's mode is ``'layer_sharded'`` (a registry-level class
+    selector, not a TensorParallelMuon runtime mode), ``TensorParallelMuon`` otherwise. The
+    registry calls this without ``is_expert_bucket``, which is the dense bucket and thus the
+    non-hybrid behavior; the expert bucket of a hybrid configuration passes
+    ``is_expert_bucket=True``.
     """
-    if getattr(config, 'muon_tp_mode', 'duplicated') == 'layer_sharded':
+    if _muon_bucket_tp_mode(config, is_expert_bucket) == 'layer_sharded':
         from megatron.core.optimizer.layer_sharded_muon import LayerShardedMuon
 
         return LayerShardedMuon
@@ -864,28 +1077,48 @@ def _muon_config_to_kwargs(config, model_chunks, pg_collection) -> Dict[str, Any
     return kwargs
 
 
-def _muon_registry_config_to_kwargs(config, model_chunks, pg_collection) -> Dict[str, Any]:
+def _muon_registry_config_to_kwargs(
+    config, model_chunks, pg_collection, *, is_expert_bucket: bool = False
+) -> dict[str, Any]:
     """``config_to_kwargs`` for the ``muon`` registry entry.
 
     TensorParallelMuon kwargs, plus LayerShardedMuon's own when
     :func:`_muon_config_to_cls` selects it (the same helper the entry's
     ``config_to_cls`` uses, so class and kwargs cannot disagree).
+
+    ``is_expert_bucket`` selects the expert bucket of a hybrid dense/expert configuration
+    (:func:`_create_emerging_optimizer`): its mode is the effective expert mode and its
+    LayerShardedMuon defaults to the expert (expt_gtp_remat, expt_tp) axes. The registry
+    itself calls this with the default, i.e. for the dense bucket.
     """
     kwargs = _muon_config_to_kwargs(config, model_chunks, pg_collection)
-    cls = _muon_config_to_cls(config)
+    cls = _muon_config_to_cls(config, is_expert_bucket)
     if cls is TensorParallelMuon:
+        if is_expert_bucket:
+            # The reflective builder read config.muon_tp_mode; the expert bucket runs its own.
+            kwargs["tp_mode"] = _muon_bucket_tp_mode(config, is_expert_bucket)
         return kwargs
-    # LayerShardedMuon: its own muon-prefixed kwargs (ns_batch_size, concurrent_groups, ...).
     kwargs.update(_kwargs_from_config(cls, "muon", config))
-    # Layer sharding routes whole matrices to NS homes and implements no QKV split.
-    if kwargs.pop("split_qkv_per_head", False):
+    # Layer sharding routes whole matrices to NS homes and implements no QKV split. An expert
+    # bucket owns no QKV: the per-head flag belongs to the dense bucket and is dropped here.
+    if kwargs.pop("split_qkv_per_head", False) and not is_expert_bucket:
         raise ValueError("muon_tp_mode='layer_sharded' does not implement per-head split-QKV.")
     # 'layer_sharded' selected the class; it is not a TensorParallelMuon mode, so the
     # delegated (empty-homes fallback) path runs the bitwise reference mode instead.
     kwargs["tp_mode"] = "duplicated"
-    # No config attr for these: the (gtp_remat, tp) axes come from the collection.
-    kwargs["gtp_remat_group"] = getattr(pg_collection, "gtp_remat", None)
-    kwargs["tp_group"] = getattr(pg_collection, "tp", None)
+    # No config attr for these: the axes come from the collection. An expert bucket defaults
+    # to the expert axes; per-group NS-home wiring (_wire_layer_sharding_ns_homes) assigns
+    # domains group by group regardless, this keeps the fallback consistent.
+    if is_expert_bucket:
+        kwargs["gtp_remat_group"] = getattr(pg_collection, "expt_gtp_remat", None)
+        kwargs["tp_group"] = getattr(pg_collection, "expt_tp", None)
+        # Expert weights own no QKV, so there is nothing to split; but muon_split_qkv is one
+        # global flag that the dense bucket may keep on, and LayerShardedMuon's constructor
+        # rejects split_qkv=True. Pass False so the expert bucket is not refused for it.
+        kwargs["split_qkv"] = False
+    else:
+        kwargs["gtp_remat_group"] = getattr(pg_collection, "gtp_remat", None)
+        kwargs["tp_group"] = getattr(pg_collection, "tp", None)
     return kwargs
 
 
@@ -893,6 +1126,14 @@ def _adaptive_muon_config_to_kwargs(config, model_chunks, pg_collection) -> Dict
     """Convert OptimizerConfig to TensorParallelAdaptiveMuon constructor kwargs."""
     kwargs = _muon_config_to_kwargs(config, model_chunks, pg_collection)
     kwargs.update(_kwargs_from_config(TensorParallelAdaptiveMuon, "adaptive_muon", config))
+    return kwargs
+
+
+def _hyperball_muon_config_to_kwargs(config, model_chunks, pg_collection) -> Dict[str, Any]:
+    """Convert OptimizerConfig to TensorParallelMuonH/HT constructor kwargs."""
+    kwargs = _muon_config_to_kwargs(config, model_chunks, pg_collection)
+    kwargs["hyperball_eps"] = config.muon_h_eps
+    kwargs["hyperball_radius"] = config.muon_h_radius
     return kwargs
 
 
@@ -921,6 +1162,26 @@ _EMERGING_OPTIMIZERS.update(
             default_param_overrides={
                 ParamKey(predicate=ParamPredicate(name="muon_excluded", fn=_is_muon_excluded)): {
                     'optimizer': 'adam'
+                }
+            },
+        ),
+        "muon_ht": EmergingOptimizerEntry(
+            optimizer_cls=TensorParallelMuonHT,
+            init_state_fn=_eopt_init_state_fn,
+            config_to_kwargs=_hyperball_muon_config_to_kwargs,
+            default_param_overrides={
+                ParamKey(predicate=ParamPredicate(name="muon_excluded", fn=_is_muon_excluded)): {
+                    "optimizer": "adam"
+                }
+            },
+        ),
+        "muon_h": EmergingOptimizerEntry(
+            optimizer_cls=TensorParallelMuonH,
+            init_state_fn=_eopt_init_state_fn,
+            config_to_kwargs=_hyperball_muon_config_to_kwargs,
+            default_param_overrides={
+                ParamKey(predicate=ParamPredicate(name="muon_excluded", fn=_is_muon_excluded)): {
+                    "optimizer": "adam"
                 }
             },
         ),

@@ -12,6 +12,8 @@ from typing import Any, Dict, Optional, Tuple, Union
 import torch
 from torch import Tensor
 
+from megatron.core.context_parallel.module import CPLayoutIntermediate, prepare_module_cp_input
+
 try:
     from nemo.lens.helpers import managed_span as _otel_managed_span
 except ImportError:
@@ -28,9 +30,11 @@ from megatron.core.process_groups_config import ProcessGroupCollection
 from megatron.core.ssm.context_parallel.chunkwise import PackedSequenceCPMetadata
 from megatron.core.transformer.enums import CudaGraphModule, InferenceCudaGraphScope
 from megatron.core.transformer.identity_op import IdentityOp
+from megatron.core.transformer.layer_interface import AuxInputs, LayerAuxOutputs, LayerOutput
 from megatron.core.transformer.module import (
     GraphableMegatronModule,
     TwoStageAttentionLayer,
+    call_layer_for_bda,
     estimate_layer_flops,
 )
 from megatron.core.transformer.residual_connection import ResidualBranchInput
@@ -98,6 +102,11 @@ class MambaLayer(TECudaGraphMambaLayerMixin, GraphableMegatronModule, TwoStageAt
     #: Whether this layer class owns a wide-residual connection around its mixer.
     supports_wide_residual_connections: bool = False
 
+    @property
+    def cp_input_layout(self):
+        """The mixer consumes the compute layout resolved in its configuration."""
+        return self.config.linear_attention_cp_layout
+
     def estimate_flops(
         self,
         *,
@@ -142,6 +151,7 @@ class MambaLayer(TECudaGraphMambaLayerMixin, GraphableMegatronModule, TwoStageAt
             )
         assert pg_collection is not None, "pg_collection must be provided for MambaLayer"
         self.tp_group = pg_collection.tp
+        self.pg_collection = pg_collection
 
         self.config = config
         self.submodules_config = submodules
@@ -236,6 +246,18 @@ class MambaLayer(TECudaGraphMambaLayerMixin, GraphableMegatronModule, TwoStageAt
 
         return ssm_output, state
 
+    def _call_with_aux_inputs(self, forward, hidden_states: Tensor, aux_inputs: AuxInputs):
+        """Pass the layer's residual replay context along with the mixer inputs."""
+        # Transitional glue until HybridStack and shortcuts call the mixer directly.
+        # Both MambaLayer entry points still take the replay context as a named argument.
+        return forward(
+            hidden_states,
+            inference_context=aux_inputs.inference_context,
+            packed_seq_params=aux_inputs.packed_seq_params,
+            packed_sequence_cp_metadata=aux_inputs.packed_sequence_cp_metadata,
+            residual_stream_recompute_context=aux_inputs.recompute.residual_stream_context,
+        )
+
     def forward_pre_attn_and_core_attn(
         self,
         hidden_states: Tensor,
@@ -272,11 +294,20 @@ class MambaLayer(TECudaGraphMambaLayerMixin, GraphableMegatronModule, TwoStageAt
             hidden_states, residual_stream_recompute_context=residual_stream_recompute_context
         )
 
-        ssm_output = self.mixer.forward_pre_attn_and_core_attn(
-            prepared.branch_input,
-            packed_seq_params=packed_seq_params,
-            packed_sequence_cp_metadata=packed_sequence_cp_metadata,
+        branch_input, packed_seq_params, cp_reverse = prepare_module_cp_input(
+            self, prepared.branch_input, packed_seq_params, target_layout=self.cp_input_layout
         )
+        # The split wrapper temporarily rebuilds AuxInputs after converting to the
+        # mixer's CP layout so the mixer sees the updated packed sequence parameters.
+        ssm_output = self.mixer.core_interface(
+            branch_input,
+            AuxInputs(
+                packed_seq_params=packed_seq_params,
+                packed_sequence_cp_metadata=packed_sequence_cp_metadata,
+            ),
+        )
+        if cp_reverse is not None:
+            ssm_output = CPLayoutIntermediate(ssm_output, cp_reverse)
         return self._pack_two_stage_output(ssm_output, prepared.state)
 
     def forward_post_core_attn(
@@ -289,13 +320,30 @@ class MambaLayer(TECudaGraphMambaLayerMixin, GraphableMegatronModule, TwoStageAt
         """Apply Mamba's output projection and the layer's residual-update hook."""
 
         del inference_context, padding_mask
+        return self._apply_mixer_update(self._project_mixer_output(ssm_output), residual)
+
+    def _project_mixer_output(self, ssm_output):
+        """Project a split-call result and restore its residual boundary layout."""
+        cp_reverse = None
+        if isinstance(ssm_output, CPLayoutIntermediate):
+            cp_reverse = ssm_output.converter
+            ssm_output = ssm_output.value
         mixer_out_with_bias = self.mixer.forward_post_core_attn(ssm_output)
-        return self._apply_mixer_update(mixer_out_with_bias, residual)
+        if cp_reverse is not None:
+            mixer_out_with_bias = cp_reverse.restore_output(mixer_out_with_bias)
+        return mixer_out_with_bias
 
     def _get_residual_connection(self):
         """Return an optional architecture-owned connection around the Mamba mixer."""
 
         return None
+
+    def forward_interface(self, hidden_states: Tensor, aux_inputs: AuxInputs) -> LayerOutput:
+        """Return the hidden states after MambaLayer applies the mixer bias and residual."""
+        # Transitional glue for MambaLayer's graph return format. HybridStack needs
+        # only the activation because MambaLayer already applied the bias and residual.
+        output = self._call_with_aux_inputs(self, hidden_states, aux_inputs)
+        return (output[0] if isinstance(output, tuple) else output), LayerAuxOutputs()
 
     def forward(
         self,
@@ -351,20 +399,27 @@ class MambaLayer(TECudaGraphMambaLayerMixin, GraphableMegatronModule, TwoStageAt
             # transformer layer's self_attention/mlp (this is where the SSD kernel autotune
             # lands on the first pass).
             with _otel_managed_span('layer', 'megatron.layer.mamba'):
-                if packed_sequence_cp_metadata is None:
-                    mixer_out_with_bias = self.mixer(
-                        prepared.branch_input,
-                        inference_context=inference_context,
-                        packed_seq_params=packed_seq_params,
-                    )
-                else:
-                    mixer_out_with_bias = self.mixer(
-                        prepared.branch_input,
+                branch_input, packed_seq_params, cp_reverse = prepare_module_cp_input(
+                    self,
+                    prepared.branch_input,
+                    packed_seq_params,
+                    target_layout=self.cp_input_layout,
+                    inference_context=inference_context,
+                )
+                # Transitional glue while MambaLayer owns the residual add. The mixer
+                # takes AuxInputs, but the local BDA still expects an output and bias.
+                mixer_out_with_bias = call_layer_for_bda(
+                    self.mixer,
+                    branch_input,
+                    AuxInputs(
                         inference_context=inference_context,
                         packed_seq_params=packed_seq_params,
                         packed_sequence_cp_metadata=packed_sequence_cp_metadata,
-                    )
+                    ),
+                )
 
+            if cp_reverse is not None:
+                mixer_out_with_bias = cp_reverse.restore_output(mixer_out_with_bias)
             hidden_states = self._apply_mixer_update(
                 mixer_out_with_bias, prepared.state, recompute_context=recompute_context
             )
@@ -374,6 +429,15 @@ class MambaLayer(TECudaGraphMambaLayerMixin, GraphableMegatronModule, TwoStageAt
             ):
                 recompute_context.finalize(hidden_states)
             return hidden_states
+
+    def backward_dw(self):
+        """Compute the delayed weight gradients of the mixer's linear projections.
+
+        Lets the hybrid EP-overlap schedule plan register a Mamba pre-layer's wgrad
+        alongside attention/GDN pre-layers, so the schedule node iterates a uniform set
+        of callables.
+        """
+        self.mixer.backward_dw()
 
     def sharded_state_dict(
         self, prefix: str = '', sharded_offsets: tuple = (), metadata: Optional[dict] = None

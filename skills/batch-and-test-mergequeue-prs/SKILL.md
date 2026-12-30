@@ -97,25 +97,37 @@ description after pushes; pass bodies through files or structured API payloads.
 Use only `Run Merge-Queue jobs` as the batch's test-scope label. It selects the
 same configuration branch as an actual merge-group event: L1 functional tests
 with one repetition, normal training steps and golden comparisons, merge-group
-cadence filtering, full unit buckets, dev images, AWS H100 routing, MBridge L1,
+cadence filtering, full unit buckets, dev images, AWS H100 routing,
 and no NeMo RL downstream run. Do not inherit source PR scope, image, or
 downstream labels. Platform eligibility and PR approval controls still apply.
 See [mcore-cicd](../mcore-cicd/SKILL.md) for the shared configuration reference.
 
-Apply labels before pushing the batch head: `configure` reads them when the run
-starts, before the `/ci` gate. If you label later, rerun the workflow. Labels
-alone do not trigger the workflow. After pushing, post `/ci <full-batch-head-sha>` on the batch PR. It copies the head to
-`pull-request/<batch PR>` when needed (never post `/ok to test` yourself) and
-releases the run's `public-ci` gate. Verify that a
-`CICD Megatron-LM` run appears on `pull-request/<batch PR>` for the pushed head.
+Apply both labels before requesting review or CI and keep them in place for
+later pushes. Either command can copy the head to `pull-request/<batch PR>`.
+`configure` reads labels when the run starts, before the `/ci` gate. If you
+label later, rerun the workflow. Labels alone do not trigger it.
+
+For a batch on your personal fork, verify the batch PR's current full head SHA.
+Post **two separate top-level comments** on the batch PR in this order. Use
+the same full SHA in both commands and put each on its own line.
+
+1. `/review-approve <full-batch-head-sha>` requests an Autobot approval verdict.
+2. `/ci <full-batch-head-sha>` releases the run's `public-ci` gate.
+
+If the head changes, repeat both commands for the new SHA. A rerun on the
+same head needs no new comments. Never post `/ok to test` yourself. For heads
+in `svcnemo-autobot/Megatron-LM`, Autobot releases `public-ci` automatically.
+See [How to Submit a PR](../../docs/developer/submit.md#run-ci-and-autobot-reviews).
+
+Verify that a `CICD Megatron-LM` run appears on `pull-request/<batch PR>` for
+the pushed head.
 
 - Inspect the configure job's actual outputs: expect `merge_queue_jobs=true`,
   `scope=L1`, `lightweight=false`, `n_repeat=1`, `cadence=mergegroup`,
   `cadence_bypass=false`, `unit_testmon_eligible=false`, `lts=false`,
-  `run_functional=true`, `run_h100_functional=true`, `run_mbridge=true`,
-  `mbridge_suite=L1`, and `run_nemo_rl=false`. GB200 functional jobs retain their
-  existing approval, unit-test, maintainer, and feature gates; downstream feature
-  gates still apply.
+  `run_functional=true`, `run_h100_functional=true`, and
+  `run_nemo_rl=false`. GB200 functional jobs retain their
+  existing approval, unit-test, maintainer, and feature gates.
 - CI may test a synthetic merge SHA rather than the source head. Record it and
   compare its tree with the expected source patches on its actual upstream base.
   Do not call a different or stale revision validated.
