@@ -92,6 +92,38 @@ def _fill_parameters_with_ones(model: GPTModel) -> None:
             param.fill_(1.0)
 
 
+def test_param_norm_respects_disabled_tensor_parallel_groups(run_config):
+    """On the same pair of ranks, only parameters replicated over an active axis count once."""
+    if Utils.world_size % 2:
+        pytest.skip("needs TP pairs")
+    Utils.initialize_model_parallel(tensor_model_parallel_size=2)
+    try:
+        groups = ProcessGroupCollection.use_mpu_process_groups()
+        model = torch.nn.Linear(1, 1, device="cuda")
+        with torch.no_grad():
+            model.weight.fill_(3)
+            model.bias.fill_(4)
+        model.bias.allreduce = False  # Use the expert topology for this parameter.
+
+        # An omitted expert TP field inherits dense TP, so both parameters are replicated.
+        del groups.expt_tp
+        assert common_utils.calc_params_l2_norm(model, pg_collection=groups) == pytest.approx(5.0)
+
+        # Dense TP is active, but the two experts have no tensor-parallel replicas.
+        groups.expt_tp = None
+        assert common_utils.calc_params_l2_norm(model, pg_collection=groups) == pytest.approx(
+            math.sqrt(3**2 + 2 * 4**2)
+        )
+
+        # With TP off, the two ranks also own distinct dense weights.
+        groups.tp = None
+        assert common_utils.calc_params_l2_norm(model, pg_collection=groups) == pytest.approx(
+            math.sqrt(2 * (3**2 + 4**2))
+        )
+    finally:
+        Utils.destroy_model_parallel()
+
+
 def test_mimo_param_norm_skips_frozen_pp1_module(monkeypatch):
     class _ProcessGroup:
         def size(self):
