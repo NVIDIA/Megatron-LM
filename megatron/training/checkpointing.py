@@ -2094,16 +2094,12 @@ def generate_state_dict(
                 )
             )
         else:  # torch, torch_dcp, fsdp_dtensor
-            is_mfsdp_v2 = (
-                ckpt_format == "fsdp_dtensor" and get_run_config().ddp.megatron_fsdp_version == 2
-            )
-            if is_mfsdp_v2:
+            if ckpt_format == "fsdp_dtensor" and get_run_config().ddp.megatron_fsdp_version == 2:
                 # MFSDP v2 shards record their place in the full tensor as attributes. Without
                 # PyTorch's CheckpointableTensor protocol, DCP ignores them and saves each rank's
                 # shard as the whole tensor.
                 require_checkpointable_tensor()
-            # keep_vars keeps those attributes, which detached copies drop.
-            model_sd = model[i].state_dict_for_save_checkpoint(keep_vars=is_mfsdp_v2)
+            model_sd = model[i].state_dict_for_save_checkpoint()
 
         state_dict[key] = model_sd
 

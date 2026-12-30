@@ -61,7 +61,9 @@ def save_checkpoint(
         checkpoint_dir: Destination directory for the DCP checkpoint.
     """
     require_checkpointable_tensor()
-    model_state_dict = model.state_dict(keep_vars=True)
+    # Not get_state_dict(): it maps each key back to a module attribute, so it rejects keys a
+    # state_dict hook renamed, such as DSv4's legacy grouped-projection key.
+    model_state_dict = model.state_dict()
     # Before the first step, this creates the optimizer state, so annotate afterwards. It holds
     # the state tensors themselves, so annotating them annotates the dict.
     optimizer_state_dict = get_optimizer_state_dict(model, optimizer)
@@ -90,7 +92,7 @@ def load_checkpoint(
     """
     require_checkpointable_tensor()
     init_optimizer_state(optimizer)
-    model_state_dict = model.state_dict(keep_vars=True)
+    model_state_dict = model.state_dict()
     optimizer_state_dict = get_optimizer_state_dict(model, optimizer)
     annotate_optimizer_state(optimizer)
     dcp.load(

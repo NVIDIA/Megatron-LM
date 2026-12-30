@@ -116,6 +116,35 @@ class _TiedModel(nn.Module):
         return self.fc2(torch.relu(self.fc1(x)))
 
 
+class _LegacyKeyLinear(nn.Linear):
+    """A Linear that saves its weight under a legacy key, as DSv4's grouped projection does."""
+
+    def __init__(self, in_features: int, out_features: int) -> None:
+        super().__init__(in_features, out_features)
+        self.register_state_dict_post_hook(_LegacyKeyLinear._save_legacy_key)
+
+    @staticmethod
+    def _save_legacy_key(module, state_dict, prefix, local_metadata) -> None:
+        state_dict[f"{prefix}legacy_weight"] = state_dict.pop(f"{prefix}weight")
+
+    def _load_from_state_dict(self, state_dict, prefix, *args, **kwargs) -> None:
+        if f"{prefix}legacy_weight" in state_dict:
+            state_dict[f"{prefix}weight"] = state_dict.pop(f"{prefix}legacy_weight")
+        super()._load_from_state_dict(state_dict, prefix, *args, **kwargs)
+
+
+class _LegacyKeyModel(nn.Module):
+    """A sharded module whose child renames its weight's entry before the module's hook runs."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.fc1 = _LegacyKeyLinear(8, 16)
+        self.fc2 = nn.Linear(16, 4)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return self.fc2(torch.relu(self.fc1(x)))
+
+
 def _default_placements() -> Placements:
     return Placements(dp_axes=[0], parameter=[Shard(0)], gradient=[Shard(0)], optimizer=[Shard(0)])
 
@@ -396,6 +425,42 @@ def test_checkpoint_roundtrip_tied_parameter(distributed_setup, tmp_path_dist_ck
     _assert_optimizer_matches_snapshot(optimizer, optimizer_snapshot)
 
 
+def test_checkpoint_roundtrip_renamed_entry(distributed_setup, tmp_path_dist_ckpt: Path) -> None:
+    """A shard whose entry a submodule's post-hook renames still saves as a shard and loads back."""
+    device = distributed_setup.device
+    mesh = init_device_mesh(device.type, (distributed_setup.world_size,))
+
+    def build(zero_init: bool) -> tuple[nn.Module, torch.optim.Optimizer]:
+        model = _LegacyKeyModel().to(device=device)
+        if zero_init:
+            for parameter in model.parameters():
+                nn.init.zeros_(parameter)
+        with fully_shard_context(FsdpContext(device=device)):
+            fully_shard(model, mesh=mesh, placements=_default_placements())
+        optimizer = torch.optim.Adam(model.parameters(), lr=0.02)
+        fully_shard_optimizer(optimizer)
+        return model, optimizer
+
+    global_shapes = {key: value.shape for key, value in _LegacyKeyModel().state_dict().items()}
+    assert "fc1.legacy_weight" in global_shapes
+
+    model, optimizer = build(zero_init=False)
+    _train_one_step(model, optimizer, device, param_dtype=torch.float32, in_features=8)
+    model_snapshot, optimizer_snapshot = _snapshot_state(model, optimizer)
+
+    with TempNamedDir(tmp_path_dist_ckpt / "renamed", sync=True) as checkpoint_dir:
+        save_checkpoint(model, optimizer, checkpoint_dir)
+        _assert_checkpoint_records_global_shapes(checkpoint_dir, global_shapes)
+        model, optimizer = build(zero_init=True)
+        load_checkpoint(model, optimizer, checkpoint_dir)
+
+    local_nonempty = _assert_model_matches_snapshot(model, model_snapshot)
+    _assert_optimizer_matches_snapshot(optimizer, optimizer_snapshot)
+    nonempty_flags = [None] * distributed_setup.world_size
+    torch.distributed.all_gather_object(nonempty_flags, local_nonempty)
+    assert any(nonempty_flags), "All ranks had empty local shards."
+
+
 def test_annotate_optimizer_state(distributed_setup) -> None:
     """Elementwise optimizer state takes its parameter's checkpoint coordinates."""
     device = distributed_setup.device
@@ -406,7 +471,7 @@ def test_annotate_optimizer_state(distributed_setup) -> None:
         model, optimizer, device, param_dtype=torch.float32, in_features=4, out_features=16
     )
 
-    model_state = model.state_dict(keep_vars=True)
+    model_state = model.state_dict()
     optimizer_state = get_optimizer_state_dict(model, optimizer)
     annotate_optimizer_state(optimizer)
 
