@@ -579,6 +579,10 @@ class WriteReadNorm(StreamwiseSigmoidWideResidualConnection):
         """Resolve the input activation (or output gradient) format and whether it uses TE MXFP8."""
         from megatron.core.extensions.transformer_engine import TELinear
         from megatron.core.fp8_utils import is_first_last_bf16_layer
+        from megatron.core.quantization.utils import (
+            is_custom_recipe_selected,
+            is_quantization_enabled,
+        )
         from megatron.core.ssm.kda_layer_config import KDALayerConfig
         from megatron.core.tensor_parallel.inference_layers import (
             InferenceColumnParallelLinear,
@@ -612,6 +616,11 @@ class WriteReadNorm(StreamwiseSigmoidWideResidualConnection):
             layer_recipe = Fp8Recipe.delayed
         elif is_first_last_bf16_layer(config, layer.layer_number - 1):
             layer_recipe = None
+        elif is_quantization_enabled(stack_config) and is_custom_recipe_selected(config):
+            # A custom recipe runs the layer under a quantized autocast, so module overrides
+            # follow override_quantized_autocast. Only its factory knows each GEMM's format,
+            # so without an override the seam stays BF16.
+            layer_recipe = Fp8Recipe.custom
         elif stack_config.fp8 and config.fp8:
             layer_recipe = config.fp8_recipe
         elif not stack_config.fp8 and stack_config.fp4 and config.fp4:

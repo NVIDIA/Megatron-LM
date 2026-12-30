@@ -48,6 +48,7 @@ from megatron.core.ops.ssm.mamba2.kernels.mamba_ssm_replay import (
 )
 from megatron.core.packed_seq_params import PackedSeqParams, resolve_cp_group
 from megatron.core.process_groups_config import ProcessGroupCollection
+from megatron.core.quantization.context import get_dense_gemm_alignment
 from megatron.core.tensor_parallel import get_cuda_rng_tracker
 from megatron.core.tensor_parallel.gtp_api import HAVE_GTP
 from megatron.core.transformer import TransformerConfig
@@ -473,10 +474,14 @@ class MambaMixer(SSMDynamicInferenceMixin, MegatronModule, TwoStageAttentionLaye
             assert self.d_inner % self.headdim == 0, "d_inner must be evenly divisible by headdim"
             self.nheads = self.d_inner // self.headdim
 
-        if self.config.fp8:
-            assert (2 * self.d_inner + 2 * self.ngroups * self.d_state + self.nheads) % 16 == 0, (
-                "For FP8, the innermost dimension of the Mamba layer "
-                "input projection output tensor must be a multiple of 16."
+        # Dense GEMM requirement of in_proj itself, not the recipe's grouped-padding alignment.
+        dense_alignment = get_dense_gemm_alignment(self.config)
+        if dense_alignment is not None:
+            assert (
+                2 * self.d_inner + 2 * self.ngroups * self.d_state + self.nheads
+            ) % dense_alignment == 0, (
+                "For quantized execution, the innermost dimension of the Mamba layer "
+                f"input projection output tensor must be a multiple of {dense_alignment}."
             )
 
         tp_size = self.pg_collection.tp.size()

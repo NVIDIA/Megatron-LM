@@ -12,6 +12,47 @@ modules:
     team_key: MCORE
     project_template: "MCore CI Testing"
     linear_issue_status: "Need triage"
+    # Used only for new issues. Leave blank to use the scheduled on-call.
+    linear_default_assignee: ppetrakian@nvidia.com
     enable_linear_open: true
     enable_linear_modify: true
     enable_linear_close: true
+
+    # Megatron's linear_ci.py handles these checks before Cerno's LLM bucketer.
+    # Keep environment and GPU separate. Group related variants by recipe prefix
+    # only for the same failed check. Other recipes retain their full name.
+    failure_bucketing:
+      recipe_families:
+        - bert_mcore
+        - deepseek_proxy_mfsdp_v1
+        - deepseek_proxy_mfsdp_v2
+        - gpt3_mcore
+        - gpt3_moe_mcore
+        - gpt3_7b
+        - gpt_grpo
+        - gpt_dynamic_inference
+        - gpt_offline_inference
+        - gpt_static_inference
+        - t5_mcore
+      # These golden checks are two-sided. A mismatch alone gives no direction.
+      performance_metrics: [iteration-time, mem-allocated-bytes, mem-max-allocated-bytes]
+      # Literal prefixes of actual AssertionError messages, grouped by Linear label.
+      assertions:
+        Inference Mismatch:
+          "Token mismatch:": Token IDs differ
+          "Generated text mismatch:": Generated text differs
+          "Logprobs length mismatch:": Logprob sequence lengths differ
+          "Logprobs differ at index ": Logprob values differ
+          "Routing indices mismatch:": Routing indices differ
+        Performance Regression:
+          "Throughput is slower than expected": Throughput below tolerance
+          "Memory is too high for mem-max-allocated-bytes": Peak memory above tolerance
+          "Max mem allocated bytes ": Allocated memory above tolerance
+          "Max mem-max-allocated bytes ": Peak memory above tolerance
+        Performance Mismatch:
+          "Iteration time ": Iteration time outside golden tolerance
+        Golden Value Mismatch:
+          "LM loss values outside tolerance (": Golden comparison failed for lm loss
+        Golden Value Improvement:
+          "Throughput has been improved": Throughput above tolerance
+          "Memory is too low for mem-max-allocated-bytes": Peak memory below tolerance

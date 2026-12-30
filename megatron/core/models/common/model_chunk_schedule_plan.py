@@ -8,6 +8,7 @@ import torch
 from torch import Tensor
 
 from megatron.core.distributed.fsdp.src.megatron_fsdp.experimental.module import FsdpModule
+from megatron.core.enums import Fp8Recipe
 from megatron.core.models.common.combined_1f1b_mfsdp_scheduler import (
     register_fsdp_ep_overlap_schedule_hooks,
 )
@@ -18,6 +19,8 @@ from megatron.core.pipeline_parallel.utils import (
     get_comm_stream,
     get_comp_stream,
 )
+from megatron.core.quantization.context import get_quantization_context
+from megatron.core.quantization.utils import is_quantization_enabled
 from megatron.core.utils import nvtx_range_pop, nvtx_range_push
 
 
@@ -477,10 +480,18 @@ class TransformerLayerSchedulePlan:
         )
 
     def get_low_precision_context(self):
-        """A group enters each physical layer's context within its own callables."""
+        """Get the low-precision context for the transformer layer."""
+        # A group enters each physical layer's context within its own callables.
         if isinstance(self.layer, LayerScheduleGroup):
             return nullcontext()
-        return self.layer.get_inner_quantization_context()
+        if hasattr(self.layer, "get_inner_quantization_context"):
+            return self.layer.get_inner_quantization_context()
+        # HybridStack has no single layer number; its schedule nodes use the global recipe.
+        if is_quantization_enabled(self.layer.config) and not (
+            self.layer.config.fp8 and self.layer.config.fp8_recipe == Fp8Recipe.delayed
+        ):
+            return get_quantization_context(self.layer.config)
+        return nullcontext()
 
     @staticmethod
     def run(
