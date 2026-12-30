@@ -12,7 +12,7 @@ import torch.nn.functional as F
 
 from megatron.core import tensor_parallel
 from megatron.core.context_parallel_layout import convert_module_input_tensors_cp_partition_mode
-from megatron.core.fp8_utils import get_fp8_align_size, get_fp8_disabled_context
+from megatron.core.fp8_utils import get_fp8_align_size, get_fp8_disabled_context, is_mxfp8tensor
 from megatron.core.inference.contexts import BaseInferenceContext
 from megatron.core.jit import jit_fuser
 from megatron.core.packed_seq_params import PackedSeqParams, resolve_cp_group
@@ -370,7 +370,14 @@ class KimiDeltaAttention(_GDNBase):
         self.dt_bias_dim = self.qk_dim_local_tp
         self.a_log_dim = self.num_k_heads_local_tp
         self.gate_params_dtype = torch.float32
-        self.gated_delta_rule = chunk_kda
+        if self.config.kda_gdr_backend == "persistent":
+            if self.two_stage_gates:
+                raise ValueError("Persistent KDA does not support two-stage gates.")
+            from megatron.core.fusions.kda.gdr import persistent_kda
+
+            self.gated_delta_rule = persistent_kda
+        else:
+            self.gated_delta_rule = chunk_kda
 
     def _get_in_proj_qkv_layout(self) -> QKVLayout:
         """Describe KDA's rank-major packed input projection for Muon splitting."""
@@ -872,7 +879,8 @@ class KimiDeltaAttention(_GDNBase):
             **kernel_inputs,
             initial_state=None,
             output_final_state=False,
-            use_qk_l2norm_in_kernel=self.two_stage_gates and self.use_qk_l2norm,
+            use_qk_l2norm_in_kernel=(self.two_stage_gates or self.config.kda_gdr_qk_l2norm)
+            and self.use_qk_l2norm,
             use_gate_in_kernel=self.use_gate_in_kernel,
             safe_gate=getattr(self.config, "kda_safe_gate", False),
             lower_bound=getattr(self.config, "kda_lower_bound", None),
@@ -914,6 +922,11 @@ class KimiDeltaAttention(_GDNBase):
         # Output projection.
         nvtx_range_push(suffix="out_proj")
         out, out_bias = self._proj(self.out_proj, norm_out)
+        if self.config.kda_gdr_backend == "persistent" and is_mxfp8tensor(norm_out):
+            # TE only drops the forward operand for tensors it quantizes
+            # itself. Our private output needs just the columnwise weight
+            # gradient operand once the projection has consumed the rows.
+            norm_out.update_usage(rowwise_usage=False)
         nvtx_range_pop(suffix="out_proj")
 
         if self.recompute_norm_out and self.training:
@@ -938,6 +951,20 @@ class KimiDeltaAttention(_GDNBase):
         """Apply KDA's gated output norm and restore its context-parallel layout."""
 
         nvtx_range_push(suffix="gated_norm")
+        if (
+            self.config.kda_gdr_backend == "persistent"
+            and self.config.gdn_gated_output_norm_fusion
+            and cp_size_headwise == 1
+            and self.config.fp8
+            and not _kda_fp8_disabled(self.config)
+        ):
+            from megatron.core.fusions.kda.output import quantized_output
+
+            norm_out = quantized_output(self, core_attn_out, gate)
+            if norm_out is not None:
+                nvtx_range_pop(suffix="gated_norm")
+                return norm_out
+
         norm_out = self._apply_gated_norm(core_attn_out, gate)
         nvtx_range_pop(suffix="gated_norm")
 
@@ -1177,6 +1204,8 @@ class KimiDeltaAttention(_GDNBase):
             cu_seqlens=cu_seqlens_q,
             seq_idx=seq_idx,
             cp_group=cp_group,
+            backend=self.config.kda_pre_gdr_backend,
+            defer_qk_l2norm=self.config.kda_gdr_qk_l2norm,
             strict_runtime_validation=strict_runtime_validation,
         )
         return (*outputs, A_log, dt_bias)
