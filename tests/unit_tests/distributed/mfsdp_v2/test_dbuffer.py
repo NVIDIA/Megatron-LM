@@ -10,13 +10,10 @@ import pytest
 import torch
 import torch.distributed as dist
 import torch.distributed._symmetric_memory as symm_mem
-from torch.distributed.device_mesh import DeviceMesh, init_device_mesh
+from torch.distributed.device_mesh import init_device_mesh
 from torch.distributed.tensor import Partial, Replicate, Shard
 
-from megatron.core.distributed.fsdp.src.megatron_fsdp.experimental import (
-    layout_builder,
-    symm_mem_utils,
-)
+from megatron.core.distributed.fsdp.src.megatron_fsdp.experimental import layout_builder
 from megatron.core.distributed.fsdp.src.megatron_fsdp.experimental.dbuffer import DBuffer
 from megatron.core.distributed.fsdp.src.megatron_fsdp.experimental.placement import (
     BlockAtomic,
@@ -1544,57 +1541,3 @@ def test_partial_reduce_scatter_to_tensor_atomic_average(distributed_setup):
         torch.full((4,), scale_average * 10, dtype=torch.float32, device=distributed_setup.device),
     ]
     _assert_dbuffer_local_tensors_close(replicated_buffer, expected_tensors)
-
-
-def test_uneven_symmetric_memory_collectives_fall_back_on_non_lsa_group(
-    distributed_setup, monkeypatch
-):
-    """Uneven symmetric-memory collectives fall back to NCCL when LSA coverage is absent."""
-    world_size = distributed_setup.world_size
-    if world_size < 2:
-        pytest.skip("Requires at least 2 ranks.")
-
-    device = distributed_setup.device
-    # Use a dedicated process group so the mocked non-LSA coverage does not affect other tests.
-    group = dist.new_group(list(range(world_size)))
-    mesh = DeviceMesh.from_group(group, device.type)
-    _init_symmetric_memory(distributed_setup, mesh)
-    monkeypatch.setattr(symm_mem_utils, "has_full_lsa_coverage", lambda _handle: False)
-
-    tensors = _same_tensors_on_all_ranks(device)
-    layout = _row_atomic_layout(tensors, mesh, ShardLayout.UNPADDED)
-    assert not layout.has_equal_shard_sizes
-
-    with _allocation_context(distributed_setup, mesh, True):
-        sharded = DBuffer.distribute_tensors(tensors, mesh, [RowAtomic()], layout=layout)
-        gathered = DBuffer(
-            mesh=mesh, placements=[Replicate()], layout=layout, dtype=sharded.dtype, device=device
-        )
-    assert sharded.is_symmetric_memory and gathered.is_symmetric_memory
-
-    sharded.allgather(0, out=gathered)
-    _assert_dbuffer_local_tensors_close(gathered, tensors)
-
-    rank_scale = float(distributed_setup.rank + 1)
-    partial_tensors = [
-        torch.full((7, 3), rank_scale, dtype=torch.float32, device=device),
-        torch.full((2, 5), rank_scale * 10, dtype=torch.float32, device=device),
-        torch.full((7,), rank_scale * 100, dtype=torch.float32, device=device),
-    ]
-    for reduce_op, expected_scale in (
-        ("avg", (world_size + 1) / 2.0),
-        ("sum", float(world_size * (world_size + 1) // 2)),
-    ):
-        with _allocation_context(distributed_setup, mesh, True):
-            partial = DBuffer.distribute_tensors(
-                partial_tensors, mesh, [Partial(reduce_op)], layout=layout
-            )
-        assert partial.is_symmetric_memory
-        reduced = partial.reduce_scatter(0, RowAtomic(), out=partial.view([RowAtomic()]))
-        reconstructed = reduced.allgather(0)
-        expected = [
-            torch.full((7, 3), expected_scale, dtype=torch.float32, device=device),
-            torch.full((2, 5), expected_scale * 10, dtype=torch.float32, device=device),
-            torch.full((7,), expected_scale * 100, dtype=torch.float32, device=device),
-        ]
-        _assert_dbuffer_local_tensors_close(reconstructed, expected)

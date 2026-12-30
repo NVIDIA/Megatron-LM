@@ -35,7 +35,7 @@ def window_offset(handle, tensor: torch.Tensor, start: int) -> int:
     return handle.offset // tensor.element_size() + view_offset(tensor) + start
 
 
-def has_full_lsa_coverage(handle) -> bool:
+def _has_full_lsa_coverage(handle) -> bool:
     """Whether every peer in ``handle``'s process group is LSA (Load/Store Accessible).
 
     The handle maps a peer's buffer only if this rank can reach it with memory loads and
@@ -57,6 +57,6 @@ def group_has_full_lsa_coverage(tensor: torch.Tensor, group: dist.ProcessGroup) 
     if cached is not None:
         return cached
     handle = symm_mem.rendezvous(tensor, group=group_name)
-    full_lsa = has_full_lsa_coverage(handle)
+    full_lsa = _has_full_lsa_coverage(handle)
     _GROUP_FULL_LSA[group_name] = full_lsa
     return full_lsa
