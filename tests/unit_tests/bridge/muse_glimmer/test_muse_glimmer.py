@@ -2,6 +2,8 @@
 
 # Adapted from https://github.com/NVIDIA-NeMo/Megatron-Bridge/blob/98c67c6336235e790d7cd3c5b48b58f8b57baf32/tests/unit_tests/models/muse_glimmer/test_muse_glimmer.py
 # Source license: Apache-2.0.
+# Glimmer 1.5 changes adapted under Apache-2.0 from
+# https://github.com/b8zhong/Megatron-Bridge/blob/7ec93daf3a741398b2b74901e3bfab01bd210b44/tests/unit_tests/models/muse_glimmer/test_muse_glimmer.py
 
 """Unit tests for the builder-backed Muse Glimmer implementation."""
 
@@ -36,6 +38,7 @@ from megatron.bridge.models.muse.muse_glimmer import (
 from megatron.bridge.models.muse.muse_glimmer.modeling.model import (
     MuseGlimmerVisionAttention,
     MuseGlimmerVisionModel,
+    MuseGlimmerVisionPatchEmbedder,
     get_muse_glimmer_hybrid_stack_spec,
 )
 from megatron.bridge.models.muse.muse_glimmer.muse_glimmer_bridge import (
@@ -137,6 +140,8 @@ def test_config_conversion_uses_model_config_path_only() -> None:
     assert model_config.num_query_groups == 2
     assert model_config.kv_channels == 8
     assert model_config.softmax_scale == pytest.approx(3.87 / math.sqrt(8))
+    assert model_config.transformer.qk_scale_factor is None
+    assert not model_config.transformer.fp32_logit_postprocessing
     assert model_config.window_size == (31, 0)
     assert model_config.window_attn_skip_freq == [True, True, True, False]
     assert model_config.no_rope_freq == [False, False, False, True]
@@ -291,7 +296,58 @@ def test_config_export_preserves_nested_muse_architecture() -> None:
     ]
     assert exported["text_config"]["layer_rope_theta"] == [500_000.0, 500_000.0, 500_000.0, 0]
     assert exported["vision_config"]["layer_types"][-1] == "full_attention"
+    assert exported["text_config"]["qk_scale_factor"] == 3.87
     assert exported["out_hidden_size"] == 64
+
+
+def test_glimmer_15_config_conversion() -> None:
+    # Released 1.5-30B config, with the shared 30B dimensions supplied by Transformers.
+    hf_config = MuseGlimmerConfig(
+        architectures=["MuseGlimmerForConditionalGeneration"],
+        dtype=torch.bfloat16,
+        text_config={
+            "max_position_embeddings": 1_048_576,
+            "pad_token_id": 200018,
+            "rope_parameters": {"rope_type": "default", "rope_theta": 500_000.0},
+        },
+        vision_config={
+            "use_ij_pos_encoding": True,
+            "video_compression_ratio": 4,
+            "rope_parameters": {"rope_type": "default", "rope_theta": 10_000.0},
+        },
+    )
+    bridge = MuseGlimmerBridge()
+    model_config = bridge.hf_config_to_model_config(hf_config)
+    assert model_config.softmax_scale == pytest.approx(1.0 / math.sqrt(128))
+    assert model_config.transformer.qk_scale_factor == 3.87
+    assert model_config.transformer.fp32_logit_postprocessing
+    assert not model_config.transformer.final_norm_zero_centered_gamma
+    assert bridge.megatron_to_hf_config(model_config)["text_config"]["qk_scale_factor"] == 3.87
+
+
+@pytest.mark.parametrize("use_ij", [True, False, None])
+def test_rectangular_patch_order_survives_conversion(use_ij: bool | None) -> None:
+    config = _tiny_hf_config().to_dict()
+    if use_ij is not None:
+        config["vision_config"].update(use_ij_pos_encoding=use_ij, video_compression_ratio=4)
+    bridge = MuseGlimmerBridge()
+    model_config = bridge.hf_config_to_model_config(MuseGlimmerConfig.from_dict(config))
+    restored = MuseGlimmerModelConfig.from_dict(model_config.as_dict())
+    exported = bridge.megatron_to_hf_config(restored)["vision_config"]
+    if use_ij is not None:
+        assert exported["use_ij_pos_encoding"] is use_ij
+        assert exported["video_compression_ratio"] == 4
+
+    embedder = MuseGlimmerVisionPatchEmbedder(restored.vision)
+    with torch.no_grad():
+        embedder.position_embedding_table.weight.copy_(torch.arange(16).view(16, 1))
+    result = embedder(torch.zeros(8, 24), torch.tensor([[1, 2, 4]]))
+    # A 2x4 grid averages adjacent rows of the 4x4 table. Legacy xy averages adjacent columns.
+    if use_ij is False:
+        expected = torch.arange(8) * 2 + 0.5
+    else:
+        expected = torch.tensor([2, 3, 4, 5, 10, 11, 12, 13]).float()
+    torch.testing.assert_close(result[:, 0], expected, atol=0, rtol=0)
 
 
 def test_full_head_gate_qkv_layout_round_trips() -> None:
@@ -445,14 +501,18 @@ def test_vision_layer_recomputation_is_training_only() -> None:
 
 
 @pytest.fixture(scope="module")
-def tiny_hybrid_model() -> Iterator[MuseGlimmerModel]:
+def tiny_hybrid_model(request: pytest.FixtureRequest) -> Iterator[MuseGlimmerModel]:
     from megatron.core import parallel_state
 
     # Under a launched run the process group and the model-parallel state belong to the
     # harness; tear down only what get_model() creates here.
     creates_process_group = not torch.distributed.is_initialized()
     creates_model_parallel = not parallel_state.is_initialized()
-    auto_bridge = AutoBridge.from_hf_config(_tiny_hf_config())
+    hf_config = _tiny_hf_config()
+    if getattr(request, "param", None) == "1.5":
+        hf_config.vision_config.use_ij_pos_encoding = True
+        hf_config.vision_config.video_compression_ratio = 4
+    auto_bridge = AutoBridge.from_hf_config(hf_config)
     model_config = auto_bridge.get_model_config()
     model_config.use_cpu_initialization = True
     model_config.transformer_impl = "local"
@@ -478,6 +538,35 @@ def tiny_hybrid_model() -> Iterator[MuseGlimmerModel]:
             parallel_state.destroy_model_parallel()
         if creates_process_group and torch.distributed.is_initialized():
             torch.distributed.destroy_process_group()
+
+
+@pytest.mark.parametrize("tiny_hybrid_model", ["1.5"], indirect=True)
+def test_query_gain_and_logit_postprocessing(tiny_hybrid_model: MuseGlimmerModel) -> None:
+    decoder = tiny_hybrid_model.decoder
+    assert decoder.final_norm.zero_centered_gamma is False
+    assert decoder.layers[0].input_layernorm.zero_centered_gamma is True
+    bridge = MuseGlimmerBridge()
+    bridge.hf_config = _tiny_hf_config()
+    bridge.hf_config.vision_config.use_ij_pos_encoding = True
+    mapping = bridge.mapping_registry().megatron_to_hf_lookup("decoder.final_norm.weight")
+    gain = torch.linspace(-0.2, 0.2, 64, dtype=torch.bfloat16)
+    loaded = mapping.hf_to_megatron(gain, decoder.final_norm)
+    torch.testing.assert_close(loaded, gain, rtol=0, atol=0)
+    exported = mapping.megatron_to_hf(loaded, decoder.final_norm)
+    torch.testing.assert_close(exported["model.language_model.norm.weight"], gain, rtol=0, atol=0)
+
+    attention = decoder.layers[0].self_attention
+    values = torch.arange(24, dtype=torch.bfloat16).view(3, 8)
+    normalized = torch.nn.functional.rms_norm(values, (8,), eps=attention.config.layernorm_epsilon)
+    torch.testing.assert_close(attention.q_layernorm(values), normalized * 3.87, rtol=0, atol=0)
+    torch.testing.assert_close(attention.k_layernorm(values), normalized, rtol=0, atol=0)
+
+    raw = torch.tensor([-12.0, -0.5, 0.5, 17.0], dtype=torch.bfloat16)
+    head = tiny_hybrid_model.output_layer
+    with patch.object(ColumnParallelLinear, "forward", return_value=(raw, None)):
+        output, _ = head(torch.zeros(1, 64))
+    expected = 20 * torch.tanh(raw.float() * head.config.output_multiplier / 20)
+    torch.testing.assert_close(output, expected, rtol=0, atol=0)
 
 
 def test_builder_constructs_native_hybrid_model_on_cpu(tiny_hybrid_model: MuseGlimmerModel) -> None:

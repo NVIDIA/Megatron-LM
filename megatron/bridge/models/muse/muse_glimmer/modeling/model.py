@@ -14,11 +14,14 @@
 
 # Adapted from https://github.com/NVIDIA-NeMo/Megatron-Bridge/blob/98c67c6336235e790d7cd3c5b48b58f8b57baf32/src/megatron/bridge/models/muse_glimmer/modeling_muse_glimmer.py
 # Source license: Apache-2.0.
+# Glimmer 1.5 changes adapted under Apache-2.0 from
+# https://github.com/b8zhong/Megatron-Bridge/blob/7ec93daf3a741398b2b74901e3bfab01bd210b44/src/megatron/bridge/models/muse_glimmer/modeling_muse_glimmer.py
 
 """Megatron modeling components for Muse Glimmer."""
 
 from __future__ import annotations
 
+import copy
 import functools
 from typing import TYPE_CHECKING, Any
 
@@ -32,6 +35,7 @@ from transformer_engine.pytorch import LayerNorm as TELayerNorm
 from megatron.bridge.models.gemma.modules import extend_instance
 from megatron.bridge.models.muse.muse_glimmer.muse_glimmer_config import (
     MuseGlimmerModelConfig,
+    MuseGlimmerTransformerConfig,
     MuseGlimmerVisionModelConfig,
 )
 from megatron.bridge.utils.common import (
@@ -78,11 +82,29 @@ class MuseSelfAttention(SelfAttention):
         )
 
 
+class _ScaledQueryNorm(nn.RMSNorm):
+    """Apply the query gain after normalization, before MCore rotates the queries."""
+
+    def __init__(self, head_dim: int, *, eps: float, scale: float) -> None:
+        super().__init__(head_dim, eps=eps, elementwise_affine=False)
+        self.scale = scale
+
+    def forward(self, input: Tensor) -> Tensor:
+        """Scale each normalized query in the activation dtype."""
+        return super().forward(input) * self.scale
+
+
 class MuseGlimmerSelfAttention(MuseSelfAttention):
     """Muse self-attention with Glimmer's residual-branch post norm."""
 
-    def __init__(self, config: TransformerConfig, *args: Any, **kwargs: Any) -> None:
+    def __init__(self, config: MuseGlimmerTransformerConfig, *args: Any, **kwargs: Any) -> None:
         super().__init__(config, *args, **kwargs)
+        if config.qk_scale_factor is not None:
+            self.q_layernorm = _ScaledQueryNorm(
+                self.hidden_size_per_attention_head,
+                eps=config.layernorm_epsilon,
+                scale=config.qk_scale_factor,
+            )
         self.post_layernorm = TENorm(
             config, config.hidden_size, eps=float(getattr(config, "post_norm_epsilon", 1e-8))
         )
@@ -115,12 +137,22 @@ class MuseGlimmerMLP(MLP):
         return self.post_layernorm(output), bias
 
 
-def get_muse_glimmer_hybrid_stack_spec(config: TransformerConfig) -> ModuleSpec:
+class _AbsoluteFinalNorm(TENorm):
+    """Use the checkpoint gain directly without changing the per-layer offset norms."""
+
+    def __new__(cls, config: TransformerConfig, hidden_size: int, eps: float) -> nn.Module:
+        norm_config = copy.copy(config)
+        norm_config.layernorm_zero_centered_gamma = False
+        return TENorm(norm_config, hidden_size, eps=eps)
+
+
+def get_muse_glimmer_hybrid_stack_spec(config: MuseGlimmerTransformerConfig) -> ModuleSpec:
     """Build the native Hybrid stack spec used by the Muse decoder."""
     backend = get_backend(config.transformer_impl)
     return ModuleSpec(
         module=HybridStack,
         submodules=HybridStackSubmodules(
+            final_norm=TENorm if config.final_norm_zero_centered_gamma else _AbsoluteFinalNorm,
             attention_layer=ModuleSpec(
                 module=TransformerLayer,
                 submodules=TransformerLayerSubmodules(
@@ -145,7 +177,7 @@ def get_muse_glimmer_hybrid_stack_spec(config: TransformerConfig) -> ModuleSpec:
                     ),
                     mlp_bda=get_bias_dropout_add,
                 ),
-            )
+            ),
         ),
     )
 
@@ -155,6 +187,8 @@ class MuseGlimmerOutputLayerMixin(nn.Module):
 
     def forward(self, *args: Any, **kwargs: Any) -> tuple[Tensor, Tensor | None]:
         output, bias = super().forward(*args, **kwargs)
+        if self.config.fp32_logit_postprocessing:
+            output = output.float()
         output = output * self.config.output_multiplier
         softcap = self.config.final_logit_softcapping
         if softcap:
@@ -287,11 +321,15 @@ class MuseGlimmerVisionPatchEmbedder(nn.Module):
             config.pos_emb_height * config.pos_emb_width, config.hidden_size
         )
         self.num_grid_per_side = config.pos_emb_height
+        self.use_ij_pos_encoding = config.use_ij_pos_encoding
 
     def forward(self, pixel_values: Tensor, grid_thw: Tensor) -> Tensor:
         embeddings = self.patch_embedding(
             pixel_values.to(self.patch_embedding.weight.dtype)
         ).reshape(pixel_values.shape[0], -1)
+        # Absent flags retain Bridge's raster order. Explicit xy grids swap the sampled axes only.
+        if self.use_ij_pos_encoding is False:
+            grid_thw = grid_thw[:, [0, 2, 1]]
         indices, weights = _bilinear_indices_and_weights(grid_thw, self.num_grid_per_side)
         position_embeddings = (self.position_embedding_table(indices) * weights[:, :, None]).sum(
             dim=0

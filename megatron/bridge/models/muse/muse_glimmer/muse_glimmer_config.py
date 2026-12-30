@@ -14,6 +14,8 @@
 
 # Adapted from https://github.com/NVIDIA-NeMo/Megatron-Bridge/blob/98c67c6336235e790d7cd3c5b48b58f8b57baf32/src/megatron/bridge/models/muse_glimmer/muse_glimmer_config.py
 # Source license: Apache-2.0.
+# Glimmer 1.5 changes adapted under Apache-2.0 from
+# https://github.com/b8zhong/Megatron-Bridge/blob/7ec93daf3a741398b2b74901e3bfab01bd210b44/src/megatron/bridge/models/muse_glimmer/muse_glimmer_config.py
 
 """Native HybridModel configuration objects for Muse Glimmer."""
 
@@ -34,6 +36,15 @@ class MuseGlimmerTransformerConfig(TransformerConfig):
     """Muse-specific decoder fields not represented by MCore's base config."""
 
     post_norm_epsilon: float = 1e-8
+    qk_scale_factor: float | None = None
+    """Query gain applied before RoPE. Older configs fold the gain into softmax_scale."""
+
+    fp32_logit_postprocessing: bool = False
+    """Apply the output multiplier and soft-cap in FP32."""
+
+    final_norm_zero_centered_gamma: bool = True
+    """Store the final RMSNorm gain as an offset from one."""
+
     output_multiplier: float = 0.19611613513818404
     final_logit_softcapping: float = 20.0
 
@@ -56,6 +67,11 @@ class MuseGlimmerVisionModelConfig:
     hidden_activation: str = "gelu"
     rotary_base: float = 10_000.0
     layer_types: list[str] = field(default_factory=list)
+    use_ij_pos_encoding: bool | None = None
+    """Select ij or xy coordinates for the learned patch table. None retains raster order."""
+
+    video_compression_ratio: int | None = None
+    """Preserve video compression metadata during checkpoint conversion."""
 
     @property
     def depth(self) -> int:
