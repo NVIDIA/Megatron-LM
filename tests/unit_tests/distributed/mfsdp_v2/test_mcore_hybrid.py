@@ -127,7 +127,7 @@ def _train(model, optimizer, steps=3, microbatches=1):
     return torch.stack(losses)
 
 
-@pytest.mark.parametrize("inner_strategy", ["optim_grads", "optim_grads_params"])
+@pytest.mark.parametrize("inner_strategy", ["optim", "optim_grads", "optim_grads_params"])
 @pytest.mark.parametrize("outer_strategy", ["no_shard", "optim"], ids=["hsdp", "hfsdp"])
 def test_hybrid_placements(model_parallel_cleanup, outer_strategy, inner_strategy):
     """Parameters and gradients expose the configured hybrid optimizer placements."""
@@ -169,6 +169,23 @@ def test_hybrid_placements(model_parallel_cleanup, outer_strategy, inner_strateg
     for parameter in graded:
         assert parameter.grad.device_mesh.mesh_dim_names == ("dp_outer", "dp_shard")
         assert parameter.grad.placements == (expected_outer, Shard(0))
+
+
+@pytest.mark.parametrize("outer_strategy", ["no_shard", "optim"], ids=["hsdp", "hfsdp"])
+def test_hybrid_zero1_matches_zero3_reference(model_parallel_cleanup, outer_strategy):
+    """Hybrid inner=optim (ZeRO-1) matches 1D ZeRO-3 losses across accumulated microbatches."""
+    config = _config()
+    Utils.initialize_model_parallel(1, 1, num_distributed_optimizer_instances=1)
+    model, optimizer = _build_model_and_optimizer(config, 1, "no_shard")
+    reference = _train(model, optimizer, microbatches=2)
+    del model, optimizer
+    destroy_model_parallel()
+
+    Utils.initialize_model_parallel(1, 1, num_distributed_optimizer_instances=2)
+    model, optimizer = _build_model_and_optimizer(config, 2, outer_strategy, inner_strategy="optim")
+    actual = _train(model, optimizer, microbatches=2)
+    assert torch.isfinite(reference).all()
+    torch.testing.assert_close(actual, reference, rtol=1e-2, atol=0)
 
 
 # CUDA 999 during NVLS setup: https://github.com/NVIDIA/Megatron-LM/issues/9572

@@ -555,6 +555,9 @@ class FsdpModule:
 
                 if context.gradient_finalization_mode is GradientFinalizationMode.REDUCE_INNER_ONLY:
                     continue
+                if group.inner_reduced_main_grad is not group.main_grad:
+                    with torch.cuda.stream(inner_reduction_stream):
+                        group.reduce_deferred_inner_gradients()
                 # Finalize the DP-outer reduction. When overlap is enabled its stream is
                 # distinct, so it overlaps the following group's DP-inner reduce; the
                 # persistent accumulator and its optimizer-layout view stay alive across
