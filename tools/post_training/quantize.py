@@ -211,7 +211,7 @@ def _add_quantize_options(group: argparse._ArgumentGroup) -> None:
         "--calib-dataset-path-or-name",
         type=str,
         default="nemotron-post-training-dataset-v2",
-        help="Calibration dataset name, local file (.jsonl/.json/.parquet), or local directory.",
+        help="Calibration dataset name, local .jsonl file, or local directory.",
     )
     group.add_argument(
         "--calib-max-sequence-length",
