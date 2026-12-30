@@ -559,6 +559,18 @@ KERNELS: Tuple[KernelEntry, ...] = (
         "forward/backward; BF16 atomic dprob explicitly rejects deterministic backward.",
     ),
     KernelEntry(
+        name="transformer_engine_nvfp4_fake_qat",
+        sources=("megatron/core/extensions/transformer_engine_nvfp4_fake_qat.py",),
+        tests=(
+            K + "test_te_wrappers.py",
+            "tests/unit_tests/extension/test_transformer_engine_nvfp4_qat.py",
+        ),
+        kind="external-lib",
+        notes="Env-var-gated NVFP4 fake-QAT weight quantization on TEGroupedLinear delegating to "
+        "cudnn.ops.nvfp4_qdq_forward / nvfp4_qdq_grouped_forward; replayed bit-exactly through "
+        "TEGroupedLinear forward and STE backward in test_te_wrappers.py.",
+    ),
+    KernelEntry(
         name="kitchen_extension",
         sources=("megatron/core/extensions/kitchen.py",),
         kind="te-wrapper",
