@@ -123,11 +123,21 @@ def run_fused_qk_topk(
     local_packed_cp_query_len: Optional[int] = None,
     packed_seq_params: Optional[PackedSeqParams] = None,
     cp_size: int = 1,
+    varlen_is_plain_causal: bool = False,
 ) -> Optional[Tuple[Tensor, Optional[Tensor]]]:
     """Optional fused indexer hook for backend-specific implementations."""
     fn = _resolve_fused_hook(config, "run_fused_qk_topk")
     if fn is None:
         return None
+    # Only forward a non-default scoring precision; "fp8" is validated to require the cuDNN
+    # backend, so other backends (e.g. tilelang) never receive this kwarg. Fall back to the
+    # "bf16" default when the config object does not expose the field.
+    scoring_precision = getattr(config, "dsa_indexer_scoring_precision", "bf16")
+    scoring_precision_kwargs = (
+        {"scoring_precision": scoring_precision} if scoring_precision != "bf16" else {}
+    )
+    if varlen_is_plain_causal and _get_dsa_kernel_backend(config) == "cudnn":
+        scoring_precision_kwargs["varlen_is_plain_causal"] = True
     result = fn(
         q=q,
         k=k,
@@ -144,6 +154,7 @@ def run_fused_qk_topk(
         local_packed_cp_query_len=local_packed_cp_query_len,
         packed_seq_params=packed_seq_params,
         cp_size=cp_size,
+        **scoring_precision_kwargs,
     )
     if result is None:
         _log_declined_hook(config, "run_fused_qk_topk", "backend returned None")
