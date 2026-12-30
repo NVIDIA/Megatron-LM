@@ -3,6 +3,7 @@
 """Unit tests for TELMHeadColumnParallelLinear and is_mxfp8_output_proj_active."""
 
 import functools
+import inspect
 from types import SimpleNamespace
 
 import pytest
@@ -18,10 +19,19 @@ from megatron.core.models.gpt.gpt_layer_specs import (
 from megatron.core.models.gpt.gpt_model import GPTModel, _cross_entropy_mxfp8_grad_format
 from megatron.core.process_groups_config import ProcessGroupCollection
 from megatron.core.tensor_parallel.random import model_parallel_cuda_manual_seed
+from megatron.core.transformer.enums import AttnBackend
 from megatron.core.transformer.transformer_config import TransformerConfig
 from tests.unit_tests.test_utilities import Utils
 
 _IS_BLACKWELL = torch.cuda.is_available() and (torch.cuda.get_device_properties(0).major >= 10)
+
+
+def _supports_shared_weight_cache():
+    if not HAVE_TE:
+        return False
+    from transformer_engine.pytorch import Linear
+
+    return "accumulate_wgrad_on_first_microbatch" in inspect.signature(Linear).parameters
 
 
 def _fake_config(*, fp8_output_proj=True, fp8=True, fp8_recipe="mxfp8", fp4=None):
@@ -250,6 +260,49 @@ class TestTELMHeadColumnParallelLinearFp4Forward:
     def teardown_method(self, method):
         Utils.destroy_model_parallel()
 
+    @pytest.mark.skipif(
+        not _supports_shared_weight_cache(), reason="Requires TE shared weight support"
+    )
+    def test_mtp_projection_cache_and_shared_gradient(self):
+        config = _lm_head_config(
+            fp4="e2m1",
+            mtp_num_layers=2,
+            mtp_output_layer_fp4=True,
+            gradient_accumulation_fusion=True,
+        )
+        head = TELMHeadColumnParallelLinear(
+            128, 256, config=config, init_method=torch.nn.init.normal_, bias=False
+        )
+        x = torch.randn(128, 128, device="cuda", dtype=torch.bfloat16, requires_grad=True)
+        project = functools.partial(head, is_mtp=True, runtime_gather_output=False)
+        head.weight.main_grad = torch.full_like(head.weight, float("nan"), dtype=torch.float32)
+        aux, _ = project(x)
+        main, _ = head(x)
+        assert head.fp8_meta["recipe"].mxfp8()
+        (linear,) = head.mtp_projection._view
+        assert linear.fp8_meta["recipe"].nvfp4()
+        assert linear.weight is head.weight
+        assert list(head.named_parameters()) == [("weight", head.weight)]
+        main.backward(torch.ones_like(main))
+        main_grad = head.weight.main_grad.clone()
+        assert torch.isfinite(main_grad).all()
+        assert main_grad.norm() > 0
+        # Leave half the vocabulary untouched by the auxiliary loss. Its main
+        # gradient must survive even on the first microbatch of the step.
+        dy = torch.ones_like(aux)
+        dy[:, 128:] = 0
+        aux.backward(dy)
+        assert torch.equal(head.weight.main_grad[128:], main_grad[128:])
+        assert not torch.equal(head.weight.main_grad[:128], main_grad[:128])
+
+        with torch.no_grad():
+            head.weight.zero_()
+            assert torch.equal(project(x)[0], aux)
+            # A teacher can use the main cache first in the next step.
+            head.is_first_microbatch = head.mtp_projection.is_first_microbatch = True
+            head(x)
+            assert not project(x)[0].count_nonzero()
+
     def test_fp4_matches_mxfp8_lm_head(self):
         heads = []
         for overrides in ({"fp8": "e4m3", "fp8_recipe": "mxfp8"}, {"fp4": "e2m1"}):
@@ -396,7 +449,9 @@ class TestCrossEntropyMxfp8Grad:
         Utils.destroy_model_parallel()
 
     @staticmethod
-    def _build(fp8, seq_len, cross_entropy_mxfp8_grad, mtp_num_layers=None, recipe_attrs=None):
+    def _build(
+        fp8, seq_len, cross_entropy_mxfp8_grad, mtp_num_layers=None, recipe_attrs=None, **overrides
+    ):
         model_parallel_cuda_manual_seed(123)
         torch.manual_seed(123)
         config = _ce_mxfp8_grad_config(
@@ -404,6 +459,7 @@ class TestCrossEntropyMxfp8Grad:
             cross_entropy_mxfp8_grad=cross_entropy_mxfp8_grad,
             mtp_num_layers=mtp_num_layers,
             fp8_recipe_attrs=recipe_attrs() if recipe_attrs else None,
+            **overrides,
         )
         layer_spec = get_gpt_layer_with_transformer_engine_spec()
         mtp_block_spec = (
@@ -475,6 +531,33 @@ class TestCrossEntropyMxfp8Grad:
         assert len(out[3]) == 1 and issubclass(out[3][0], MXFP8Tensor)
         for name, a, b in zip(("loss", "weight grad", "input grad"), out[:3], ref[:3]):
             assert torch.equal(a, b), name
+
+    @pytest.mark.skipif(
+        not _supports_shared_weight_cache(), reason="Requires TE shared weight support"
+    )
+    def test_mtp_projection_preserves_main_loss_and_checkpoint(self):
+        from transformer_engine.pytorch.tensor.mxfp8_tensor import MXFP8Tensor
+
+        kwargs = dict(
+            fp8=None,
+            seq_len=64,
+            mtp_num_layers=1,
+            fp4="e2m1",
+            cross_entropy_mxfp8_grad=True,
+            attention_backend=AttnBackend.unfused,
+        )
+        baseline = self._build(**kwargs)
+        mixed = self._build(**kwargs, mtp_output_layer_fp4=True)
+        mixed.load_state_dict(baseline.state_dict(), strict=True)
+        ids, labels = torch.randint(0, 256, (2, 2, 64), device="cuda")
+        ref = self._run(baseline, ids, labels)
+        loss, grad, _, types = self._run(mixed, ids, labels)
+        assert torch.equal(loss, ref[0])
+        assert torch.isfinite(grad).all()
+        assert len(types) == 2 and issubclass(types[0], MXFP8Tensor) and types[1] is torch.Tensor
+        assert mixed.state_dict().keys() == baseline.state_dict().keys()
+        mixed.set_is_first_microbatch()
+        assert mixed.output_layer.mtp_projection.is_first_microbatch
 
     def test_mtp_heads_get_mxfp8_grad(self):
         """The MTP heads share the LM head and its loss, so they get the MXFP8 gradient too."""
@@ -622,3 +705,20 @@ class TestCrossEntropyMxfp8GradRejectedByOtherModels:
     def test_rejects_flag(self, build):
         with pytest.raises(ValueError, match="requires GPTModel's MXFP8 LM head"):
             getattr(self, build)(_ce_mxfp8_grad_config())
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        {"fp4": None, "fp8_output_proj": False},
+        {"fp8_output_proj": False},
+        {"mtp_num_layers": 0},
+        {"mtp_loss_early_backward": True},
+        {"mtp_detach_heads": True},
+    ],
+)
+def test_invalid_mtp_projection_config(overrides):
+    options = dict(fp4="e2m1", mtp_num_layers=1, mtp_output_layer_fp4=True)
+    options.update(overrides)
+    with pytest.raises(ValueError, match="mtp_output_layer_fp4"):
+        _lm_head_config(**options)

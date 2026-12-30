@@ -226,6 +226,8 @@ class HybridModel(LanguageModule, GraphableMegatronModule):
         ):
             config = type(config).from_config(config)
         super().__init__(config=config, pg_collection=pg_collection)
+        if getattr(self.config, "mtp_output_layer_fp4", False):
+            raise ValueError("mtp_output_layer_fp4 requires GPTModel's TE output layer")
         if self.config.cross_entropy_mxfp8_grad:
             # Only GPTModel builds the MXFP8 LM head that takes an MXFP8 logits gradient.
             raise ValueError(

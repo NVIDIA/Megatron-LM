@@ -1319,7 +1319,13 @@ def process_mtp_loss(
         ``correct``/``total`` are None when not training. All [s, b, v] allocations for
         one head lives here so ``mtp_loss_early_backward`` can run and release it as a unit.
         """
-        mtp_logits, _ = output_layer(head_hidden, weight=output_weight, runtime_gather_output=False)
+        # The distillation teacher above always uses the main projection.
+        projection_kwargs = (
+            {"is_mtp": True} if getattr(config, "mtp_output_layer_fp4", False) else {}
+        )
+        mtp_logits, _ = output_layer(
+            head_hidden, weight=output_weight, runtime_gather_output=False, **projection_kwargs
+        )
         if scale_logits_fn is not None:
             mtp_logits = scale_logits_fn(mtp_logits)
         if is_observing_tensor("mtp_logits"):

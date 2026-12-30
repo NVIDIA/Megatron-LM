@@ -392,7 +392,7 @@ class GPTModel(LanguageModule, GraphableMegatronModule):
             ):
                 # The cross entropy returns the gradient of the logits in MXFP8, in the format
                 # the LM head's recipe uses for gradients, and the MXFP8 LM head uses it without
-                # quantizing. The MTP heads share this output layer and loss, so they get it too.
+                # quantizing. An NVFP4 auxiliary head opts out when computing its loss.
                 grad_fp8_format = _cross_entropy_mxfp8_grad_format(config)
                 if (
                     "grad_fp8_format"
@@ -899,7 +899,11 @@ class GPTModel(LanguageModule, GraphableMegatronModule):
                     output_layer=self.output_layer,
                     output_weight=output_weight,
                     is_training=self.training,
-                    compute_language_model_loss=self.compute_language_model_loss,
+                    compute_language_model_loss=(
+                        functools.partial(self.compute_language_model_loss, unquantized_grad=True)
+                        if self.config.mtp_output_layer_fp4 and self.config.cross_entropy_mxfp8_grad
+                        else self.compute_language_model_loss
+                    ),
                     config=self.config,
                     cp_group=self.pg_collection.cp,
                     tp_group=self.tp_group,
