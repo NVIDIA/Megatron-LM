@@ -19,8 +19,6 @@ from megatron.core.dist_checkpointing.mapping import ShardedStateDict
 from megatron.core.dist_checkpointing.utils import replace_prefix_for_sharding
 from megatron.core.enums import Fp8Recipe
 from megatron.core.extensions.transformer_engine import TENorm
-from megatron.core.fp4_utils import get_fp4_context
-from megatron.core.fp8_utils import get_fp8_context
 from megatron.core.inference.contexts import BaseInferenceContext
 from megatron.core.inference.utils import InferenceMode
 from megatron.core.models.hybrid.hybrid_layer_allocation import (
@@ -33,10 +31,13 @@ from megatron.core.models.hybrid.layers.hybrid_hyper_connection import HyperConn
 from megatron.core.models.hybrid.shortcut_block import (
     ShortcutMoEBlock,
     group_layers_into_shortcut_blocks,
+    shortcut_layer_groups,
 )
 from megatron.core.ops.ssm.context_parallel.chunkwise import build_packed_sequence_cp_metadata
 from megatron.core.packed_seq_params import PackedSeqParams, resolve_cp_group
 from megatron.core.process_groups_config import ProcessGroupCollection
+from megatron.core.quantization.context import get_quantization_context
+from megatron.core.quantization.utils import is_quantization_enabled
 from megatron.core.recompute import checkpointed_forward
 from megatron.core.tensor_observation import observe_layer_residuals
 from megatron.core.tensor_parallel.random import CheckpointWithoutOutputManager
@@ -155,6 +156,7 @@ class HybridStack(MegatronModule, LayerInterface):
         layer_config_list: Sequence[TransformerConfig] | None = None,
         boundary_layout: CPLayout | None = None,
         schedule_group_sizes: Sequence[int] | None = None,
+        preceding_shortcut_pairs: int = 0,
     ) -> None:
         """
         Args:
@@ -242,22 +244,30 @@ class HybridStack(MegatronModule, LayerInterface):
         self._chunkwise_cp_layers: set[int] = set()
         self._direct_custom_layers: set[int] = set()
         required_cp_layouts = {self.boundary_layout}
+        # Match the eventual module hierarchy before weight initialization. Physical
+        # layer numbers still drive scheduling and quantization contexts.
+        layer_paths = []
+        if self.config.moe_shortcut_connection:
+            offset = pp_layer_offset - preceding_shortcut_pairs
+            for index, (_, paired) in enumerate(shortcut_layer_groups(layer_config_list), offset):
+                if paired:
+                    layer_paths.extend((f"{index}.compute_layer", f"{index}.moe_layer"))
+                else:
+                    layer_paths.append(str(index))
+
         # Build layers from the pre-selected segment
         self.layers = nn.ModuleList()
         for i, layer_config in enumerate(self.layer_config_list):
             if layer_utils.uses_chunkwise_cp(layer_config):
                 self._chunkwise_cp_layers.add(i)
             layer_number = i + 1 + pp_layer_offset
-            if layer_config.fp8:
-                quant_init_context = get_fp8_context(
-                    layer_config, i + pp_layer_offset, is_init=True
-                )
-            elif layer_config.fp4:
-                quant_init_context = get_fp4_context(
-                    layer_config, i + pp_layer_offset, is_init=True
-                )
-            else:
-                quant_init_context = nullcontext()
+            # Global, pipeline-aware name shared by every layer type, so per-module recipes and
+            # finish_init() see the same name for this layer on every pipeline stage.
+            path = layer_paths[i] if layer_paths else i + pp_layer_offset
+            layer_name = f"{name}.layers.{path}" if name is not None else None
+            quant_init_context = get_quantization_context(
+                layer_config, i + pp_layer_offset, is_init=True
+            )
             with quant_init_context:
                 custom_layer_type = custom_layer_types[i]
                 if custom_layer_type is not None:
@@ -268,7 +278,7 @@ class HybridStack(MegatronModule, LayerInterface):
                         pp_layer_offset=pp_layer_offset,
                         is_mtp_layer=is_mtp_layer,
                         mtp_layer_number=mtp_layer_number,
-                        name=(name + f".layers.{i}") if name is not None else None,
+                        name=layer_name,
                     )
                     if (
                         layer.config is not layer_config
@@ -288,7 +298,7 @@ class HybridStack(MegatronModule, LayerInterface):
                         pp_layer_offset=pp_layer_offset,
                         pg_collection=pg_collection,
                         is_mtp_layer=is_mtp_layer,
-                        name=(name + f".layers.{i}") if name is not None else None,
+                        name=layer_name,
                     )
                 elif type(layer_config) is layer_utils.AttentionLayerConfig:
                     self._assert_submodule_configured(submodules, "attention_layer")
@@ -300,7 +310,7 @@ class HybridStack(MegatronModule, LayerInterface):
                         is_mtp_layer=is_mtp_layer,
                         add_layer_offset=False,
                         pp_layer_offset=pp_layer_offset,
-                        name=(name + f".layers.{i}") if name is not None else None,
+                        name=layer_name,
                     )
                 elif type(layer_config) is layer_utils.DSALayerConfig:
                     self._assert_submodule_configured(submodules, "dsa_layer")
@@ -312,7 +322,7 @@ class HybridStack(MegatronModule, LayerInterface):
                         is_mtp_layer=is_mtp_layer,
                         add_layer_offset=False,
                         pp_layer_offset=pp_layer_offset,
-                        name=(name + f".layers.{i}") if name is not None else None,
+                        name=layer_name,
                     )
                 elif type(layer_config) is layer_utils.CSALayerConfig:
                     csa_layer_spec_name = (
@@ -328,7 +338,7 @@ class HybridStack(MegatronModule, LayerInterface):
                         is_mtp_layer=is_mtp_layer,
                         add_layer_offset=False,
                         pp_layer_offset=pp_layer_offset,
-                        name=(name + f".layers.{i}") if name is not None else None,
+                        name=layer_name,
                     )
                 elif type(layer_config) is layer_utils.MLALayerConfig:
                     mla_layer_spec_name = (
@@ -346,7 +356,7 @@ class HybridStack(MegatronModule, LayerInterface):
                         is_mtp_layer=is_mtp_layer,
                         add_layer_offset=False,
                         pp_layer_offset=pp_layer_offset,
-                        name=(name + f".layers.{i}") if name is not None else None,
+                        name=layer_name,
                     )
                 elif type(layer_config) is layer_utils.MLPLayerConfig:
                     self._assert_submodule_configured(submodules, "mlp_layer")
@@ -357,7 +367,7 @@ class HybridStack(MegatronModule, LayerInterface):
                         pg_collection=pg_collection,
                         is_mtp_layer=is_mtp_layer,
                         add_layer_offset=False,
-                        name=(name + f".layers.{i}") if name is not None else None,
+                        name=layer_name,
                     )
                 elif type(layer_config) is layer_utils.MoELayerConfig:
                     self._assert_submodule_configured(submodules, "moe_layer")
@@ -369,7 +379,7 @@ class HybridStack(MegatronModule, LayerInterface):
                         is_mtp_layer=is_mtp_layer,
                         add_layer_offset=False,
                         hash_moe_layer_threshold=hash_moe_layer_threshold,
-                        name=(name + f".layers.{i}") if name is not None else None,
+                        name=layer_name,
                     )
                 elif type(layer_config) is layer_utils.GDNLayerConfig:
                     gdn_layer_spec_name = (
@@ -388,7 +398,7 @@ class HybridStack(MegatronModule, LayerInterface):
                         # Set to False as we do not want to change offset.
                         add_layer_offset=False,
                         pp_layer_offset=pp_layer_offset,
-                        name=(name + f".layers.{i}") if name is not None else None,
+                        name=layer_name,
                     )
                 elif type(layer_config) is layer_utils.KDALayerConfig:
                     self._assert_submodule_configured(submodules, "kda_layer")
@@ -401,7 +411,7 @@ class HybridStack(MegatronModule, LayerInterface):
                         # Set to False as we do not want to change offset.
                         add_layer_offset=False,
                         pp_layer_offset=pp_layer_offset,
-                        name=(name + f".layers.{i}") if name is not None else None,
+                        name=layer_name,
                     )
                 else:
                     raise ValueError(
@@ -616,10 +626,10 @@ class HybridStack(MegatronModule, LayerInterface):
         self, config: TransformerConfig, layer_number: int
     ) -> AbstractContextManager:
         """Apply HybridStack's precision policy to the physical layer."""
-        if self.config.fp8 and self.config.fp8_recipe != Fp8Recipe.delayed:
-            return get_fp8_context(config, layer_number)
-        if self.config.fp4 is not None:
-            return get_fp4_context(config, layer_number)
+        if is_quantization_enabled(self.config) and not (
+            self.config.fp8 and self.config.fp8_recipe == Fp8Recipe.delayed
+        ):
+            return get_quantization_context(config, layer_number)
         return nullcontext()
 
     def _prepare_layer_inputs(
@@ -832,8 +842,14 @@ class HybridStack(MegatronModule, LayerInterface):
         # if we are using other fp8 recipes, then the context manager enter&exit are free
         # we can wrap fp8_context within the for loop over layers, so that we can fine-grained
         # control which layer will be fp8 or bf16
-        use_outer_fp8_context = self.config.fp8 and self.config.fp8_recipe == Fp8Recipe.delayed
-        outer_fp8_context = get_fp8_context(self.config) if use_outer_fp8_context else nullcontext()
+        use_outer_quantization_context = (
+            self.config.fp8 and self.config.fp8_recipe == Fp8Recipe.delayed
+        )
+        outer_quantization_context = (
+            get_quantization_context(self.config)
+            if use_outer_quantization_context
+            else nullcontext()
+        )
 
         use_mhc_recompute = (
             self.training
@@ -869,7 +885,7 @@ class HybridStack(MegatronModule, LayerInterface):
             packed_sequence_cp_metadata=packed_sequence_cp_metadata,
             recompute=RecomputeInputs(residual_stream_plan=residual_stream_plan),
         )
-        with outer_fp8_context:
+        with outer_quantization_context:
             if self.config.recompute_granularity == "full" and self.training:
                 if inference_context is not None:
                     raise ValueError(
