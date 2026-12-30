@@ -31,6 +31,7 @@ from megatron.core.ssm.gated_delta_net.common import (
     get_parameter_local_cp,
 )
 from megatron.core.ssm.kda_layer_config import KDALayerConfig
+from megatron.core.ssm.ops.kda.backends import select_kda_recurrence
 from megatron.core.transformer.attention import QKVLayout
 from megatron.core.transformer.attention_output_gate import apply_attention_output_gate
 from megatron.core.transformer.identity_op import IdentityOp
@@ -42,12 +43,11 @@ from megatron.core.utils import deprecate_inference_params, nvtx_range_pop, nvtx
 
 try:
     from fla.modules.fused_norm_gate import rms_norm_gated
-    from fla.ops.kda import chunk_kda
 
-    # KDA also relies on the shared FLA convolution, normalization, and CP helpers.
+    # The recurrence backend is imported only after config selection. Importing
+    # FLA's KDA backend here would load TileLang/TVM even when cuDNN is selected.
     HAVE_FLA_KDA = HAVE_FLA
 except ImportError:  # pragma: no cover
-    chunk_kda = None
     HAVE_FLA_KDA = False
 
 try:
@@ -132,7 +132,8 @@ class KimiDeltaAttention(_GDNBase):
             config.validate_kda()
         if not HAVE_FLA or not HAVE_FLA_KDA:  # pragma: no cover
             raise ImportError(
-                "FLA KDA is not installed. Install flash-linear-attention with KDA support."
+                "KDA preprocessing requires the Flash Linear Attention convolution and "
+                "normalization helpers. Install flash-linear-attention with KDA support."
             )
         if config.gdn_pre_gated_delta_rule_fusion and fused_streamed_pre_kda is None:
             raise ImportError(
@@ -370,7 +371,7 @@ class KimiDeltaAttention(_GDNBase):
         self.dt_bias_dim = self.qk_dim_local_tp
         self.a_log_dim = self.num_k_heads_local_tp
         self.gate_params_dtype = torch.float32
-        self.gated_delta_rule = chunk_kda
+        self.gated_delta_rule = select_kda_recurrence(self.config.kda_backend)
 
     def _get_in_proj_qkv_layout(self) -> QKVLayout:
         """Describe KDA's rank-major packed input projection for Muon splitting."""

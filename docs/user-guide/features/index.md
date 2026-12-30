@@ -13,6 +13,7 @@ Guides for Megatron Core training and inference features.
 
 - [CUDA Graph](cuda_graph.md)
 - [Fine-Grained Activation Offloading](fine_grained_activation_offloading.md)
+- [Kimi Delta Attention Backends](kda-backends.md)
 - [Low-Precision Training Guide](low_precision_training.md)
 - [Mixture of Experts](moe.md)
 - [Megatron-FSDP](megatron_fsdp.md)
