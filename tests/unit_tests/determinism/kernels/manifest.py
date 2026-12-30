@@ -1270,6 +1270,7 @@ KERNELS: Tuple[KernelEntry, ...] = (
             K + "test_te_wrappers.py",
             K + "test_runtime_cp_attention.py",
             R + 'test_mla_replay.py',
+            "tests/unit_tests/transformer/experimental_attention_variant/test_absorbed_mla.py",
         ),
         kind="dispatch",
         notes="Calls the Triton MLA YaRN RoPE kernels (fused_apply_mla_rope_for_q / _kv, replayed in "
@@ -1288,8 +1289,10 @@ KERNELS: Tuple[KernelEntry, ...] = (
         "batch-invariant mode decode-only steps skip FlashMLA for the unabsorbed varlen kernel "
         "with one KV split; TestMLALatentCacheDecode in "
         "tests/unit_tests/transformer/test_multi_latent_attention.py checks that path bitwise "
-        "across co-batches and against a prefill. The TE FusedMLAQUpProj GEMM path and "
-        "mxfp8_quantize_only are not replayed.",
+        "across co-batches and against a prefill. test_absorbed_mla.py covers quantized Q "
+        "up-projection and RoPE selective recompute with exact output and parameter-gradient "
+        "parity across FP8/FP4 recipes and SBHD/THD layouts. The TE FusedMLAQUpProj GEMM path "
+        "and mxfp8_quantize_only are not replayed.",
     ),
     KernelEntry(
         name="dsa_indexer_weights_projection",
