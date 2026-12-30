@@ -88,15 +88,8 @@ class FsdpModule:
         owned_parameters = _collect_owned_parameters(self)
         if grad_scale <= 0:
             raise ValueError(f"grad_scale must be positive, got {grad_scale}.")
-        all_planes_in_backward = schedule_policy.all_planes_in_backward_parameters
-        if unknown := sorted(all_planes_in_backward - owned_parameters.keys()):
-            raise ValueError(
-                f"all_planes_in_backward_parameters names parameters this module does not own: "
-                f"{unknown}."
-            )
         parameter_groups = []
-        groups_with_all_planes_in_backward = []
-        for group_parameters in _group_parameters(owned_parameters, all_planes_in_backward):
+        for group_parameters in _group_parameters(owned_parameters):
             first_parameter = next(iter(group_parameters.values()))
             group_dtype = effective_dtype(first_parameter)
             parameter_groups.append(
@@ -118,11 +111,7 @@ class FsdpModule:
                     shard_layout=shard_layout,
                 )
             )
-            groups_with_all_planes_in_backward.append(
-                not all_planes_in_backward.isdisjoint(group_parameters)
-            )
         self._parameter_groups = tuple(parameter_groups)
-        self._groups_with_all_planes_in_backward = tuple(groups_with_all_planes_in_backward)
         # The state-dict safety hook is registered unconditionally. It is still
         # required to keep loading a state dict safe when ``schedule_policy.register_hooks`` is
         # False (i.e. execution hooks are disabled), so it must not be turned off
@@ -345,26 +334,14 @@ class FsdpModule:
             if phase is Phase.BACKWARD and self._schedule_policy.unshard_all_planes_in_backward:
                 gather_phase = None
             with torch.cuda.stream(self.context.allgather_stream):
-                for group, all_planes_in_backward in zip(
-                    self._parameter_groups, self._groups_with_all_planes_in_backward
-                ):
-                    group.unshard_parameters(
-                        None
-                        if gather_phase is Phase.BACKWARD and all_planes_in_backward
-                        else gather_phase
-                    )
+                for group in self._parameter_groups:
+                    group.unshard_parameters(gather_phase)
 
             if not wait:
                 return
             with torch.cuda.stream(self.context.current_stream()):
-                for group, all_planes_in_backward in zip(
-                    self._parameter_groups, self._groups_with_all_planes_in_backward
-                ):
-                    group.wait_for_unshard(
-                        None
-                        if gather_phase is Phase.BACKWARD and all_planes_in_backward
-                        else gather_phase
-                    )
+                for group in self._parameter_groups:
+                    group.wait_for_unshard(phase)
 
     def _prefetch_parameter_groups(self, order: ExecutionOrder, prefetch_size: int | None) -> None:
         """Prefetch weights for future hooks in this pass."""
@@ -684,12 +661,10 @@ def _collect_owned_parameters(root_module: nn.Module) -> dict[str, nn.Parameter]
     return parameters
 
 
-def _group_parameters(
-    parameters: dict[str, nn.Parameter], all_planes_in_backward: frozenset[str] = frozenset()
-) -> list[dict[str, nn.Parameter]]:
-    grouped: dict[tuple[torch.dtype, bool, bool], dict[str, nn.Parameter]] = {}
+def _group_parameters(parameters: dict[str, nn.Parameter]) -> list[dict[str, nn.Parameter]]:
+    grouped: dict[tuple[torch.dtype, bool], dict[str, nn.Parameter]] = {}
     for name, parameter in parameters.items():
-        key = (effective_dtype(parameter), parameter.requires_grad, name in all_planes_in_backward)
+        key = (effective_dtype(parameter), parameter.requires_grad)
         grouped.setdefault(key, {})[name] = parameter
     return [grouped[key] for key in grouped]
 

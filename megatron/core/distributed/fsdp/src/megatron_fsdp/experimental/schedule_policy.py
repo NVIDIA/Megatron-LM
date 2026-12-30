@@ -35,19 +35,12 @@ class SchedulePolicy:
             re-entering this module's forward hooks, e.g. a checkpointed submodule.
             Otherwise, backward unshards gather only columnwise planes, and the
             recomputation fails in Transformer Engine.
-        all_planes_in_backward_parameters: Names of parameters, relative to the module, whose
-            backward unshards gather MXFP8 rowwise planes along with columnwise ones. They form
-            their own parameter groups, so the module's other MXFP8 weights still gather only
-            columnwise planes in backward. Use it when a backward reads both orientations of
-            some weights, e.g. to recompute a projection, and only the transpose of others.
-            ``unshard_all_planes_in_backward`` applies to every parameter.
     """
 
     forward_prefetch_size: int | None = None
     backward_prefetch_size: int | None = None
     register_hooks: bool = True
     unshard_all_planes_in_backward: bool = False
-    all_planes_in_backward_parameters: frozenset[str] = frozenset()
 
     def __post_init__(self) -> None:
         """Validate non-negative prefetch budgets."""
