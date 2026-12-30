@@ -207,24 +207,26 @@ def test_cerno_hard_cutover_contract():
     build_script = Path(".gitlab/scripts/build.sh").read_text()
 
     assert pipeline["variables"]["CERNO_CONFIG"] == ".gitlab/cerno.yml"
-    assert config["report_artifacts"] == {}
-    assert config["error_extraction"]["resolution_configs"] == {}
+    assert not config.get("report_artifacts")
+    assert not config.get("error_extraction", {}).get("resolution_configs")
     assert triage.count("cerno-linear") == 3
     assert triage.count("cerno-notify") == 2
-    assert triage.count('--config "${CERNO_CONFIG}"') == 3
+    assert triage.count('--config "${CERNO_CONFIG}"') == 4
     assert '"cerno @ git+${CI_SERVER_URL}/dl/nemo/cerno.git@${CERNO_COMMIT}"' in dockerfile
     assert "id=CERNO_TOKEN" in dockerfile
     assert "/run/secrets/CERNO_TOKEN" in dockerfile
     assert "--secret id=CERNO_TOKEN,env=PAT" in build_script
 
 
-def test_linear_write_assigns_new_issues_to_scheduled_oncall():
+def test_linear_write_resolves_assignee_from_cerno_config_or_oncall():
     triage = yaml.safe_load(Path(".gitlab/stages/06.triage.yml").read_text())
     script = "\n".join(triage["triage:linear_write"]["script"])
 
-    assert "resolve_oncall_assignee.py" in script
+    resolver, writer = script.split("cerno-linear write")
+    assert "resolve_oncall_assignee.py" in resolver
+    assert '--config "${CERNO_CONFIG}"' in resolver
     assert "--schedule-file .github/oncall_schedule.json" in script
-    assert '--assignee "${ONCALL_ASSIGNEE}"' in script
+    assert '--assignee "${LINEAR_ASSIGNEE}"' in writer
 
 
 def test_notification_rules_use_expected_pipeline_sources():
@@ -448,6 +450,152 @@ def test_build_linear_reports_groups_matching_failures(monkeypatch):
     digest.assert_called_once()
 
 
+def _failure_reports(*cases):
+    jobs = {}
+    reports = {}
+    for job_id, (recipe, gpu, report) in enumerate(cases, 1):
+        jobs.setdefault(gpu, []).append({"config_name": recipe, "id": job_id, "status": "failed"})
+        reports[job_id] = report
+    return linear_ci.build_pipeline_reports(
+        123,
+        "nightly",
+        [(f"functional:run_dev_dgx_{gpu}", 101, group) for gpu, group in jobs.items()],
+        reports.get,
+        "https://ci.example.com",
+    )
+
+
+def test_explicit_checks_group_by_family_variant_and_failed_metrics(monkeypatch):
+    _mock_llm_reporting(monkeypatch)
+    loss = {"error_subtype": "AssertionError: The following metrics failed: lm loss"}
+    both = {
+        "category": "Python Error",
+        "excerpt": (
+            "APPROXIMATE test for metric mem-allocated-bytes: PASSED\n"
+            "FAILED test_regular_pipeline - AssertionError: The following metrics failed: "
+            "lm loss, num-zeros, num-zeros"
+        ),
+    }
+    reverse = {"error_subtype": "AssertionError: The following metrics failed: num-zeros, lm loss"}
+    logprobs = {
+        "error_type": "Python Error",
+        "error_subtype": "-1.11444 vs -13.61868",
+        "excerpt": (
+            '    f"Logprobs length mismatch: {length}"\n'
+            "E    AssertionError: Logprobs differ at index 63: -1.11444 vs -13.61868"
+        ),
+    }
+    token = {"error_subtype": "AssertionError: Token mismatch:"}
+    summaries, report = _failure_reports(
+        ("bert_mcore_tp1", "h100", both),
+        ("bert_mcore_tp2", "h100", reverse),
+        ("bert_mcore_tp1", "gb200", both),
+        ("gpt3_mcore_tp1", "h100", both),
+        ("gpt3_mcore_tp2", "h100", loss),
+        ("gpt_dynamic_inference_tp1", "h100", logprobs),
+        ("gpt_dynamic_inference_tp2", "h100", token),
+    )
+    buckets = report["buckets"]
+    assert len({bucket["label"] for bucket in buckets}) == len(buckets) == 6
+    assert summaries["modules"][linear_ci.LINEAR_MODULE]["failed"] == 7
+    grouped = next(bucket for bucket in buckets if len(bucket["tests"]) == 2)
+    assert grouped["category"] == "Golden Value Mismatch"
+    assert (
+        grouped["rationale"]
+        == "bert_mcore on dev-dgx-h100: Golden comparison failed for lm loss, num-zeros"
+    )
+    assert {t["name"] for t in grouped["tests"]} == {
+        "bert_mcore_tp1@dev-dgx-h100",
+        "bert_mcore_tp2@dev-dgx-h100",
+    }
+    inference = [b for b in buckets if b["category"] == "Inference Mismatch"]
+    assert {b["rationale"].split(": ")[-1] for b in inference} == {
+        "Logprob values differ",
+        "Token IDs differ",
+    }
+
+
+def test_resume_and_two_sided_timing_checks_are_not_golden_loss_regressions(monkeypatch):
+    _mock_llm_reporting(monkeypatch)
+    assertion = "AssertionError: The following metrics failed: lm loss"
+    resume = {
+        "error_subtype": assertion,
+        "excerpt": f"FAILED test_resume.py::test_resume_checkpoint_pipeline - {assertion}",
+    }
+    timing = {
+        "error_subtype": "AssertionError: Iteration time 0.8 s not within 15% of golden value ~1 s."
+    }
+    _, report = _failure_reports(
+        ("gpt3_mcore_tp1", "h100", {"error_subtype": assertion}),
+        ("gpt3_mcore_tp2", "h100", resume),
+        ("gpt_grpo_tp4", "h100", timing),
+    )
+    assert {b["category"] for b in report["buckets"]} == {
+        "Golden Value Mismatch",
+        "Checkpoint Resume Mismatch",
+        "Performance Mismatch",
+    }
+
+
+def test_perf_buckets_distinguish_baseline_refresh_from_regression(monkeypatch):
+    _mock_llm_reporting(monkeypatch)
+    faster = {
+        "category": "Golden Value Regression",
+        "excerpt": (
+            "FAIL throughput_tok_per_sec  measured= 82  baseline= 68  delta=+21%  ceiling= 81 "
+            "(improvement too large — refresh baseline)\nREGRESSION: outside tolerance\n"
+            + "NCCL WARN\n" * 200
+        ),
+    }
+    slower = {
+        "category": "Golden Value Regression",
+        "excerpt": (
+            "PASS p99_latency_ms measured= 5  baseline= 5  delta=+0%  ceiling= 6\n"
+            "FAIL throughput_tok_per_sec measured= 83  baseline= 100  delta=-17%  floor= 90\n"
+            "FAIL tpot_ms_per_tok measured= 24  baseline= 20  delta=+20%  ceiling= 22"
+        ),
+    }
+    _, report = _failure_reports(
+        ("gpt_16b_perf", "gb200", faster),
+        ("hybrid_2b_perf", "gb200", faster),
+        ("hybrid_2b_perf", "h100", slower),
+    )
+    assert sorted(b["category"] for b in report["buckets"]) == [
+        "Golden Value Improvement",
+        "Golden Value Improvement",
+        "Performance Regression",
+    ]
+    improvement = next(b for b in report["buckets"] if b["category"] == "Golden Value Improvement")
+    assert "improvement too large" in improvement["sample_excerpt"]
+    assert "NCCL WARN" not in improvement["sample_excerpt"]
+    regression = next(b for b in report["buckets"] if b["category"] == "Performance Regression")
+    assert "throughput_tok_per_sec below floor" in regression["rationale"]
+    assert "tpot_ms_per_tok above ceiling" in regression["rationale"]
+    assert "p99" not in regression["rationale"]
+
+
+def test_configured_assertion_does_not_override_unrelated_errors(monkeypatch, tmp_path):
+    _mock_llm_reporting(monkeypatch)
+    config = tmp_path / "custom.yml"
+    config.write_text(
+        "modules:\n  megatron_lm:\n    failure_bucketing:\n      assertions:\n"
+        "        Output Mismatch:\n          'Different output:': Output differs\n"
+    )
+    monkeypatch.setenv("CERNO_CONFIG", str(config))
+    assertion = {"excerpt": "AssertionError: Different output: 113 vs 314"}
+    oom = {**assertion, "category": "CUDA OOM", "error_subtype": "torch.OutOfMemoryError"}
+    _, report = _failure_reports(("a", "h100", assertion), ("b", "h100", oom))
+    assert {b["category"]: b["tests"][0]["job_url"] for b in report["buckets"]} == {
+        "Output Mismatch": "https://ci.example.com/-/jobs/1",
+        "CUDA OOM": "https://ci.example.com/-/jobs/2",
+    }
+
+    # Partial bucketing must still prevent reconciliation from closing live issues.
+    monkeypatch.setattr(linear_ci.summarizer, "_subcategorize", lambda _: (None, "formatter"))
+    _, report = _failure_reports(("a", "h100", assertion), ("b", "h100", oom))
+    assert report["bucketing_failed"] and not report["buckets"]
+
+
 def test_allow_failure_without_report_is_not_counted_as_passed(monkeypatch):
     _mock_llm_reporting(monkeypatch)
     pipeline_jobs = [
@@ -516,26 +664,16 @@ def test_triage_config_selects_megatron_and_enables_write_actions():
     linear_write = pytest.importorskip("cerno.linear.linear_write")
     config = Path(".gitlab/cerno.yml")
 
-    assert linear_status.modules_for_regex("^megatron-lm$", config) == [
-        (
-            linear_ci.LINEAR_MODULE,
-            {
-                "build_module": "megatron-lm",
-                "channel_id_env": "MCORE_SLACK_CHANNEL_ID",
-                "reconcile_proposal": True,
-                "team_key": "MCORE",
-                "project_template": "MCore CI Testing",
-                "linear_issue_status": "Need Triage",
-                "enable_linear_open": True,
-                "enable_linear_modify": True,
-                "enable_linear_close": True,
-            },
-        )
-    ]
+    [(module, settings)] = linear_status.modules_for_regex("^megatron-lm$", config)
+    assert module == linear_ci.LINEAR_MODULE
+    assert settings["team_key"] == "MCORE"
+    assert linear_status.project_name(settings) == "MCore CI Testing"
+    assert settings["channel_id_env"] == "MCORE_SLACK_CHANNEL_ID"
+    assert settings["reconcile_proposal"]
     assert linear_write.write_gates(config) == {
         linear_ci.LINEAR_MODULE: {"open": True, "modify": True, "close": True}
     }
-    assert linear_write.issue_statuses(config) == {linear_ci.LINEAR_MODULE: "Need Triage"}
+    assert linear_write.issue_statuses(config) == {linear_ci.LINEAR_MODULE: "Need triage"}
 
 
 def test_slack_followup_uses_upstream_detailed_and_execution_summaries():
