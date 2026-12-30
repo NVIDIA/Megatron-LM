@@ -458,9 +458,6 @@ def convert_checkpoint(
         rank0_echo("[SWiGLU] Disabled (no --swiglu or --swiglu-modules specified).")
 
     # --- Auto-detect MTP from checkpoint keys ---
-    # GDN sub-keys are kept un-merged; handle_gdn_in_state_dict() in
-    # fsdp_dtensor_checkpoint.py wraps each sub-tensor with correct TP metadata
-    # at runtime.
     all_keys = list(state_dict.keys())
     _detected = []
 

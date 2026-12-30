@@ -16,14 +16,13 @@
 
 Tests cover:
   1. Per-TransformerLayer gated_linear_unit check in handle_swiglu_in_state_dict
-  2. GDN fused projection splitting in handle_gdn_in_state_dict
-  3. Helper functions: get_expert_index_from_key, flatten_state_dict, etc.
-  4. Global pipeline-parallel layer indices in model and optimizer checkpoint keys
+  2. Helper functions: get_expert_index_from_key, flatten_state_dict, etc.
+  3. Global pipeline-parallel layer indices in model and optimizer checkpoint keys
 
-Note: handle_swiglu_in_state_dict and handle_gdn_in_state_dict require
-HAVE_MEGATRON_FSDP=True and a real distributed environment with DTensors.
-We test their internal helper logic (is_swiglu_key, _key_in_glu_layer,
-_match_gdn_key) by extracting the logic into standalone testable units.
+Note: handle_swiglu_in_state_dict requires HAVE_MEGATRON_FSDP=True and a
+real distributed environment with DTensors. We test its internal helper logic
+(is_swiglu_key, _key_in_glu_layer) by extracting the logic into standalone
+testable units.
 For the checkpoint_inspector.py conversion functions, we test the
 non-distributed components: SWiGLU key detection, SWiGLU regex splitting,
 MTP key renaming, and --swiglu-modules prefix filtering.
@@ -78,7 +77,7 @@ pytestmark = pytest.mark.single_rank
 
 
 # ============================================================================
-# Test the slice/path helpers shared by the SwiGLU, GDN and MLA handlers
+# Test the slice/path helpers shared by the SwiGLU and MLA handlers
 # ============================================================================
 class TestSharedSliceHelpers:
     """These three are used by every fused-parameter handler, so pin their semantics."""
@@ -564,128 +563,13 @@ class TestKeyInGluLayer:
         assert self._strip_wrappers("module.module.model.x") == "x"
 
 
-# ============================================================================
-# Test GDN key matching logic
-# ============================================================================
-class TestGDNKeyMatching:
-    """Test the _match_gdn_key logic from handle_gdn_in_state_dict.
-
-    GDN modules have fused projections that need to be split:
-      in_proj.weight -> 6-way (query, key, value, z, beta, alpha)
-      conv1d.weight  -> 3-way (query, key, value)
-      conv1d.bias    -> 3-way (query, key, value)
-    """
-
-    GDN_IN_PROJ_NAMES = ["query", "key", "value", "z", "beta", "alpha"]
-    GDN_CONV1D_NAMES = ["query", "key", "value"]
-
-    @staticmethod
-    def _strip_wrappers(path):
-        parts = path.split('.')
-        while parts and parts[0] in ('module', 'model'):
-            parts = parts[1:]
-        return '.'.join(parts)
-
-    @classmethod
-    def _match_gdn_key(cls, key, gdn_info):
-        """Standalone version of _match_gdn_key from handle_gdn_in_state_dict."""
-        norm = cls._strip_wrappers(key)
-        for gdn_path, info in gdn_info.items():
-            if not norm.startswith(gdn_path + '.'):
-                continue
-            rel = norm[len(gdn_path) + 1 :]
-            if rel == 'in_proj.weight':
-                return info['in_proj_sizes'], cls.GDN_IN_PROJ_NAMES, 0
-            if rel in ('conv1d.weight', 'conv1d.bias'):
-                return info['conv1d_sizes'], cls.GDN_CONV1D_NAMES, 0
-        return None
-
-    def _make_gdn_info(self, qk_dim=64, v_dim=128, num_value_heads=4, tp=1):
-        return {
-            'in_proj_sizes': [
-                qk_dim // tp,
-                qk_dim // tp,
-                v_dim // tp,
-                v_dim // tp,
-                num_value_heads // tp,
-                num_value_heads // tp,
-            ],
-            'conv1d_sizes': [qk_dim // tp, qk_dim // tp, v_dim // tp],
-        }
-
-    def test_in_proj_weight_matched(self):
-        gdn_info = {"language_model.decoder.layers.0.self_attention.gdn": self._make_gdn_info()}
-        key = "module.language_model.decoder.layers.0.self_attention.gdn.in_proj.weight"
-        result = self._match_gdn_key(key, gdn_info)
-        assert result is not None
-        sizes, names, dim = result
-        assert names == self.GDN_IN_PROJ_NAMES
-        assert len(sizes) == 6
-        assert dim == 0
-
-    def test_conv1d_weight_matched(self):
-        gdn_info = {"language_model.decoder.layers.0.self_attention.gdn": self._make_gdn_info()}
-        key = "module.language_model.decoder.layers.0.self_attention.gdn.conv1d.weight"
-        result = self._match_gdn_key(key, gdn_info)
-        assert result is not None
-        sizes, names, dim = result
-        assert names == self.GDN_CONV1D_NAMES
-        assert len(sizes) == 3
-
-    def test_conv1d_bias_matched(self):
-        gdn_info = {"language_model.decoder.layers.0.self_attention.gdn": self._make_gdn_info()}
-        key = "module.language_model.decoder.layers.0.self_attention.gdn.conv1d.bias"
-        result = self._match_gdn_key(key, gdn_info)
-        assert result is not None
-        sizes, names, dim = result
-        assert names == self.GDN_CONV1D_NAMES
-
-    def test_non_gdn_key_not_matched(self):
-        gdn_info = {"language_model.decoder.layers.0.self_attention.gdn": self._make_gdn_info()}
-        key = "module.language_model.decoder.layers.0.mlp.linear_fc1.weight"
-        assert self._match_gdn_key(key, gdn_info) is None
-
-    def test_other_gdn_subkey_not_matched(self):
-        """Only in_proj.weight and conv1d.weight/bias should be matched, not e.g. gate.weight."""
-        gdn_info = {"language_model.decoder.layers.0.self_attention.gdn": self._make_gdn_info()}
-        key = "module.language_model.decoder.layers.0.self_attention.gdn.gate.weight"
-        assert self._match_gdn_key(key, gdn_info) is None
-
-    def test_empty_gdn_info_matches_nothing(self):
-        key = "module.language_model.decoder.layers.0.self_attention.gdn.in_proj.weight"
-        assert self._match_gdn_key(key, {}) is None
-
-    def test_multiple_gdn_layers(self):
-        gdn_info = {
-            "language_model.decoder.layers.0.self_attention.gdn": self._make_gdn_info(qk_dim=64),
-            "language_model.decoder.layers.1.self_attention.gdn": self._make_gdn_info(qk_dim=128),
-        }
-        key0 = "module.language_model.decoder.layers.0.self_attention.gdn.in_proj.weight"
-        key1 = "module.language_model.decoder.layers.1.self_attention.gdn.in_proj.weight"
-        r0 = self._match_gdn_key(key0, gdn_info)
-        r1 = self._match_gdn_key(key1, gdn_info)
-        assert r0 is not None and r1 is not None
-        assert r0[0][0] == 64  # layer 0 qk_dim
-        assert r1[0][0] == 128  # layer 1 qk_dim
-
-    def test_tp_affects_split_sizes(self):
-        gdn_info_tp1 = {"gdn": self._make_gdn_info(qk_dim=64, v_dim=128, num_value_heads=4, tp=1)}
-        gdn_info_tp2 = {"gdn": self._make_gdn_info(qk_dim=64, v_dim=128, num_value_heads=4, tp=2)}
-        key = "module.gdn.in_proj.weight"
-        r1 = self._match_gdn_key(key, gdn_info_tp1)
-        r2 = self._match_gdn_key(key, gdn_info_tp2)
-        # TP=2 should halve the split sizes
-        assert r1[0][0] == 64 and r2[0][0] == 32
-        assert r1[0][2] == 128 and r2[0][2] == 64
-
-
 class TestGDNFSDPTensorParallelMetadata:
-    """Regression coverage for GDN conv1d FSDP checkpoint splitting.
+    """Regression coverage for GDN conv1d tensor-parallel metadata.
 
     GDN conv1d parameters are manually annotated with the legacy Megatron
-    tensor-parallel attrs.  The GDN FSDP splitter copies those attrs to meta
-    tensors before calling make_fsdp_dtensor, so the FSDP utility must still
-    recognize them as tensor-parallel.
+    tensor-parallel attrs. Copying those attrs to another tensor, such as a
+    meta tensor passed to make_fsdp_dtensor, must keep them recognized as
+    tensor-parallel by the FSDP utilities.
     """
 
     def test_legacy_tp_attrs_are_recognized_after_copy(self):
@@ -706,46 +590,6 @@ class TestGDNFSDPTensorParallelMetadata:
         assert get_mcore_tensor_parallel_partition_dim(source) is None
         assert not is_mcore_tensor_model_parallel(source)
         assert is_mcore_tensor_parallel_duplicated(source)
-
-
-# ============================================================================
-# Test GDN state dict key generation after splitting
-# ============================================================================
-class TestGDNStateDictKeySplitting:
-    """Test that after GDN splitting, the correct sub-keys are generated."""
-
-    GDN_IN_PROJ_NAMES = ["query", "key", "value", "z", "beta", "alpha"]
-    GDN_CONV1D_NAMES = ["query", "key", "value"]
-
-    @staticmethod
-    def _generate_split_keys(key, names):
-        """Mirrors the key generation in handle_gdn_in_state_dict."""
-        return [f"{key}.{sub_name}" for sub_name in names]
-
-    def test_in_proj_generates_6_keys(self):
-        base = "module.language_model.decoder.layers.0.self_attention.gdn.in_proj.weight"
-        keys = self._generate_split_keys(base, self.GDN_IN_PROJ_NAMES)
-        assert len(keys) == 6
-        assert keys[0].endswith(".in_proj.weight.query")
-        assert keys[1].endswith(".in_proj.weight.key")
-        assert keys[2].endswith(".in_proj.weight.value")
-        assert keys[3].endswith(".in_proj.weight.z")
-        assert keys[4].endswith(".in_proj.weight.beta")
-        assert keys[5].endswith(".in_proj.weight.alpha")
-
-    def test_conv1d_weight_generates_3_keys(self):
-        base = "module.language_model.decoder.layers.0.self_attention.gdn.conv1d.weight"
-        keys = self._generate_split_keys(base, self.GDN_CONV1D_NAMES)
-        assert len(keys) == 3
-        assert keys[0].endswith(".conv1d.weight.query")
-        assert keys[1].endswith(".conv1d.weight.key")
-        assert keys[2].endswith(".conv1d.weight.value")
-
-    def test_conv1d_bias_generates_3_keys(self):
-        base = "module.language_model.decoder.layers.0.self_attention.gdn.conv1d.bias"
-        keys = self._generate_split_keys(base, self.GDN_CONV1D_NAMES)
-        assert len(keys) == 3
-        assert all(".conv1d.bias." in k for k in keys)
 
 
 # ============================================================================
