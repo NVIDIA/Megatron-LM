@@ -67,32 +67,31 @@ def _squared_relu_kernel(
     clamp_scale,
     CLAMP: tl.constexpr,
     BLOCK_N: tl.constexpr,
-    NUM_BLOCKS: tl.constexpr,  # grid size (fixed for CG)
+    NUM_BLOCKS: tl.constexpr,  # row-axis grid size (fixed for CG)
     ZERO_PADDING: tl.constexpr,
 ):
     """Squared ReLU that skips rows beyond n_used and alignment-padding rows (perm_map == -1).
 
-    Grid: fixed NUM_BLOCKS CTAs, each iterating over multiple rows.
-    n_used_ptr gates how many rows are processed — required for CUDA graph compatibility.
+    Grid: fixed (NUM_BLOCKS, ceil(N / BLOCK_N)) CTAs so each CTA owns one column tile
+    and iterates over strided rows, exposing column parallelism when n_used is small
+    while remaining CUDA-graph compatible.
     MXFP8 quantization and grouped GEMM do not receive ``perm_map``. ZERO_PADDING
     therefore materializes neutral values for dummy rows inside each expert segment.
     """
-    pid = tl.program_id(0)
+    pid_m = tl.program_id(0)
+    pid_n = tl.program_id(1)
     n_used = tl.load(n_used_ptr)
-    if pid >= n_used:
+    if pid_m >= n_used:
         return
-    for row in tl.range(pid, tl.minimum(n_used, max_rows), NUM_BLOCKS):
+    o = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
+    m = o < N
+    for row in tl.range(pid_m, tl.minimum(n_used, max_rows), NUM_BLOCKS):
         if tl.load(src_idx_ptr + row) >= 0:
-            for n in tl.range(0, N, BLOCK_N):
-                o = n + tl.arange(0, BLOCK_N)
-                m = o < N
-                x = tl.load(input_ptr + row.to(tl.int64) * N + o, mask=m).to(tl.float32)
-                r = _clamped_relu(x, clamp_scale, CLAMP)
-                tl.store(output_ptr + row.to(tl.int64) * N + o, (r * r).to(tl.bfloat16), mask=m)
+            x = tl.load(input_ptr + row.to(tl.int64) * N + o, mask=m).to(tl.float32)
+            r = _clamped_relu(x, clamp_scale, CLAMP)
+            tl.store(output_ptr + row.to(tl.int64) * N + o, (r * r).to(tl.bfloat16), mask=m)
         elif ZERO_PADDING:
-            for n in tl.range(0, N, BLOCK_N):
-                o = n + tl.arange(0, BLOCK_N)
-                tl.store(output_ptr + row.to(tl.int64) * N + o, 0.0, mask=o < N)
+            tl.store(output_ptr + row.to(tl.int64) * N + o, 0.0, mask=m)
 
 
 def padded_squared_relu(
@@ -117,8 +116,9 @@ def padded_squared_relu(
     M, N = x.shape
     out = torch.empty(M, N, dtype=x.dtype, device=x.device)
     BLOCK_N = min(triton.next_power_of_2(N), 1024)
-    NUM_BLOCKS = min(M, 512)
-    _squared_relu_kernel[(NUM_BLOCKS,)](
+    num_col_blocks = _ceil_div(N, BLOCK_N)
+    NUM_BLOCKS = min(M, max(1, 1024 // num_col_blocks))
+    _squared_relu_kernel[(NUM_BLOCKS, num_col_blocks)](
         x,
         out,
         permutation_map,
@@ -149,28 +149,26 @@ def _swiglu_kernel(
     """SwiGLU: SiLU(gate) * up, skipping rows beyond n_used and padding rows (perm_map == -1).
 
     Input row width is 2N: gate = first N cols, up = last N cols (megatron chunk convention).
-    Output row width is N. Fixed NUM_BLOCKS CTAs iterating rows -> CUDA-graph compatible.
+    Output row width is N. Fixed (NUM_BLOCKS, ceil(N / BLOCK_N)) CTAs -> CUDA-graph compatible.
     MXFP8 quantization and grouped GEMM do not receive ``perm_map``. ZERO_PADDING
     therefore materializes neutral values for dummy rows inside each expert segment.
     """
-    pid = tl.program_id(0)
+    pid_m = tl.program_id(0)
+    pid_n = tl.program_id(1)
     n_used = tl.load(n_used_ptr)
-    if pid >= n_used:
+    if pid_m >= n_used:
         return
     two_N = 2 * N
-    for row in tl.range(pid, tl.minimum(n_used, max_rows), NUM_BLOCKS):
+    o = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
+    m = o < N
+    for row in tl.range(pid_m, tl.minimum(n_used, max_rows), NUM_BLOCKS):
         if tl.load(src_idx_ptr + row) >= 0:
-            for n in tl.range(0, N, BLOCK_N):
-                o = n + tl.arange(0, BLOCK_N)
-                m = o < N
-                gate = tl.load(input_ptr + row.to(tl.int64) * two_N + o, mask=m).to(tl.float32)
-                up = tl.load(input_ptr + row.to(tl.int64) * two_N + N + o, mask=m).to(tl.float32)
-                silu = gate * tl.sigmoid(gate)
-                tl.store(output_ptr + row.to(tl.int64) * N + o, (silu * up).to(tl.bfloat16), mask=m)
+            gate = tl.load(input_ptr + row.to(tl.int64) * two_N + o, mask=m).to(tl.float32)
+            up = tl.load(input_ptr + row.to(tl.int64) * two_N + N + o, mask=m).to(tl.float32)
+            silu = gate * tl.sigmoid(gate)
+            tl.store(output_ptr + row.to(tl.int64) * N + o, (silu * up).to(tl.bfloat16), mask=m)
         elif ZERO_PADDING:
-            for n in tl.range(0, N, BLOCK_N):
-                o = n + tl.arange(0, BLOCK_N)
-                tl.store(output_ptr + row.to(tl.int64) * N + o, 0.0, mask=o < N)
+            tl.store(output_ptr + row.to(tl.int64) * N + o, 0.0, mask=m)
 
 
 def padded_swiglu(
@@ -196,8 +194,9 @@ def padded_swiglu(
     N = two_N // 2
     out = torch.empty(M, N, dtype=x.dtype, device=x.device)
     BLOCK_N = min(triton.next_power_of_2(N), 1024)
-    NUM_BLOCKS = min(M, 512)
-    _swiglu_kernel[(NUM_BLOCKS,)](
+    num_col_blocks = _ceil_div(N, BLOCK_N)
+    NUM_BLOCKS = min(M, max(1, 1024 // num_col_blocks))
+    _swiglu_kernel[(NUM_BLOCKS, num_col_blocks)](
         x,
         out,
         permutation_map,
@@ -219,26 +218,26 @@ def _silu_mul_bounded_kernel(
     N,  # output width (input row width is 2N)
     max_rows,
     BLOCK_N: tl.constexpr,
-    NUM_BLOCKS: tl.constexpr,  # grid size (fixed for CG)
+    NUM_BLOCKS: tl.constexpr,  # row-axis grid size (fixed for CG)
 ):
     """SiLU(gate) * up on the first n_rows rows; rows beyond are left untouched.
 
     For the flat token-major FC1 layout (no permutation map): rows [0, n_rows) are
-    live. n_rows is a device scalar, so the fixed grid stays CUDA-graph compatible.
+    live. n_rows is a device scalar, so the fixed 2D grid stays CUDA-graph compatible.
     """
-    pid = tl.program_id(0)
+    pid_m = tl.program_id(0)
+    pid_n = tl.program_id(1)
     n_rows = tl.load(n_rows_ptr)
-    if pid >= n_rows:
+    if pid_m >= n_rows:
         return
     two_N = 2 * N
-    for row in tl.range(pid, tl.minimum(n_rows, max_rows), NUM_BLOCKS):
-        for n in tl.range(0, N, BLOCK_N):
-            o = n + tl.arange(0, BLOCK_N)
-            m = o < N
-            gate = tl.load(input_ptr + row.to(tl.int64) * two_N + o, mask=m).to(tl.float32)
-            up = tl.load(input_ptr + row.to(tl.int64) * two_N + N + o, mask=m).to(tl.float32)
-            silu = gate * tl.sigmoid(gate)
-            tl.store(output_ptr + row.to(tl.int64) * N + o, (silu * up).to(tl.bfloat16), mask=m)
+    o = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
+    m = o < N
+    for row in tl.range(pid_m, tl.minimum(n_rows, max_rows), NUM_BLOCKS):
+        gate = tl.load(input_ptr + row.to(tl.int64) * two_N + o, mask=m).to(tl.float32)
+        up = tl.load(input_ptr + row.to(tl.int64) * two_N + N + o, mask=m).to(tl.float32)
+        silu = gate * tl.sigmoid(gate)
+        tl.store(output_ptr + row.to(tl.int64) * N + o, (silu * up).to(tl.bfloat16), mask=m)
 
 
 def bounded_silu_mul(x: torch.Tensor, n_rows: torch.Tensor) -> torch.Tensor:
@@ -256,8 +255,9 @@ def bounded_silu_mul(x: torch.Tensor, n_rows: torch.Tensor) -> torch.Tensor:
     N = two_N // 2
     out = torch.empty(M, N, dtype=x.dtype, device=x.device)
     BLOCK_N = min(triton.next_power_of_2(N), 1024)
-    NUM_BLOCKS = min(M, 512)
-    _silu_mul_bounded_kernel[(NUM_BLOCKS,)](
+    num_col_blocks = _ceil_div(N, BLOCK_N)
+    NUM_BLOCKS = min(M, max(1, 1024 // num_col_blocks))
+    _silu_mul_bounded_kernel[(NUM_BLOCKS, num_col_blocks)](
         x, out, n_rows, N, M, BLOCK_N=BLOCK_N, NUM_BLOCKS=NUM_BLOCKS
     )
     return out
