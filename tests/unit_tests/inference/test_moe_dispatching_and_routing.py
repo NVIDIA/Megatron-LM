@@ -1520,7 +1520,8 @@ class TestNVLSAllGatherVDispatcher:
         assert evidence["expert"][0]["route_rows"] >= expected_total
         assert evidence["combine"][0]["local_output_rows"] == expected_local_rows
 
-    def test_nvls_cuda_graph_replay_masks_changed_zero_rank_work(self):
+    @pytest.mark.parametrize("batch_invariant", [True, False], ids=["ordered", "triton"])
+    def test_nvls_cuda_graph_replay_masks_changed_zero_rank_work(self, batch_invariant):
         from megatron.core.models.gpt.moe_module_specs import get_inference_optimized_moe_spec
         from megatron.core.parallel_state import get_expert_model_parallel_group
         from megatron.core.transformer.custom_layers.batch_invariant_kernels import (
@@ -1539,7 +1540,7 @@ class TestNVLSAllGatherVDispatcher:
             expert_model_parallel_size=Utils.world_size,
             inference_grouped_gemm_backend="vllm",
             inference_moe_token_dispatcher_type="nvls",
-            batch_invariant_mode=True,
+            batch_invariant_mode=batch_invariant,
             batch_invariant_backend="te_native",
             attention_backend=AttnBackend.flash,
             flash_attention_version=4,
@@ -1558,6 +1559,9 @@ class TestNVLSAllGatherVDispatcher:
         reference = get_inference_optimized_moe_spec()(config=config).cuda().eval()
         reference.load_state_dict(layer.state_dict())
         dispatcher = layer._inference_token_dispatcher
+        # In the Triton case the reference plays the first layer of each forward.
+        # It syncs metadata; the graph reuses that layout like the subsequent layers.
+        dispatcher._runs_metadata_sync = batch_invariant
         fixed_rows = 8
         rank = torch.distributed.get_rank()
         live_count = torch.zeros(1, dtype=torch.int32, device="cuda")
@@ -1590,14 +1594,14 @@ class TestNVLSAllGatherVDispatcher:
         with (
             torch.no_grad(),
             InferenceMode.active(),
-            set_batch_invariant_mode(True, backend="te_native"),
+            set_batch_invariant_mode(batch_invariant, backend="te_native"),
         ):
             warmup = torch.cuda.Stream()
             warmup.wait_stream(torch.cuda.current_stream())
             with torch.cuda.stream(warmup):
                 for _ in range(3):
-                    layer(static_hidden)
                     reference(static_hidden)
+                    layer(static_hidden)
             torch.cuda.current_stream().wait_stream(warmup)
 
             graph = torch.cuda.CUDAGraph()
@@ -1620,6 +1624,11 @@ class TestNVLSAllGatherVDispatcher:
                     peer_routes = routed[peer * fixed_rows : (peer + 1) * fixed_rows]
                     assert torch.all(peer_routes[:peer_count] >= 0)
                     assert torch.all(peer_routes[peer_count:] == -1)
+                    if not batch_invariant:
+                        # The dispatcher's index mask alone would leave nonzero scores.
+                        scores = dispatcher._symm_agv_probs["tensor"]
+                        start = peer * fixed_rows
+                        assert torch.all(scores[start + peer_count : start + fixed_rows] == 0)
 
         assert scenario_counts[0][0] == 0 and sum(scenario_counts[0]) > 0
 

@@ -57,6 +57,8 @@ def _sigmoid_topk_kernel(
     APPLY_SCALING: tl.constexpr,
     BLOCK_T: tl.constexpr,
     USE_PDL: tl.constexpr = False,
+    real_token_count_ptr=None,
+    row_offset=0,
 ):
     """Top-k of sigmoid(logits) + bias, probabilities from sigmoid(logits).
 
@@ -71,6 +73,16 @@ def _sigmoid_topk_kernel(
     """
     if USE_PDL:
         gdc_wait()
+    if real_token_count_ptr is not None:
+        tl.static_assert(BLOCK_T == 1)
+        row = tl.program_id(0)
+        if row_offset + row >= tl.load(real_token_count_ptr):
+            # Overwrite every route, including slots that were live on the last replay.
+            slots = tl.arange(0, TOPK_POW2)
+            offsets = row.to(tl.int64) * TOPK + slots
+            tl.store(indices_ptr + offsets, -1, mask=slots < TOPK)
+            tl.store(probs_ptr + offsets, 0.0, mask=slots < TOPK)
+            return
     rows = tl.program_id(0) * BLOCK_T + tl.arange(0, BLOCK_T)
     cols = tl.arange(0, EXPERTS_POW2)
     row_mask = rows < num_tokens
@@ -153,6 +165,7 @@ def sigmoid_topk_routing(
     scaling_factor: Optional[float] = None,
     block_tokens: Optional[int] = None,
     batch_invariant: bool = False,
+    routing_padding: Optional[tuple[torch.Tensor, int]] = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Dense sigmoid top-k routing with an expert bias.
 
@@ -175,6 +188,10 @@ def sigmoid_topk_routing(
             more or up to 128 experts, and four otherwise.
         batch_invariant: keep the launch configuration independent of the number of
             tokens, so each row's probabilities and indices do not depend on the batch.
+        routing_padding: optional (device count of real tokens before sequence
+            parallel sharding, SP rank). Single-row CTAs skip selection for padding
+            and emit zero probabilities and -1 indices. The dispatcher still masks
+            padding for all layouts, including CTAs spanning multiple rows.
 
     Returns:
         probs [num_tokens, topk] fp32 and top_indices [num_tokens, topk] int64.
@@ -202,6 +219,11 @@ def sigmoid_topk_routing(
     indices = torch.empty(num_tokens, topk, dtype=torch.int64, device=logits.device)
     if num_tokens == 0:
         return probs, indices
+    real_count, sp_rank = None, 0
+    if routing_padding is not None and block_tokens == 1:
+        real_count, sp_rank = routing_padding
+        assert real_count.numel() == 1 and real_count.dtype == torch.int32
+        assert real_count.device == logits.device and sp_rank >= 0
     _sigmoid_topk_kernel[(triton.cdiv(num_tokens, block_tokens),)](
         logits,
         expert_bias,
@@ -217,6 +239,8 @@ def sigmoid_topk_routing(
         USE_TL_TOPK=topk >= 8 and hasattr(tl, "topk"),
         APPLY_SCALING=bool(scaling_factor),
         BLOCK_T=block_tokens,
+        real_token_count_ptr=real_count,
+        row_offset=sp_rank * num_tokens,
         num_warps=num_warps,
         **pdl_kwargs(),
     )

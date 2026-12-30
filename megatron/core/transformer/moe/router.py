@@ -1725,6 +1725,7 @@ class InferenceTopKRouter(TopKRouter):
         input: torch.Tensor,
         padding_mask: Optional[torch.Tensor] = None,
         input_ids: Optional[torch.Tensor] = None,
+        routing_padding: Optional[tuple[torch.Tensor, int]] = None,
     ):
         logits = self.gating(input)
 
@@ -1756,6 +1757,7 @@ class InferenceTopKRouter(TopKRouter):
                 self.expert_bias.float(),
                 self.topk,
                 self.config.moe_router_topk_scaling_factor,
+                routing_padding=routing_padding,
             )
         probs, top_indices = routing(
             logits,
@@ -1784,6 +1786,7 @@ class InferenceTopKRouter(TopKRouter):
         padding_mask: Optional[torch.Tensor] = None,
         input_ids: Optional[torch.Tensor] = None,
         packed_seq_params: Optional[PackedSeqParams] = None,
+        routing_padding: Optional[tuple[torch.Tensor, int]] = None,
     ):
         """Simplified forward pass for inference - returns dense tensors only.
 
@@ -1791,6 +1794,7 @@ class InferenceTopKRouter(TopKRouter):
             input (torch.Tensor): Input tensor of shape [seq_length, bsz, hidden_size].
             padding_mask (torch.Tensor, optional): Not used in inference.
             input_ids (torch.Tensor, optional): Token IDs used by hash routing.
+            routing_padding: Optional (real token count tensor, SP rank) for NVLS routing.
 
         Returns:
             Tuple[torch.Tensor, torch.Tensor]:
@@ -1803,4 +1807,4 @@ class InferenceTopKRouter(TopKRouter):
                 input, padding_mask, input_ids, packed_seq_params=packed_seq_params
             )
 
-        return self._forward(input, padding_mask, input_ids)
+        return self._forward(input, padding_mask, input_ids, routing_padding)
