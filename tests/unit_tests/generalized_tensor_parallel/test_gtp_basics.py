@@ -1977,6 +1977,7 @@ class TestGTPBufferReuse:
                             expected[id(weight)].add_(mean.chunk(4)[rank])
                             grads.append(grad)
                         weights[0].finalize_group_grads(grads)
+                gtp_module.wait_for_gtp_grad_reduction_on_current_stream()
                 torch.cuda.synchronize()
                 for layer in layers:
                     for weights in layer:
