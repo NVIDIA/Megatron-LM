@@ -30,7 +30,7 @@ from .layout import GlobalLayout, Shape, non_leading_numel
 from .mesh_utils import barrier_channel
 from .placement import BlockAtomic, ShardLayout, TensorAtomic
 from .range import Range, intersect_ranges
-from .symm_mem_utils import is_group_lsa
+from .symm_mem_utils import group_has_full_lsa_coverage
 from .uneven_all_gather import symmetric_all_gather
 from .uneven_reduce_scatter import symmetric_reduce_scatter
 
@@ -559,16 +559,16 @@ class DBuffer:
             group = self.mesh.get_group(axis)
             if self.layout.has_equal_shard_sizes:
                 # Symmetric-memory registration is scoped to the collective's process
-                # group, so rendezvous both buffers on LSA-covered mesh axes.
-                if out.is_symmetric_memory and is_group_lsa(group, out.local_buffer.device):
+                # group, so rendezvous both buffers on the all-gather's mesh axis.
+                if out.is_symmetric_memory:
                     out.rendezvous(axis)
-                if inp.is_symmetric_memory and is_group_lsa(group, inp.local_buffer.device):
+                if inp.is_symmetric_memory:
                     inp.rendezvous(axis)
                 dist.all_gather_into_tensor(
                     output_tensor=view.local_buffer, input_tensor=inp.local_buffer, group=group
                 )
             else:
-                if out.is_symmetric_memory and is_group_lsa(group, out.local_buffer.device):
+                if out.is_symmetric_memory and group_has_full_lsa_coverage(out.local_buffer, group):
                     symmetric_all_gather(
                         inp.local_buffer,
                         out.local_buffer,
@@ -614,22 +614,26 @@ class DBuffer:
         _validate_placements(placements)
         out = self._create_or_validate_out(out, placements=placements)
         group = self.mesh.get_group(axis)
-        symmetric = self.is_symmetric_memory and is_group_lsa(group, self.local_buffer.device)
         reduce_op = _get_reduce_op(partial_placement)
-        # Symmetric-memory reduce-scatters sum: NCCL selects its symmetric kernel
-        # for SUM, and the uneven transport only sums. Run AVG as SUM and scale
-        # the result afterwards.
-        scale_after = symmetric and reduce_op == dist.ReduceOp.AVG
-        if scale_after:
-            reduce_op = dist.ReduceOp.SUM
 
         if self.layout.has_equal_shard_sizes:
+            symmetric = self.is_symmetric_memory
+            # Symmetric-memory reduce-scatters sum: NCCL selects its symmetric kernel
+            # for SUM. Run AVG as SUM and scale the result afterwards.
+            scale_after = symmetric and reduce_op == dist.ReduceOp.AVG
+            if scale_after:
+                reduce_op = dist.ReduceOp.SUM
             if symmetric:
                 self.rendezvous(axis)
             dist.reduce_scatter_tensor(
                 output=out.local_buffer, input=self.local_buffer, op=reduce_op, group=group
             )
         else:
+            symmetric = self.is_symmetric_memory and group_has_full_lsa_coverage(
+                self.local_buffer, group
+            )
+            # The uneven symmetric transport only sums; non-LSA fallbacks use native AVG.
+            scale_after = symmetric and reduce_op == dist.ReduceOp.AVG
             if symmetric:
                 symmetric_reduce_scatter(
                     self.local_buffer,

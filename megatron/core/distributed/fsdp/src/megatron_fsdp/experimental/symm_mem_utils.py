@@ -12,15 +12,11 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Symmetric-memory addressing and LSA domain helpers for DBuffer collectives."""
-
-import ctypes
-import functools
-import socket
+"""Symmetric-memory addressing helpers shared by the uneven DBuffer collectives."""
 
 import torch
 import torch.distributed as dist
-from torch.distributed import distributed_c10d
+import torch.distributed._symmetric_memory as symm_mem
 
 _GROUP_FULL_LSA: dict[str, bool] = {}
 
@@ -49,62 +45,18 @@ def has_full_lsa_coverage(handle) -> bool:
     return peers is not None and len(peers) == handle.world_size and all(peers)
 
 
-@functools.cache
-def _local_nvlink_domain_id(dev_idx: int) -> str:
-    """Return this GPU's MNNVL fabric domain ID, or the local hostname if unavailable."""
-    try:
-        import pynvml  # pylint: disable=import-outside-toplevel
+def group_has_full_lsa_coverage(tensor: torch.Tensor, group: dist.ProcessGroup) -> bool:
+    """Return whether every peer in ``group`` is LSA-accessible via symmetric memory.
 
-        pynvml.nvmlInit()
-        try:
-            handle = pynvml.nvmlDeviceGetHandleByUUID(
-                f"GPU-{torch.cuda.get_device_properties(dev_idx).uuid}"
-            )
-            info_cls = getattr(pynvml, "c_nvmlGpuFabricInfoV_t", None) or (
-                pynvml.c_nvmlGpuFabricInfo_v2_t
-            )
-            info = info_cls()
-            info.version = pynvml.nvmlGpuFabricInfo_v2
-            pynvml.nvmlDeviceGetGpuFabricInfoV(handle, ctypes.byref(info))
-            uuid_len = getattr(pynvml, "NVML_GPU_FABRIC_UUID_LEN", 16)
-            cluster_uuid = ctypes.string_at(
-                ctypes.addressof(info) + info_cls.clusterUuid.offset, uuid_len
-            )
-            if info.status == 0 and info.state == 3 and any(cluster_uuid):
-                return f"fabric:{cluster_uuid.hex()}:{info.cliqueId}"
-        finally:
-            pynvml.nvmlShutdown()
-    except Exception:  # pylint: disable=broad-exception-caught
-        pass
-    return f"host:{socket.gethostname()}"
-
-
-def is_group_lsa(group: dist.ProcessGroup, device: torch.device) -> bool:
-    """Return whether all ranks in ``group`` share one NVLink/MNNVL fabric domain.
-
-    Checked once per process group via the distributed CPU store before invoking
-    ``symm_mem.rendezvous`` so cross-domain groups fall back to standard NCCL.
+    Probes once per process group via ``symm_mem.rendezvous`` and caches the result so
+    subsequent uneven buffers on a non-LSA group skip window registration and fall back
+    directly to standard NCCL collectives.
     """
     group_name = group.group_name
-    if group_name in _GROUP_FULL_LSA:
-        return _GROUP_FULL_LSA[group_name]
-    group_ranks = dist.get_process_group_ranks(group)
-    if len(group_ranks) <= 1:
-        _GROUP_FULL_LSA[group_name] = True
-        return True
-
-    if device.type == "cuda":
-        dev_idx = device.index if device.index is not None else torch.cuda.current_device()
-        domain = _local_nvlink_domain_id(dev_idx)
-    else:
-        domain = f"host:{socket.gethostname()}"
-    # Exchange over the CPU store rather than dist.all_gather_object to avoid launching
-    # GPU/NCCL kernels that perturb profiler traces or require an initialized NCCL comm.
-    store = distributed_c10d._get_default_store()  # pylint: disable=protected-access
-    prefix = f"megatron_fsdp_lsa/{group_name}/{group_ranks[0]}"
-    store.set(f"{prefix}/{dist.get_rank(group)}", domain)
-    keys = [f"{prefix}/{peer}" for peer in range(len(group_ranks))]
-    store.wait(keys)
-    is_lsa = len({store.get(key) for key in keys}) == 1
-    _GROUP_FULL_LSA[group_name] = is_lsa
-    return is_lsa
+    cached = _GROUP_FULL_LSA.get(group_name)
+    if cached is not None:
+        return cached
+    handle = symm_mem.rendezvous(tensor, group=group_name)
+    full_lsa = has_full_lsa_coverage(handle)
+    _GROUP_FULL_LSA[group_name] = full_lsa
+    return full_lsa

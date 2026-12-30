@@ -10,7 +10,7 @@ import pytest
 import torch
 import torch.distributed as dist
 import torch.distributed._symmetric_memory as symm_mem
-from torch.distributed.device_mesh import init_device_mesh
+from torch.distributed.device_mesh import DeviceMesh, init_device_mesh
 from torch.distributed.tensor import Partial, Replicate, Shard
 
 from megatron.core.distributed.fsdp.src.megatron_fsdp.experimental import (
@@ -1546,93 +1546,55 @@ def test_partial_reduce_scatter_to_tensor_atomic_average(distributed_setup):
     _assert_dbuffer_local_tensors_close(replicated_buffer, expected_tensors)
 
 
-@pytest.mark.parametrize(
-    "shard_layout", [ShardLayout.PADDED, ShardLayout.UNPADDED], ids=["padded", "unpadded"]
-)
-def test_symmetric_memory_collectives_fall_back_on_non_lsa_axis(
-    distributed_setup, monkeypatch, shard_layout
+def test_uneven_symmetric_memory_collectives_fall_back_on_non_lsa_group(
+    distributed_setup, monkeypatch
 ):
-    """Cross-domain axes skip symmetric-memory rendezvous while LSA axes keep using it."""
+    """Uneven symmetric-memory collectives fall back to NCCL when LSA coverage is absent."""
     world_size = distributed_setup.world_size
-    if world_size < 4 or world_size % 2 != 0:
-        pytest.skip("Requires an even world size >= 4 for a 2D mesh.")
+    if world_size < 2:
+        pytest.skip("Requires at least 2 ranks.")
 
     device = distributed_setup.device
-    outer_size, inner_size = 2, world_size // 2
-    mesh = init_device_mesh(device.type, (outer_size, inner_size))
+    # Use a dedicated process group so the mocked non-LSA coverage does not affect other tests.
+    group = dist.new_group(list(range(world_size)))
+    mesh = DeviceMesh.from_group(group, device.type)
     _init_symmetric_memory(distributed_setup, mesh)
-    outer_group = mesh.get_group(0)
-    inner_group = mesh.get_group(1)
-
-    outer_coord = mesh.get_coordinate()[0]
-    monkeypatch.setattr(symm_mem_utils, "_GROUP_FULL_LSA", {})
-    monkeypatch.setattr(
-        symm_mem_utils, "_local_nvlink_domain_id", lambda _dev: f"domain-{outer_coord}"
-    )
-
-    rendezvous_groups: set[str] = set()
-    real_rendezvous = symm_mem.rendezvous
-
-    def _checked_rendezvous(tensor, group, *args, **kwargs):
-        group_name = group.group_name if isinstance(group, dist.ProcessGroup) else group
-        assert group_name != outer_group.group_name, "Unexpected rendezvous on non-LSA outer axis."
-        rendezvous_groups.add(group_name)
-        return real_rendezvous(tensor, group, *args, **kwargs)
-
-    monkeypatch.setattr(symm_mem, "rendezvous", _checked_rendezvous)
-
-    assert symm_mem_utils.is_group_lsa(inner_group, device)
-    assert not symm_mem_utils.is_group_lsa(outer_group, device)
+    monkeypatch.setattr(symm_mem_utils, "has_full_lsa_coverage", lambda _handle: False)
 
     tensors = _same_tensors_on_all_ranks(device)
-    layout = _row_atomic_layout(tensors, mesh, shard_layout)
+    layout = _row_atomic_layout(tensors, mesh, ShardLayout.UNPADDED)
+    assert not layout.has_equal_shard_sizes
+
     with _allocation_context(distributed_setup, mesh, True):
-        sharded = DBuffer.distribute_tensors(
-            tensors, mesh, [RowAtomic(), RowAtomic()], layout=layout
-        )
+        sharded = DBuffer.distribute_tensors(tensors, mesh, [RowAtomic()], layout=layout)
         gathered = DBuffer(
-            mesh=mesh,
-            placements=[Replicate(), Replicate()],
-            layout=layout,
-            dtype=sharded.dtype,
-            device=device,
+            mesh=mesh, placements=[Replicate()], layout=layout, dtype=sharded.dtype, device=device
         )
     assert sharded.is_symmetric_memory and gathered.is_symmetric_memory
 
-    sharded.allgather([0, 1], out=gathered)
+    sharded.allgather(0, out=gathered)
     _assert_dbuffer_local_tensors_close(gathered, tensors)
-    assert inner_group.group_name in rendezvous_groups
-    assert outer_group.group_name not in rendezvous_groups
 
-    # Reduce-scatter AVG on the LSA inner axis and then on the non-LSA outer axis.
-    rendezvous_groups.clear()
     rank_scale = float(distributed_setup.rank + 1)
     partial_tensors = [
         torch.full((7, 3), rank_scale, dtype=torch.float32, device=device),
         torch.full((2, 5), rank_scale * 10, dtype=torch.float32, device=device),
         torch.full((7,), rank_scale * 100, dtype=torch.float32, device=device),
     ]
-    with _allocation_context(distributed_setup, mesh, True):
-        partial = DBuffer.distribute_tensors(
-            partial_tensors, mesh, [Partial("avg"), Partial("avg")], layout=layout
-        )
-    assert partial.is_symmetric_memory
-
-    inner_reduced = partial.reduce_scatter(
-        1, RowAtomic(), out=partial.view([Partial("avg"), RowAtomic()])
-    )
-    assert inner_group.group_name in rendezvous_groups
-
-    outer_reduced = inner_reduced.reduce_scatter(
-        0, RowAtomic(), out=inner_reduced.view([RowAtomic(), RowAtomic()])
-    )
-    assert outer_group.group_name not in rendezvous_groups
-
-    reconstructed = outer_reduced.allgather([0, 1])
-    avg_scale = (world_size + 1) / 2.0
-    expected_avg = [
-        torch.full((7, 3), avg_scale, dtype=torch.float32, device=device),
-        torch.full((2, 5), avg_scale * 10, dtype=torch.float32, device=device),
-        torch.full((7,), avg_scale * 100, dtype=torch.float32, device=device),
-    ]
-    _assert_dbuffer_local_tensors_close(reconstructed, expected_avg)
+    for reduce_op, expected_scale in (
+        ("avg", (world_size + 1) / 2.0),
+        ("sum", float(world_size * (world_size + 1) // 2)),
+    ):
+        with _allocation_context(distributed_setup, mesh, True):
+            partial = DBuffer.distribute_tensors(
+                partial_tensors, mesh, [Partial(reduce_op)], layout=layout
+            )
+        assert partial.is_symmetric_memory
+        reduced = partial.reduce_scatter(0, RowAtomic(), out=partial.view([RowAtomic()]))
+        reconstructed = reduced.allgather(0)
+        expected = [
+            torch.full((7, 3), expected_scale, dtype=torch.float32, device=device),
+            torch.full((2, 5), expected_scale * 10, dtype=torch.float32, device=device),
+            torch.full((7,), expected_scale * 100, dtype=torch.float32, device=device),
+        ]
+        _assert_dbuffer_local_tensors_close(reconstructed, expected)
