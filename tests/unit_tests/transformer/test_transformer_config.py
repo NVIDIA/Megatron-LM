@@ -915,6 +915,24 @@ def test_inference_optimized_moe_rejects_padded_routing(padding_flag: str):
         )
 
 
+@pytest.mark.parametrize(
+    "precision, param_gather",
+    [
+        ({"fp8": "e4m3", "fp8_recipe": "mxfp8"}, {"fp8_param": True}),
+        ({"fp4": "e2m1"}, {"fp4_param": True}),
+    ],
+    ids=["mxfp8", "nvfp4"],
+)
+def test_keep_mtp_in_bf16_rejects_quantized_param_gather(precision, param_gather):
+    config = dict(
+        num_layers=1, hidden_size=128, num_attention_heads=4, mtp_num_layers=1, **precision
+    )
+    TransformerConfig(**config, keep_mtp_in_bf16=True)
+    TransformerConfig(**config, **param_gather)
+    with pytest.raises(ValueError, match="--keep-mtp-in-bf16"):
+        TransformerConfig(**config, keep_mtp_in_bf16=True, **param_gather)
+
+
 class TestTransformerConfig:
     def test_num_query_groups_divides_num_attention_heads(self):
         config = TransformerConfig(

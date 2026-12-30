@@ -240,6 +240,49 @@ def test_merge_selection_replaces_node_ids_of_mandatory_files(tmp_path):
     assert selection.read_text().splitlines() == expected
 
 
+def test_merge_selection_preserves_order(tmp_path):
+    selection = tmp_path / "selected-tests"
+    selection.write_text(
+        "tests/unit_tests/z/test_z.py::test_second\n"
+        "tests/unit_tests/a/test_a.py::test_first\n"
+        "tests/unit_tests/z/test_z.py::test_second\n"
+        "tests/unit_tests/m/test_m.py::TestSecond::test_beta\n"
+        "tests/unit_tests/m/test_m.py::TestFirst::test_alpha\n"
+    )
+    expected_no_mandatory = [
+        "tests/unit_tests/z/test_z.py::test_second",
+        "tests/unit_tests/a/test_a.py::test_first",
+        "tests/unit_tests/m/test_m.py::TestSecond::test_beta",
+        "tests/unit_tests/m/test_m.py::TestFirst::test_alpha",
+    ]
+    assert mandatory.merge_selection(selection, []) == expected_no_mandatory
+    assert selection.read_text().splitlines() == expected_no_mandatory
+
+    selection.write_text(
+        "tests/unit_tests/z/test_z.py::test_second single_rank\n"
+        "tests/unit_tests/m/test_m.py::test_two\n"
+        "tests/unit_tests/a/test_a.py::test_first\n"
+        "tests/unit_tests/m/test_m.py::test_one single_rank\n"
+    )
+    expected_with_mandatory = [
+        "tests/unit_tests/z/test_z.py::test_second single_rank",
+        "tests/unit_tests/m/test_m.py",
+        "tests/unit_tests/a/test_a.py::test_first",
+        "tests/unit_tests/c/test_c.py",
+        "tests/unit_tests/b/test_b.py",
+    ]
+    merged = mandatory.merge_selection(
+        selection,
+        [
+            "tests/unit_tests/c/test_c.py",
+            "tests/unit_tests/m/test_m.py",
+            "tests/unit_tests/b/test_b.py",
+        ],
+    )
+    assert merged == expected_with_mandatory
+    assert selection.read_text().splitlines() == expected_with_mandatory
+
+
 def _invoke(project, changed, bucket, platform="dgx_h100", *extra):
     work = project / "work"
     work.mkdir(exist_ok=True)
