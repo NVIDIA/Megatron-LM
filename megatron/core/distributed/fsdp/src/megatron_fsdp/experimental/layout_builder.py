@@ -37,16 +37,8 @@ def build_row_atomic_layout(
     ``dp_size`` may be a total shard count or a ``DeviceMesh.shape`` tuple. Two-dimensional
     ``(outer_size, inner_size)`` shapes allow ``ShardLayout.HYBRID`` to equalize inner shards.
     """
-    if isinstance(dp_size, bool):
-        raise ValueError(f"dp_size must be an int or tuple of ints, got {dp_size!r}.")
-    if isinstance(dp_size, int):
-        mesh_shape: tuple[int, ...] = (dp_size,)
-        total_dp = dp_size
-    else:
-        mesh_shape = tuple(dp_size)
-        if not mesh_shape or any(dim <= 0 for dim in mesh_shape):
-            raise ValueError(f"Mesh shape must contain positive dimensions, got {mesh_shape!r}.")
-        total_dp = math.prod(mesh_shape)
+    mesh_shape = (dp_size,) if isinstance(dp_size, int) else tuple(dp_size)
+    total_dp = math.prod(mesh_shape)
 
     if shard_layout is ShardLayout.PADDED:
         return build_for_row_atomic(shapes, dp_size=total_dp, block_size=block_size)
@@ -277,8 +269,6 @@ def build_for_row_atomic_hybrid(
 ) -> GlobalLayout:
     """Pad for equal inner shards (up to 20%) and split each across outer ranks."""
     outer_size, inner_size = mesh_shape
-    if outer_size <= 0 or inner_size <= 0:
-        raise ValueError(f"Mesh dimensions must be positive, got {mesh_shape!r}.")
     tensor_shapes = tuple(shapes)
     compact = build_for_row_atomic_unpadding(
         tensor_shapes, outer_size * inner_size, block_size=block_size

@@ -338,25 +338,11 @@ class FullyShardedDataParallelV2(_BaseDataParallel):
 
     @staticmethod
     def _resolve_shard_layout(ddp_config: DistributedDataParallelConfig) -> ShardLayout:
-        layout_name = ddp_config.megatron_fsdp_shard_layout
-        if layout_name is None:
-            return (
-                ShardLayout.PADDED
-                if ddp_config.megatron_fsdp_padded_shards
-                else ShardLayout.UNPADDED
-            )
-        if not ddp_config.megatron_fsdp_padded_shards and layout_name != ShardLayout.UNPADDED.value:
-            raise ValueError(
-                "Cannot combine megatron_fsdp_padded_shards=False with "
-                f"megatron_fsdp_shard_layout={layout_name!r}."
-            )
-        try:
-            return ShardLayout(layout_name)
-        except ValueError as exc:
-            valid = [layout.value for layout in ShardLayout]
-            raise ValueError(
-                f"megatron_fsdp_shard_layout must be one of {valid}, got {layout_name!r}."
-            ) from exc
+        if ddp_config.megatron_fsdp_shard_layout is not None:
+            return ShardLayout(ddp_config.megatron_fsdp_shard_layout)
+        return (
+            ShardLayout.PADDED if ddp_config.megatron_fsdp_padded_shards else ShardLayout.UNPADDED
+        )
 
     @staticmethod
     def _validate_config(
