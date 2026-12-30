@@ -734,6 +734,7 @@ def configure_gtp_remat_from_recipe(
     fp8=False,
     calculate_per_token_loss=False,
     reduce_scatter_with_fp32_accumulation=False,
+    wgrad_finalize_depth=4,
 ):
     """
     Configure GTP weight-remat (padding + loss reduction) from the training recipe.
@@ -747,6 +748,7 @@ def configure_gtp_remat_from_recipe(
         check_param_states=False,
         reduce_scatter_with_fp32_accumulation=reduce_scatter_with_fp32_accumulation,
         pad_for_alignment=resolve_gtp_pad_for_alignment(fp4=fp4, fp8_recipe=fp8_recipe, fp8=fp8),
+        wgrad_finalize_depth=wgrad_finalize_depth,
     )
 
     if not torch.distributed.is_initialized() or torch.distributed.get_rank() == 0:
