@@ -462,6 +462,7 @@ class OffloadTensorGroup:
     def __init__(self, name):
         self._name = name
         self._tensors = {}
+        self._aliases = {}
         self._offload_event = torch.cuda.Event()
         self._reload_event = torch.cuda.Event()
         self.offload = True
@@ -488,6 +489,17 @@ class OffloadTensorGroup:
     def pop_tensor(self, tag):
         """Pop a tensor from the group."""
         return self._tensors.pop(tag)
+
+    def alias_tensor(self, alias_tag, primary_tag):
+        """Point an identical saved view at its primary offloaded backup."""
+        self._tensors.pop(alias_tag)
+        self._aliases[alias_tag] = primary_tag
+
+    def materialize_aliases(self):
+        """Populate aliased tags with their reloaded primary tensors."""
+        for alias_tag, primary_tag in self._aliases.items():
+            self._tensors[alias_tag] = self._tensors[primary_tag]
+        self._aliases.clear()
 
     def record_offload_event(self, stream):
         """Record the offload event."""
@@ -1158,6 +1170,22 @@ class ChunkOffloadHandler:
         debug_rank(f"--------tensor_push {tensor_tag}")
         return tensor_tag
 
+    @staticmethod
+    def _dedup_key(tensor):
+        """Return an exact-view identity key for deduplicating plain tensors."""
+        if type(tensor) is not torch.Tensor:
+            return None
+        return (
+            tensor.device,
+            tensor.untyped_storage().data_ptr(),
+            tensor.storage_offset(),
+            tensor.shape,
+            tensor.stride(),
+            tensor.dtype,
+            tensor.is_conj(),
+            tensor.is_neg(),
+        )
+
     def tensor_pop(self, tensor_tag):
         """Pop tensor from the offload handler."""
         if isinstance(tensor_tag, torch.Tensor):
@@ -1165,7 +1193,17 @@ class ChunkOffloadHandler:
             return tensor_tag
         debug_rank(f"--------tensor_pop {tensor_tag}")
         group_id, idx = tensor_tag
-        tensor = self.offload_groups[group_id - 1].pop_tensor(tensor_tag)
+        group = self.offload_groups[group_id - 1]
+        if group._aliases:
+            primary = group._aliases.get(tensor_tag, tensor_tag)
+            if isinstance(group._tensors.get(primary), tuple):
+                recovered = self.reload(group._tensors[primary], non_blocking=False)
+                group.push_tensor(primary, recovered)
+                for alias_tag, alias_primary in list(group._aliases.items()):
+                    if alias_primary == primary:
+                        group._aliases.pop(alias_tag)
+                        group.push_tensor(alias_tag, recovered)
+        tensor = group.pop_tensor(tensor_tag)
         # If tensor is offloaded (stored as tuple), reload it
         if isinstance(tensor, tuple):
             tensor = self.reload(tensor)
@@ -1198,8 +1236,15 @@ class ChunkOffloadHandler:
         with torch.cuda.stream(self.d2h_stream):
             if self.is_warmup:
                 self._collect_offload_info(group_to_offload)
-            for tensor_tag, tensor_on_device in group_to_offload._tensors.items():
+            seen = {}
+            for tensor_tag, tensor_on_device in list(group_to_offload._tensors.items()):
                 if self.tensor_need_offloading_checker(tensor_on_device):
+                    key = self._dedup_key(tensor_on_device)
+                    if key is not None and key in seen:
+                        group_to_offload.alias_tensor(tensor_tag, seen[key])
+                        continue
+                    if key is not None:
+                        seen[key] = tensor_tag
                     state = self.offload(
                         tensor_on_device,
                         use_cpu_pool=group_to_offload.use_cpu_pool,
@@ -1232,9 +1277,15 @@ class ChunkOffloadHandler:
                 "transferred_bytes": 0,
             }
         )
+        seen = set()
         for tensor in group._tensors.values():
             if not self.tensor_need_offloading_checker(tensor):
                 continue
+            key = self._dedup_key(tensor)
+            if key is not None:
+                if key in seen:
+                    continue
+                seen.add(key)
             storage = tensor.untyped_storage()
             full_storage = self._get_offload_view_meta(tensor) is not None
             num_bytes = storage.nbytes() if full_storage else tensor.numel() * tensor.element_size()
@@ -1311,6 +1362,7 @@ class ChunkOffloadHandler:
                 )
                 debug_rank(f"----recovered_tensor {recovered_tensor.shape}")
                 group_to_reload.push_tensor(tensor_tag, recovered_tensor)
+            group_to_reload.materialize_aliases()
             group_to_reload.record_reload_event(self.h2d_stream)
         self._groups_to_reload.pop()
         # Add the group to the reloading group to wait for the reload event.
