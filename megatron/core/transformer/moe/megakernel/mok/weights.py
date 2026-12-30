@@ -346,12 +346,20 @@ def _native_split_weight_view(
                 "MOK MXFP8 split weights require every per-expert parameter "
                 "to use native TE MXFP8 storage"
             )
-        names = ("rowwise_data", "_rowwise_scale_inv")
+        row_payload = _parameter_storage_attr(param, "rowwise_data")
+        column_payload = _parameter_storage_attr(param, "columnwise_data") if columnwise else None
+        row_scale = _parameter_storage_attr(param, "_rowwise_scale_inv")
+        column_scale = (
+            _parameter_storage_attr(param, "_columnwise_scale_inv") if columnwise else None
+        )
+        required = [("rowwise_data", row_payload), ("_rowwise_scale_inv", row_scale)]
         if columnwise:
-            names += ("columnwise_data", "_columnwise_scale_inv")
-        storage = {name: _parameter_storage_attr(param, name) for name in names}
-        if any(value is None for value in storage.values()):
-            missing = [name for name, value in storage.items() if value is None]
+            required += [
+                ("columnwise_data", column_payload),
+                ("_columnwise_scale_inv", column_scale),
+            ]
+        if any(value is None for _, value in required):
+            missing = [name for name, value in required if value is None]
             data = getattr(param, "data", None)
             quantizer = None
             get_quantizer = getattr(data, "_get_quantizer", None)
@@ -365,14 +373,8 @@ def _native_split_weight_view(
                 f"param_shape={tuple(param.shape)}"
             )
         row_payloads.append(
-            _storage_view(
-                storage["rowwise_data"],
-                shape,
-                dtype=torch.float8_e4m3fn,
-                name="split MXFP8 rowwise",
-            )
+            _storage_view(row_payload, shape, dtype=torch.float8_e4m3fn, name="split MXFP8 rowwise")
         )
-        row_scale = storage["_rowwise_scale_inv"]
         if tuple(row_scale.shape) != (rows, columns // 32):
             raise RuntimeError(
                 "MOK split MXFP8 rowwise scale shape mismatch: "
@@ -382,13 +384,9 @@ def _native_split_weight_view(
         if columnwise:
             column_payloads.append(
                 _storage_view(
-                    storage["columnwise_data"],
-                    shape,
-                    dtype=torch.float8_e4m3fn,
-                    name="split MXFP8 columnwise",
+                    column_payload, shape, dtype=torch.float8_e4m3fn, name="split MXFP8 columnwise"
                 )
             )
-            column_scale = storage["_columnwise_scale_inv"]
             if tuple(column_scale.shape) != (rows // 32, columns):
                 raise RuntimeError(
                     "MOK split MXFP8 columnwise scale shape mismatch: "
@@ -403,24 +401,29 @@ def _native_split_weight_view(
     row_scale_tensors = [
         _swizzle_mxfp8_scale(scale.unsqueeze(0), rows=rows, columns=columns) for scale in row_scales
     ]
-    row_fields = dict(
-        data=row_payloads[0],  # Representative rowwise payload tensor.
-        storage_table=ops.make_routed_weight_storage_table_mxfp8(row_payloads),
-        scale=row_scale_tensors[0],  # Representative rowwise scale tensor.
-        scale_storage_table=ops.make_routed_scale_storage_table(row_scale_tensors),
-        scale_tensors=tuple(row_scale_tensors),
-    )
+    row_storage_table = ops.make_routed_weight_storage_table_mxfp8(row_payloads)
     if not columnwise:
-        return functional.SplitRoutedWeight(**row_fields)
+        return functional.SplitRoutedWeight(
+            data=row_payloads[0],  # Representative rowwise payload tensor.
+            storage_table=row_storage_table,
+            scale=row_scale_tensors[0],  # Representative rowwise scale tensor.
+            scale_storage_table=ops.make_routed_scale_storage_table(row_scale_tensors),
+            scale_tensors=tuple(row_scale_tensors),
+        )
     column_scale_tensors = [
         _swizzle_mxfp8_scale(scale.unsqueeze(0), rows=columns, columns=rows)
         for scale in column_scales
     ]
+    column_storage_table = ops.make_routed_weight_storage_table_mxfp8(column_payloads)
     return functional.SplitRoutedWeight(
-        **row_fields,
+        data=row_payloads[0],  # Representative rowwise payload tensor.
+        storage_table=row_storage_table,
+        scale=row_scale_tensors[0],  # Representative rowwise scale tensor.
+        scale_storage_table=ops.make_routed_scale_storage_table(row_scale_tensors),
+        scale_tensors=tuple(row_scale_tensors),
         transposed_data=column_payloads[0],  # Representative columnwise payload tensor.
         transposed_scale=column_scale_tensors[0],  # Representative columnwise scale tensor.
-        transposed_storage_table=ops.make_routed_weight_storage_table_mxfp8(column_payloads),
+        transposed_storage_table=column_storage_table,
         transposed_scale_storage_table=ops.make_routed_scale_storage_table(column_scale_tensors),
         transposed_scale_tensors=tuple(column_scale_tensors),
         native_columnwise=True,

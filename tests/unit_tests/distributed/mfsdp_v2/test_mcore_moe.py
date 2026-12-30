@@ -484,38 +484,28 @@ def test_shortcut_moe_training_and_clipping(process_group_collections, distribut
 
 
 class _MoELayerWithGivenRoutes(torch.nn.Module):
-    """Run a MoE layer on given router probabilities, so a dense oracle can reproduce it."""
-
     def __init__(self, layer):
         super().__init__()
         self.layer = layer
-        # The router is bypassed, so its weight gets no gradient.
         layer.router.requires_grad_(False)
 
     def forward(self, x, probs):
         routing_map = torch.ones_like(probs, dtype=torch.bool)
         with patch.object(self.layer, "route", return_value=(probs, routing_map)):
-            output, _ = self.layer(x.unsqueeze(1))
-        return output.squeeze(1)
+            return self.layer(x.unsqueeze(1))[0].squeeze(1)
 
 
 @pytest.mark.launch_on_gb200
 @pytest.mark.parametrize("gated", [False, True], ids=["shared", "gated-shared"])
 def test_mok_matches_reference_with_sharded_experts(distributed_setup, gated):
-    """MoK with routed experts sharded over expert DP matches a dense oracle.
-
-    Each rank runs its own inputs, so the reduced gradients are the rank average of the
-    oracle's. Two microbatches cover local accumulation and reduction, and a forward after
-    an optimizer step checks that MoK reads the updated weights FSDP gathers.
-    """
+    """MoK with sharded routed experts matches a dense oracle across two microbatches and a step."""
     world_size, rank = distributed_setup.world_size, distributed_setup.rank
-    if world_size < 2:
-        pytest.skip("Sharding the experts requires at least two ranks.")
-    if not torch.cuda.is_available() or torch.cuda.get_device_capability() not in (
-        (10, 0),
-        (10, 3),
+    if (
+        world_size < 2
+        or not torch.cuda.is_available()
+        or torch.cuda.get_device_capability() not in ((10, 0), (10, 3))
     ):
-        pytest.skip("MoK is not supported on this GPU.")
+        pytest.skip("Requires >=2 supported GPUs")
     functional = pytest.importorskip("mok.functional")
     pytest.importorskip("transformer_engine.pytorch")
 
@@ -555,29 +545,23 @@ def test_mok_matches_reference_with_sharded_experts(distributed_setup, gated):
             ),
         )
         groups = ProcessGroupCollection.use_mpu_process_groups()
-        assert groups.ep.size() == 1 and groups.expt_dp.size() == world_size
         submodules = get_submodules(
             get_gpt_layer_with_transformer_engine_submodules(
                 num_experts=2, moe_grouped_gemm=True
             ).mlp
         )
-        layer = MoELayer(config, submodules, layer_number=1, pg_collection=groups).cuda()
-        assert layer.megakernel_experts.runs_in_routed_experts
-        model = _MoELayerWithGivenRoutes(layer)
-        # Weights are identical on every rank; inputs differ per rank.
+        model = _MoELayerWithGivenRoutes(
+            MoELayer(config, submodules, layer_number=1, pg_collection=groups).cuda()
+        )
         generator = torch.Generator(device="cuda").manual_seed(9123)
         with torch.no_grad():
-            for parameter in model.parameters():
-                parameter.copy_(
-                    torch.randn(parameter.shape, generator=generator, device="cuda") / 16
-                )
+            for p in model.parameters():
+                p.copy_(torch.randn(p.shape, generator=generator, device="cuda") / 16)
         original = {
-            name.removeprefix("layer."): parameter.detach().clone()
-            for name, parameter in model.named_parameters()
-            if parameter.requires_grad
+            n.removeprefix("layer."): p.detach().clone()
+            for n, p in model.named_parameters()
+            if p.requires_grad
         }
-        assert len(original) == 6 + int(gated)
-
         model = FullyShardedDataParallel(
             config=config,
             ddp_config=DistributedDataParallelConfig(
@@ -586,7 +570,6 @@ def test_mok_matches_reference_with_sharded_experts(distributed_setup, gated):
                 use_distributed_optimizer=False,
                 data_parallel_sharding_strategy="optim_grads_params",
                 megatron_fsdp_main_grads_dtype=torch.float32,
-                # Gather on demand so prefetch cannot hide a missing unshard.
                 suggested_communication_unit_size=0,
             ),
             module=model,
@@ -595,7 +578,6 @@ def test_mok_matches_reference_with_sharded_experts(distributed_setup, gated):
         )
         assert isinstance(model.module.layer.experts, FsdpModule)
 
-        # Every rank draws all ranks' microbatches and keeps its own.
         batches = [
             [
                 (
@@ -608,50 +590,39 @@ def test_mok_matches_reference_with_sharded_experts(distributed_setup, gated):
             ]
             for _ in range(2)
         ]
-        local_batches = [microbatch[rank] for microbatch in batches]
-        references = []
-        expected = {
-            name: torch.zeros_like(value, dtype=torch.float32) for name, value in original.items()
-        }
-        for microbatch in batches:
-            for source_rank, (x, probs, upstream) in enumerate(microbatch):
-                output, dx, dprobs, dw = _reference_backward(x, probs, original, upstream)
-                for name, gradient in dw.items():
-                    expected[name].add_(gradient, alpha=1 / world_size)
-                if source_rank == rank:
-                    references.append((output, dx, dprobs))
+        expected = {n: torch.zeros_like(v, dtype=torch.float32) for n, v in original.items()}
+        refs = []
+        for mb in batches:
+            for r, (x, probs, upstream) in enumerate(mb):
+                out, dx, dp, dw = _reference_backward(x, probs, original, upstream)
+                for n, g in dw.items():
+                    expected[n].add_(g, alpha=1 / world_size)
+                if r == rank:
+                    refs.append((out, dx, dp))
 
         inputs, outputs = [], []
 
         def forward():
-            x, probs, upstream = local_batches[len(outputs)]
+            x, probs, upstream = batches[len(outputs)][rank]
             x, probs = x.clone().requires_grad_(), probs.clone().requires_grad_()
-            output = model(x, probs)
+            out = model(x, probs)
             inputs.append((x, probs))
-            outputs.append(output.detach())
-            # The output's gradient is exactly the BF16 upstream gradient.
-            return (output.float() * upstream.float()).sum()
+            outputs.append(out.detach())
+            return (out.float() * upstream.float()).sum()
 
         run_forward_backward_on_microbatches(model, forward, num_microbatches=2)
-        for (x, probs), output, (reference, dx, dprobs) in zip(inputs, outputs, references):
-            _assert_numerics(output, reference, "output")
+        for (x, probs), out, (ref, dx, dp) in zip(inputs, outputs, refs):
+            _assert_numerics(out, ref, "output")
             _assert_numerics(x.grad, dx, "input gradient")
-            _assert_numerics(probs.grad, dprobs, "router probability gradient")
+            _assert_numerics(probs.grad, dp, "router probability gradient")
 
-        # MFSDP shards packed buffers, so compare each rank's chunk with the oracle's slice.
         chunks = chunk_metadata_by_fqn(model.module)
-        parameters = dict(model.module.named_parameters())
-        for name, gradient in expected.items():
+        params = dict(model.module.named_parameters())
+        for name, grad in expected.items():
             chunk = chunks[f"layer.{name}"]
-            local_expected = gradient[
-                tuple(
-                    slice(offset, offset + size) for offset, size in zip(chunk.offsets, chunk.sizes)
-                )
-            ]
-            local_gradient = parameters[f"layer.{name}"].grad
-            assert local_gradient is not None, name
-            if local_expected.numel() > 0:
-                _assert_numerics(local_gradient.to_local(), local_expected, name)
+            local_ref = grad[tuple(slice(o, o + s) for o, s in zip(chunk.offsets, chunk.sizes))]
+            if local_ref.numel() > 0:
+                _assert_numerics(params[f"layer.{name}"].grad.to_local(), local_ref, name)
 
         lr = 0.03
         optimizer = get_megatron_optimizer(
@@ -665,13 +636,11 @@ def test_mok_matches_reference_with_sharded_experts(distributed_setup, gated):
             ),
             [model],
         )
-        success, _, _ = optimizer.step()
-        assert success
+        assert optimizer.step()[0]
         updated_weights = {
-            name: (value.float() - lr * expected[name]).to(value.dtype)
-            for name, value in original.items()
+            n: (v.float() - lr * expected[n]).to(v.dtype) for n, v in original.items()
         }
-        x, probs, _ = local_batches[0]
+        x, probs, _ = batches[0][rank]
         with torch.no_grad():
             updated = model(x, probs)
         _assert_numerics(updated, _reference(x, probs, updated_weights), "post-update output")

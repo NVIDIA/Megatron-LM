@@ -3522,19 +3522,8 @@ class TransformerConfig(ModelParallelConfig):
                 "mfsdp_v2_eager"
             ) is True
             if mok_with_mfsdp_v2:
-                # MOK then runs inside the routed experts' FSDP unit and writes FSDP-owned
-                # gradients; MoE recompute would replay it outside those hooks. CUDA graph
-                # scopes are checked after they are normalized.
-                if (
-                    self.gradient_accumulation_fusion
-                    or self.recompute_granularity == "full"
-                    or "moe" in (self.recompute_modules or ())
-                    or (self.mtp_use_repeated_layer and (self.mtp_num_layers or 0) > 1)
-                ):
-                    raise ValueError(
-                        "MOK with Megatron-FSDP v2 requires eager execution without fused TE "
-                        "wgrad accumulation, MoE recompute or repeated MTP layers"
-                    )
+                if self.recompute_granularity == "full" or "moe" in (self.recompute_modules or ()):
+                    raise ValueError("MOK with Megatron-FSDP v2 does not support MoE recompute")
             elif not self.gradient_accumulation_fusion:
                 raise ValueError("MOK currently requires gradient_accumulation_fusion=True")
             if not self.moe_grouped_gemm:

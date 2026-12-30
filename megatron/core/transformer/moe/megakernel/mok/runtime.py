@@ -9,6 +9,9 @@ from typing import TYPE_CHECKING, NamedTuple
 import torch
 
 from megatron.core.transformer.moe.megakernel.parameter_bridge import (
+    finish_weight_gradient as _finish_weight_gradient,
+)
+from megatron.core.transformer.moe.megakernel.parameter_bridge import (
     main_grad_buffer as _main_grad_buffer,
 )
 
@@ -224,14 +227,18 @@ class _MoKAutograd(torch.autograd.Function):
             **_backward_options(functional.backward),
         )
 
-        routed_parameter_grads = ctx.module.finish_routed_weight_gradients()
-        d_shared_fc1 = ctx.module.finish_weight_gradient(ctx.module.shared_fc1_weight)
-        d_shared_fc2 = ctx.module.finish_weight_gradient(ctx.module.shared_fc2_weight)
-        d_output_gate = (
-            ctx.module.finish_weight_gradient(ctx.module.shared_output_gate_weight)
-            if shared_output_gate_weight is not None
-            else None
-        )
+        if ctx.module.runs_in_routed_experts:
+            routed_parameter_grads = (None,) * len(ctx.module.autograd_routed_parameters)
+            d_shared_fc1 = d_shared_fc2 = d_output_gate = None
+        else:
+            routed_parameter_grads = ctx.module.finish_routed_weight_gradients()
+            d_shared_fc1 = _finish_weight_gradient(ctx.module.shared_fc1_weight)
+            d_shared_fc2 = _finish_weight_gradient(ctx.module.shared_fc2_weight)
+            d_output_gate = (
+                _finish_weight_gradient(ctx.module.shared_output_gate_weight)
+                if shared_output_gate_weight is not None
+                else None
+            )
 
         ctx.module = None
         ctx.workspace = None
