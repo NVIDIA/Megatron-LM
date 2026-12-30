@@ -173,6 +173,7 @@ class FsdpParameterGroup:
         # TODO: Revisit passing owner assignments into the group constructor in a future PR.
         parameter_to_owner: dict[nn.Parameter, int] | None = None,
         shard_layout: ShardLayout = ShardLayout.PADDED,
+        inner_reduction_stream: torch.cuda.Stream | None = None,
     ) -> None:
         """Create persistent sharded buffers for a group of parameters.
 
@@ -223,6 +224,7 @@ class FsdpParameterGroup:
             placement_types=TensorAtomic,
         ):
             self._validate_parameter_to_owner(parameter_to_fqns, parameter_to_owner)
+        self._inner_reduction_stream = inner_reduction_stream
         self._initialize_buffers(
             parameters,
             parameter_to_owner,
@@ -413,6 +415,7 @@ class FsdpParameterGroup:
         # Weight gradients written by a custom backward (MoK) instead of autograd; see
         # allocate_external_wgrad.
         self._external_wgrads: dict[nn.Parameter, torch.Tensor] = {}
+        self._direct_wgrad_parameters: set[nn.Parameter] = set()
         grad_dtype = mixed_precision_policy.main_grads_dtype or parameters[0].dtype
         self.grad_comm_dtype = mixed_precision_policy.grad_comm_dtype or grad_dtype
         if not self.requires_grad:
@@ -722,6 +725,7 @@ class FsdpParameterGroup:
         """Collect autograd gradients into the reduce-scatter input alongside fused wgrads."""
         partial_grad = self.partial_grad
         assert partial_grad is not None
+        direct = self._direct_wgrad_parameters
         for index, fsdp_parameter in enumerate(self.fsdp_parameters):
             parameter = fsdp_parameter.unsharded
             if self.fuse_wgrad_accumulation:
@@ -729,6 +733,9 @@ class FsdpParameterGroup:
                     # A tied weight can receive an autograd gradient in addition to its fused wgrad.
                     parameter.main_grad.add_(parameter.grad)
                 del parameter.main_grad
+            elif parameter in direct:
+                # A custom backward already wrote this gradient into partial_grad in place.
+                direct.remove(parameter)
             else:
                 partial_grad.get_tensor_view(index).copy_(
                     self._take_unsharded_gradient(fsdp_parameter)
@@ -744,8 +751,30 @@ class FsdpParameterGroup:
         """
         if self.main_grad is None or self.main_grad.dtype != torch.float32:
             raise ValueError("External weight gradients require FP32 main gradients.")
-        if parameter in self._external_wgrads:
+        if parameter in self._external_wgrads or parameter in self._direct_wgrad_parameters:
             raise RuntimeError("An external weight gradient for this parameter is still pending.")
+        index = next(
+            (i for i, p in enumerate(self.fsdp_parameters) if p.unsharded is parameter), None
+        )
+        if (
+            index is not None
+            and self.requires_inner_reduction
+            and self.grad_comm_dtype == torch.float32
+        ):
+            # Write the gradient straight into this backward's FP32 reduce-scatter input rather
+            # than into a separate buffer that the reduction would then copy into it.
+            if self.partial_grad is None:
+                if self._inner_reduction_stream is not None:
+                    with torch.cuda.stream(self._inner_reduction_stream):
+                        self.allocate_partial_gradients()
+                    torch.cuda.current_stream().wait_stream(self._inner_reduction_stream)
+                else:
+                    self.allocate_partial_gradients()
+            assert self.partial_grad is not None
+            gradient = self.partial_grad.get_tensor_view(index).view(parameter.shape)
+            gradient.zero_()
+            self._direct_wgrad_parameters.add(parameter)
+            return gradient
         gradient = torch.zeros(parameter.shape, device=parameter.device, dtype=torch.float32)
         self._external_wgrads[parameter] = gradient
         return gradient

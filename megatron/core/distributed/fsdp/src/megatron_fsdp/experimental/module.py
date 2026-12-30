@@ -116,6 +116,7 @@ class FsdpModule:
                     use_symmetric_memory=use_symmetric_memory,
                     parameter_to_owner=context.parameter_to_owner,
                     shard_layout=shard_layout,
+                    inner_reduction_stream=context.inner_reduction_stream,
                 )
             )
             groups_with_all_planes_in_backward.append(
