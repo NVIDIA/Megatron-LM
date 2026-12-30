@@ -305,6 +305,24 @@ class FsdpMuon(Muon):
             _GroupPipeline(assignment) for assignment in self._fsdp_group_assignments
         ]
         self._warmed_syrk_keys: set[tuple[Any, ...]] = set()
+        if getattr(self, "use_syrk", False):
+            syrk_fn = self.scaled_orthogonalize_fn
+
+            def scaled_orthogonalize_fn(grad: torch.Tensor) -> torch.Tensor:
+                if min(grad.size(-2), grad.size(-1)) < _SYRK_MIN_DIM:
+                    orth = muon_utils.newton_schulz(
+                        grad,
+                        steps=self.num_ns_steps,
+                        coefficient_type=self.coefficient_type,
+                        use_syrk=False,
+                    )
+                    scale = get_muon_scale_factor(
+                        grad.size(-2), grad.size(-1), mode=self.scale_mode
+                    )
+                    return orth * scale * self.extra_scale_factor
+                return syrk_fn(grad)
+
+            self.scaled_orthogonalize_fn = scaled_orthogonalize_fn
 
     def _validate_parameter_groups(self) -> None:
         """Validate optimizer parameters and the FSDP buffers that contain them."""
@@ -397,42 +415,26 @@ class FsdpMuon(Muon):
         return momentum_inputs
 
     def _warm_up_syrk(self, pipelines: list[_GroupPipeline]) -> None:
-        """Warm each owned SYRK matrix shape once before posting pipelined P2P transfers.
-
-        First-call Triton autotuning synchronizes the device; running it inside the P2P
-        pipeline can deadlock ranks waiting on peers that are still autotuning other shapes.
-        """
-        if (
-            not getattr(self, "_use_syrk", False)
-            or getattr(self.orthogonalize, "__func__", None) is not Muon.orthogonalize
-        ):
+        """Warm each owned SYRK shape before pipelined P2P to avoid autotune deadlocks."""
+        if not getattr(self, "use_syrk", False):
             return
-        generators: dict[torch.device, torch.Generator] = {}
         for pipeline in pipelines:
             assignment = pipeline.assignment
-            fsdp_group = assignment.fsdp_group
-            buffer: DBuffer = fsdp_group.main_weight
-            rank = fsdp_group.mesh.get_rank()
+            buffer: DBuffer = assignment.fsdp_group.main_weight
+            rank = assignment.fsdp_group.mesh.get_rank()
             for i, group_index in assignment.tensor_to_optimizer_group_index.items():
                 if (
                     assignment.tensor_to_owner_rank.get(i) != rank
-                    or fsdp_group.fsdp_parameters[i].sharded.grad is None
+                    or assignment.fsdp_group.fsdp_parameters[i].sharded.grad is None
                 ):
                     continue
                 shape = tuple(buffer.layout.tensor_shapes[i])
-                if len(shape) >= 2 and min(shape[-2], shape[-1]) < _SYRK_MIN_DIM:
+                if min(shape[-2], shape[-1]) < _SYRK_MIN_DIM:
                     continue
-                key = (buffer.device, buffer.dtype, shape, group_index, self.fp32_matmul_prec)
+                key = (buffer.device, buffer.dtype, shape, group_index)
                 if key in self._warmed_syrk_keys:
                     continue
-                generator = generators.get(buffer.device)
-                if generator is None:
-                    # Private generator leaves training RNG state untouched.
-                    generator = torch.Generator(device=buffer.device).manual_seed(0)
-                    generators[buffer.device] = generator
-                sample = torch.randn(
-                    shape, dtype=buffer.dtype, device=buffer.device, generator=generator
-                )
+                sample = torch.zeros(shape, dtype=buffer.dtype, device=buffer.device)
                 self._orthogonalize_updates(assignment, {i: sample})
                 self._warmed_syrk_keys.add(key)
 
@@ -442,11 +444,6 @@ class FsdpMuon(Muon):
         """Consume this rank's gathered inputs and produce its full updates."""
         fsdp_group = assignment.fsdp_group
         full_updates = {}
-        syrk_enabled = (
-            getattr(self, "_use_syrk", False)
-            and getattr(self.orthogonalize, "__func__", None) is Muon.orthogonalize
-            and hasattr(self, "_num_ns_steps")
-        )
         with eo_utils.fp32_matmul_precision(self.fp32_matmul_prec):
             for i in tuple(full_inputs):
                 update = full_inputs.pop(i)
@@ -454,24 +451,6 @@ class FsdpMuon(Muon):
                 group: dict[str, Any] = self.param_groups[
                     assignment.tensor_to_optimizer_group_index[i]
                 ]
-                if (
-                    syrk_enabled
-                    and update.ndim >= 2
-                    and min(update.shape[-2], update.shape[-1]) < _SYRK_MIN_DIM
-                    and not getattr(param, "is_qkv", False)
-                    and not group.get("is_qkv", False)
-                ):
-                    orth = muon_utils.newton_schulz(
-                        update.float(),
-                        steps=self._num_ns_steps,
-                        coefficient_type=self._coefficient_type,
-                        use_syrk=False,
-                    )
-                    scale = get_muon_scale_factor(
-                        update.size(-2), update.size(-1), mode=self._scale_mode
-                    )
-                    full_updates[i] = (orth * scale * self._extra_scale_factor).contiguous()
-                    continue
                 kwargs: dict[str, Any] = {k: v for k, v in group.items() if k != "params"}
                 full_updates[i] = self.orthogonalize(param, update.float(), **kwargs).contiguous()
         return full_updates

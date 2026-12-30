@@ -351,9 +351,7 @@ class TensorParallelMuon(OrthogonalizedOptimizer):
                 size = scale_shape
             # Only forward the kwarg when enabled and large enough for Triton SYRK to beat
             # cuBLAS GEMM; older emerging_optimizers do not accept it at all.
-            use_syrk_here = use_syrk and (
-                grad.ndim < 2 or min(grad.size(-2), grad.size(-1)) >= _SYRK_MIN_DIM
-            )
+            use_syrk_here = use_syrk and min(grad.size(-2), grad.size(-1)) >= _SYRK_MIN_DIM
             ns_kwargs = {"use_syrk": True} if use_syrk_here else {}
             orth_grad = newton_schulz_tp(
                 grad,
