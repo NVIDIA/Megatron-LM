@@ -433,12 +433,41 @@ class CompressorSubmodules:
     norm: Union[ModuleSpec, type] = None
 
 
+class _PoolCompressorValues(torch.autograd.Function):
+    """Pool values with FP32 softmax weights while saving weights once and original-dtype values."""
+
+    @staticmethod
+    def forward(ctx, values, scores, output_dtype):
+        """Pool values with softmax weights and save minimal tensors for backward."""
+        weights = torch.softmax(scores, dim=1, dtype=torch.float32)
+        ctx.value_dtype = values.dtype
+        ctx.score_dtype = scores.dtype
+        ctx.save_for_backward(weights, values if ctx.needs_input_grad[1] else None)
+        return (values.float() * weights).sum(dim=1).to(output_dtype)
+
+    @staticmethod
+    def backward(ctx, output_gradient):
+        """Compute gradients for values and pooling scores."""
+        weights, values = ctx.saved_tensors
+        expanded = output_gradient.float().unsqueeze(1)
+        value_gradient = (
+            (expanded * weights).to(ctx.value_dtype) if ctx.needs_input_grad[0] else None
+        )
+        score_gradient = (
+            torch.ops.aten._softmax_backward_data(
+                expanded * values.float(), weights, 1, torch.float32
+            ).to(ctx.score_dtype)
+            if ctx.needs_input_grad[1]
+            else None
+        )
+        return value_gradient, score_gradient, None
+
+
 def _pool_compressor_values(
     kv: torch.Tensor, score: torch.Tensor, output_dtype: torch.dtype
 ) -> torch.Tensor:
     """Pool compressor values with FP32 weights, products, and reduction."""
-    weights = torch.softmax(score, dim=1, dtype=torch.float32)
-    return (kv.float() * weights).sum(dim=1).to(output_dtype)
+    return _PoolCompressorValues.apply(kv, score, output_dtype)
 
 
 class Compressor(MegatronModule):

@@ -281,3 +281,18 @@ def test_packed_indexer_attention_padding_is_sink_only(monkeypatch, deterministi
     assert (saved[3] >= 0).all()
     assert torch.equal(indices, original_indices), "Caller-owned Top-K IDs were mutated"
     assert torch.equal(indexer_ids, original_indexer_ids), "Caller-owned indexer IDs were mutated"
+
+
+@pytest.mark.single_rank
+@pytest.mark.parametrize("ratio", [4, 128])
+def test_compressor_pooling_replays(ratio):
+    from megatron.core.transformer.experimental_attention_variant.csa import _pool_compressor_values
+
+    seeded()
+    values = torch.randn(4, ratio, 64, device="cuda", dtype=torch.bfloat16, requires_grad=True)
+    scores = torch.randn(4, ratio, 64, device="cuda", dtype=torch.float32, requires_grad=True)
+
+    def run(x, gates):
+        return _pool_compressor_values(x, gates, torch.bfloat16)
+
+    assert_replays_bit_exact(run, (values, scores), contention=True, what="compressor pooling")

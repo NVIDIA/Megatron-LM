@@ -564,6 +564,41 @@ def test_compressor_pooling_matches_fp32_forward_and_backward_oracle():
     torch.testing.assert_close(actual_grads[1], score_ref.grad, rtol=0, atol=0)
 
 
+@pytest.mark.parametrize("value_grad,score_grad", [(True, True), (True, False), (False, True)])
+def test_compressor_pooling_preserves_gradients_and_saves_minimal_tensors(value_grad, score_grad):
+    torch.manual_seed(91)
+    values = torch.randn(9, 8, 1, 16, dtype=torch.bfloat16, device="cuda")
+    scores = torch.randn_like(values, dtype=torch.float32)
+    scores[0, 0, :, ::2] = -torch.inf
+    values.requires_grad_(value_grad)
+    scores.requires_grad_(score_grad)
+    incoming = torch.randn_like(values[:, 0])
+    leaves = tuple(tensor for tensor in (values, scores) if tensor.requires_grad)
+
+    packed = []
+
+    def pack(tensor):
+        packed.append(tensor)
+        return tensor.detach()
+
+    with torch.autograd.graph.saved_tensors_hooks(pack, lambda saved: saved):
+        out = _pool_compressor_values(values, scores, values.dtype)
+    assert len(packed) == (2 if score_grad else 1)
+    assert packed[0].dtype == torch.float32 and packed[0].shape == scores.shape
+    if score_grad:
+        assert torch._C._is_alias_of(packed[1], values)
+    actual = (out, *torch.autograd.grad(out, leaves, incoming))
+
+    ref_out = (
+        (values.float() * torch.softmax(scores, dim=1, dtype=torch.float32))
+        .sum(dim=1)
+        .to(values.dtype)
+    )
+    expected = (ref_out, *torch.autograd.grad(ref_out, leaves, incoming))
+    for got, want in zip(actual, expected):
+        torch.testing.assert_close(got, want, rtol=0, atol=0)
+
+
 def _make_mla_config(
     num_layers=4,
     hidden_size=256,
