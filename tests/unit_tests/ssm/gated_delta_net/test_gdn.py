@@ -689,6 +689,9 @@ class TestGatedDeltaNet:
         if self.cp_size > 1 and self.linear_cp_mode == "chunkwise":
             pytest.skip("Chunkwise CP is not supported for this test case.")
 
+        # Earlier shapes can exhaust Dynamo's recompile budget and leave only one
+        # layout running eagerly. Give both layouts a fresh, shared compile cache.
+        torch.compiler.reset()
         atol, rtol = 3e-4, 3e-4
 
         # Input shape
@@ -735,6 +738,8 @@ class TestGatedDeltaNet:
         if self.cp_size > 1 and self.linear_cp_mode == "chunkwise":
             pytest.skip("Chunkwise CP is not supported for this test case.")
 
+        # Keep the padded and unpadded comparisons independent of earlier shapes.
+        torch.compiler.reset()
         atol, rtol = 3e-4, 3e-4
         sequence_length = 32
         micro_batch_size = 4

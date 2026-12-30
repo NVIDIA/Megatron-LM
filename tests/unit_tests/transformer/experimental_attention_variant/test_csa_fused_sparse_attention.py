@@ -1023,3 +1023,37 @@ def test_real_fused_sbhd_forward_backward_matches_native_reference(num_heads):
     torch.testing.assert_close(
         sink_fused.grad.float(), sink_native.grad.float(), rtol=5e-2, atol=5e-2
     )
+
+
+def test_inverse_rope_uses_packed_zigzag_positions():
+    """Mixed-document query rows use their document-relative RoPE phase in both passes."""
+    from megatron.core.transformer.experimental_attention_variant.csa import _OutputInverseRope
+    from tests.unit_tests.transformer.experimental_attention_variant.test_csa_cp_utils import (
+        _rope_reference,
+    )
+
+    cu = torch.tensor([0, 8, 20], dtype=torch.int32)
+    # CP2 rank 1 owns the middle two chunks in each document: lengths 2 and 3 per chunk.
+    positions = torch.tensor([2, 3, 4, 5, 3, 4, 5, 6, 7, 8], dtype=torch.int32)
+    freqs = torch.arange(48, dtype=torch.float32).reshape(12, 1, 1, 4) / 17
+    attn = SimpleNamespace(
+        config=SimpleNamespace(apply_rope_fusion=False, rotary_interleaved=False),
+        pg_collection=SimpleNamespace(cp=None),
+        qk_pos_emb_head_dim=4,
+        v_head_dim=8,
+        rotary_pos_emb=lambda *args, **kwargs: freqs,
+    )
+    x = torch.linspace(-1, 1, 160).reshape(10, 2, 8).requires_grad_()
+    grad = x.detach().flip((0,)).contiguous()
+    actual = _OutputInverseRope(
+        attn, x.dtype, 12, packed_seq=True, cu_seqlens_q=cu, thd_cp_position_ids=positions
+    ).apply(x)
+    angles = freqs[:, 0, 0]
+    expected = _rope_reference(x, angles.cos(), angles.sin(), positions, 4, 4, inverse=True)
+    (dx,) = torch.autograd.grad(actual, x, grad)
+    (expected_dx,) = torch.autograd.grad(expected, x, grad)
+    for result, reference in ((actual, expected), (dx, expected_dx)):
+        assert result.dtype == reference.dtype
+        assert torch.equal(
+            result.contiguous().view(torch.uint8), reference.contiguous().view(torch.uint8)
+        )

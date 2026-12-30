@@ -108,6 +108,8 @@ K = "tests/unit_tests/determinism/kernels/"
 C = "tests/unit_tests/determinism/correctness/"
 R = "tests/unit_tests/context_parallel/runtime/"
 
+DSV4_ZIGZAG = "tests/unit_tests/transformer/experimental_attention_variant/test_dsv4_zigzag_cp.py"
+
 KERNELS: Tuple[KernelEntry, ...] = (
     KernelEntry(
         name="mtp_packed_cp1_roll",
@@ -128,7 +130,7 @@ KERNELS: Tuple[KernelEntry, ...] = (
             "megatron/core/transformer/experimental_attention_variant/csa_utils/thd_indexer_kernels.py",
             "megatron/core/transformer/experimental_attention_variant/csa_utils/fused_sparse_attention.py",
         ),
-        tests=(K + "test_dsv4_dev_replay.py",),
+        tests=(K + "test_dsv4_dev_replay.py", DSV4_ZIGZAG),
         kind="triton",
         notes="Real CuTe compaction forward/unique-store backward, Triton/compiled integer "
         "routing metadata, and the cuDNN ``sparse_attn_score_recompute_wrapper`` indexer-loss "
@@ -390,6 +392,7 @@ KERNELS: Tuple[KernelEntry, ...] = (
         tests=(
             K + "test_te_batched_linear.py",
             "tests/unit_tests/transformer/experimental_attention_variant/test_dsv4_packed_cp.py",
+            DSV4_ZIGZAG,
         ),
         kind="external-lib",
         notes="TE batched GEMM with a 2D optimizer owner; standalone BF16/MXFP8 and fused "
@@ -1576,6 +1579,7 @@ KERNELS: Tuple[KernelEntry, ...] = (
         tests=(
             "tests/unit_tests/transformer/experimental_attention_variant/test_dsv4_packed_cp.py",
             K + "test_csa_packed_kernels.py",
+            DSV4_ZIGZAG,
         ),
         kind="dispatch",
         notes="Packed CP2 strict BF16 full-width attention/indexer replay for ratios 0/4/128; "
@@ -1590,10 +1594,12 @@ KERNELS: Tuple[KernelEntry, ...] = (
             "megatron/core/transformer/experimental_attention_variant/csa_utils/csa_indexer_loss_kernels.py",
             "megatron/core/transformer/experimental_attention_variant/csa_utils/packed_sparse_attention.py",
             "megatron/core/transformer/experimental_attention_variant/csa_utils/packed_layout.py",
+            "megatron/core/transformer/experimental_attention_variant/csa_utils/packed_zigzag.py",
         ),
         tests=(
             K + "test_csa_packed_kernels.py",
             "tests/unit_tests/transformer/experimental_attention_variant/test_dsv4_packed_cp.py",
+            DSV4_ZIGZAG,
         ),
         kind="triton",
         notes="Tensor-based packed layout, index sanitation and compiled KL. "

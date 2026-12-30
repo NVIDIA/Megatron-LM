@@ -329,6 +329,20 @@ def test_hybrid_scheduler_prebuilds_balanced_indexer_from_normalized_config(monk
         prebuild.assert_not_called()
 
 
+def test_gpt_dsv4_zigzag_cp_requires_packing_scheduler(monkeypatch):
+    """Reject the unsupported partition before consuming data or entering TP collectives."""
+    config = SimpleNamespace(
+        sequence_packing_scheduler=None,
+        context_parallel_size=2,
+        experimental_attention_variant="dsv4_hybrid",
+        attention_cp_layout="zigzag",
+    )
+    run_config = SimpleNamespace(model=SimpleNamespace(transformer=config))
+    monkeypatch.setattr(pretrain_gpt, "get_run_config", lambda: run_config)
+    with pytest.raises(ValueError, match="DSv4 zigzag CP .* requires sequence_packing_scheduler"):
+        pretrain_gpt.get_batch(None)
+
+
 @pytest.mark.parametrize("enabled", [False, True])
 def test_gpt_scheduler_prebuilds_balanced_indexer_from_normalized_config(monkeypatch, enabled):
     """The GPT scheduler hook follows normalized TransformerConfig values."""

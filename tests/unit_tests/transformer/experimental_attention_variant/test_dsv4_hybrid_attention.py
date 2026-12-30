@@ -178,15 +178,7 @@ def test_attention_latent_norm_epsilon_defaults_to_layernorm_epsilon():
 
 def test_config_rejects_dynamic_context_parallel():
     """DSv4 has no dynamic context parallelism path without the balanced indexer."""
-    # NOTE(nightly-sync 26_10_2026): dev rejects dsv4_hybrid under
-    # cp_partition_mode='zigzag' (the default) earlier in __post_init__ than main's
-    # dynamic-CP guard, so without an explicit contiguous layout this test never reached
-    # the rejection it was written to pin and failed on the layout message instead. Dev
-    # implements DSv4 dynamic CP for the balanced zigzag indexer, so main's guard is scoped
-    # to the unbalanced path; satisfying the layout prerequisite here keeps this test
-    # asserting main's limitation for the configurations main wrote it for. The supported
-    # path is covered by test_cp_balanced_indexer_layout.py::
-    # test_balanced_config_accepts_dynamic_context_parallelism.
+    # Use the contiguous layout to exercise the unbalanced dynamic CP guard.
     with pytest.raises(ValueError, match="DSv4 dynamic context parallelism is not supported"):
         _make_config(
             dynamic_context_parallel=True,
@@ -412,13 +404,18 @@ def test_config_includes_mtp_ratio_and_derives_dimensions():
     assert config.hetereogenous_dist_checkpoint is True
 
 
-def test_config_requires_contiguous_context_parallelism(monkeypatch):
-    """Static CP needs contiguous layout, but THD metadata may be supplied directly."""
+def test_config_normalizes_dsv4_context_parallel_layouts(monkeypatch):
+    """Either static layout can consume THD metadata supplied directly."""
     monkeypatch.setattr(
         "megatron.core.transformer.transformer_config.is_te_min_version", lambda *_a, **_k: True
     )
-    with pytest.raises(ValueError, match="cp_partition_mode='contiguous'"):
-        _make_config(context_parallel_size=2)
+    config = _make_config(context_parallel_size=2, csa_compress_ratios=[0, 128, 0, 128])
+    assert (
+        config.cp_partition_mode
+        == config.attention_cp_layout
+        == config.linear_cp_layout
+        == "zigzag"
+    )
     config = _make_config(context_parallel_size=2, attention_cp_layout="contiguous")
     assert config.sequence_packing_scheduler is None
     assert config.cp_partition_mode == "contiguous"
@@ -826,6 +823,34 @@ def _run_cpu_post_o_group_proj_forward(monkeypatch, attention, qkv_format):
     )
     captured["wo_a_out"] = torch.einsum("...gd,grd->...gr", core_out, wo_a).reshape(*out_dims, -1)
     return output, out_dims, captured
+
+
+@pytest.mark.parametrize("rank,alignment,rows", [(0, 1, 391), (1, 16, 518), (2, 32, 519)])
+def test_zigzag_kv_projection_preserves_outputs_and_gradients(monkeypatch, rank, alignment, rows):
+    """Check the three distinct halo lengths against the unpadded linear map and its VJP."""
+    from megatron.core.transformer.experimental_attention_variant import (
+        deepseek_v4_hybrid_attention as dsv4_attention,
+    )
+    from megatron.core.transformer.experimental_attention_variant.csa_utils import cp_utils
+
+    monkeypatch.setattr(dsv4_attention, "_kv_projection_alignment", lambda _: alignment)
+    layout = cp_utils.build_packed_zigzag_layout([0, 8, 1024], rank, 4, 256, 128, 128, "cpu")
+    generator = torch.Generator().manual_seed(123)
+    weight = torch.randn(4, 8, dtype=torch.float64, generator=generator, requires_grad=True)
+    values = torch.randn(rows, 8, dtype=torch.float64, generator=generator, requires_grad=True)
+
+    def project(padded):
+        assert padded.size(0) == rows + (-rows % alignment)
+        assert torch.count_nonzero(padded[rows:]) == 0
+        return padded @ weight.T, None
+
+    halo, local = values.split((layout.halo_rows, 256))
+    actual = dsv4_attention._project_zigzag_kv(project, halo, local)
+    torch.testing.assert_close(actual, values @ weight.T)
+    grad = torch.randn(rows, 4, dtype=actual.dtype, generator=generator)
+    dx, dw = torch.autograd.grad(actual, (values, weight), grad)
+    torch.testing.assert_close(dx, grad @ weight)
+    torch.testing.assert_close(dw, grad.T @ values)
 
 
 def test_post_o_group_proj_defaults_to_identity(monkeypatch):

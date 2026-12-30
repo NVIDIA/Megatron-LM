@@ -73,3 +73,38 @@ The E2E comparison uses the standard Hybrid entrypoint with mixed-length THD
 packs, MXFP8, and TE attention partial graphs. Its two arms differ only in
 dsa_cp_balance_indexer. Full recompute is covered at module level because dev
 does not support full recompute inside TE partial graphs.
+
+## Document-local zigzag attention
+
+For static THD packs with window-only or ratio-128 layers, use
+`attention_cp_layout="zigzag"` (the default). An unset `linear_cp_layout`
+inherits the attention layout. The legacy `cp_partition_mode="contiguous"`
+still selects contiguous ownership. Keep `dsa_cp_balance_indexer` off.
+Use the packing scheduler in `pretrain_gpt.py`. Custom data providers must
+partition each document independently and supply matching THD metadata.
+Zigzag CP requires eager execution without delayed weight gradients.
+
+The ratio-4 indexer above returns its results to contiguous owners.
+With zigzag CP all layers keep the
+same mirrored ownership throughout the forward and backward passes.
+
+Pad each document to a multiple of `2 * context_parallel_size`. At CP4,
+rank 0 owns chunks 0 and 7 of each document and rank 1 owns chunks 1 and 6.
+The attention layer derives RoPE positions, left-window halo rows and
+compressed-KV ownership from the padded boundaries. Each causal length
+still uses its actual token count. With CP16 a row may contain several documents
+of different sizes, including a final document with right padding.
+
+The two-segment and per-document layouts both expose `exchange()`, `halo_rows`
+and `attention_index_kwargs()`. Each layout describes the same row order to
+the KV projection and the sparse index kernel. A projection that requires
+aligned rows temporarily pads its combined halo and local input. The projection
+drops the extra output rows before normalization and RoPE.
+
+For example, CP4 with padded boundaries `[0, 64, 128]` and compression
+ratio 128 has no complete block in either document. Each rank still reserves
+one collective slot. Its compressed row map is empty and all queries use only
+the sliding window.
+
+[The distributed test](../../tests/unit_tests/transformer/experimental_attention_variant/test_dsv4_zigzag_cp.py)
+compares outputs and gradients against CP1 on CP2, CP4, CP8 or CP16 groups.

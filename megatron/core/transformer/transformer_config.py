@@ -1681,7 +1681,11 @@ class TransformerConfig(ModelParallelConfig):
     carried by dataclasses.replace(), so the filled-in zigzag default stays implicit."""
 
     attention_cp_layout: CPLayout = "zigzag"
-    """CP layout for softmax-attention layers."""
+    """CP layout for softmax-attention layers.
+
+    DSv4 zigzag CP requires static, per-document THD partitioning, window or
+    ratio-128 layers, eager execution and no delayed weight gradients.
+    """
 
     ##################
     # Cuda Graphs
@@ -3232,12 +3236,25 @@ class TransformerConfig(ModelParallelConfig):
                         "cp_partition_mode='contiguous' is incompatible with "
                         "experimental_attention_variant='gdn2', which supports only headwise CP."
                     )
-            elif self.cp_partition_mode == "zigzag":
-                if self.experimental_attention_variant == "dsv4_hybrid":
-                    raise ValueError(
-                        "DSv4 Hybrid with context parallelism requires "
-                        "cp_partition_mode='contiguous'."
-                    )
+
+        # DSv4 normalizes the legacy partition mode and checks for a uniform
+        # attention/linear layout before reaching this point.
+        dsv4_zigzag = (
+            has_context_parallelism
+            and self.experimental_attention_variant == "dsv4_hybrid"
+            and self.attention_cp_layout == "zigzag"
+        )
+        if dsv4_zigzag:
+            if self.dynamic_context_parallel:
+                raise ValueError("DSv4 zigzag CP does not support dynamic_context_parallel.")
+            if 4 in (self.csa_compress_ratios or []):
+                raise ValueError(
+                    "DSv4 zigzag CP does not support compress ratio 4 (CSA indexer layers)."
+                )
+            if self.dsa_cp_balance_indexer:
+                raise ValueError("DSv4 zigzag CP does not support dsa_cp_balance_indexer.")
+            if self.delay_wgrad_compute:
+                raise ValueError("DSv4 zigzag CP does not support delay_wgrad_compute.")
 
         if self.dsa_cp_balance_indexer and self.experimental_attention_variant != "dsv4_hybrid":
             # The flag is consumed only by the CSA indexer; on any other model the
@@ -3541,10 +3558,6 @@ class TransformerConfig(ModelParallelConfig):
             assert (
                 self.tensor_model_parallel_size == 1
             ), "DSv4 Hybrid Attention only supports TP size 1."
-            if self.context_parallel_size > 1 and self.attention_cp_layout != "contiguous":
-                raise ValueError(
-                    "DSv4 context parallelism requires attention_cp_layout='contiguous'."
-                )
             if self.dynamic_context_parallel and not self.dsa_cp_balance_indexer:
                 # NOTE(nightly-sync 26_10_2026): main rejects DSv4 + dynamic CP outright
                 # ("not supported yet"), but dev has since implemented it for the balanced
@@ -5858,6 +5871,9 @@ class TransformerConfig(ModelParallelConfig):
             )
             setattr(self, migration_attr, migration_value)
         self.cuda_graph_modules = normalized_scopes
+        # Check the final implementation after migrating legacy flags and scopes.
+        if dsv4_zigzag and self.cuda_graph_impl != "none":
+            raise ValueError("DSv4 zigzag CP does not support CUDA graphs.")
 
         uses_mhc_recompute = self.recompute_granularity == "selective" and "mhc" in (
             self.recompute_modules or []
