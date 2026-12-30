@@ -2,12 +2,13 @@
 
 import logging
 from argparse import Namespace
+from functools import partial
 
 import pytest
 import torch
 import torch.nn.functional as F
 
-from megatron.core.activations import squared_relu
+from megatron.core.activations import fast_gelu, squared_relu
 from megatron.core.fusions.fused_bias_geglu import quick_gelu
 from megatron.core.fusions.fused_bias_swiglu import bias_swiglu_impl
 from megatron.core.models.common.language_module.language_module import LanguageModule
@@ -225,6 +226,13 @@ def test_other_configurations_and_later_compilation(
         pytest.param(F.silu, True, True, False, "swiglu", id="swiglu"),
         pytest.param(F.gelu, False, True, False, "gelu", id="gelu"),
         pytest.param(F.gelu, True, True, False, "geglu", id="geglu"),
+        pytest.param(
+            partial(F.gelu, approximate="tanh"), False, True, False, "gelu", id="tanh_gelu"
+        ),
+        pytest.param(
+            partial(F.gelu, approximate="tanh"), True, True, False, "geglu", id="tanh_geglu"
+        ),
+        pytest.param(fast_gelu, False, True, False, "gelu", id="fast_gelu"),
         pytest.param(F.gelu, False, True, True, None, id="te"),
         pytest.param(F.gelu, False, False, False, "unfused", id="unfused_gelu"),
         pytest.param(squared_relu, True, False, False, "unfused", id="unfused_gated_squared_relu"),
