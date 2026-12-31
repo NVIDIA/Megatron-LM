@@ -266,6 +266,27 @@ class DistributedDataParallelConfig:
     delay_wgrad_compute: bool = False
     """Delay the weight gradient computation to improve batch-level communication overlapping"""
 
+    skip_grad_zero_single_microbatch: bool = False
+    """If true, an iteration with a single micro-batch does not zero-fill the gradient buffers
+       in `zero_grad_buffer`. The first write of an iteration into each main_grad overwrites it
+       instead: every parameter is marked `overwrite_main_grad` (Transformer Engine's and
+       Megatron's fused weight-gradient paths then write rather than accumulate), and the
+       backward hook copies a parameter's first autograd gradient into main_grad instead of
+       adding it. Bucket padding keeps the zeros it was allocated with. Requires every
+       parameter to receive a gradient in every iteration (checked in `finish_grad_sync`) and
+       the micro-batch calculator to give the micro-batch count of every iteration (a backward
+       pass inside `no_sync()` raises, as does a second backward pass that reaches a parameter
+       whose main_grad a fused weight-gradient GEMM already wrote in the iteration).
+       Configurations this does not cover keep the zero fill (logged once): several
+       micro-batches, extra FP32 main grads, a grad buffer shared with the MXFP8 parameter
+       all-gather, delayed or deferred weight-gradient compute, weights shared through
+       `zero_out_wgrad` or owned by several modules, GTP, MoonEP, the MoE megakernel, the MTP
+       heads' early backward pass, the sequence packing scheduler, dynamic (hybrid) context
+       parallelism, pipeline parallelism and CUDA-graph implementations other than
+       `full_iteration`. A `full_iteration` graph replays the writes it captured, so switching
+       between overwriting and the zero fill (a new micro-batch count, or toggling this option)
+       after the capture raises until the graph is reset."""
+
     megatron_fsdp_main_params_dtype: Optional[torch.dtype] = torch.float32
     """Data type for the main weight buffer utilized for distributed optimization
       and quantization with Megatron-FSDP. If set to None, the model compute weight
