@@ -140,6 +140,11 @@ class FullyShardedDataParallelV1(_BaseDataParallel):
             raise IMPORT_MEGATRON_FSDP_ERROR
 
         ddp_config.finalize()
+        if config.recompute_policy is not None:
+            raise ValueError(
+                "recompute_policy is not yet supported with Megatron-FSDP v1; "
+                "use DDP or legacy recompute_granularity/recompute_modules for now."
+            )
         if config.moe_virtual_expert_load_balance:
             raise ValueError(
                 "MoonEP is not yet integrated with Megatron-FSDP v1. Supporting it requires "

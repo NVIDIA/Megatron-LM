@@ -10,6 +10,15 @@ import torch
 from torch import Tensor
 
 from megatron.core import parallel_state, tensor_parallel
+from megatron.core.activation_policy.recompute._integration import (
+    get_transformer_block_global_layer_ids,
+    resolve_transformer_block_recompute_policies,
+    validate_built_layer_recompute_policy,
+)
+from megatron.core.activation_policy.recompute.policy import (
+    LayerRecomputePolicy,
+    apply_layer_recompute_policy_to_config,
+)
 from megatron.core.dist_checkpointing.mapping import ShardedStateDict
 from megatron.core.dist_checkpointing.utils import replace_prefix_for_sharding
 from megatron.core.enums import Fp8Recipe
@@ -334,6 +343,8 @@ class TransformerBlock(GraphableMegatronModule, MegatronModule):
             and config.recompute_granularity == 'selective'
             and 'mhc' in config.recompute_modules
         )
+        self.layer_recompute_policies: Optional[tuple[LayerRecomputePolicy, ...]] = None
+        self._has_full_recompute_policy = False
         self._build_layers()
         self.num_layers_per_pipeline_rank = len(self.layers)
 
@@ -344,14 +355,41 @@ class TransformerBlock(GraphableMegatronModule, MegatronModule):
         # if self.apply_query_key_layer_scaling:
         #     coeff = self.layer_number
         #     self.norm_factor *= coeff
+        pp_rank = get_pg_rank(self.pg_collection.pp) if hasattr(self.pg_collection, 'pp') else 0
+        layer_offset = get_transformer_layer_offset(self.config, self.vp_stage, pp_rank)
+
+        self.layer_recompute_policies = None
+        self._has_full_recompute_policy = False
+        global_layer_ids = get_transformer_block_global_layer_ids(
+            self.config,
+            len(self.submodules.layer_specs),
+            pp_rank=pp_rank,
+            vp_stage=self.vp_stage,
+            layer_offset=layer_offset,
+            strict=self.config.recompute_policy is not None,
+        )
+        if self.config.recompute_policy is not None:
+            self.layer_recompute_policies, self._has_full_recompute_policy = (
+                resolve_transformer_block_recompute_policies(
+                    self.config,
+                    self.submodules.layer_specs,
+                    pp_rank=pp_rank,
+                    vp_stage=self.vp_stage,
+                    layer_offset=layer_offset,
+                    global_layer_ids=global_layer_ids,
+                )
+            )
+
         def build_layer(layer_spec, layer_number):
-            global_layer_number = layer_number + get_transformer_layer_offset(
-                self.config, self.vp_stage, get_pg_rank(self.pg_collection.pp)
-            )  # 1-based index
+            global_layer_number = global_layer_ids[layer_number - 1] + 1  # 1-based index
             if self.config.heterogeneous_block_specs:
                 layer_config = self.config.get_config_for_layer(global_layer_number)
             else:
                 layer_config = self.config
+            if self.layer_recompute_policies is not None:
+                layer_config = apply_layer_recompute_policy_to_config(
+                    layer_config, self.layer_recompute_policies[layer_number - 1], clone=True
+                )
             if (
                 layer_config.fp8
                 and layer_config.tp_comm_overlap
@@ -387,6 +425,10 @@ class TransformerBlock(GraphableMegatronModule, MegatronModule):
                     pg_collection=self.pg_collection,
                     vp_stage=self.vp_stage,
                     **layer_kwargs,
+                )
+            if self.layer_recompute_policies is not None:
+                validate_built_layer_recompute_policy(
+                    module, self.layer_recompute_policies[layer_number - 1], global_layer_number - 1
                 )
             if layer_config.enable_mhc_connections and not getattr(
                 module, "supports_mhc_connections", False
@@ -696,21 +738,57 @@ class TransformerBlock(GraphableMegatronModule, MegatronModule):
 
         with rng_context, outer_quantization_context:
             # Forward pass.
-            if self.config.recompute_granularity == 'full' and self.training:
-                checkpointed_result = checkpointed_forward(
-                    self,
-                    hidden_states=hidden_states,
-                    attention_mask=attention_mask,
-                    context=context,
-                    context_mask=context_mask,
-                    rotary_pos_emb=rotary_pos_emb,
-                    attention_bias=attention_bias,
-                    packed_seq_params=packed_seq_params,
-                    use_inner_quantization_context=use_inner_quantization_context,
-                    padding_mask=padding_mask,
-                    extract_layer_indices=extract_layer_indices,
-                    layer_offset=layer_offset,
-                )
+            use_checkpointed_forward = self.training and (
+                self.config.recompute_granularity == 'full' or self._has_full_recompute_policy
+            )
+            if use_checkpointed_forward:
+                if self.layer_recompute_policies is not None:
+                    if inference_context is not None:
+                        raise ValueError(
+                            "Per-layer recompute_policy with whole-layer 'full' recomputation "
+                            "does not support inference_context."
+                        )
+                    if getattr(self, "_gemma4_current_per_layer_inputs", None) is not None:
+                        raise NotImplementedError(
+                            "Per-layer recompute_policy with whole-layer 'full' recomputation "
+                            "is not yet supported with Gemma 4 per_layer_inputs."
+                        )
+                    checkpointed_result = checkpointed_forward(
+                        self,
+                        hidden_states=hidden_states,
+                        attention_mask=attention_mask,
+                        context=context,
+                        context_mask=context_mask,
+                        rotary_pos_emb=rotary_pos_emb,
+                        attention_bias=attention_bias,
+                        packed_seq_params=packed_seq_params,
+                        use_inner_quantization_context=use_inner_quantization_context,
+                        padding_mask=padding_mask,
+                        extract_layer_indices=extract_layer_indices,
+                        layer_offset=layer_offset,
+                        rotary_pos_cos=rotary_pos_cos,
+                        rotary_pos_sin=rotary_pos_sin,
+                        rotary_pos_cos_sin=rotary_pos_cos_sin,
+                        sequence_len_offset=sequence_len_offset,
+                        layer_recompute_policies=self.layer_recompute_policies,
+                    )
+                else:
+                    # Preserve the exact 11-kwarg legacy call signature for external
+                    # checkpointed_forward wrappers (e.g., Gemma 4 PLE adapters).
+                    checkpointed_result = checkpointed_forward(
+                        self,
+                        hidden_states=hidden_states,
+                        attention_mask=attention_mask,
+                        context=context,
+                        context_mask=context_mask,
+                        rotary_pos_emb=rotary_pos_emb,
+                        attention_bias=attention_bias,
+                        packed_seq_params=packed_seq_params,
+                        use_inner_quantization_context=use_inner_quantization_context,
+                        padding_mask=padding_mask,
+                        extract_layer_indices=extract_layer_indices,
+                        layer_offset=layer_offset,
+                    )
                 # Handle return value from _checkpointed_forward
                 if len(extract_layer_indices) > 0:
                     # (hidden_states, intermediate_hidden_states) tuple

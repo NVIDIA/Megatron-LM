@@ -374,6 +374,9 @@ class FullyShardedDataParallelV2(_BaseDataParallel):
         if not hasattr(pg_collection, 'dp_cp'):
             raise ValueError("MFSDP v2 requires an explicit dp_cp process group.")
 
+        if config.recompute_policy is not None:
+            raise ValueError("MFSDP v2 does not yet support per-layer recompute_policy.")
+
         if (
             "residual_stream" in (config.recompute_modules or [])
             and config.residual_stream_recompute_num_layers != 1

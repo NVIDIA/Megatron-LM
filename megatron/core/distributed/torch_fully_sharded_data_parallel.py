@@ -70,6 +70,10 @@ class TorchFullyShardedDataParallel(_BaseDataParallel):
         assert (
             HAVE_FSDP
         ), 'TorchFullyShardedDataParallel requires PyTorch >= 2.4.0 with FSDP 2 support.'
+        if config.recompute_policy is not None:
+            raise ValueError(
+                "TorchFullyShardedDataParallel does not yet support per-layer recompute_policy."
+            )
 
         ddp_config.finalize()
         super().__init__(config=config, module=module)

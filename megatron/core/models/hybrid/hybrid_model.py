@@ -442,7 +442,14 @@ class HybridModel(LanguageModule, GraphableMegatronModule):
                 **logging_pg_kwargs,
             )
             layer_utils.validate_tp_comm_overlap(self.config, "".join(segment_pattern.layers))
-            layer_config_list = segment_pattern.layer_configs(self.config)
+            if self.config.recompute_policy is not None:
+                from copy import copy as _copy
+
+                pattern_config = _copy(self.config)
+                pattern_config.recompute_policy = None
+            else:
+                pattern_config = self.config
+            layer_config_list = segment_pattern.layer_configs(pattern_config)
             # Brackets only group EP-overlap schedule entries.
             if segment_pattern.has_groups:
                 schedule_group_sizes = segment_pattern.schedule_group_sizes
@@ -585,6 +592,8 @@ class HybridModel(LanguageModule, GraphableMegatronModule):
             schedule_kwargs["preceding_shortcut_pairs"] = sum(
                 1 < number <= layer_offset for number in _moe_layer_numbers(main_layers)
             )
+        if self.vp_stage is not None:
+            schedule_kwargs["vp_stage"] = self.vp_stage
         self.decoder = build_module(
             hybrid_stack_spec,
             self.config,

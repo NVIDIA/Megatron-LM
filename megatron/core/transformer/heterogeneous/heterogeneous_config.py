@@ -254,7 +254,11 @@ class HeterogeneousTransformerConfig(TransformerConfig):
             assert not block_config.mlp.replace_with_linear and not block_config.mlp.no_op
             keys_to_update['ffn_hidden_size'] = block_config.mlp.ffn_hidden_size
 
-        transformer_config_dict = asdict(self)
+        from copy import copy
+
+        cfg_copy = copy(self)
+        cfg_copy.recompute_policy = None
+        transformer_config_dict = asdict(cfg_copy)
 
         # remove keys that are not in TransformerConfig
         transformer_config_field_names = {f.name for f in fields(TransformerConfig)}

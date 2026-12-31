@@ -561,6 +561,9 @@ class CommOverlapConfig:
                     "recompute_num_layers must be None when enabling overlap_moe_expert_parallel_comm"
                 )
             # Accept unset modules as well as Core's normalized list.
+            assert transformer_config.recompute_policy is None, (
+                "disable recompute_policy when enabling overlap_moe_expert_parallel_comm"
+            )
             assert "moe" not in (transformer_config.recompute_modules or []), (
                 "disable moe in recompute_modules when enabling overlap_moe_expert_parallel_comm"
             )

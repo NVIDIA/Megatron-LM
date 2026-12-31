@@ -2426,6 +2426,7 @@ def _add_network_size_args(parser):
         "gtp_storage_placement",
         # Constructed from the dedicated flat CLI arguments below.
         "wide_residual",
+        "recompute_policy",
         # Parsed manually as a JSON object below.
         "moe_megakernel_backend_config",
     ]
