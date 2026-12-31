@@ -689,3 +689,101 @@ def test_balanced_route_metadata_replays(rank, monkeypatch):
     assert_replays_bit_exact(
         build, (boundaries,), backward=False, contention=True, what="balanced route metadata"
     )
+
+
+def test_kda_pre_gdr_checkpoint_replays_inputs():
+    """Verify that the tensors FLA reads in backward match its forward inputs bit for bit."""
+    from dataclasses import replace
+
+    from megatron.core.fusions import fused_pre_kda
+    from megatron.core.ssm.gated_delta_net import kda
+    from tests.unit_tests.ssm.gated_delta_net.test_kda import _build_kda, _make_config
+    from tests.unit_tests.test_utilities import Utils
+
+    if kda.chunk_kda is None or fused_pre_kda.causal_conv1d_bwd_function is None:
+        pytest.skip("needs KDA and causal-conv1d")
+    Utils.initialize_model_parallel()
+    try:
+        seeded()
+        from megatron.core.tensor_parallel.random import model_parallel_cuda_manual_seed
+
+        model_parallel_cuda_manual_seed(123)
+        config = replace(
+            _make_config(f_lora_rank=16),
+            gdn_pre_gated_delta_rule_fusion=True,
+            kda_pre_gdr_mode="memory-efficient",
+        )
+        module = _build_kda(config)
+        states = torch.randn(128, 1, config.hidden_size, device="cuda", dtype=torch.bfloat16)
+        outputs = []
+        forward = fused_pre_kda._triton_pre_kda_forward
+
+        def capture(*args, **kwargs):
+            result = forward(*args, **kwargs)
+            outputs.append(tuple(t.detach().clone() for t in result[:6]))
+            return result
+
+        with patch.object(fused_pre_kda, "_triton_pre_kda_forward", capture):
+            module(states.requires_grad_(), None)[0].float().sum().backward()
+        assert len(outputs) == 2
+        for initial, restored in zip(*outputs):
+            assert torch.equal(initial.view(torch.uint8), restored.view(torch.uint8))
+    finally:
+        Utils.destroy_model_parallel()
+
+
+def test_kda_fast_recurrence_inputs():
+    """Fast pre-GDR must feed the recurrence the same bytes as regular preprocessing."""
+    from dataclasses import replace
+
+    from megatron.core.fusions import fused_pre_kda
+    from megatron.core.packed_seq_params import PackedSeqParams
+    from megatron.core.ssm.gated_delta_net import kda
+    from megatron.core.tensor_parallel.random import model_parallel_cuda_manual_seed
+    from tests.unit_tests.ssm.gated_delta_net.test_kda import _build_kda, _make_config
+    from tests.unit_tests.test_utilities import Utils
+
+    if kda.chunk_kda is None or fused_pre_kda.causal_conv1d_bwd_function is None:
+        pytest.skip("needs KDA and causal-conv1d")
+    Utils.initialize_model_parallel()
+    try:
+        seeded()
+        model_parallel_cuda_manual_seed(123)
+        config = replace(
+            _make_config(f_lora_rank=16),
+            linear_key_head_dim=128,
+            linear_value_head_dim=128,
+            gdn_pre_gated_delta_rule_fusion=True,
+        )
+        regular = _build_kda(config)
+        fast = _build_kda(replace(config, kda_pre_gdr_mode="fast"))
+        fast.load_state_dict(regular.state_dict())
+        states = torch.randn(
+            128, 1, config.hidden_size, device="cuda", dtype=torch.bfloat16, requires_grad=True
+        )
+        cu = torch.tensor([0, 33, 128], device="cuda", dtype=torch.int32)
+        packed = PackedSeqParams(
+            qkv_format="thd",
+            cu_seqlens_q=cu,
+            cu_seqlens_kv=cu,
+            max_seqlen_q=95,
+            max_seqlen_kv=95,
+            total_tokens=128,
+        )
+        outputs = []
+        forward = fused_pre_kda._triton_pre_kda_forward
+
+        def capture(*args, **kwargs):
+            result = forward(*args, **kwargs)
+            outputs.append((kwargs["fast"], tuple(t.detach().clone() for t in result[:6])))
+            return result
+
+        with patch.object(fused_pre_kda, "_triton_pre_kda_forward", capture):
+            for layer in (regular, fast, fast):
+                layer(states, None, packed_seq_params=packed)
+        assert [enabled for enabled, _ in outputs] == [False, True, True]
+        for _, actual in outputs[1:]:
+            for a, b in zip(outputs[0][1], actual):
+                assert torch.equal(a.view(torch.uint8), b.view(torch.uint8))
+    finally:
+        Utils.destroy_model_parallel()

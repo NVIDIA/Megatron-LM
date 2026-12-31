@@ -1,4 +1,4 @@
-# Copyright (c) 2026, NVIDIA CORPORATION. All rights reserved.
+# Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
 # you may not use this file except in compliance with the License.
@@ -48,6 +48,9 @@ _SELECTIVE_RECOMPUTES = (
     _SelectiveRecompute("moe_layer_recompute", None),  # MoELayer or MoETransformerLayer, "moe"
     _SelectiveRecompute("shared_experts_recompute", "shared_experts"),  # MoELayer
     _SelectiveRecompute("recompute_up_proj", None),  # MLA variants, "mla_up_proj"
+    _SelectiveRecompute("recompute_pre_kda", "conv1d"),  # Fused KDA preprocessing
+    _SelectiveRecompute("recompute_norm_out", "out_norm"),  # GDN family, "gdn_norm_out"
+    _SelectiveRecompute("recompute_f_proj", "f_b_proj"),  # KDA, "kda_f_proj"
     _SelectiveRecompute("recompute_gdn", None),  # Gated delta net variants, "gdn"
     _SelectiveRecompute("recompute_in_proj", "in_proj"),  # GatedDeltaProductMixer, "gdp_in_proj"
 )
