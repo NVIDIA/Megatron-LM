@@ -60,19 +60,6 @@ with a record-and-replay mechanism.
 3. Different input sizes may require different runtime orders for efficiency. We could
    capture or compute multiple orders for the runtime to choose from.
 
-## Prefetch Before Weight Release
-
-![All-gather before and after moving the next prefetch ahead of the release wait][mfsdp-deferred-release-schedule]
-
-`DO_1` must wait for `Fwd_1` to finish reading its weights. `AG_3` does not need those
-weights, but queuing it after `DO_1` on the same stream makes it wait too.
-
-On replay, `post_forward` and `post_backward` record compute completion, issue the next
-hook's prefetch window, then wait on that event before releasing storage on `allgather_stream`.
-With one successor per hook, `AO_3` now follows `AG_2` directly. This can keep three layers'
-weights live instead of two. The lookahead stops at phase changes or reuse of the releasing
-module. The normal pre-hook still gathers any missing weights.
-
 ## Fused Weight Gradients
 
 ![MFSDP backward runtime schedule with fused weight gradients][mfsdp-fused-wgrad-backward-schedule]
@@ -173,8 +160,6 @@ overlap.
 [mfsdp-forward-schedule]: images/runtime_schedule/mfsdp_forward_schedule.png
 
 [mfsdp-backward-schedule]: images/runtime_schedule/mfsdp_backward_schedule.png
-
-[mfsdp-deferred-release-schedule]: images/runtime_schedule/mfsdp_deferred_release_schedule.svg
 
 [mfsdp-fused-wgrad-backward-schedule]: images/runtime_schedule/mfsdp_fused_wgrad_backward_schedule.svg
 
