@@ -3778,15 +3778,15 @@ class TECudaGraphHelper:
                 ExitStack() as fsdp_capture,
                 rng_context,
                 capture_constants(self),
-                _keep_class_calls(self.flattened_callables),
                 no_gc_during_capture(freeze=True),
             ):
+                callables = []
                 for chunk, layers in zip(self.model, self.callables_per_chunk):
                     if hasattr(chunk, "capture_fsdp_layers"):
-                        fsdp_capture.enter_context(chunk.capture_fsdp_layers(layers))
-                graphs = make_graphed_callables(
-                    tuple(self.flattened_callables), sample_args, **kwargs
-                )
+                        layers = fsdp_capture.enter_context(chunk.capture_fsdp_layers(layers))
+                    callables.extend(layers)
+                with _keep_class_calls(callables):
+                    graphs = make_graphed_callables(tuple(callables), sample_args, **kwargs)
 
             # The returned callables can outlive this helper. Share the capture's
             # constants with those actual graph owners instead of retaining them here.

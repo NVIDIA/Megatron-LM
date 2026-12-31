@@ -31,6 +31,7 @@ from megatron.core import parallel_state, tensor_parallel
 from megatron.core.dist_checkpointing.mapping import ShardedStateDict
 from megatron.core.dist_checkpointing.utils import apply_prefix_mapping
 from megatron.core.enums import Fp8Recipe
+from megatron.core.extensions.te_cuda_graphs import replay_in_forward
 from megatron.core.inference.utils import InferenceMode
 from megatron.core.ops.norm.torch_norm import LayerNormBuilder
 from megatron.core.packed_seq_params import PackedSeqParams
@@ -721,15 +722,21 @@ class _TransformerLayer(GraphableMegatronModule, BaseTransformerLayer, TwoStageA
         mhc_recompute_manager: Optional['CheckpointWithoutOutputManager'] = None,
         *,
         inference_params: Optional[Any] = None,
+        input_is_normalized: bool = False,
     ):
         """Run input norm and self-attention, returning the raw output before BDA."""
         # Transitional glue for hybrid mHC. It needs the attention output before the local
         # residual add until it can call the attention layer core directly.
         inference_context = deprecate_inference_params(inference_context, inference_params)
 
-        input_layernorm_output, residual, attn_state = self._run_input_layernorm(
-            hidden_states, mhc_recompute_manager=mhc_recompute_manager
-        )
+        if input_is_normalized:
+            input_layernorm_output, residual, attn_state = hidden_states, None, ()
+            self.attn_norm_manager = None
+            self._input_layernorm_checkpoint_active = False
+        else:
+            input_layernorm_output, residual, attn_state = self._run_input_layernorm(
+                hidden_states, mhc_recompute_manager=mhc_recompute_manager
+            )
         if attn_state:
             raise RuntimeError(
                 "Raw HybridStack attention execution requires an ordinary TransformerLayer "
@@ -1319,6 +1326,7 @@ class _TransformerLayer(GraphableMegatronModule, BaseTransformerLayer, TwoStageA
         return hidden_states, context
 
     @copy_signature(_forward_attention)
+    @replay_in_forward
     def forward(self, hidden_states: Tensor, /, *args, **kwargs):
         """
         Perform a forward pass through the transformer layer.

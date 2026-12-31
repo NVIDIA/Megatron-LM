@@ -264,7 +264,7 @@ def test_mhc_attention_graph_matches_eager(
         data_parallel_size=world,
     )
     request.addfinalizer(destroy_num_microbatches_calculator)
-    # A standalone input norm gets its own FSDP hooks, which replay must bypass.
+    # A standalone input norm keeps its own FSDP hooks around the attention graph.
     spec = deepcopy(hybrid_stack_spec)
     attention = spec.submodules.attention_layer.submodules
     attention.input_layernorm = TENorm
@@ -351,7 +351,12 @@ def test_mhc_attention_graph_matches_eager(
             helper.create_cudagraphs()
             assert helper.graphs_created()
             try:
-                return [step() for _ in range(count)]
+                with torch.profiler.profile() as prof:
+                    results = [step() for _ in range(count)]
+                # Three attention graphs, forward and backward, for two microbatches.
+                launches = sum(event.name == "cudaGraphLaunch" for event in prof.events())
+                assert launches == 3 * 2 * 2 * count
+                return results
             finally:
                 helper.delete_cuda_graphs()
 

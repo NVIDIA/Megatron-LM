@@ -55,8 +55,8 @@ try:
         current_fully_shard_context,
     )
     from megatron.core.distributed.fsdp.src.megatron_fsdp.experimental.module import (
-        CudaGraphWeightSlot,
         FsdpModule,
+        UnshardedWeightSlot,
     )
     from megatron.core.distributed.fsdp.src.megatron_fsdp.experimental.module_utils import (
         copy_parameter_attributes,
@@ -74,6 +74,18 @@ except ImportError as import_megatron_fsdp_error:
     HAVE_MEGATRON_FSDP = False
 
 logger = logging.getLogger(__name__)
+
+
+class _CaptureBody(nn.ModuleList):
+    """Expose just the graphed parameters to TE, without the owner's module hooks."""
+
+    def __init__(self, layer):
+        super().__init__(layer._get_submodules_under_cudagraphs())
+        self.capture = layer._te_cuda_graph_capture
+
+    def forward(self, *args, **kwargs):
+        """Capture the computation directly; replay uses the original module."""
+        return self.capture(*args, **kwargs)
 
 
 def _materialize_meta_module(module: nn.Module, device: torch.device | None) -> None:
@@ -549,29 +561,28 @@ class FullyShardedDataParallelV2(_BaseDataParallel):
 
     @contextlib.contextmanager
     def capture_fsdp_layers(self, layers):
-        """Keep graph weights alive after capture, but restore the hooks for replay."""
+        """Expose both weight planes to TE without running a training microbatch."""
         context = self.module.context
-        layers = [layer for layer in layers if isinstance(layer, FsdpModule)]
+        if not all(isinstance(layer, FsdpModule) for layer in layers):
+            raise ValueError("Each TE graph must be owned by an FSDP unit.")
         with ExitStack() as buffers:
             # Alternate slots so the next layer can gather while the current layer computes.
-            slots = [CudaGraphWeightSlot(layers[i::2], buffers) for i in range(2)]
+            for i in range(2):
+                UnshardedWeightSlot.bind(layers[i::2], buffers)
             context.allgather_stream.wait_stream(context.current_stream())
             with ExitStack() as capture:
-                for index, layer in enumerate(layers):
-                    nested = tuple(
-                        dict.fromkeys(
-                            unit
-                            for root in layer._get_submodules_under_cudagraphs()
-                            for unit in root.modules()
-                            if unit is not layer and isinstance(unit, FsdpModule)
-                        )
-                    )
-                    for unit in nested:
-                        capture.enter_context(unit.fsdp_cuda_graph_capture(buffers))
-                    capture.enter_context(
-                        layer.fsdp_cuda_graph_capture(buffers, slots[index % 2], nested)
-                    )
-                yield
+                capture.callback(
+                    setattr, context, "suspend_gradient_hooks", context.suspend_gradient_hooks
+                )
+                context.suspend_gradient_hooks = True
+                for layer in layers:
+                    layer.te_cuda_graph_use_module_hooks = True
+                    buffers.callback(setattr, layer, "te_cuda_graph_use_module_hooks", False)
+                    capture.callback(layer.reshard)
+                    layer.unshard()
+                    # TE needs the unsharded Parameter objects, not exclusive slot ownership.
+                    layer.release_unsharded_storage()
+                yield [_CaptureBody(layer) for layer in layers]
             self._cuda_graph_buffers = buffers.pop_all()
         context.reset_execution_order()
 
