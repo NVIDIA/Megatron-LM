@@ -297,7 +297,7 @@ class FsdpModule:
             for parameter in group.fsdp_parameters:
                 shard = parameter.sharded
                 if shard.numel() > 0:
-                    shards_by_view[_memory_view(shard)] = shard
+                    shards_by_view[(shard.data_ptr(), shard.shape)] = shard
                     continue
                 for fqn in parameter.fqns:
                     value = state_dict.get(prefix + fqn)
@@ -307,7 +307,7 @@ class FsdpModule:
             # A shard is a parameter or its detach(); tensor subclasses can't be either.
             if not key.startswith(prefix) or type(value) not in (torch.Tensor, nn.Parameter):
                 continue
-            shard = shards_by_view.get(_memory_view(value))
+            shard = shards_by_view.get((value.data_ptr(), value.shape))
             if shard is not None:
                 copy_checkpoint_coordinates(shard, value)
 
@@ -659,17 +659,6 @@ class FsdpModule:
             yield
         finally:
             torch.cuda.nvtx.range_pop()
-
-
-def _memory_view(tensor: torch.Tensor) -> tuple:
-    """Identify the memory ``tensor`` views; equal for a tensor, its detach() and its renames."""
-    return (
-        tensor.device,
-        tensor.untyped_storage().data_ptr(),
-        tensor.storage_offset(),
-        tensor.shape,
-        tensor.stride(),
-    )
 
 
 def _weight_prefetch_phase(kind: ExecutionEvent.Kind) -> Phase | None:
