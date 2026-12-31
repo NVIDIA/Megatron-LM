@@ -94,6 +94,29 @@ def test_padding_disabled_preserves_batch():
     assert all(batch[key] is value for key, value in original.items())
 
 
+@pytest.mark.parametrize('cp_size', [1, 2, 4])
+def test_dynamic_cp_aligns_each_sequence_to_its_cp_group(cp_size):
+    # Under Dynamic CP the dataset does not pad for CP, so the pack step has to.
+    batch = _batch()
+    # One element, as the other ranks of the TP group allocate it.
+    batch['max_seqlen'] = batch['max_seqlen'].reshape(1)
+    config = SimpleNamespace(dynamic_context_parallel=True, max_seqlen_per_dp_cp_rank=64)
+    original_tokens = batch['tokens'][~batch['padding_mask']].clone()
+    pad_packed_batch_before_cp_slice(batch, config, cp_size, 1)
+    physical_lengths = batch['cu_seqlens_padded'].diff()[:2]
+    if cp_size > 1:
+        assert torch.all(physical_lengths % (2 * cp_size) == 0)
+    else:
+        assert physical_lengths.tolist() == [4, 5]
+    assert batch['tokens'].numel() % (2 * cp_size) == 0
+    assert batch['cu_seqlens_padded'][-1] == batch['tokens'].numel()
+    assert batch['max_seqlen'].shape == (1,)
+    assert batch['max_seqlen'] == batch['cu_seqlens_padded'].diff().max()
+    torch.testing.assert_close(batch['tokens'][~batch['padding_mask']], original_tokens)
+    assert batch['loss_mask'].sum() == 8
+    assert torch.all(batch['loss_mask'][batch['padding_mask']] == 0)
+
+
 @pytest.mark.parametrize('alignment', [0, -1, 'invalid'])
 def test_packed_padding_config_rejects_invalid_alignment(alignment):
     with pytest.raises(ValueError, match='positive integer'):

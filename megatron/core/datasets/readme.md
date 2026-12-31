@@ -8,6 +8,10 @@ CP layout construction, with masked dummy sequences and consistent THD metadata.
 The scheduler reserves an aligned capacity; padding never truncates valid tokens.
 This eager path does not require CUDA graphs.
 
+Under Dynamic CP this padding is always on, and the dataset does not pad samples for
+CP: the CP size of a sequence is only known once it is scheduled, so each sequence is
+aligned to `2 * CP size` of its own group when its microbatch is packed.
+
 When unpacking SFT data, prompt-only sub-sequences are retained so packing can
 still fill all DP ranks; their zero loss masks exclude them from the loss. A DP
 rank can contribute no samples and still receive scheduled work. A global batch

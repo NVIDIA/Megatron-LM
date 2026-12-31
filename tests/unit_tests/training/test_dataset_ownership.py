@@ -506,6 +506,94 @@ def test_the_run_execution_length_matches_fixed_dataset_rows(container_factory, 
     cfg.validate()
 
 
+@pytest.mark.parametrize(
+    "world,tp,cp,gtp,sp,dynamic,expected_divisor",
+    [
+        # Dynamic CP aligns a sequence to its CP group when it packs the microbatch, so the
+        # dataset pads for sequence parallelism only.
+        (4, 1, 2, 1, False, True, 1),
+        (8, 1, 2, 2, False, True, 1),
+        (8, 2, 2, 2, True, True, 2),
+        (4, 1, 2, 2, False, False, 4),
+    ],
+)
+def test_dataset_entry_pads_for_cp_only_without_dynamic_cp(
+    container_factory, tokenizer, monkeypatch, world, tp, cp, gtp, sp, dynamic, expected_divisor
+):
+    _, cfg = container_factory(
+        [
+            "--seq-length",
+            "128",
+            "--mock-data",
+            "--use-varlen-dataset",
+            "--no-create-attention-mask-in-dataloader",
+        ],
+        data=True,
+    )
+    cfg.model = _layout(
+        tensor_model_parallel_size=tp,
+        context_parallel_size=cp,
+        sequence_parallel=sp,
+        dynamic_context_parallel=dynamic,
+        gtp_weight_remat_size=gtp,
+        sequence_packing_scheduler="default_dynamic_cp" if dynamic else "dp_balanced",
+        max_seqlen_per_dp_cp_rank=128,
+    )
+    monkeypatch.setattr(container_module, "safe_get_world_size", lambda: world)
+    cfg.finalize()
+    cfg.data.bind_tokenizer(tokenizer)
+
+    logical_length = expected_divisor * 3 // 2 if expected_divisor > 1 else 7
+    dataset = MockVarlenDataset.__new__(MockVarlenDataset)
+    dataset.config = cfg.data.dataset
+    dataset.indices = [0]
+    dataset.dataset = [torch.arange(1, logical_length + 1)]
+    assert dataset._calculate_padding_divisor() == expected_divisor
+    online = dataset[0]
+    physical_length = logical_length + (-logical_length % expected_divisor)
+    assert online['original_seq_len'].item() == logical_length
+    assert online['padded_seq_len'].item() == physical_length
+    assert online['loss_mask'].sum().item() == logical_length
+    assert not online['loss_mask'][logical_length:].any()
+
+    if not dynamic:
+        assert physical_length % (2 * cp * (tp if sp else 1)) == 0
+
+
+@pytest.mark.parametrize(
+    "dynamic,sp,expected", [(True, False, 1), (True, True, 2), (False, False, 4)]
+)
+def test_custom_dataset_is_aligned_for_cp_only_without_dynamic_cp(
+    container_factory, monkeypatch, dynamic, sp, expected
+):
+    """Dynamic CP aligns sequences when it packs them; a custom dataset pads for SP only."""
+
+    class UnpackedDataset(container_module.CustomDatasetConfig):
+        sequence_length = 128
+        yields_unpacked_samples = True
+        validate_alignment = Mock()
+        finalize_alignment = Mock()
+
+        def validate(self):
+            pass
+
+    dataset = UnpackedDataset()
+    _, cfg = container_factory(["--seq-length", "128"], data_cfg=DataConfig(dataset=dataset))
+    cfg.model = _layout(
+        tensor_model_parallel_size=2 if sp else 1,
+        sequence_parallel=sp,
+        context_parallel_size=2,
+        dynamic_context_parallel=dynamic,
+        sequence_packing_scheduler="default_dynamic_cp" if dynamic else "dp_balanced",
+        max_seqlen_per_dp_cp_rank=128,
+    )
+    monkeypatch.setattr(container_module, "safe_get_world_size", lambda: 8)
+    cfg.finalize()
+
+    dataset.validate_alignment.assert_called_once_with(expected)
+    dataset.finalize_alignment.assert_called_once_with(expected)
+
+
 # Serialization and loading.
 
 
@@ -887,7 +975,8 @@ def test_sample_length_is_a_multiple_of_twice_the_cp_size(container_factory):
 
 
 @pytest.mark.parametrize("pack_length", [1025, 1032])
-def test_sft_dynamic_cp_pack_alignment(container_factory, monkeypatch, pack_length):
+def test_sft_dynamic_cp_pack_needs_no_cp_alignment(container_factory, monkeypatch, pack_length):
+    """Dynamic CP aligns sequences when it packs them, so any SFT pack width is accepted."""
     monkeypatch.setattr(container_module, "safe_get_world_size", lambda: 4)
     _, cfg = container_factory(["--seq-length", "1024", "--sft", "--mock-data"], data=True)
     cfg.model = _layout(
@@ -898,15 +987,9 @@ def test_sft_dynamic_cp_pack_alignment(container_factory, monkeypatch, pack_leng
         max_seqlen_per_dp_cp_rank=2048,
     )
     cfg.validate()
-    if pack_length == 1025:
-        before = cfg.to_dict()
-        with pytest.raises(ValueError, match="dynamic CP/SP padding alignment \\(8\\)"):
-            cfg.finalize()
-        assert cfg.to_dict() == before
-    else:
-        cfg.finalize()
-        assert cfg.data.dataset.packed_sequence_length == 1032
-        assert cfg.data.dataset.data_parallel_size == 4
+    cfg.finalize()
+    assert cfg.data.dataset.packed_sequence_length == pack_length
+    assert cfg.data.dataset.data_parallel_size == 4
 
 
 def test_packed_buffer_budget_is_checked_at_finalize(container_factory, monkeypatch):
