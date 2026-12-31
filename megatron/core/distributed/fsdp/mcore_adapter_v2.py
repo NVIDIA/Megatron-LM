@@ -32,9 +32,10 @@ from megatron.core.distributed.data_parallel_base import _BaseDataParallel
 from megatron.core.distributed.distributed_data_parallel_config import DistributedDataParallelConfig
 from megatron.core.distributed.fsdp.fsdp_unit_collector import FsdpUnitCollector
 from megatron.core.process_groups_config import ProcessGroupCollection
+from megatron.core.transformer.enums import CudaGraphModule
 from megatron.core.transformer.moe.moe_layer import MoELayer
 from megatron.core.transformer.transformer_config import TransformerConfig
-from megatron.core.utils import log_single_rank, unwrap_model
+from megatron.core.utils import is_te_min_version, log_single_rank, unwrap_model
 
 __all__ = ["FullyShardedDataParallelV2"]
 
@@ -49,10 +50,12 @@ try:
         ShardLayout,
         fully_shard,
         fully_shard_context,
+        share_weight_buffer,
     )
     from megatron.core.distributed.fsdp.src.megatron_fsdp.experimental.fully_shard import (
         current_fully_shard_context,
     )
+    from megatron.core.distributed.fsdp.src.megatron_fsdp.experimental.module import FsdpModule
     from megatron.core.distributed.fsdp.src.megatron_fsdp.experimental.module_utils import (
         copy_parameter_attributes,
     )
@@ -69,6 +72,18 @@ except ImportError as import_megatron_fsdp_error:
     HAVE_MEGATRON_FSDP = False
 
 logger = logging.getLogger(__name__)
+
+
+class _CaptureBody(nn.ModuleList):
+    """Expose just the graphed parameters to TE, without the owner's module hooks."""
+
+    def __init__(self, layer):
+        super().__init__(layer._get_submodules_under_cudagraphs())
+        self.capture = layer._te_cuda_graph_capture
+
+    def forward(self, *args, **kwargs):
+        """Capture the computation directly; replay uses the original module."""
+        return self.capture(*args, **kwargs)
 
 
 def _materialize_meta_module(module: nn.Module, device: torch.device | None) -> None:
@@ -498,6 +513,24 @@ class FullyShardedDataParallelV2(_BaseDataParallel):
         if config.fp8_param != ddp_config.fp8_param_gather:
             raise ValueError("MFSDP v2 requires fp8_param and fp8_param_gather to match.")
 
+        if config.cuda_graph_impl == "transformer_engine" and (
+            not config.bf16
+            or not config.cuda_graph_modules
+            or CudaGraphModule.moe in config.cuda_graph_modules
+            or CudaGraphModule.mamba in config.cuda_graph_modules
+            or config.pipeline_model_parallel_size != 1
+            or config.fine_grained_activation_offloading
+            or config.cuda_graph_pair_hybrid_layers
+            or config.overlap_moe_expert_parallel_comm
+            or config.recompute_granularity == "full"
+            or ddp_config.nccl_ub
+            or not is_te_min_version("2.10.0")
+        ):
+            raise ValueError(
+                "MFSDP v2 requires TE >= 2.10, BF16 or MXFP8 partial graphs and PP=1, without "
+                "offload, layer pairing, expert overlap, full recompute or NCCL UB."
+            )
+
         if ddp_config.fsdp_db_use_persist_buf_on_alloc_fail:
             raise ValueError(
                 "MFSDP v2 does not support fsdp_db_use_persist_buf_on_alloc_fail: "
@@ -523,6 +556,26 @@ class FullyShardedDataParallelV2(_BaseDataParallel):
             )
         if ddp_config.megatron_fsdp_max_pool_double_buffer:
             raise ValueError("MFSDP v2 does not support megatron_fsdp_max_pool_double_buffer.")
+
+    def prepare_graph_capture(self, layers, capture, buffers):
+        """Expose both weight planes to TE without running a training microbatch."""
+        context = self.module.context
+        if not all(isinstance(layer, FsdpModule) for layer in layers):
+            raise ValueError("Each TE graph must be owned by an FSDP unit.")
+        # Alternate slots to allow prefetch. Only the buffers outlive capture.
+        buffers.enter_context(share_weight_buffer(layers[::2]))
+        buffers.enter_context(share_weight_buffer(layers[1::2]))
+        context.allgather_stream.wait_stream(context.current_stream())
+        capture.callback(setattr, context, "suspend_gradient_hooks", context.suspend_gradient_hooks)
+        context.suspend_gradient_hooks = True
+        for layer in layers:
+            layer.te_cuda_graph_use_module_hooks = True
+            buffers.callback(setattr, layer, "te_cuda_graph_use_module_hooks", False)
+            capture.callback(layer.reshard)
+            layer.unshard()
+            # Keep the Parameter bindings for TE, but let the next layer reuse the slot.
+            layer.release_unsharded_storage()
+        return [_CaptureBody(layer) for layer in layers]
 
     @contextlib.contextmanager
     def no_sync(self):

@@ -9,7 +9,7 @@ import os
 import time
 from collections import defaultdict
 from collections.abc import Iterator
-from contextlib import contextmanager, nullcontext
+from contextlib import ExitStack, contextmanager, nullcontext
 from copy import deepcopy
 from dataclasses import dataclass, is_dataclass
 from enum import Enum
@@ -3775,14 +3775,20 @@ class TECudaGraphHelper:
             else:
                 rng_context = nullcontext()
             with (
+                ExitStack() as buffers,
+                ExitStack() as fsdp_capture,
                 rng_context,
                 capture_constants(self),
-                _keep_class_calls(self.flattened_callables),
                 no_gc_during_capture(freeze=True),
             ):
-                graphs = make_graphed_callables(
-                    tuple(self.flattened_callables), sample_args, **kwargs
-                )
+                callables = []
+                for chunk, layers in zip(self.model, self.callables_per_chunk):
+                    if hasattr(chunk, "prepare_graph_capture"):
+                        layers = chunk.prepare_graph_capture(layers, fsdp_capture, buffers)
+                    callables.extend(layers)
+                with _keep_class_calls(callables):
+                    graphs = make_graphed_callables(tuple(callables), sample_args, **kwargs)
+                self._weight_buffers = buffers.pop_all()
 
             # The returned callables can outlive this helper. Share the capture's
             # constants with those actual graph owners instead of retaining them here.
@@ -3845,6 +3851,9 @@ class TECudaGraphHelper:
                 layer.te_cuda_graphs = []
                 layer.te_cuda_graph_manual_hooks = []
                 layer._after_te_cuda_graphs_deleted()
+
+        if hasattr(self, "_weight_buffers"):
+            self._weight_buffers.close()
 
         log_on_each_pipeline_stage(
             logger=logger,

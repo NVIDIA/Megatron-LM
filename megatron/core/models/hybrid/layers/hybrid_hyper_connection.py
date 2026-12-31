@@ -4,6 +4,7 @@ from typing import Optional, Tuple
 
 from torch import Tensor
 
+from megatron.core.extensions.te_cuda_graphs import replay_in_forward
 from megatron.core.inference.contexts import BaseInferenceContext
 from megatron.core.inference.utils import InferenceMode
 from megatron.core.models.hybrid.layers import utils as layer_utils
@@ -233,6 +234,7 @@ class HyperConnectionHybridLayer(
         )
         return output, LayerAuxOutputs()
 
+    @replay_in_forward
     def forward(
         self,
         hidden_states: Tensor,

@@ -106,6 +106,7 @@ class FsdpContext:
         self._gradient_finalization_mode = gradient_finalization_mode
         self.autograd_completes_execution = runtime_policy.autograd_completes_execution
         self.use_symmetric_memory = runtime_policy.use_symmetric_memory
+        self.suspend_gradient_hooks = False
         self.execution_order = ExecutionOrder()
         self._recording_execution_order = True
         self._post_autograd_hook_registered = False

@@ -256,7 +256,7 @@ class FsdpModule:
 
         def post_accumulate_grad_hook_per_parameter(_: nn.Parameter) -> None:
             module = module_ref()
-            if module is None:
+            if module is None or module.context.suspend_gradient_hooks:
                 return
             if countdown.decrement():
                 for post_accumulate_grad_hook in module._post_accumulate_grad_hooks:
