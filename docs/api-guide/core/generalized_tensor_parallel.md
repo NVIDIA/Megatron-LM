@@ -20,7 +20,7 @@ GTP splits the weight-parallel domain into two orthogonal sub-axes — **`GTP = 
 | **`TP`** | `1/TP` of the weight, permanently | **stays sharded** — ordinary tensor parallelism; the output is TP-sharded |
 | **`GTP_remat`** | `1/GTP_remat` of the TP slice, permanently | **rematerialized**: all-gathered across the `GTP_remat` group just before the GEMM, so the GEMM sees the full TP slice; freed afterwards, and the wgrad is reduce-scattered back on the way out |
 
-Each all-gather is issued one consume ahead (one MoE block ahead for routed experts) and each wgrad reduce-scatter completes one step later, so both can overlap neighbouring compute in forward *and* backward. Note the two cuts do not always fall on the same axis of the weight (§1.4).
+Each all-gather is issued one consume ahead (one MoE block ahead for routed experts) and each wgrad reduce-scatter is finalized lazily via a per-chain bounded FIFO queue (up to `GTP_CONFIG.wgrad_finalize_depth` steps later on non-grouped dense chains, or one step later on grouped MoE and partial-CG chains; §3.8), so both can overlap neighbouring compute in forward *and* backward. Note the two cuts do not always fall on the same axis of the weight (§1.4).
 
 **Turning it on.** The `GTP_remat` degree is `gtp_weight_remat_size`, derived from `--tensor-parallel-num-weight-shards` (= `tensor_model_parallel_size × gtp_weight_remat_size`). At **`gtp_weight_remat_size = 1` GTP is inactive and the path is byte-identical to plain TP + DP**, so it is safe to leave in the code path. It composes orthogonally with TP / SP / EP / DDP / CUDA Graphs.
 
@@ -91,6 +91,7 @@ Low-precision tensor primitives (FP8 / MXFP8 / NVFP4) stay in TransformerEngine.
       - [Where padding lands](#where-padding-lands)
       - [Why pad this way](#why-pad-this-way)
       - [Trade-off](#trade-off)
+    - [3.8 Bounded FIFO wgrad reduce-scatter queue \& symmetric send-buffer recycling](#38-bounded-fifo-wgrad-reduce-scatter-queue--symmetric-send-buffer-recycling)
   - [4. Testing](#4-testing)
   - [5. Citation](#5-citation)
 
@@ -104,10 +105,10 @@ Each weight is sharded 1/N across a GTP_remat group along `out_features`, stored
 
 - **Independent state per param**: each has its own AG state (`state`) and RS state (`rs_state`) machines, both cycling `NONE → ASYNC_WAIT → DATA_READY → NONE` and tracked separately so fwd and bwd async ops don't interfere.
 - **Prefetch chain for AG**: weights are linked in execution order (`prev_w` / `next_w`). Consuming a weight issues the async AG for the next one — `next_w` in forward, `prev_w` in backward — so each gather overlaps the current GEMM. Two variants: activation recompute gets its own chain (§3.1 *Recompute-forward prefetch chain*), and routed-expert weights, whose gathers leave the NVLink domain, prefetch one MoE block ahead (§3.4 *Grouped-expert chains*).
-- **Deferred RS finalize for wgrad**: `wgrad_reduce_scatter` on param *i* launches an **async** reduce-scatter (handle stashed in `_wgrad_rs_handle`), queues it on its chain's in-flight queue and returns `None` to autograd — the wgrad is NOT finalized into `main_grad` yet. Finalization is **deferred one step**: the chain's next `wgrad_reduce_scatter` (param *i−1*'s, on a chain walked in reverse) drains the queued one: it waits on the stashed handle, accumulates the reduced wgrad into `main_grad` and fires the DDP `register_grad_ready` hook. It drains earlier when the new RS is for the same weight. The chain's head (first-in-fwd, last-in-bwd) uses a synchronous RS since nothing follows it, and the end-of-backward fence collects whatever is still queued. This one-step deferral is what lets layer *i*'s RS overlap with layer *i−1*'s bwd GEMMs.
+- **Deferred RS finalize for wgrad**: `wgrad_reduce_scatter` on param *i* launches an **async** reduce-scatter (handle stashed in `_wgrad_rs_handle`), pushes it onto its chain's FIFO in-flight queue (`_INFLIGHT_WGRAD_RS[chain_id]`), and returns `None` to autograd — the wgrad is NOT finalized into `main_grad` yet. Finalization is **deferred up to `depth` steps** (`_max_inflight_wgrad_rs()`: `GTP_CONFIG.wgrad_finalize_depth` (default `4`) on non-grouped dense chains in eager mode and `full_iteration` CUDA graphs; `GTP_CONFIG.grouped_wgrad_finalize_depth` (default `1`) on eager grouped MoE chains; pinned to `1` on partial per-layer and graphed grouped chains; §3.8): once a newer RS pushes the queue past `depth`, the oldest entry is popped, waited, accumulated into `main_grad`, and signalled to DDP's `register_grad_ready` hook. It drains earlier when a new RS targets the same weight. A per-backward autograd callback (`_schedule_drain_at_backward_end`) drains any remaining queued entries at the end of each backward pass (including nested/overlapping backwards), while the chain head uses a synchronous RS and the end-of-backward fence collects any residual entries. Under `--gtp-remat-nccl-ub`, event-guarded symmetric send-buffer recycling (`_recycle_inflight_symm_wgrad_buf`) keeps dense HBM flat across depths (§3.8).
 - **Cold start only**: every weight's very first AG is synchronous (`DATA_READY_SYNC`, no prefetch has run yet); the async prefetch chain kicks in from the second forward onward.
 
-Contrast with FSDP: FSDP implementations gather through module hooks (typically per Transformer block), so a module's first GEMM waits for all of its gathers, and a hook cannot reach inside a fused operator (a fused MoE layer's FC1 also waits for FC2's weights). GTP_remat works at individual-GEMM granularity, gathers the quantized shard directly, with its own explicit ticket-based buffer pool and a one-step-deferred RS finalizer.
+Contrast with FSDP: FSDP implementations gather through module hooks (typically per Transformer block), so a module's first GEMM waits for all of its gathers, and a hook cannot reach inside a fused operator (a fused MoE layer's FC1 also waits for FC2's weights). GTP_remat works at individual-GEMM granularity, gathers the quantized shard directly, with its own explicit ticket-based buffer pool and a bounded-FIFO deferred RS finalizer.
 
 > **FSDP can't shrink into GTP_remat because FSDP's overlap is bucket-grained by design** — bucket granularity exists *to avoid* paying NCCL launch latency on tiny params (LayerNorm γ/β, biases, Mamba `dt_bias`/`D`/`A_log`) and *to avoid* the per-weight scheduling state that GTP_remat relies on (per-param prefetch chain, ticket-based buffer cache, stream choreography). Removing buckets doesn't make FSDP faster; it makes FSDP into GTP_remat, with all the engineering that entails — selective wrapping (only large GEMM weights), per-weight prefetch chain, per-param buffer ticket, and explicit AG/RS stream choreography on a side stream so external drains have something meaningful to wait on.
 
@@ -605,7 +606,7 @@ Row 1b is chain 1 applied to a *homogeneous* chain: routed-expert `fc1`/`fc2` li
 
 Chain 3 exists only when activation recompute is on. It mirrors chain 1 (rowwise, prefetch `next`) but runs *during* backward, so it overlaps chain 2 in time on the same weight — hence its **own** slot. fwd (1) and bwd-dgrad (2) never overlap in time, so they safely share `_prefetch_handle`. See *Recompute-forward prefetch chain* below.
 
-At bwd step *i* the step is launching *RS of wgrad_i* while finalizing the *previous* iter's wgrad (`wgrad_{i+1}` in bwd order = the next-one-over in fwd order). That one-step deferral is what makes the RS run concurrent with the next layer's dgrad/wgrad GEMMs instead of blocking after every layer.
+At bwd step *i* the step is launching *RS of wgrad_i* while finalizing the oldest entry once the chain's FIFO exceeds `_max_inflight_wgrad_rs()` (`wgrad_{i+depth}` in bwd order — `GTP_CONFIG.wgrad_finalize_depth` (default `4`) on non-grouped dense chains in eager and `full_iteration` CUDA graphs, `GTP_CONFIG.grouped_wgrad_finalize_depth` (default `1`) on eager grouped MoE chains, and `1` on partial/graphed-grouped CG chains; §3.8). That bounded deferral lets each RS overlap multiple downstream dgrad/wgrad GEMMs instead of stalling backward whenever a collective outlasts a single GEMM.
 
 Beyond the cold start and enforced serialization points (CG/eager drains, finalize-grads barrier), communication is exposed only when a gather or reduce-scatter outlasts the compute it overlaps.
 
@@ -930,7 +931,7 @@ The chain stays a plain linear list — one slot per weight, no branching. MTP i
   Pipeline-parallel and CUDA-graphed weights retain per-consume reduction. TE-backed weights
   never reach this accumulation hook.
 
-- **The deferred finalize follows issue order, not the chain.** Each reduce-scatter finalizes the one its chain issued before it, hiding that latency behind the next backward. Once backward stops following chain order, that is not the chain successor, so the in-flight reduce-scatters are queued per chain rather than looked up through `next_w`.
+- **The deferred finalize follows issue order, not the chain.** Each reduce-scatter is pushed onto its chain's FIFO queue (`_INFLIGHT_WGRAD_RS[chain_id]`) and finalized in FIFO order once the queue exceeds `_max_inflight_wgrad_rs()` (§3.8), rather than looked up through `next_w`. This remains valid even when MTP causes backward to stop following forward chain order.
 
 The first rule applies with or without `async_reduction`, and so does output-layer accumulation. Deferred finalization applies only when that option is on; with it off, each issued reduce-scatter completes inline.
 
@@ -1104,6 +1105,25 @@ Case A is what §1.3's "tail slice" framing describes for the reassembled tensor
 - **Negligible in the common case, severe in the small-`dim0` one.** That fraction is ~0 when `dim0 ≫ pad_for_alignment × gtp_remat_size`, but Case B's `dim0 = 1` weight pads to 64 rows — **98% (63/64) padding**, with 3 of its 4 per-rank shards pure padding and contributing nothing.
 - **No automatic mitigation.** Choosing `gtp_remat_size` to divide (or nearly divide) a weight's real `dim0` avoids this, but GTP does not warn when it doesn't — it's on the caller to notice.
 - **A bookkeeping tax on every raw-buffer consumer.** Checkpointing, `num_zeros`, and the wgrad ring all have to explicitly account for padding rather than assume a shard's buffer is fully real.
+
+### 3.8 Bounded FIFO wgrad reduce-scatter queue & symmetric send-buffer recycling
+
+![GTP bounded FIFO wgrad reduce-scatter overlap](../../images/generalized_tensor_parallel/1228_gtp_wgrad_rs_fifo_overlap.png)
+
+To avoid stalling backward when a wgrad reduce-scatter outlasts a single GEMM, GTP_remat queues in-flight collectives per chain in `_INFLIGHT_WGRAD_RS[chain_id]` and pops the oldest entry (`main_grad.add_` + DDP `register_grad_ready`) only when the queue exceeds `_max_inflight_wgrad_rs()`:
+
+| Chain type | Knob (default) | Behavior |
+|---|---|---|
+| **Non-grouped dense** (eager & `full_iteration` CG) | `GTP_CONFIG.wgrad_finalize_depth` (`4`) | Overlaps multiple downstream GEMMs with near-zero extra HBM via buffer recycling |
+| **Grouped MoE** (`egtp_fc1` / `egtp_fc2`, eager) | `GTP_CONFIG.grouped_wgrad_finalize_depth` (`1`) | Opt-in `> 1` via `update_gtp_config(...)` when spare HBM is available |
+| **Partial per-layer CG & graphed grouped chains** | Pinned to `1` | Preserves lag-1 ring slot contracts |
+
+![Why dense chains default to depth 4 with buffer recycling while grouped MoE chains default to depth 1](../../images/generalized_tensor_parallel/1228_gtp_wgrad_dense_vs_moe_recycling.png)
+
+**Key mechanisms:**
+- **Send-buffer recycling (`_recycle_inflight_symm_wgrad_buf`):** Under `--gtp-remat-nccl-ub`, heterogeneous dense weights (`fc2 → fc1 → proj → qkv`) reuse an older matching in-flight send buffer (`_wgrad_input_bufs`) guarded by its `rs_event` **without draining `_INFLIGHT_WGRAD_RS`** (stopping if a larger unrecycled RS precedes it), keeping dense HBM overhead near zero across depths. Grouped MoE chains have uniform consecutive shapes, so they default to `depth = 1` (actual throughput gains and HBM overhead are workload-dependent).
+- **Per-backward scoped drain (`_schedule_drain_at_backward_end`):** Registers a callback on the active autograd `GraphTask` so each backward (including nested/overlapping backwards) drains its own chains before returning to DDP.
+- **Batched routed accumulation:** Multi-weight routed leaders finalize shards via `torch._foreach_add_`.
 
 ## 4. Testing
 

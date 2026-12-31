@@ -34,6 +34,7 @@ from megatron.bridge.conversion.quantization_utils import (
     quantize_fp8_e4m3fn_like_scale,
     quantize_mxfp4_e2m1_like_scale,
     requantize_hf_weight_scale_pairs,
+    scale_from_amax,
 )
 
 
@@ -488,3 +489,29 @@ def test_hf_weight_scale_pair_helpers_pass_declared_fp8_blocks_through():
 
     torch.testing.assert_close(exported[scale_key], block_scale, rtol=0, atol=0)
     torch.testing.assert_close(restored["q"], weight, rtol=0, atol=0)
+
+
+def test_scale_from_amax_clamps_subnormal_underflow_and_preserves_valid_subnormals():
+    # FP32 subnormal amax where amax / 448.0 underflows to 0.0 without clamping.
+    weight = torch.full((128, 128), 1e-43, dtype=torch.float32)
+    q, scale = quantize_fp8_e4m3fn_like_scale(weight, torch.ones((1, 1)), block_scales=True)
+    assert torch.isfinite(q.float()).all()
+    assert (
+        scale.item() == torch.finfo(torch.float32).smallest_normal * torch.finfo(torch.float32).eps
+    )
+
+    # Preserve valid FP16 subnormal scales and clamp underflow to the
+    # smallest positive FP16 subnormal.
+    fp16_sub = torch.tensor([6.0 * (2.0**-20)], dtype=torch.float32)
+    assert scale_from_amax(fp16_sub, 6.0, torch.float16).item() == pytest.approx(
+        2.0**-20, rel=0, abs=0
+    )
+    fp16_tiny = torch.tensor([1e-10], dtype=torch.float32)
+    s_tiny = scale_from_amax(fp16_tiny, 6.0, torch.float16)
+    assert s_tiny.item() == 2.0**-24
+
+    # Zero blocks keep unit scale 1.0 and normal blocks are unaffected.
+    zeros = torch.zeros((2,), dtype=torch.float32)
+    torch.testing.assert_close(scale_from_amax(zeros, 448.0, torch.float32), torch.ones_like(zeros))
+    normal = torch.tensor([44.8], dtype=torch.float32)
+    torch.testing.assert_close(scale_from_amax(normal, 448.0, torch.float32), torch.tensor([0.1]))

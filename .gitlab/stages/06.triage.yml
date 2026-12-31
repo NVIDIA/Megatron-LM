@@ -49,17 +49,18 @@ triage:linear_write:
       artifacts: true
   allow_failure: true
   script:
-    # The shared GitHub email lookup reads the existing GH_TOKEN CI variable.
+    # Fall back to the GitHub on-call rotation when Cerno has no default owner.
     - |
-      ONCALL_ASSIGNEE="$(
+      LINEAR_ASSIGNEE="$(
         python tests/test_utils/python_scripts/resolve_oncall_assignee.py \
+          --config "${CERNO_CONFIG}" \
           --schedule-file .github/oncall_schedule.json
-      )"
+      )" || exit 1
       cerno-linear write \
         --config "${CERNO_CONFIG}" \
         --plan linear_action_plan.json \
         --output linear_action_plan_post.json \
-        --assignee "${ONCALL_ASSIGNEE}"
+        --assignee "${LINEAR_ASSIGNEE}"
   artifacts:
     when: always
     paths:
