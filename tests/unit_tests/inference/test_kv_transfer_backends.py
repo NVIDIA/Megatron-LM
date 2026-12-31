@@ -1,5 +1,7 @@
 # Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 
+from types import SimpleNamespace
+
 import pytest
 import torch
 
@@ -805,6 +807,9 @@ def _install_copying_nixl_agent(monkeypatch, nixl_mod):
         def register_memory(self, tensor):
             return ("reg", tensor.data_ptr())
 
+        def deregister_memory(self, registration):
+            pass
+
         def add_remote_agent(self, metadata):
             return metadata.decode()
 
@@ -926,3 +931,335 @@ def test_nixl_ssm_pull_is_bit_exact_with_one_request_per_peer(
             if src_tp == dst_tp:
                 ((local_desc, _),) = requests
                 assert [n for _, n, _ in local_desc] == [slot_bytes] * layers
+
+
+def _kv_backend(nixl_mod, name, buffer, tp_size, tp_rank, global_rank, **kwargs):
+    """One rank's NIXL backend over a [K/V, layers, blocks, tokens, heads, dim] KV buffer."""
+    _, layers, blocks, tokens, heads, head_dim = buffer.shape
+    return nixl_mod.NixlTransferBackend(
+        name,
+        buffer,
+        expected_num_blocks=blocks,
+        tp_size=tp_size,
+        tp_rank=tp_rank,
+        num_kv_heads_global=heads * tp_size,
+        heads_per_partition=heads,
+        head_dim=head_dim,
+        tokens_per_block=tokens,
+        global_rank=global_rank,
+        pp_size=1,
+        pp_rank=0,
+        num_layers_global=layers,
+        layer_start=0,
+        layer_end=layers,
+        **kwargs,
+    )
+
+
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+@pytest.mark.parametrize(
+    "src_tp,dst_tp,staging_bytes,expect_staged",
+    [(1, 2, 1 << 20, True), (2, 1, 1 << 20, True), (1, 2, 0, False), (1, 2, 64, False)],
+    ids=["tp1-to-tp2", "tp2-to-tp1", "staging-off", "staging-too-small"],
+)
+def test_nixl_kv_head_reshard_is_bit_exact(
+    monkeypatch, dtype, src_tp, dst_tp, staging_bytes, expect_staged
+):
+    """A pull between different KV head splits copies exactly the destination's heads of
+    the mapped blocks. Staged pulls post one descriptor per layer and source block run;
+    without room in staging they fall back to one descriptor per token."""
+    from megatron.core.inference.disaggregation.transfer_backends import nixl as nixl_mod
+
+    agent = _install_copying_nixl_agent(monkeypatch, nixl_mod)
+    layers, blocks, tokens, head_dim, num_heads = 2, 6, 4, 3, 2
+    torch.manual_seed(0)
+    prefill_buffers = [
+        torch.randn(2, layers, blocks, tokens, num_heads // src_tp, head_dim).to(dtype)
+        for _ in range(src_tp)
+    ]
+    prefill = [
+        _kv_backend(nixl_mod, f"prefill-{r}", buf, src_tp, r, r)
+        for r, buf in enumerate(prefill_buffers)
+    ]
+    full_source = torch.cat(prefill_buffers, dim=4)
+
+    src_blocks, dst_blocks = [1, 2, 4], [5, 0, 1]
+    peer_meta = {
+        "pp_metas": [{"tp_metas": [p.export_meta() for p in prefill], "block_ids": src_blocks}]
+    }
+    for r in range(dst_tp):
+        buffer = torch.zeros(2, layers, blocks, tokens, num_heads // dst_tp, head_dim, dtype=dtype)
+        decode = _kv_backend(
+            nixl_mod,
+            f"decode-{r}",
+            buffer,
+            dst_tp,
+            r,
+            src_tp + r,
+            reshard_staging_bytes=staging_bytes,
+        )
+        agent.requests.clear()
+        handle = decode.begin_pull_blocks(peer_meta, src_blocks, dst_blocks)
+        handle.wait()
+
+        heads = slice(r * num_heads // dst_tp, (r + 1) * num_heads // dst_tp)
+        expected = torch.zeros_like(buffer)
+        for s, d in zip(src_blocks, dst_blocks):
+            expected[:, :, d] = full_source[:, :, s, :, heads]
+        assert torch.equal(buffer, expected)
+
+        # One request per K/V plane and source rank; [1, 2] and [4] are two source runs.
+        descriptors = [len(local) for local, _ in agent.requests]
+        per_plane = layers * (2 if expect_staged else len(src_blocks) * tokens)
+        assert descriptors == [per_plane] * len(descriptors)
+        assert len(descriptors) == 2 * max(1, src_tp // dst_tp)
+        decode.close()
+
+
+def test_nixl_kv_reshard_staging_reuses_space_from_settled_pulls(monkeypatch):
+    """A staging pool that fits one pull serves a second pull once the first has settled."""
+    from megatron.core.inference.disaggregation.transfer_backends import nixl as nixl_mod
+
+    agent = _install_copying_nixl_agent(monkeypatch, nixl_mod)
+    layers, blocks, tokens, head_dim = 1, 4, 2, 2
+    source = torch.randn(2, layers, blocks, tokens, 2, head_dim)
+    prefill = _kv_backend(nixl_mod, "prefill", source, 1, 0, 0)
+    prefill_meta = prefill.export_meta()
+
+    def peer_meta(src_block):
+        return {"pp_metas": [{"tp_metas": [prefill_meta], "block_ids": [src_block]}]}
+
+    # One K/V plane of one source block: 1 layer x 1 block x (2 tokens x 2 heads x 2 dims x 4 B).
+    plane_bytes = layers * tokens * 2 * head_dim * 4
+    buffer = torch.zeros(2, layers, blocks, tokens, 1, head_dim)
+    decode = _kv_backend(
+        nixl_mod, "decode", buffer, 2, 1, 1, reshard_staging_bytes=2 * max(plane_bytes, 256)
+    )
+
+    first = decode.begin_pull_blocks(peer_meta(0), [0], [3])
+    second = decode.begin_pull_blocks(peer_meta(2), [2], [1])
+    first.wait()
+    second.wait()
+
+    assert [len(local) for local, _ in agent.requests] == [layers] * 4
+    assert torch.equal(buffer[:, :, 3], source[:, :, 0, :, 1:2])
+    assert torch.equal(buffer[:, :, 1], source[:, :, 2, :, 1:2])
+    # Copies retire their regions; the pool takes them back on its next reclaim, leaking none.
+    decode._staging._reclaim(wait=True)
+    assert decode._staging._free == [[0, decode._staging.capacity]]
+
+
+def _staged_reshard_pair(monkeypatch, staging_bytes=1 << 20, **agent_overrides):
+    """Prefill TP1 (2 heads) and decode TP2 rank 1 (head 1), so every pull is staged.
+
+    ``agent_overrides`` replaces methods of the copying fake agent to inject faults.
+    """
+    from megatron.core.inference.disaggregation.transfer_backends import nixl as nixl_mod
+
+    agent_cls = _install_copying_nixl_agent(monkeypatch, nixl_mod)
+    if agent_overrides:
+        agent_cls = type("FaultyAgent", (agent_cls,), agent_overrides)
+        monkeypatch.setattr(nixl_mod, "nixl_agent", agent_cls)
+    layers, blocks, tokens, head_dim = 1, 4, 2, 2
+    source = torch.randn(2, layers, blocks, tokens, 2, head_dim)
+    prefill = _kv_backend(nixl_mod, "prefill", source, 1, 0, 0)
+    prefill_meta = prefill.export_meta()
+    buffer = torch.zeros(2, layers, blocks, tokens, 1, head_dim)
+    decode = _kv_backend(nixl_mod, "decode", buffer, 2, 1, 1, reshard_staging_bytes=staging_bytes)
+
+    def peer_meta(*src_blocks):
+        return {"pp_metas": [{"tp_metas": [prefill_meta], "block_ids": list(src_blocks)}]}
+
+    # The fake agent's READ copies from the source's address, so the source (and the
+    # backend that owns it) must outlive the pulls rather than die with this helper.
+    return SimpleNamespace(
+        nixl=nixl_mod,
+        agent=agent_cls,
+        decode=decode,
+        buffer=buffer,
+        peer_meta=peer_meta,
+        prefill=prefill,
+        source=source,
+    )
+
+
+class _FakeCopyEvent:
+    """Stands in for the CUDA event that marks a queued staged copy done."""
+
+    def __init__(self):
+        self.synchronized = False
+
+    def synchronize(self):
+        self.synchronized = True
+
+
+def _track_copy_events(monkeypatch, nixl_mod):
+    """Give each copy-gated ``retire`` a fake event, so host-only tests can see who waits."""
+    events = []
+    real_retire = nixl_mod._ReshardStaging.retire
+
+    def retire(self, offset, nbytes, after_copy):
+        real_retire(self, offset, nbytes, after_copy)
+        if not after_copy:
+            return None
+        events.append(_FakeCopyEvent())
+        return events[-1]
+
+    monkeypatch.setattr(nixl_mod._ReshardStaging, "retire", retire)
+    return events
+
+
+def _staging_is_whole(decode):
+    staging = decode._staging
+    staging._reclaim(wait=True)
+    return staging._free == [[0, staging.capacity]]
+
+
+def test_nixl_staged_scatter_failure_fails_pull_once_and_frees_staging(monkeypatch):
+    """A scatter that raises fails the pull; a later poll neither reruns a scatter nor
+    returns a region twice, so the pool comes back exactly whole."""
+    env = _staged_reshard_pair(monkeypatch)
+    run = env.nixl._StagedScatter.run
+    calls = []
+
+    def flaky_run(scatter):
+        calls.append(scatter)
+        if len(calls) == 2:
+            # An empty head range cannot be copied into the destination's one head.
+            scatter.src = scatter.src[:, :, :, :0]
+        run(scatter)
+
+    monkeypatch.setattr(env.nixl._StagedScatter, "run", flaky_run)
+    handle = env.decode.begin_pull_blocks(env.peer_meta(0), [0], [3])
+    assert len(handle.scatters) == 2  # one per K/V plane
+    with pytest.raises(RuntimeError, match="staged scatter"):
+        handle.wait()
+    with pytest.raises(RuntimeError, match="staged scatter"):
+        handle.poll()
+    assert len(calls) == 2
+    assert handle.storage_safe
+    assert _staging_is_whole(env.decode)
+
+
+def test_nixl_staged_scatter_failure_waits_for_copies_already_queued(monkeypatch):
+    """The caller frees a failed pull's destination blocks, so the copies the earlier
+    scatters queued into them must have run by the time the pull reports failure."""
+    env = _staged_reshard_pair(monkeypatch)
+    events = _track_copy_events(monkeypatch, env.nixl)
+    run = env.nixl._StagedScatter.run
+    calls = []
+
+    def flaky_run(scatter):
+        calls.append(scatter)
+        if len(calls) == 2:
+            scatter.src = scatter.src[:, :, :, :0]
+        run(scatter)
+
+    monkeypatch.setattr(env.nixl._StagedScatter, "run", flaky_run)
+    handle = env.decode.begin_pull_blocks(env.peer_meta(0), [0], [3])
+    with pytest.raises(RuntimeError, match="staged scatter"):
+        handle.poll()
+    assert len(events) == 2  # the scatter that ran, and the one that raised
+    assert all(event.synchronized for event in events)
+    assert handle.storage_safe
+
+
+def test_nixl_staged_pull_wait_runs_copies_but_poll_does_not_block(monkeypatch):
+    """A settled pull's copies are stream-ordered, and ``storage_safe`` doubles as the
+    source-free signal, so ``poll`` must not wait for them. ``wait`` is what the cancel
+    path calls before freeing the destination, so it does."""
+    env = _staged_reshard_pair(monkeypatch)
+    events = _track_copy_events(monkeypatch, env.nixl)
+    handle = env.decode.begin_pull_blocks(env.peer_meta(0), [0], [3])
+    assert handle.poll() is True
+    assert handle.storage_safe
+    assert len(events) == 2  # one copy per K/V plane
+    assert not any(event.synchronized for event in events)
+    handle.wait()
+    assert all(event.synchronized for event in events)
+    assert handle.copy_events == []
+
+
+def test_nixl_staged_pull_with_failed_transfer_leaves_cache_untouched(monkeypatch):
+    """A transfer that reports ERR discards its staged rows instead of copying them."""
+    env = _staged_reshard_pair(monkeypatch, check_xfer_state=lambda self, xfer: "ERR")
+    handle = env.decode.begin_pull_blocks(env.peer_meta(0, 2), [0, 2], [3, 1])
+    with pytest.raises(RuntimeError, match="NIXL transfer failed"):
+        handle.wait()
+    assert torch.count_nonzero(env.buffer) == 0
+    assert _staging_is_whole(env.decode)
+
+
+def test_nixl_staged_pull_start_failure_frees_staging_once_transfer_settles(monkeypatch):
+    """When posting a READ fails, the transport may still write the staged region, so it
+    stays reserved until the cleanup handle proves the transfer settled."""
+
+    def failing_transfer(self, xfer):
+        raise RuntimeError("post failed")
+
+    env = _staged_reshard_pair(monkeypatch, transfer=failing_transfer)
+    with pytest.raises(base.TransferStartError) as info:
+        env.decode.begin_pull_blocks(env.peer_meta(0), [0], [3])
+    exc = info.value
+    assert not exc.storage_safe
+    assert not _staging_is_whole(env.decode)
+    for cleanup in exc.cleanup_handles:
+        cleanup.wait()
+    assert exc.storage_safe
+    assert _staging_is_whole(env.decode)
+    assert torch.count_nonzero(env.buffer) == 0
+
+
+def test_nixl_staged_pull_frees_staging_when_peer_registration_fails(monkeypatch):
+    """A failure between reserving staging and posting the READ returns the region."""
+
+    def failing_add_remote_agent(self, metadata):
+        raise RuntimeError("bad peer metadata")
+
+    env = _staged_reshard_pair(monkeypatch, add_remote_agent=failing_add_remote_agent)
+    with pytest.raises(RuntimeError, match="bad peer metadata"):
+        env.decode.begin_pull_blocks(env.peer_meta(0), [0], [3])
+    assert _staging_is_whole(env.decode)
+
+
+def test_nixl_staging_prunes_settled_pulls_behind_a_stuck_one(monkeypatch):
+    """A pull stuck in flight must not keep every later settled pull tracked."""
+    stuck_xfers = {0, 1}  # the first pull's K and V transfers
+    env = _staged_reshard_pair(
+        monkeypatch, check_xfer_state=lambda self, xfer: "PROC" if xfer in stuck_xfers else "DONE"
+    )
+    stuck = env.decode.begin_pull_blocks(env.peer_meta(0), [0], [0])
+    for _ in range(5):
+        env.decode.begin_pull_blocks(env.peer_meta(1), [1], [1]).wait()
+    assert not stuck.poll()
+    assert env.decode._staging._pulls[0] is stuck
+    assert len(env.decode._staging._pulls) == 2
+
+
+def test_nixl_staged_reshard_rejects_out_of_range_heads(monkeypatch):
+    """A head range past the peer's heads is an error, not a silently clamped copy."""
+    env = _staged_reshard_pair(monkeypatch)
+    meta = env.peer_meta(0)["pp_metas"][0]["tp_metas"][0]
+    with pytest.raises(ValueError, match="out of bounds"):
+        env.decode._begin_staged_reshard(meta, [0], [0], 0, 0, 1, 1, 0, 2)
+    assert env.decode._staging is None
+
+
+def test_reshard_staging_coalesces_regions_returned_out_of_order():
+    """Returned regions merge with both neighbours whatever order they come back in."""
+    from megatron.core.inference.disaggregation.transfer_backends import nixl as nixl_mod
+
+    agent = SimpleNamespace(register_memory=lambda tensor: "reg")
+    staging = nixl_mod._ReshardStaging(agent, torch.device("cpu"), 4 * 256)
+    offsets = [staging.allocate(200) for _ in range(4)]
+    assert offsets == [0, 256, 512, 768]
+    assert staging.allocate(1) is None
+    for i, expected_free in [
+        (2, [[512, 256]]),
+        (0, [[0, 256], [512, 256]]),
+        (3, [[0, 256], [512, 512]]),
+        (1, [[0, 1024]]),
+    ]:
+        staging.retire(offsets[i], 200, after_copy=False)
+        staging._reclaim(wait=False)
+        assert staging._free == expected_free

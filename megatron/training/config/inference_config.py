@@ -298,6 +298,9 @@ class InferenceSetupConfig:
     so NIXL reads between nodes of one NVLink domain use NVLink. ``None`` enables it when
     the GPU supports FABRIC handles and an IMEX channel is visible."""
 
+    disagg_kv_reshard_staging_bytes: int = 1 << 30
+    """Size of the NIXL KV reshard staging buffer per rank. ``0`` disables staging."""
+
     # ---------------- Mamba inference state dtypes ----------------
     # NOTE: These are provided on the CLI as strings ("bf16"/"fp16"/"fp32") but are mapped to the
     # corresponding torch dtype during argument validation (see validate_args in arguments.py).
@@ -511,6 +514,7 @@ class InferenceSetupConfig:
             ),
             kv_transport_backend=self.disagg_kv_transport_backend,
             kv_transfer_fabric_memory=self.disagg_kv_transfer_fabric_memory,
+            kv_reshard_staging_bytes=self.disagg_kv_reshard_staging_bytes,
             metrics_writer=metrics_writer,
             logging_step_interval=self.inference_logging_step_interval,
             num_speculative_tokens=self.num_speculative_tokens,

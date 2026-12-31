@@ -827,6 +827,13 @@ class InferenceConfig:
     visible; ``True`` requires it; ``False`` keeps the default allocator. Applies only
     with ``kv_cache_management_mode='persist'``."""
 
+    kv_reshard_staging_bytes: int = 1 << 30
+    """Size of the per-rank NIXL staging buffer for KV pulls between engines that split the
+    KV heads differently (different TP sizes). Such a pull reads whole source token rows into
+    this buffer, then a GPU copy keeps the wanted heads, instead of posting one descriptor
+    per token. Allocated on the first such pull. A pull plane that does not fit falls back to
+    one descriptor per token. ``0`` disables staging."""
+
     disaggregation_role: Optional[Literal["prefill", "decode"]] = None
     """This engine's side of a prefill/decode split, or None when not disaggregated.
 

@@ -79,7 +79,11 @@ def _dynamo_engine():
     engine = object.__new__(DynamoDynamicInferenceEngine)
     engine._initialize_disaggregation_state()
     engine.context = SimpleNamespace(
-        config=SimpleNamespace(kv_transport_backend="nixl", cuda_graph_all_prefills=False),
+        config=SimpleNamespace(
+            kv_transport_backend="nixl",
+            kv_reshard_staging_bytes=1 << 30,
+            cuda_graph_all_prefills=False,
+        ),
         kv_cache_management_mode=KVCacheManagementMode.PERSIST,
         moe_enable_routing_replay=False,
         cache_dsa_indexer_keys=False,
