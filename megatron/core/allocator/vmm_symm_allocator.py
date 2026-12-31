@@ -82,13 +82,20 @@ def _build_vmm_allocator():
     _allocator = vmm_allocator.get_vmm_allocator()
 
 
-def create_vmm_mem_pool() -> torch.cuda.MemPool:
+def create_vmm_mem_pool(symmetric: bool = True) -> torch.cuda.MemPool:
     """
-    Create a symmetric memory pool using the VMM allocator. Callers enforce the
-    torch >= 2.9 floor that symmetric pools need.
+    Create a memory pool using the VMM allocator.
+
+    Args:
+        symmetric: Mark the pool symmetric for NCCL window registration. Callers enforce
+            the torch >= 2.9 floor that symmetric pools need. With ``symmetric=False`` the
+            pool is a plain ``MemPool`` whose segments are exportable VMM allocations
+            (e.g. FABRIC handles that a peer on another node can import).
     """
     _build_vmm_allocator()
     assert _allocator is not None, "VMM allocator is not initialized"
+    if not symmetric:
+        return torch.cuda.MemPool(_allocator)
     if 'symmetric' in get_func_args(torch.cuda.MemPool):
         # PyTorch >= 2.9.0a0 and before PyTorch PR #161238 takes the symmetric knob at
         # MemPool construction; since #161238 it lives in the registration function.

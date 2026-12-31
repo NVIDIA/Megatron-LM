@@ -21,7 +21,7 @@ from megatron.core.process_groups_config import ProcessGroupCollection
 from megatron.core.transformer import MegatronModule
 from megatron.core.transformer.module import Float16Module
 from megatron.training.global_vars import get_args
-from megatron.training.models.base import ModelBuilder, compose_hooks
+from megatron.training.models.base import ModelBuilder, ModelInitializer, compose_hooks
 from megatron.training.models.mimo import MimoBuildConfig
 
 _LANGUAGE_SEED_OFFSET = 0
@@ -128,6 +128,7 @@ class MimoModelBuilder(ModelBuilder[MimoModel, MimoBuildConfig]):
         device: torch.device | str | None = None,
         checkpoint: Any | None = None,
         distillation: Any | None = None,
+        model_initializer: ModelInitializer | None = None,
     ) -> list[MimoModel]:
         """Seed, build, prepare, and configure the active rank-local MIMO model."""
         if device is not None:
@@ -175,6 +176,7 @@ class MimoModelBuilder(ModelBuilder[MimoModel, MimoBuildConfig]):
             data_parallel_random_init=data_parallel_random_init,
             use_layer_wise_distributed_optimizer=use_layer_wise_distributed_optimizer,
             layer_wise_param_layout=layer_wise_param_layout,
+            model_initializer=model_initializer,
         )
         configure_grad_sync(args, mimo_model, topology)
         mimo_model.pg_collection = module_pg
