@@ -2,19 +2,20 @@
 
 """Megatron-LM adapters for Cerno's failure-reporting workflow.
 
-Cerno owns LLM summarization, Linear reconciliation, and Slack
-follow-up logic. This module only converts Megatron-LM's direct child-pipeline
-jobs into the generic failure records consumed by the package summarizer.
+Group explicit Megatron checks from child-job reports. Cerno handles other
+failures, the pipeline digest, Linear reconciliation, and Slack follow-ups.
 """
 
 from __future__ import annotations
 
 import json
+import re
 import sys
 from pathlib import Path
 from typing import Any, Callable
 
 from cerno.agent import summarize_pipeline_failures as summarizer
+from cerno.config import config_path, load_config
 
 LINEAR_MODULE = "megatron_lm"
 _FUNCTIONAL_PREFIX = "functional:run_"
@@ -87,6 +88,102 @@ def _summarize_failures(raw_failures: list[dict]) -> list[dict]:
     ]
 
 
+def _failed_check(report: dict, rules: dict) -> tuple[str, str, str] | None:
+    """Return a category, failed check and evidence for a recognized Megatron check."""
+    category = report.get("category") or report.get("error_type") or "Unknown"
+    if category.partition(" (")[0] not in {
+        "Python Error",
+        "Unknown",
+        "Golden Value Regression",
+        "Golden Value Improvement",
+    }:
+        return None
+
+    # The extractor can truncate a subtype after an index (e.g. "index 63:").
+    # Look for the actual exception, never pytest's echoed assertion source.
+    excerpt = report.get("excerpt") or ""
+    for text in (report.get("error_subtype") or "", excerpt):
+        assertions = re.findall(r"\bAssertionError:[ \t]*([^\n]+)", text)
+        if not assertions:
+            continue
+        message = assertions[-1].strip()
+        prefix = "The following metrics failed:"
+        if message.startswith(prefix):
+            # A metric can fail both exact and approximate comparisons.
+            metrics = {m.strip() for m in message[len(prefix) :].split(",") if m.strip()}
+            if not metrics:
+                return None
+            names = ", ".join(sorted(metrics))
+            # The resume test reuses the golden comparator with the first run as reference.
+            if re.search(r"\bFAILED \S+::test_resume_checkpoint_pipeline\b", excerpt):
+                return "Checkpoint Resume Mismatch", f"Resumed run differs for {names}", excerpt
+            performance = metrics.issubset(rules.get("performance_metrics", []))
+            return (
+                "Performance Mismatch" if performance else "Golden Value Mismatch",
+                f"Golden comparison failed for {names}",
+                excerpt or message,
+            )
+        for label, checks in rules.get("assertions", {}).items():
+            for prefix, summary in checks.items():
+                if message.startswith(prefix):
+                    return label, summary, excerpt or message
+        return None
+
+    # compare_to_baseline.py prints REGRESSION even when throughput improved.
+    # Use only the failed rows and keep a mixed result in one bucket per job.
+    rows = list(re.finditer(r"\bFAIL +(\w+) +measured=.*? (floor|ceiling)=.*", excerpt))
+    if not rows:
+        return None
+    improvements = ["improvement too large" in row[0] for row in rows]
+    if all(improvements):
+        category = "Golden Value Improvement"
+    elif any(improvements):
+        category = "Performance Mismatch"
+    else:
+        category = "Performance Regression"
+    checks = {f"{row[1]} {'below floor' if row[2] == 'floor' else 'above ceiling'}" for row in rows}
+    # Cerno keeps only the tail in Linear. Unrelated logs often follow the table.
+    return category, ", ".join(sorted(checks)), "\n".join(row[0] for row in rows)
+
+
+def _group_checks(
+    raw_failures: list[dict], rules: dict
+) -> tuple[list[dict], list[dict], list[dict]]:
+    """Keep distinct checks out of Cerno's pipeline-wide low/high regression groups."""
+    matched, remaining = [], []
+    groups: dict[tuple[str, str], list[str]] = {}
+    for raw in raw_failures:
+        check = _failed_check(raw["report"] or {}, rules) if rules else None
+        if not check:
+            remaining.append(raw)
+            continue
+        category, reason, excerpt = check
+        recipe, variant = raw["test_name"].rsplit("@", 1)
+        family = next(
+            (p for p in rules.get("recipe_families", []) if recipe.startswith(p + "_")), recipe
+        )
+        summary = f"{family} on {variant}: {reason}"
+        matched.append(
+            {
+                "test_name": raw["test_name"],
+                "module": raw["module"],
+                "job_url": raw["job_url"],
+                "category": category,
+                "summary": summary,
+                "excerpt": excerpt,
+            }
+        )
+        groups.setdefault((category, summary), []).append(raw["test_name"])
+
+    buckets = []
+    # Cerno joins verdicts by label within a run. Keep those keys short and
+    # unique, with the stable family, variant and check in the stored rationale.
+    for index, ((category, summary), tests) in enumerate(groups.items(), 1):
+        label = re.sub(r"[^a-z0-9]+", "-", category.lower()).strip("-")
+        buckets.append({"label": f"mcore-{label}-{index}", "rationale": summary, "tests": tests})
+    return matched, buckets, remaining
+
+
 def build_pipeline_reports(
     pipeline_id: int,
     scope: str,
@@ -129,8 +226,12 @@ def build_pipeline_reports(
     failed_recipes = {failure["test_name"] for failure in raw_failures}
     passed_tests = sorted(passed - failed_recipes - unknown)
 
-    failures = _summarize_failures(raw_failures)
-    buckets, failed_stage = summarizer._subcategorize(failures)
+    config = load_config(config_path() or ".gitlab/cerno.yml")
+    rules = config["modules"][LINEAR_MODULE].get("failure_bucketing") or {}
+    matched, check_buckets, remaining = _group_checks(raw_failures, rules)
+    other_failures = _summarize_failures(remaining)
+    failures = matched + other_failures
+    buckets, failed_stage = summarizer._subcategorize(other_failures)
     bucketing_failed = buckets is None
     if bucketing_failed:
         print(
@@ -140,6 +241,7 @@ def build_pipeline_reports(
         )
         buckets = []
     else:
+        buckets.extend(check_buckets)
         summarizer._attach_categories(buckets, failures)
 
     digest = summarizer._digest(

@@ -1,5 +1,6 @@
 # Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 
+import dataclasses
 from contextlib import nullcontext
 from dataclasses import dataclass, field
 
@@ -367,6 +368,97 @@ def test_gdp_num_householder_accepts_positive_values():
     )
 
     assert config.gdp_num_householder == 5
+
+
+def test_custom_recipe_config_accepts_factory_path():
+    config = TransformerConfig(
+        num_layers=1, hidden_size=128, num_attention_heads=4, custom_recipe="package.module.factory"
+    )
+
+    assert config.custom_recipe == "package.module.factory"
+    assert config.fp8 is None
+    assert config.fp4 is None
+    assert config.fp8_quantizer_factory is None
+
+
+def test_custom_recipe_config_stays_format_neutral_when_copied():
+    config = TransformerConfig(
+        num_layers=1, hidden_size=128, num_attention_heads=4, custom_recipe="package.module.factory"
+    )
+
+    assert dataclasses.replace(config) == config
+
+
+@pytest.mark.parametrize("factory_path", [True, "", "  "])
+def test_custom_recipe_config_rejects_invalid_factory_path(factory_path):
+    with pytest.raises(ValueError, match="must be a non-empty Python import path"):
+        TransformerConfig(
+            num_layers=1, hidden_size=128, num_attention_heads=4, custom_recipe=factory_path
+        )
+
+
+@pytest.mark.parametrize(
+    ("overrides", "error"),
+    [
+        ({"fp8_param": True}, "do not yet support quantized parameter storage"),
+        ({"fp8": "hybrid"}, "cannot be combined with FP8/FP4"),
+        ({"fp4": "e2m1"}, "cannot be combined with FP8/FP4"),
+        ({"tp_comm_overlap": True}, "TP communication overlap/Userbuffers"),
+        (
+            {"fp8_dot_product_attention": True, "context_parallel_size": 2},
+            "dot-product attention does not support context parallelism",
+        ),
+        (
+            {
+                "moe_grouped_gemm": True,
+                "moe_use_grouped_tensor": True,
+                "moe_single_grouped_weight": True,
+            },
+            "do not yet support MoE single grouped parameters",
+        ),
+        (
+            {"use_grouped_gemm_for_shared_expert": True},
+            "do not yet support the fused grouped shared-expert MLP",
+        ),
+        (
+            {"moe_expert_rank_capacity_factor": 1.0},
+            "do not yet support fixed-capacity HybridEP/NCCL-EP dispatch",
+        ),
+        (
+            {"transformer_impl": "inference_optimized"},
+            "do not yet support inference-optimized transformer layers",
+        ),
+        ({"cuda_graph_impl": "local"}, "do not yet support CUDA graphs"),
+        (
+            {"fp8_recipe": "custom", "fp8_quantizer_factory": "package.module.legacy_factory"},
+            "cannot be combined with FP8/FP4",
+        ),
+    ],
+)
+def test_custom_recipe_config_rejects_invalid_flag_combinations(overrides, error):
+    with pytest.raises(ValueError, match=error):
+        TransformerConfig(
+            num_layers=1,
+            hidden_size=128,
+            num_attention_heads=4,
+            custom_recipe="package.module.factory",
+            **overrides,
+        )
+
+
+def test_custom_recipe_allows_quantization_router_padding():
+    config = TransformerConfig(
+        num_layers=1,
+        hidden_size=128,
+        num_attention_heads=4,
+        custom_recipe="package.module.factory",
+        num_moe_experts=2,
+        moe_ffn_hidden_size=128,
+        moe_router_padding_for_quantization=True,
+        moe_token_dispatcher_type="alltoall",
+    )
+
+    assert config.moe_router_padding_for_quantization
 
 
 def test_from_config_creates_independent_target_config_without_reinitializing():
@@ -913,6 +1005,24 @@ def test_inference_optimized_moe_rejects_padded_routing(padding_flag: str):
             moe_router_score_function="sigmoid",
             **{padding_flag: True},
         )
+
+
+@pytest.mark.parametrize(
+    "precision, param_gather",
+    [
+        ({"fp8": "e4m3", "fp8_recipe": "mxfp8"}, {"fp8_param": True}),
+        ({"fp4": "e2m1"}, {"fp4_param": True}),
+    ],
+    ids=["mxfp8", "nvfp4"],
+)
+def test_keep_mtp_in_bf16_rejects_quantized_param_gather(precision, param_gather):
+    config = dict(
+        num_layers=1, hidden_size=128, num_attention_heads=4, mtp_num_layers=1, **precision
+    )
+    TransformerConfig(**config, keep_mtp_in_bf16=True)
+    TransformerConfig(**config, **param_gather)
+    with pytest.raises(ValueError, match="--keep-mtp-in-bf16"):
+        TransformerConfig(**config, keep_mtp_in_bf16=True, **param_gather)
 
 
 class TestTransformerConfig:

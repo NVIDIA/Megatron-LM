@@ -1,6 +1,6 @@
 # Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 
-"""Nemotron-3 and Nemotron-3.5 pretraining and SFT recipes build, serialize and finalize as native MLM configs."""
+"""Nemotron-3 and Nemotron-3.5 pretraining, SFT and LoRA recipes build, serialize and finalize as native MLM configs."""
 
 import json
 from copy import deepcopy
@@ -18,6 +18,7 @@ from megatron.core.datasets.gpt_dataset import MockGPTDataset
 from megatron.core.models.hybrid.hybrid_layer_allocation import parse_hybrid_pattern
 from megatron.training.config import PretrainConfigContainer, container
 from megatron.training.datasets.utils import get_training_data_sequence_length
+from megatron.training.peft import LoRAConfig
 
 TEXT_FORWARD_STEP = "megatron.training.forward_steps.llm_step:forward_step"
 
@@ -465,10 +466,34 @@ SFT_RECIPES = {
 }
 SFT_PARAMS = [pytest.param(name, id=name) for name in SFT_RECIPES]
 
+# LoRA recipe -> the same fields as SFT_RECIPES.
+PEFT_RECIPES = {
+    "nemotron_3_nano_4b_peft_8gpu_h100_bf16_config": (8, NANO_4B_ID, NANO_4B[0], 0),
+    "nemotron_3_nano_peft_8gpu_h100_bf16_config": (8, NANO_ID, NANO[0], 0),
+    "nemotron_3_5_lightning_peft_config": (8, NANO_ID, NANO[0], 2),
+    "nemotron_3_super_peft_1gpu_h100_bf16_config": (1, SUPER_ID, SUPER[0], 2),
+    "nemotron_3_super_peft_16gpu_h100_bf16_config": (16, SUPER_ID, SUPER[0], 2),
+    "nemotron_3_ultra_peft_32gpu_h100_bf16_openmathinstruct2_packed_config": (
+        32,
+        ULTRA_ID,
+        "MEMEMEM*EMEMEM*EMEMEMEM*EME|MEMEM*EMEMEM*EMEMEMEM*EMEME|"
+        "MEM*EMEMEM*EMEMEMEM*EMEMEME|M*EMEMEM*EMEMEMEM*EMEMEMEME",
+        2,
+    ),
+    "nemotron_3_super_peft_16gpu_gb200_bf16_config": (16, SUPER_ID, SUPER[0], 2),
+}
+PEFT_PARAMS = [pytest.param(name, id=name) for name in PEFT_RECIPES]
+FINETUNE_RECIPES = {**SFT_RECIPES, **PEFT_RECIPES}
+FINETUNE_PARAMS = [*SFT_PARAMS, *PEFT_PARAMS]
+# The frozen base a LoRA run needs; building and checking a config does not read it.
+PEFT_BASE = "/checkpoints/nemotron_3_base"
+
 
 def build_sft(name, launch_size, finalize=True):
-    launch_size(SFT_RECIPES[name][0])
+    launch_size(FINETUNE_RECIPES[name][0])
     cfg = recipe_function(name)()
+    if cfg.model.peft is not None:
+        cfg.checkpoint.pretrained_checkpoint = PEFT_BASE
     if finalize:
         cfg.finalize()
     return cfg
@@ -511,10 +536,10 @@ def test_sft_recipe_validates_serializes_and_finalizes(name, launch_size, tmp_pa
     assert not (tmp_path / "megatron_experiments").exists()
 
 
-@pytest.mark.parametrize("name", SFT_PARAMS)
+@pytest.mark.parametrize("name", FINETUNE_PARAMS)
 def test_sft_recipe_model_comes_from_bridge_hf_config(name, hf_config_reads):
     cfg = recipe_function(name)()
-    hf_model_id = SFT_RECIPES[name][1]
+    hf_model_id = FINETUNE_RECIPES[name][1]
     assert hf_config_reads == [hf_model_id]
     # Fine-tuning keeps the checkpoint's vocabulary.
     assert cfg.model.vocab_size == 131072 and not cfg.model.should_pad_vocab
@@ -657,9 +682,108 @@ SFT_CONVERGENCE = {
 }
 
 
-@pytest.mark.parametrize("name", list(SFT_CONVERGENCE))
+# The same settings from Bridge's PEFT recipes (c935cf135).
+PEFT_CONVERGENCE = {
+    # Bridge's Nano 4B LoRA recipe aligns packed sequences to 4 tokens, its SFT recipe to 1.
+    "nemotron_3_nano_4b_peft_8gpu_h100_bf16_config": (
+        (32, 100),
+        "squad",
+        2048,
+        4,
+        (1e-4, 0.0),
+        (10, 100),
+        0.033,
+        0.95,
+        True,
+        False,
+        (1234, 5678),
+    ),
+    "nemotron_3_nano_peft_8gpu_h100_bf16_config": (
+        (128, 1000),
+        "squad",
+        2048,
+        1,
+        (1e-4, 0.0),
+        (50, 1000),
+        0.1,
+        0.95,
+        True,
+        False,
+        (5678, 1234),
+    ),
+    "nemotron_3_5_lightning_peft_config": (
+        (128, 1000),
+        "squad",
+        2048,
+        1,
+        (1e-4, 0.0),
+        (50, 1000),
+        0.1,
+        0.95,
+        True,
+        False,
+        (5678, 1234),
+    ),
+    "nemotron_3_super_peft_1gpu_h100_bf16_config": (
+        (128, 1000),
+        "squad",
+        2048,
+        1,
+        (1e-4, 0.0),
+        (50, 1000),
+        0.1,
+        0.95,
+        True,
+        False,
+        (5678, 1234),
+    ),
+    # TP8 with sequence parallelism: the padding multiple rises to 8, as Bridge's launcher raises it.
+    "nemotron_3_super_peft_16gpu_h100_bf16_config": (
+        (16, 1000),
+        "squad",
+        2048,
+        8,
+        (1e-4, 0.0),
+        (50, 1000),
+        0.1,
+        0.95,
+        True,
+        False,
+        (5678, 1234),
+    ),
+    # TP2 with sequence parallelism: the padding multiple rises to 2, as Bridge's launcher raises it.
+    "nemotron_3_ultra_peft_32gpu_h100_bf16_openmathinstruct2_packed_config": (
+        (128, 1000),
+        "openmathinstruct2",
+        4096,
+        2,
+        (1e-4, 1e-5),
+        (250, 1000),
+        0.1,
+        0.98,
+        True,
+        False,
+        (5678, 5678),
+    ),
+    "nemotron_3_super_peft_16gpu_gb200_bf16_config": (
+        (16, 1000),
+        "squad",
+        2048,
+        8,
+        (1e-4, 0.0),
+        (50, 1000),
+        0.1,
+        0.95,
+        True,
+        False,
+        (5678, 1234),
+    ),
+}
+
+
+@pytest.mark.parametrize("name", [*SFT_CONVERGENCE, *PEFT_CONVERGENCE])
 def test_sft_recipe_keeps_bridge_convergence_settings(name, launch_size):
-    """Data, packing, batch, optimizer, schedule and precision match Bridge's SFT recipe."""
+    """Data, packing, batch, optimizer, schedule and precision match Bridge's SFT or PEFT recipe."""
     cfg = build_sft(name, launch_size)
     (
         (global_batch, iters),
@@ -673,7 +797,7 @@ def test_sft_recipe_keeps_bridge_convergence_settings(name, launch_size):
         fp32_grad_reduce,
         precision_aware,
         seeds,
-    ) = SFT_CONVERGENCE[name]
+    ) = {**SFT_CONVERGENCE, **PEFT_CONVERGENCE}[name]
     model, optimizer, scheduler = cfg.model.transformer, cfg.optimizer, cfg.scheduler
     dataset = cfg.data.dataset
     assert (cfg.train.global_batch_size, cfg.train.micro_batch_size) == (global_batch, 1)
@@ -714,7 +838,7 @@ def test_sft_recipe_keeps_bridge_convergence_settings(name, launch_size):
         assert model.calculate_per_token_loss
 
 
-@pytest.mark.parametrize("name", SFT_PARAMS)
+@pytest.mark.parametrize("name", FINETUNE_PARAMS)
 def test_offline_packed_sft_recipe_feeds_one_pack_per_micro_batch(name, launch_size):
     """Core joins a micro batch's packed rows as if each row's boundaries reached the full width,
     so offline packs need micro_batch_size 1; Bridge rejects anything else at config time."""
@@ -779,19 +903,118 @@ def test_deterministic_sft_recipe_changes_only_determinism_settings():
     assert cfg.to_dict() == expected
 
 
-@pytest.mark.parametrize("name", [*(name for name, _ in RECIPES), *SFT_RECIPES])
+@pytest.mark.parametrize("name", PEFT_PARAMS)
+def test_peft_recipe_trains_lora_on_a_frozen_base(name, launch_size, tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    recipe = recipe_function(name)
+    launch_size(PEFT_RECIPES[name][0])
+    cfg = recipe()
+    assert type(cfg.model) is BridgeHybridModelConfig
+    assert isinstance(cfg.model.peft, LoRAConfig)
+    # Native LoRA trains adapters on a frozen base, which the user points the recipe at.
+    with pytest.raises(ValueError, match="pretrained_checkpoint"):
+        cfg.validate()
+    cfg.checkpoint.pretrained_checkpoint = PEFT_BASE
+    before = deepcopy(cfg.to_dict())
+    cfg.validate()
+    assert cfg.to_dict() == before
+    fresh = recipe()  # Every call builds fresh config sections, LoRA settings included.
+    fresh.checkpoint.pretrained_checkpoint = PEFT_BASE
+    assert fresh.to_dict() == before
+
+    # The adapter settings serialize with the model config.
+    restored = PretrainConfigContainer.from_dict(before)
+    assert restored.to_dict() == before
+    assert restored.model.peft == cfg.model.peft
+    restored.finalize()
+    model = restored.model.transformer
+    dataset = restored.data.dataset
+    assert isinstance(dataset, GPTSFTDatasetConfig) and restored.data.has_cu_seqlens()
+    width = dataset.offline_packing_specs.packed_sequence_size
+    assert get_training_data_sequence_length(restored) == width
+    assert model.max_seq_length_per_sample == width
+    _, _, main_pattern, mtp_depths = PEFT_RECIPES[name]
+    parsed = parse_hybrid_pattern(restored.model.hybrid_layer_pattern)
+    assert parsed.main_pattern == main_pattern
+    assert model.num_layers == len(main_pattern.replace("|", ""))
+    assert parsed.mtp_num_depths == mtp_depths
+    if mtp_depths:
+        assert model.mtp_num_layers == mtp_depths and model.mtp_use_repeated_layer
+    # Native LoRA loads the base with weights-only semantics and resumes only its own adapter
+    # checkpoints; a first launch, with no adapter checkpoint yet, must start rather than exit.
+    checkpoint = restored.checkpoint
+    assert not checkpoint.finetune
+    assert checkpoint.load is None or not checkpoint.exit_on_missing_checkpoint
+    assert not (tmp_path / "megatron_experiments").exists()
+
+
+ATTENTION_MAMBA_MOE_PROJECTIONS = [
+    "linear_qkv",
+    "linear_proj",
+    "linear_fc1",
+    "linear_fc2",
+    "in_proj",
+    "out_proj",
+]
+# LoRA settings of Bridge's PEFT recipes (c935cf135): targets, rank and alpha.
+PEFT_LORA = {
+    "nemotron_3_nano_4b_peft_8gpu_h100_bf16_config": (["linear_qkv", "linear_proj"], 8, 16),
+    "nemotron_3_nano_peft_8gpu_h100_bf16_config": (ATTENTION_MAMBA_MOE_PROJECTIONS, 32, 32),
+    "nemotron_3_5_lightning_peft_config": (ATTENTION_MAMBA_MOE_PROJECTIONS, 32, 32),
+    "nemotron_3_super_peft_1gpu_h100_bf16_config": (ATTENTION_MAMBA_MOE_PROJECTIONS, 32, 32),
+    "nemotron_3_super_peft_16gpu_h100_bf16_config": (ATTENTION_MAMBA_MOE_PROJECTIONS, 32, 32),
+    "nemotron_3_ultra_peft_32gpu_h100_bf16_openmathinstruct2_packed_config": (
+        ATTENTION_MAMBA_MOE_PROJECTIONS,
+        32,
+        32,
+    ),
+    "nemotron_3_super_peft_16gpu_gb200_bf16_config": (ATTENTION_MAMBA_MOE_PROJECTIONS, 32, 32),
+}
+
+
+@pytest.mark.parametrize("name", list(PEFT_LORA))
+def test_peft_recipe_keeps_bridge_lora_settings(name):
+    """Targets, rank and alpha are Bridge's; the other LoRA settings are Bridge's defaults."""
+    lora = recipe_function(name)().model.peft
+    targets, dim, alpha = PEFT_LORA[name]
+    assert (lora.target_modules, lora.dim, lora.alpha) == (targets, dim, alpha)
+    assert not lora.exclude_modules
+    assert (lora.dropout, lora.dropout_position) == (0.0, "pre")
+    assert (lora.lora_A_init_method, lora.lora_B_init_method) == ("xavier", "zero")
+    assert lora.lora_dtype is None  # Adapters take the base layer's dtype.
+    # The routed experts of a layer share one adapter per projection on each expert-parallel rank.
+    assert lora.share_expert_adapters and not lora.experts_shared_outer_loras
+    assert not (lora.normalize_moe_lora or lora.sequence_parallel_input_regather)
+    assert not (lora.canonical_qkv_projections or lora.canonical_mlp_projections)
+    assert not lora.a2a_experimental
+
+
+def test_ultra_peft_recipe_splits_bridge_pipeline_stages_evenly(launch_size):
+    """Bridge splits the 108 decoder layers evenly over its four pipeline stages."""
+    cfg = build_sft(
+        "nemotron_3_ultra_peft_32gpu_h100_bf16_openmathinstruct2_packed_config", launch_size
+    )
+    stages = parse_hybrid_pattern(cfg.model.hybrid_layer_pattern).main_pattern.split("|")
+    assert [len(stage) for stage in stages] == [27] * 4
+    assert "".join(stages) == ULTRA[0]
+    assert cfg.model.transformer.pipeline_model_parallel_size == len(stages)
+
+
+@pytest.mark.parametrize("name", [*(name for name, _ in RECIPES), *SFT_RECIPES, *PEFT_RECIPES])
 def test_recipe_names_the_text_forward_step(name):
     assert recipe_function(name)().forward_step == TEXT_FORWARD_STEP
 
 
 @pytest.mark.parametrize("rank", [0, 1])
-@pytest.mark.parametrize("name", SFT_PARAMS)
+@pytest.mark.parametrize("name", FINETUNE_PARAMS)
 def test_runner_dry_run_validates_sft_recipe(name, rank, launch_size, monkeypatch, capsys):
     from examples.bridge.recipes import run_recipe
 
-    launch_size(SFT_RECIPES[name][0])
+    launch_size(FINETUNE_RECIPES[name][0])
     monkeypatch.setattr("megatron.core._rank_utils.safe_get_rank", lambda: rank)
-    run_recipe.main(["--recipe", f"{recipe_function(name).__module__}:{name}", "--dry-run"])
+    # LoRA recipes need the frozen base, which a launch passes as an override.
+    base = [f"checkpoint.pretrained_checkpoint={PEFT_BASE}"] if name in PEFT_RECIPES else []
+    run_recipe.main(["--recipe", f"{recipe_function(name).__module__}:{name}", "--dry-run", *base])
     printed = "Recipe config (not finalized)" in capsys.readouterr().out
     assert printed == (rank == 0)
 

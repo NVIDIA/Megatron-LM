@@ -306,7 +306,7 @@ def test_conftest_writes_each_case_ranks_from_its_marker(tmp_path, monkeypatch):
         )
     )
     assert plan.read_text().splitlines() == [
-        "t.py::alone single_rank ranks=1",
         "t.py::one ranks=1",
         "t.py::pair ranks=2",
+        "t.py::alone single_rank ranks=1",
     ]

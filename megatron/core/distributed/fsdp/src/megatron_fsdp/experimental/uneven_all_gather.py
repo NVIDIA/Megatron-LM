@@ -18,7 +18,7 @@ import torch
 import torch.distributed as dist
 import torch.distributed._symmetric_memory as symm_mem
 
-from .symm_mem_utils import has_full_lsa_coverage, view_offset
+from .symm_mem_utils import has_full_lsa_coverage, view_offset, window_offset
 
 
 class _DevicePointer:
@@ -72,11 +72,7 @@ def _copy_to_peers(handle, shard: torch.Tensor, out: torch.Tensor, start: int) -
     numel = shard.numel()
     if not numel:
         return
-    # get_buffer() offsets count from the window start, so all three offsets are added:
-    #
-    #   window start --handle.offset--> storage --view_offset(out)--> out[0] --start--> shard
-    #   |<--------------------------------- offset ------------------------------------>|
-    offset = handle.offset // out.element_size() + view_offset(out) + start
+    offset = window_offset(handle, out, start)
     for peer in range(handle.world_size):
         if peer == handle.rank:
             dst = out.narrow(0, start, numel)

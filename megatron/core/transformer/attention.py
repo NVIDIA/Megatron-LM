@@ -12,6 +12,7 @@ import torch
 from torch import Tensor
 
 from megatron.core import tensor_parallel
+from megatron.core.extensions.te_quantization import te_supports_save_original_input
 from megatron.core.extensions.transformer_engine import HAVE_TE
 from megatron.core.inference.contexts import BaseInferenceContext
 from megatron.core.inference.utils import InferenceMode
@@ -31,6 +32,7 @@ from megatron.core.process_groups_config import (
 )
 from megatron.core.tensor_parallel.mappings import all_gather_last_dim_from_tensor_parallel_region
 from megatron.core.transformer.identity_op import IdentityOp
+from megatron.core.transformer.layer_interface import AuxInputs
 from megatron.core.transformer.module import (
     MegatronModule,
     TwoStageAttentionLayer,
@@ -41,7 +43,7 @@ from megatron.core.transformer.utils import (
     causal_window_max_keys,
     is_layer_window_attention,
 )
-from megatron.core.typed_torch import apply_module, copy_signature, not_none
+from megatron.core.typed_torch import apply_module, not_none
 from megatron.core.utils import (
     deprecate_inference_params,
     divide,
@@ -107,6 +109,7 @@ except ImportError:
     get_mla_metadata = None
     HAVE_FMLA = False
 
+from megatron.core.transformer.spec_utils import name_kwarg_if_accepted
 from megatron.core.transformer.transformer_config import MLATransformerConfig
 
 try:
@@ -463,6 +466,9 @@ class Attention(MegatronModule, TwoStageAttentionLayer, ABC):
             # own fallback, which lets Transformer Engine defer its groups, instead of rejecting
             # this collection as an explicit one without tp.
             pg_collection=self.pg_collection if self.tp_group is not None else None,
+            **name_kwarg_if_accepted(
+                submodules.core_attention, (name + ".core_attention") if name is not None else None
+            ),
         )
 
         self.checkpoint_core_attention = (
@@ -504,16 +510,9 @@ class Attention(MegatronModule, TwoStageAttentionLayer, ABC):
         if (
             HAVE_TE
             and isinstance(self.linear_proj, TELinear)
-            and (
-                (
-                    self.config.fp8
-                    and self.config.fp8_recipe != 'delayed'
-                    and is_te_min_version("2.6.0dev0")
-                )
-                or (self.config.fp4 and is_te_min_version("2.7.0.dev0"))
-            )
+            and te_supports_save_original_input(self.config)
         ):
-            # For fp8/fp4 training, the output of the fused core_attn is saved by itself, and
+            # For quantized training, the output of the fused core_attn is saved by itself, and
             # linear_proj also saves the quantized tensor of this output. Here we set the
             # linear_proj to save the original input tensors to avoid the extra memory usage of
             # the quantized tensor.
@@ -1932,10 +1931,56 @@ class Attention(MegatronModule, TwoStageAttentionLayer, ABC):
 
         return output, bias
 
-    @copy_signature(forward_pre_attn_and_core_attn)
-    def forward(self, *args, **kwargs):
+    def _call_with_aux_inputs(self, forward, hidden_states: Tensor, aux_inputs: AuxInputs):
+        """Unpack rotary inputs for both training and cached inference."""
+        return forward(
+            hidden_states,
+            attention_mask=aux_inputs.attention_mask,
+            inference_context=aux_inputs.inference_context,
+            rotary_pos_emb=aux_inputs.rotary.pos_emb,
+            rotary_pos_cos=aux_inputs.rotary.cos,
+            rotary_pos_sin=aux_inputs.rotary.sin,
+            rotary_pos_cos_sin=aux_inputs.rotary.cos_sin,
+            attention_bias=aux_inputs.attention_bias,
+            packed_seq_params=aux_inputs.packed_seq_params,
+            sequence_len_offset=aux_inputs.sequence_len_offset,
+        )
+
+    def forward(
+        self,
+        hidden_states: Tensor,
+        attention_mask: Tensor,
+        key_value_states: Optional[Tensor] = None,
+        inference_context: Optional[BaseInferenceContext] = None,
+        rotary_pos_emb: Optional[Union[Tensor, Tuple[Tensor, Tensor]]] = None,
+        rotary_pos_cos: Optional[Tensor] = None,
+        rotary_pos_sin: Optional[Tensor] = None,
+        rotary_pos_cos_sin: Optional[Tensor] = None,
+        attention_bias: Optional[Tensor] = None,
+        packed_seq_params: Optional[PackedSeqParams] = None,
+        sequence_len_offset: Optional[int] = None,
+        *,
+        inference_params: Optional[BaseInferenceContext] = None,
+        packed_sequence_cp_metadata=None,
+    ) -> tuple[Tensor, Tensor | None]:
         """Run core attention followed by the output projection."""
-        return self.forward_post_core_attn(self.forward_pre_attn_and_core_attn(*args, **kwargs))
+        return self.forward_post_core_attn(
+            self.forward_pre_attn_and_core_attn(
+                hidden_states,
+                attention_mask=attention_mask,
+                key_value_states=key_value_states,
+                inference_context=inference_context,
+                rotary_pos_emb=rotary_pos_emb,
+                rotary_pos_cos=rotary_pos_cos,
+                rotary_pos_sin=rotary_pos_sin,
+                rotary_pos_cos_sin=rotary_pos_cos_sin,
+                attention_bias=attention_bias,
+                packed_seq_params=packed_seq_params,
+                sequence_len_offset=sequence_len_offset,
+                inference_params=inference_params,
+                packed_sequence_cp_metadata=packed_sequence_cp_metadata,
+            )
+        )
 
     @jit_fuser
     def _apply_output_gate(self, x, gate):
@@ -2470,6 +2515,15 @@ class CrossAttention(Attention):
     Cross-attention layer takes input with size [s, b, h] and context with size
     [s, b, h] and returns output of the same size.
     """
+
+    def _call_with_aux_inputs(self, forward, hidden_states: Tensor, aux_inputs: AuxInputs):
+        """Use the context mask because keys and values come from the encoder."""
+        return forward(
+            hidden_states,
+            attention_mask=aux_inputs.context_mask,
+            key_value_states=aux_inputs.context,
+            inference_context=aux_inputs.inference_context,
+        )
 
     def __init__(
         self,
