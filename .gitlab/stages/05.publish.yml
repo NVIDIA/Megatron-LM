@@ -129,45 +129,39 @@ publish:sync_branches:
   stage: publish
   image: python:3.10
   script:
-    - set -x
+    - set -eo pipefail
     - git remote add github https://github.com/NVIDIA/Megatron-LM.git || true
     - git remote add gitlab https://gitlab-ci-token:${PROJECT_ACCESS_TOKEN_MCORE}@${GITLAB_ENDPOINT}/${CI_PROJECT_NAMESPACE}/Megatron-LM.git || true
-    - BRANCHES=("main" "dev")
     - |
-      while IFS= read -r line; do
-        BRANCHES+=("$line") # Add each line to the array
-      done < <( \
-        git ls-remote --heads "https://token:${PAT}@github.com/NVIDIA/Megatron-LM.git" 'refs/heads/core_*' | \
-        cut -d'/' -f3- \
-      )
-    - |
-      for BRANCH in "${BRANCHES[@]}"; do
-        # Define the full refspec for the branch
-        BRANCH_REF="refs/heads/$BRANCH"
-        
-        echo "--- Processing branch: $BRANCH ---"
-        
-        # 1. Explicitly fetch the branch ref from 'github'
-        # This avoids fetching a tag with the same name.
-        # It updates/creates the remote-tracking branch (e.g., 'refs/remotes/github/core_r0.10.0')
-        if ! git fetch github "$BRANCH_REF:refs/remotes/github/$BRANCH"; then
-            echo "Failed to fetch branch $BRANCH. Skipping."
-            continue
-        fi
+      BRANCHES=("main" "dev")
+      failed=0
+      # Process substitution would hide a failed branch listing from the job.
+      if refs=$(git ls-remote --heads github 'refs/heads/core_*'); then
+        while read -r _ ref; do
+          if [[ -n "$ref" ]]; then
+            BRANCHES+=("${ref#refs/heads/}")
+          fi
+        done <<< "$refs"
+      else
+        echo "Failed to discover release branches."
+        failed=1
+      fi
 
-        # 2. Create or update the local branch from the remote-tracking branch we just fetched.
-        # The -B flag creates the branch if it doesn't exist or resets it if it does.
-        if ! git checkout -B "$BRANCH" "github/$BRANCH"; then
-            echo "Failed to checkout local branch $BRANCH. Skipping."
-            continue
+      for BRANCH in "${BRANCHES[@]}"; do
+        BRANCH_REF="refs/heads/$BRANCH"
+        echo "--- Processing branch: $BRANCH ---"
+
+        # Keep syncing unaffected branches, but retry the job on a partial sync.
+        if ! git fetch github "$BRANCH_REF:refs/remotes/github/$BRANCH" ||
+           ! git checkout -B "$BRANCH" "github/$BRANCH"; then
+          echo "Failed to prepare $BRANCH."
+          failed=1
+          continue
         fi
-        
-        # 3. Now you are on the correct local branch, ready to push.
-        echo "Successfully on branch $BRANCH. Echoing push command:"
-        git push -u gitlab HEAD:refs/heads/$BRANCH --force
-        echo "-----------------------------------"
+        git push -u gitlab "HEAD:$BRANCH_REF" --force
       done
-  tags:
+      exit "$failed"
+  tags: &sync_runner_tags
     - arch/amd64
     - env/prod
     - origin/jet-fleet
@@ -177,6 +171,27 @@ publish:sync_branches:
   retry:
     max: 2
   rules:
-    - if: $CI_PIPELINE_SOURCE == "schedule" && ($CI_COMMIT_BRANCH == 'ci-sync-branches')
+    - if: &sync_schedule '$CI_PIPELINE_SOURCE == "schedule" && $CI_COMMIT_BRANCH == "ci-sync-branches"'
       when: always
     - when: never
+
+# Set MCORE_SYNC_ALERT_CHANNEL_ID on the protected schedule. The Slack bot must
+# be able to post there. Keep the destination separate from test reports.
+triage:sync_branches:
+  stage: triage
+  image: python:3.10
+  tags: *sync_runner_tags
+  needs:
+    - job: publish:sync_branches
+      artifacts: false
+  rules:
+    - if: *sync_schedule
+      when: on_failure
+  script:
+    - >-
+      python tests/test_utils/python_scripts/notify_slack.py
+      --channel "${MCORE_SYNC_ALERT_CHANNEL_ID:?Missing sync alert channel}"
+      --message ":warning: Megatron-LM GitHub to GitLab sync failed after retries.
+      GitLab branches may be stale.
+      <${CI_PIPELINE_URL}|Check the sync pipeline> and verify the GitLab push token if authentication failed."
+      --deduplicate-scheduled-failures

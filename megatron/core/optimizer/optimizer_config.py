@@ -181,6 +181,28 @@ def resolve_layer_wise_distributed_optimizer(
     return optimizer, bool(use_layer_wise_distributed_optimizer or use_distributed_optimizer)
 
 
+def is_muon_parameter(param: torch.Tensor) -> bool:
+    """Select trainable Muon matrices for initialization, optimizer groups, and DDP buffers."""
+    return (
+        param.requires_grad
+        and getattr(param, "use_muon", True)
+        and not getattr(param, "is_embedding_or_output_parameter", False)
+        and param.ndim == 2
+    )
+
+
+def validate_muon_h_radius(eps: float, radius: float | None) -> None:
+    """Validate the radius and tolerance shared by MuonH/HT initialization and updates."""
+    if not math.isfinite(eps) or eps <= 0.0:
+        raise ValueError(f"hyperball_eps must be finite and positive, got {eps}")
+    if radius is None:
+        return
+    if not math.isfinite(radius) or radius < eps:
+        raise ValueError(
+            f"hyperball_radius must be finite and at least hyperball_eps={eps}, got {radius}"
+        )
+
+
 def muon_effective_dense_mode(config) -> str:
     """NS mode the dense weights run under: ``muon_tp_mode``.
 
@@ -457,6 +479,15 @@ class OptimizerConfig:
     muon_scalar_optimizer: str = 'adam'
     """Optimizer for nonlinear parameters (embeddings, biases, norms) when using muon.
     One of 'adam' or 'lion'. Defaults to 'adam'."""
+
+    muon_h_eps: float = 1e-15
+    """Minimum norm for both model initialization and updates with MuonH and MuonHT."""
+
+    muon_h_radius: float | None = None
+    """With MuonH or MuonHT, rescale managed matrices to this Frobenius radius at
+    initialization and preserve it during updates. None selects fan-in Gaussian
+    initialization and preserves each matrix's sampled logical norm. Derived radii
+    are reconstructed from restored weights, not stored in checkpoints."""
 
     # Lion.
     lion_beta1: float = 0.95

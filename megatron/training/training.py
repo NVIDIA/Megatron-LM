@@ -73,6 +73,7 @@ from megatron.core.models.gpt.experimental_attention_variant_module_specs import
 )
 from megatron.core.models.hybrid.hybrid_model import HybridModel
 from megatron.core.msc_utils import maybe_msc
+from megatron.core.muon_h_initialization import initialize_muon_h_parameters
 from megatron.core.num_microbatches_calculator import (
     destroy_num_microbatches_calculator,
     get_current_global_batch_size,
@@ -180,6 +181,7 @@ from megatron.training.logging.packed_sequence_stats import (
     update_packed_sequence_stats,
 )
 from megatron.training.models import ModelConfig, T5ModelConfig
+from megatron.training.models.base import ModelInitializer
 from megatron.training.models.hybrid import (
     get_hybrid_decoder,
     hybrid_configured,
@@ -2328,17 +2330,42 @@ def _forward_backward_grad_context(train_config):
     return grad_context, forward_only
 
 
-def get_model(model_provider_func, model_type=ModelType.encoder_or_decoder, wrap_with_ddp=True, config=None, pg_collection=None, ddp_config=None):
-    """Build the model using a supplied or registered finalized wrapper configuration."""
+def get_model(
+    model_provider_func,
+    model_type=ModelType.encoder_or_decoder,
+    wrap_with_ddp=True,
+    config=None,
+    pg_collection=None,
+    ddp_config=None,
+    model_initializer: ModelInitializer | None = None,
+):
+    """Build the model and optionally initialize materialized chunks before DDP/FSDP wrapping."""
     cfg = get_run_config()
     if ddp_config is None and isinstance(cfg, PretrainConfigContainer):
         ddp_config = cfg.ddp
     args = get_args()
     if config is None:
         config = cfg.model.transformer
+    if model_initializer is not None and not config.perform_initialization:
+        model_initializer = None
+    if (
+        model_initializer is not None
+        and config.init_model_with_meta_device
+        and ddp_config is not None
+        and (
+            isinstance(ddp_config, TorchFullyShardedDataParallelConfig)
+            or ddp_config.use_megatron_fsdp
+        )
+    ):
+        raise ValueError(
+            "The model initializer requires materialized parameters before FSDP "
+            "wrapping; disable init_model_with_meta_device or perform_initialization"
+        )
     if args is not None:
         args.model_type = model_type
     if pg_collection is None:
+        if model_initializer is not None:
+            raise ValueError("The model initializer requires an explicit ProcessGroupCollection")
         if wrap_with_ddp and cfg.dist.create_separate_param_all_gather_groups:
             raise RuntimeError("Attach the returned AG handles to pg_collection before get_model")
         pg_collection = ProcessGroupCollection.use_mpu_process_groups()
@@ -2434,6 +2461,9 @@ def get_model(model_provider_func, model_type=ModelType.encoder_or_decoder, wrap
         for model_module in model:
             model_module.cuda(torch.cuda.current_device())
 
+    if not config.init_model_with_meta_device and model_initializer is not None:
+        model_initializer(model, pg_collection)
+
     # Fp16 conversion.
     if config.fp16 or config.bf16:
         config = get_model_config(model[0])
@@ -2445,6 +2475,8 @@ def get_model(model_provider_func, model_type=ModelType.encoder_or_decoder, wrap
         and (isinstance(ddp_config, TorchFullyShardedDataParallelConfig) or ddp_config.use_megatron_fsdp)
     ):
         model = [to_empty_if_meta_device(model_module, device=torch.device("cuda")) for model_module in model]
+        if model_initializer is not None:
+            model_initializer(model, pg_collection)
 
     # Before TE2.x: The model_module.bfloat16()/model_module.half() above will call the inplace
     #               copy of TE's Float8Tensor, which will write an unwanted value (amax calculated
@@ -2595,7 +2627,15 @@ def setup_model_and_optimizer(
     if peft_config is not None and not use_model_builder:
         raise ValueError("Native PEFT requires the config-driven model builder")
 
-    def _build_model_wrapper(wrap_with_ddp: bool, transformer_config=None):
+    def _build_model_wrapper(
+        wrap_with_ddp: bool,
+        transformer_config=None,
+        model_initializer: ModelInitializer | None = None,
+    ):
+        # Keep existing builders' calling convention when no initializer is requested.
+        build_kwargs: dict[str, Any] = {}
+        if model_initializer is not None:
+            build_kwargs["model_initializer"] = model_initializer
         if use_model_builder:
             from megatron.training.utils import start_memory_history_recording
 
@@ -2644,9 +2684,8 @@ def setup_model_and_optimizer(
                     ],
                 )
             builder = builder_cls(model_config)
-            layout_kwargs = {}
             if wrap_with_ddp and cfg.optimizer.use_layer_wise_distributed_optimizer:
-                layout_kwargs["layer_wise_param_layout"] = cfg.optimizer.layer_wise_param_layout
+                build_kwargs["layer_wise_param_layout"] = cfg.optimizer.layer_wise_param_layout
             return builder.build_distributed_models(
                 pg_collection=pg_collection,
                 ddp_config=cfg.ddp,
@@ -2656,7 +2695,7 @@ def setup_model_and_optimizer(
                 wrap_with_ddp=wrap_with_ddp,
                 data_parallel_random_init=cfg.rng.data_parallel_random_init,
                 use_layer_wise_distributed_optimizer=cfg.optimizer.use_layer_wise_distributed_optimizer,
-                **layout_kwargs,
+                **build_kwargs,
             )
         else:
             assert model_provider_func is not None, "Must provide a model config via config_container or a model_provider_func."
@@ -2667,6 +2706,7 @@ def setup_model_and_optimizer(
                 pg_collection=pg_collection,
                 config=transformer_config if transformer_config is not None else cfg.model.transformer,
                 ddp_config=cfg.ddp,
+                **build_kwargs,
             )
 
     # Configure GTP weight-remat padding/loss reduction before model construction (pad
@@ -2698,7 +2738,15 @@ def setup_model_and_optimizer(
                 collectives=cfg.model.transformer.gtp_expert_remat_nccl_ub,
             )
 
-    model = _build_model_wrapper(wrap_with_ddp)
+    # Bind only optimizer settings. The model supplies its own shard groups at placement.
+    model_initializer = None
+    if build_optimizer and cfg.optimizer.optimizer in ("muon_h", "muon_ht"):
+        model_initializer = functools.partial(
+            initialize_muon_h_parameters,
+            radius=cfg.optimizer.muon_h_radius,
+            eps=cfg.optimizer.muon_h_eps,
+        )
+    model = _build_model_wrapper(wrap_with_ddp, model_initializer=model_initializer)
     unwrapped_model = unwrap_model(model)
     primary_chunk = unwrapped_model[0]
     if isinstance(primary_chunk, HybridModel) and primary_chunk.hybrid_layer_config_list is not None:
