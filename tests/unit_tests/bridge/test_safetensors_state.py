@@ -223,3 +223,61 @@ def test_save_generator_still_rejects_other_keys_missing_from_source(tmp_path, d
 
     weight_map, _ = _read_output(tmp_path / "not-strict")
     assert set(weight_map) == {*weights, _BIAS}
+
+
+@pytest.mark.usefixtures("single_process")
+@pytest.mark.parametrize("distributed_save", [False, True], ids=["rank0-save", "distributed-save"])
+def test_declared_scale_suffixes_save_without_source_shards(tmp_path, distributed_save):
+    """The strict writer needs the source index, not payload headers, to omit known scales."""
+    source_dir = tmp_path / "source"
+    source_dir.mkdir()
+    weight = "layers.0.ffn.experts.0.w2.weight"
+    scale = "layers.0.ffn.experts.0.w2.scale"
+    learned = "layers.0.hc_ffn_scale"
+    weight_map = dict.fromkeys((weight, scale, learned), "not-downloaded.safetensors")
+    index = source_dir / "model.safetensors.index.json"
+    index.write_text(json.dumps({"weight_map": weight_map}))
+    original_index = index.read_bytes()
+    source = SafeTensorsStateSource(source_dir)
+    expected = {
+        weight: torch.arange(16, dtype=torch.bfloat16).reshape(2, 8),
+        learned: torch.tensor([1.000000119], dtype=torch.float32),
+    }
+    source.save_generator(
+        iter(expected.items()),
+        tmp_path / "out",
+        distributed_save=distributed_save,
+        ignored_source_key_suffixes=(".scale",),
+    )
+    saved_index, actual = _read_output(tmp_path / "out")
+    assert set(saved_index) == set(expected)
+    for name, value in expected.items():
+        assert actual[name].dtype == value.dtype
+        torch.testing.assert_close(actual[name], value, rtol=0, atol=0)
+    assert set(source.get_all_keys()) == set(weight_map)
+    assert index.read_bytes() == original_index
+    assert {path.name for path in source_dir.iterdir()} == {index.name}
+    with pytest.raises(RuntimeError, match="original checkpoint were not written"):
+        source.save_generator(
+            iter([(weight, expected[weight])]),
+            tmp_path / "missing-learned-scale",
+            distributed_save=distributed_save,
+            ignored_source_key_suffixes=(".scale",),
+        )
+
+
+@pytest.mark.usefixtures("single_process")
+@pytest.mark.parametrize("distributed_save", [False, True])
+@pytest.mark.parametrize(
+    "renames", [{"missing": "plain"}, {"a.weight": "b.weight"}, {"a.weight": ""}]
+)
+def test_save_rejects_invalid_source_key_renames(tmp_path, distributed_save, renames):
+    weights = _write_source(tmp_path / "source", sharded=True)
+    source = SafeTensorsStateSource(tmp_path / "source")
+    with pytest.raises(ValueError, match="rename"):
+        source.save_generator(
+            iter(weights.items()),
+            tmp_path / "output",
+            distributed_save=distributed_save,
+            source_key_renames=renames,
+        )

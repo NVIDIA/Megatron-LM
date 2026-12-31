@@ -1,0 +1,1 @@
+The ERNIE 5.5 Flash bridge (`Ernie55Bridge`) is on the [`dev` branch](https://github.com/NVIDIA/Megatron-LM/tree/dev/megatron/bridge/models/ernie): its H layers need Megatron-Core features that only `dev` has.

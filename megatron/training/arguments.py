@@ -15,6 +15,7 @@ from megatron.core.config import set_experimental_flag
 from megatron.core.model_parallel_config import normalize_gtp_nccl_ub
 from megatron.core.optimizer.optimizer_config import (
     LAYER_WISE_PARAM_LAYOUTS,
+    OptimizerConfig,
     resolve_layer_wise_distributed_optimizer,
 )
 from megatron.core.transformer import TransformerConfig
@@ -158,7 +159,10 @@ def parse_args(extra_args_provider=None, ignore_unknown_args=False):
                 'Triton autotune CLI arguments cannot be combined with --yaml-cfg; '
                 'set triton_autotune in the YAML configuration instead.'
             )
-        if _wide_residual_config_from_args(args) is not None:
+        if (
+            _wide_residual_config_from_args(args) is not None
+            or args.moe_shortcut_wide_residual_norm_fusion
+        ):
             raise ValueError(
                 'Wide-residual CLI arguments cannot be combined with --yaml-cfg because '
                 'YAML model configuration replaces argparse model arguments.'
@@ -483,7 +487,7 @@ def validate_args(args, defaults={}):
         * args.context_parallel_size
     )
 
-    from megatron.training.config import InferenceSetupConfig, RLConfig
+    from megatron.training.config import InferenceSetupConfig, LoggerConfig, RLConfig
 
     rl_cfg = _default_config_from_args(RLConfig, args)
     _default_config_from_args(InferenceSetupConfig, args).validate()
@@ -916,6 +920,8 @@ def validate_args(args, defaults={}):
         "per-layer FSDP parameter all-gather hooks, leaving the paired attention and MoE layer "
         "parameters sharded. Use DDP or --use-distributed-optimizer instead."
     )
+    if args.moe_shortcut_wide_residual_norm_fusion:
+        _default_config_from_args(LoggerConfig, args).validate_shortcut_fusion_metrics()
 
     if args.use_torch_fsdp2:
         assert is_torch_min_version("2.4.0"), \
@@ -1363,7 +1369,7 @@ def validate_args(args, defaults={}):
     # Setting FSDP communication groups for high priority streams for Blackwell and later architectures
     # Assigning high priority to communication streams ensures that communication kernels are scheduled
     # with higher priority, minimizing the exposed communication when it is overlapped with other computation kernels.
-    if args.use_torch_fsdp2 or args.use_megatron_fsdp and get_device_arch_version() >= 10:
+    if (args.use_torch_fsdp2 or args.use_megatron_fsdp) and get_device_arch_version() >= 10:
         if 'dp_cp' not in args.high_priority_stream_groups:
             args.high_priority_stream_groups.append('dp_cp')
         if args.expert_model_parallel_size  > 1 and 'ep_dp' not in args.high_priority_stream_groups:
@@ -1437,10 +1443,10 @@ def validate_args(args, defaults={}):
             "--dist-ckpt-optim-fully-reshardable)."
         )
 
-        # GTP with the mxfp8 recipe requires --fp8-param-gather: GTP keeps no bf16 weight and
+        # FP8 GTP with the mxfp8 recipe requires --fp8-param-gather: it keeps no bf16 weight and
         # relies on the optimizer maintaining the fp8 shard (the forward all-gathers fp8 and does
         # not re-quantize). Without fp8-param-gather the fp8 forward weight would never be updated.
-        if getattr(args, 'fp8_recipe', None) == 'mxfp8':
+        if args.fp8 and getattr(args, 'fp8_recipe', None) == 'mxfp8':
             assert getattr(args, 'fp8_param_gather', False), (
                 "GTP + mxfp8 requires --fp8-param-gather (the optimizer maintains the fp8 shard; "
                 "GTP does not keep or re-quantize a bf16 weight)."
@@ -1701,7 +1707,16 @@ def validate_args(args, defaults={}):
             )
 
     if args.fake_process_group:
-        assert args.moe_token_dispatcher_type != "flex", "Fake process group is not supported with flex token dispatcher."
+        # Match TransformerConfig's default for an unset dispatcher.
+        uses_flex = args.moe_token_dispatcher_type == "flex" or (
+            args.moe_token_dispatcher_type is None
+            and args.num_experts
+            and args.expert_tensor_parallel_size * args.expert_model_parallel_size > 1
+        )
+        assert not uses_flex, (
+            "Fake process group is not supported with flex token dispatcher. "
+            "Set --moe-token-dispatcher-type alltoall."
+        )
         # Disable gloo process groups for fake process group
         args.use_gloo_process_groups = False
         warn_rank_0('use_gloo_process_groups is set to False for fake process group.')
@@ -1753,6 +1768,12 @@ def validate_args(args, defaults={}):
                 '--freeze-all-layers incompatible with overlap_param_gather. Disabling overlap_param_gather.'
             )
             args.overlap_param_gather = False
+
+    if args.param_gather_in_forward_order and not args.overlap_param_gather:
+        warn_rank_0(
+            '--param-gather-in-forward-order has no effect without --overlap-param-gather: '
+            'every param all-gather finishes before the forward pass.'
+        )
 
     # Inference args
     if args.inference_batch_times_seqlen_threshold > -1:
@@ -2292,6 +2313,13 @@ def _add_inference_args(parser):
                        choices=['nccl', 'nixl'],
                        help='State transport for native disaggregated inference: '
                             '"nccl" uses two-sided transfers and "nixl" uses one-sided pulls.')
+    group.add_argument('--disagg-kv-transfer-fabric-memory', action=argparse.BooleanOptionalAction,
+                       default=None,
+                       help='Allocate the disaggregated transfer buffers (KV cache, DSA indexer '
+                            'keys, Mamba states) as CUDA VMM memory with FABRIC handles so NIXL '
+                            'reads between nodes of one NVLink domain (MNNVL) use NVLink instead '
+                            'of the network. Default: enabled for NIXL disaggregation when the GPU '
+                            'supports FABRIC handles and an IMEX channel is visible.')
     return parser
 
 
@@ -2352,8 +2380,6 @@ def _add_network_size_args(parser):
         "activation_func_fp8_input_store",
         "memory_efficient_layer_norm",
         "fused_single_qkv_rope",
-        "fp8_dot_product_attention",
-        "fp8_multi_head_attention",
         "tp_only_amax_red",
         "use_kitchen",
         "moe_token_dropping",
@@ -2397,6 +2423,7 @@ def _add_network_size_args(parser):
         "gtp_weight_remat_size",
         # internal/derived: controlled only via --expert-tensor-parallel-num-weight-shards
         "expert_gtp_weight_remat_size",
+        "gtp_storage_placement",
         # Constructed from the dedicated flat CLI arguments below.
         "wide_residual",
         # Parsed manually as a JSON object below.
@@ -2776,6 +2803,19 @@ def _add_regularization_args(parser):
                        choices=['adam', 'lion'],
                        help='Optimizer for scalar parameters (embeddings, biases, norms) '
                        'when using muon. Defaults to adam.')
+    group.add_argument(
+        "--muon-h-eps",
+        type=float,
+        default=OptimizerConfig.muon_h_eps,
+        help="Minimum norm used for numerical stability by muon_h and muon_ht",
+    )
+    group.add_argument(
+        "--muon-h-radius",
+        type=float,
+        default=OptimizerConfig.muon_h_radius,
+        help="Optional common Frobenius radius for muon_h/muon_ht; by default use fan-in "
+        "Gaussian initialization and preserve each matrix's sampled norm",
+    )
     group.add_argument('--lion-beta1', type=float, default=0.95,
                        help='First beta coefficient for Lion optimizer '
                        '(used in sign update). Default: 0.95.')
@@ -2859,15 +2899,33 @@ def _add_training_args(parser):
     group.add_argument('--use-flash-attn', action='store_true',
                        help='use FlashAttention implementation of attention. '
                        'https://arxiv.org/abs/2205.14135')
-    group.add_argument('--optimizer', type=str, default='adam',
-                       choices=['adam', 'sgd', 'muon', 'dist_muon', 'lion', 'soap', 'adaptive_muon'],
-                       help='Optimizer function. '
-                            'Note: dist_muon is deprecated; use --optimizer muon '
-                            'with --use-distributed-optimizer instead.')
+    group.add_argument(
+        '--optimizer',
+        type=str,
+        default='adam',
+        choices=[
+            "adam",
+            "sgd",
+            "muon",
+            "muon_h",
+            "muon_ht",
+            "dist_muon",
+            "lion",
+            "soap",
+            "adaptive_muon",
+        ],
+        help='Optimizer function. '
+        'Note: dist_muon is deprecated; use --optimizer muon '
+        'with --use-distributed-optimizer instead.',
+    )
     group.add_argument('--optimizer-cpu-offload', action='store_true',
                        help='Offload optimizer state to CPU')
     group.add_argument('--optimizer-cuda-graph', action='store_true',
                        help='Enable CUDA graph for optimizer step')
+    group.add_argument('--fused-main-grad-copy', action='store_true',
+                       help='Distributed optimizer: convert the BF16/FP16 gradient shards to the '
+                       'FP32 main grads with one vectorized kernel per run of adjacent shards '
+                       'instead of one cast per parameter (same values).')
     group.add_argument('--optimizer-offload-fraction', type=float, default=1.0,
                           help='Ratio of optimizer state to offload to CPU')
     group.add_argument('--use-torch-optimizer-for-cpu-offload', action='store_true',
@@ -3070,6 +3128,12 @@ def _add_distributed_args(parser):
                        default=False, help='If set, use a reduce-scatter implementation which sends lower-precision '
                        'values over the wire (using an all-to-all to keep total communication overhead in line '
                        'with the standard ring implementation) but performs accumulation locally in FP32.')
+    group.add_argument('--gtp-storage-placement', choices=['row_shard', 'whole_matrix'],
+                       default='row_shard', help='GTP weight storage placement. whole_matrix currently '
+                       'applies only to routed-expert grouped weights across EGTP ranks; dense GTP '
+                       'weights remain row-sharded. It stores complete matrices on owner ranks so '
+                       'Muon updates them locally. whole_matrix requires BF16 or native MXFP8, '
+                       'TP=ETP=PP=CP=1 and eager execution.')
     group.add_argument('--gtp-remat-reduce-scatter-with-fp32-accumulation', action='store_true',
                        default=False, help='Same trade as --ddp-reduce-scatter-with-fp32-accumulation, but for '
                        'the wgrad reduce-scatter GTP weight-remat performs over the gtp_remat axis: send '
@@ -3090,8 +3154,19 @@ def _add_distributed_args(parser):
                        help='If not set, all PP stages will launch param all-gathers simultaneously. '
                        'Otherwise, each PP stage will independently launch as needed.',
                        dest='align_param_gather')
+    group.add_argument('--param-gather-in-forward-order', action='store_true', default=False,
+                       help='If set, the param all-gathers of all bucket groups are dispatched in '
+                       'forward order (first layers first) instead of bucket order (last layers '
+                       'first), both by DDP start_param_sync and by the distributed optimizer. '
+                       'Same collectives and results. Changes the timing only with '
+                       '--overlap-param-gather. Use the same value on all ranks.')
     group.add_argument('--use-distributed-optimizer', action='store_true',
                        help='Use distributed optimizer.')
+    group.add_argument('--shard-embedding-grad-allreduce', action='store_true',
+                       default=False,
+                       help='With the distributed optimizer, all-reduce the tied embedding gradient '
+                       'across pipeline stages only over the distributed-optimizer shards that '
+                       'are read afterwards, instead of the whole gradient.')
     group.add_argument('--megatron-fsdp-version', type=int, default=1, choices=[1, 2],
                        help='Megatron-FSDP implementation version. Defaults to 1.')
     group.add_argument('--overlap-outer-communication', action='store_true',

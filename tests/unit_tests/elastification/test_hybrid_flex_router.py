@@ -32,6 +32,7 @@ def _router_config(
         num_attention_heads=num_heads,
         ffn_hidden_size=ffn_hidden_size,
         num_moe_experts=num_moe_experts,
+        moe_token_dispatcher_type="alltoall",
         use_cpu_initialization=True,
     )
     flex_fields = dict(

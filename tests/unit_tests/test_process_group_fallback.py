@@ -24,6 +24,7 @@ from megatron.core.models.multimodal.context_parallel import (
 from megatron.core.packed_seq_params import PackedSeqParams
 from megatron.core.process_groups_config import (
     ProcessGroupCollection,
+    ProcessGroupFallbackWarning,
     warn_global_process_group_fallback,
 )
 from megatron.core.tensor_parallel.gtp_api import HAVE_GTP
@@ -77,6 +78,60 @@ def test_fallback_warning_is_emitted_once_per_owner():
         warn_global_process_group_fallback("Owner", "cp_group")
     with pytest.warns(FutureWarning, match="OtherOwner was called without `pg_collection`"):
         warn_global_process_group_fallback("OtherOwner")
+
+
+def test_fallback_warning_is_a_future_warning():
+    # Filters and tests written for FutureWarning keep matching the fallback warning.
+    with pytest.warns(FutureWarning) as record:
+        warn_global_process_group_fallback("Owner")
+    assert _fallback_warning(record, "Owner").category is ProcessGroupFallbackWarning
+
+
+def test_fallback_warning_carries_the_versions_of_the_call():
+    with pytest.warns(ProcessGroupFallbackWarning) as record:
+        warn_global_process_group_fallback(
+            "Owner", "tp_group", deprecated_in="0.22", removed_in="0.24"
+        )
+    message = str(_fallback_warning(record, "Owner", "tp_group").message)
+    assert "deprecated since Megatron Core 0.22 and will be removed in 0.24" in message
+
+
+def test_each_omitted_argument_of_an_owner_warns_once():
+    with pytest.warns(ProcessGroupFallbackWarning) as record:
+        for _ in range(2):
+            warn_global_process_group_fallback("Owner", "tp_group")
+            warn_global_process_group_fallback("Owner", "cp_group")
+    _fallback_warning(record, "Owner", "tp_group")
+    _fallback_warning(record, "Owner", "cp_group")
+
+
+def test_warning_hook_that_reaches_the_same_fallback_does_not_recurse():
+    shown = []
+
+    def showwarning(message, category, *args, **kwargs):
+        shown.append(str(message))
+        # For example, a logging hook whose code builds a component that falls back too.
+        warn_global_process_group_fallback("Owner")
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("always")
+        warnings.showwarning = showwarning
+        warn_global_process_group_fallback("Owner")
+        warn_global_process_group_fallback("Owner")
+    assert len(shown) == 1
+    assert "Owner was called without `pg_collection`" in shown[0]
+
+
+def test_strict_mode_turns_every_fallback_into_an_error():
+    with warnings.catch_warnings(record=True) as record:
+        warnings.simplefilter("always")
+        warnings.simplefilter("error", ProcessGroupFallbackWarning)
+        warnings.warn("an unrelated FutureWarning", FutureWarning)
+        # A fallback that raised is not recorded as warned, so the next one raises too.
+        for _ in range(2):
+            with pytest.raises(ProcessGroupFallbackWarning, match="Owner was called without"):
+                warn_global_process_group_fallback("Owner")
+    assert [str(w.message) for w in record] == ["an unrelated FutureWarning"]
 
 
 def test_mtp_placement_without_mtp_layers_needs_no_pp_group():

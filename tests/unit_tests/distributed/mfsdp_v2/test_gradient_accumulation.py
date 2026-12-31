@@ -1,10 +1,9 @@
 # Copyright (c) 2026, NVIDIA CORPORATION. All rights reserved.
 
-"""Gradient accumulation and reduction dtype tests for MFSDP v2.
+"""Tests for how MFSDP v2 accumulates and reduces gradients.
 
-The reduce-scatter input (partial_grad) must be allocated in ``grad_comm_dtype``, or in the
-main-gradient dtype when it is unset, independently of the compute-gradient dtype, and
-training must still track an unsharded baseline in either reduction dtype.
+Covers gradient and reduce-scatter dtypes, local accumulation across microbatches, repeated
+backward calls, and the layout and scaling of reduced gradients.
 """
 
 from contextlib import nullcontext
@@ -498,6 +497,45 @@ def test_multiple_backward_calls_match_baseline(distributed_setup):
     torch.testing.assert_close(sharded_weights, baseline_weights)
 
 
+@pytest.mark.parametrize("sharding", ["hsdp", "hfsdp"])
+def test_grad_keeps_optimizer_layout_through_outer_reduction(distributed_setup, sharding):
+    """.grad has its parameter's layout from the first backward and survives the outer reduction."""
+    setup = distributed_setup
+    if setup.world_size < 2:
+        pytest.skip("Requires a DP-outer axis of at least two ranks.")
+    mesh = init_device_mesh(setup.device.type, (setup.world_size, 1))
+    model = nn.Linear(4, 4 * setup.world_size, bias=False, device=setup.device)
+    context = FsdpContext(device=setup.device)
+    with fully_shard_context(context):
+        fully_shard(
+            model,
+            mesh,
+            Placements(
+                [0, 1],
+                [Replicate(), Shard(0)],
+                [Partial("avg"), Shard(0)],
+                [Shard(0) if sharding == "hfsdp" else Replicate(), Shard(0)],
+            ),
+        )
+
+    with context.finalize_gradients(mode=GradientFinalizationMode.REDUCE_INNER_ONLY):
+        model(torch.ones(1, 4, device=setup.device)).sum().backward()
+    # The accumulator is (Partial("avg"), Shard(0)). Under HFSDP its local shard is also
+    # world_size times larger than the parameter's.
+    weight = model.weight
+    grad = weight.grad
+    assert grad.placements == weight.placements
+    assert grad.to_local().shape == weight.to_local().shape
+    # The placements no longer show it, but the gradient still awaits its outer reduction.
+    (parameter_group,) = model.parameter_groups
+    assert not parameter_group.has_finalized_gradients()
+
+    # The outer reduction writes into the attached view instead of replacing it.
+    model(torch.ones(1, 4, device=setup.device)).sum().backward()
+    assert weight.grad is grad
+    assert parameter_group.has_finalized_gradients()
+
+
 @pytest.mark.parametrize("set_to_none", [False, True])
 def test_local_accumulation_scales_before_narrowing(distributed_setup, set_to_none):
     setup = distributed_setup
@@ -527,3 +565,70 @@ def test_local_accumulation_scales_before_narrowing(distributed_setup, set_to_no
     model(x.fill_(64)).sum().backward()
     actual = model.weight.grad.to_local()
     torch.testing.assert_close(actual, torch.full_like(actual, 49952), rtol=0, atol=0)
+
+
+def test_register_post_accumulate_grad_hook_keeps_fsdp_reduction(distributed_setup):
+    """Another post-accumulate hook fires once per backward without stopping FSDP's."""
+    device = distributed_setup.device
+    mesh = init_device_mesh(device.type, (distributed_setup.world_size,))
+    # Weight and bias, so the hook must wait for both gradients.
+    model = nn.Linear(16, 16).to(device)
+    nn.init.zeros_(model.weight)
+    with fully_shard_context(FsdpContext(device=device)):
+        fully_shard(model, mesh=mesh, placements=_default_placements())
+
+    callback_modules = []
+    model.register_post_accumulate_grad_hook(callback_modules.append)
+    for step in range(1, 3):
+        model(torch.ones(2, 16, device=device)).sum().backward()
+        assert callback_modules == [model] * step
+        # Each step adds 2 per weight and bias element: two rows, each with output gradient 1.
+        for parameter in model.parameters():
+            grad = parameter.grad.to_local()
+            torch.testing.assert_close(grad, torch.full_like(grad, 2.0 * step))
+
+
+@pytest.mark.parametrize("set_to_none", [False, True])
+def test_reduced_accumulation_scales_in_main_grad_dtype(distributed_setup, set_to_none):
+    """Mixed-dtype reduced accumulation scales both stale and later microbatches in FP32."""
+    setup = distributed_setup
+    if setup.world_size < 2 or setup.world_size & (setup.world_size - 1):
+        pytest.skip(
+            "Requires inner reduction with a power-of-two world size for exact BF16 averaging."
+        )
+    mesh = init_device_mesh(setup.device.type, (setup.world_size,))
+    model = nn.Linear(
+        4096, 8 * setup.world_size, bias=False, device=setup.device, dtype=torch.bfloat16
+    )
+    scale = 0.1
+    context = FsdpContext(device=setup.device)
+    with fully_shard_context(context):
+        fully_shard(
+            model,
+            mesh,
+            _default_placements(),
+            grad_scale=scale,
+            mixed_precision_policy=MixedPrecisionPolicy(
+                main_grads_dtype=torch.float32, grad_comm_dtype=torch.bfloat16
+            ),
+        )
+    optimizer = torch.optim.SGD(model.parameters(), lr=0.01)
+    fully_shard_optimizer(optimizer)
+    generator = torch.Generator(device=setup.device).manual_seed(0)
+    # Only rank 0 contributes nonzero gradients, so BF16 ReduceOp.AVG only adds zeros
+    # and divides by a power-of-two world_size without multi-rank ring-sum rounding.
+    inputs = torch.randn(2, 1, 4096, device=setup.device, dtype=torch.bfloat16, generator=generator)
+    dist.broadcast(inputs, src=0)
+    rank_inputs = inputs if setup.rank == 0 else torch.zeros_like(inputs)
+    reduced = inputs.float() / setup.world_size
+    expected = (reduced[0] * scale + reduced[1] * scale).expand(8, 4096)
+
+    for _ in range(2):
+        optimizer.zero_grad(set_to_none=set_to_none)
+        with context.finalize_gradients(mode=GradientFinalizationMode.REDUCE_INNER_ONLY):
+            model(rank_inputs[0]).float().sum().backward()
+        model(rank_inputs[1]).float().sum().backward()
+        context.finish_grad_sync()
+        actual = model.weight.grad.to_local().reshape(8, 4096)
+        torch.testing.assert_close(actual, expected, rtol=1e-5, atol=1e-6)
+        optimizer.step()

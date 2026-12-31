@@ -537,8 +537,20 @@ run_profiled_command() {
     done
     [[ "$rc" -eq 0 ]] || return "$rc"
     if [[ "$mode" == select ]]; then
+        local -a inputs=()
         for rank_dir in "$UNIT_TESTMON_CACHE_DIR/.testmon-work/$phase"/rank-*; do
-            cat "$rank_dir"/selected-tests.* | LC_ALL=C sort -u > "$rank_dir/selected-tests" || return
+            [[ -d "$rank_dir" ]] || continue
+            inputs=()
+            for profile in main "${UNIT_PROFILES[@]}"; do
+                if [[ -f "$rank_dir/selected-tests.$profile" ]]; then
+                    inputs+=("$rank_dir/selected-tests.$profile")
+                fi
+            done
+            if (( ${#inputs[@]} == 0 )); then
+                echo "Missing Testmon selections in $rank_dir." >&2
+                return 1
+            fi
+            awk 'NF && !seen[$0]++' "${inputs[@]}" > "$rank_dir/selected-tests" || return
         done
     fi
 }
@@ -659,6 +671,20 @@ run_large_tests() {
         # The next case waits for GPUs: free those of the next case to finish.
         status=0
         wait -n -p pid "${!held[@]}" || status=$?
+        if [[ ! -v pid ]]; then
+            # wait -n can fail without naming a case (status 127) when bash has already set
+            # aside one that finished (#10598). wait PID still reports such a case: free one
+            # whose process has ended, or else look again shortly.
+            for pid in "${!held[@]}"; do
+                kill -0 "$pid" 2>/dev/null || break
+            done
+            if kill -0 "$pid" 2>/dev/null; then
+                sleep 0.1
+                continue
+            fi
+            status=0
+            wait "$pid" || status=$?
+        fi
         (( status == 0 )) || failed+=("${owner[$pid]} (exit $status)")
         read -r -a released <<< "${held[$pid]}"
         free+=("${released[@]}")
@@ -843,7 +869,7 @@ run_testmon_phase() {
     local phase="$2"
     shift 2
     if [[ "${UNIT_TESTMON_INSTALLED:-false}" != "true" ]]; then
-        uv pip install --python /opt/venv/bin/python --no-deps "pytest-testmon==2.2.0" || return
+        uv pip install --python /opt/venv/bin/python --no-deps --group testmon || return
         UNIT_TESTMON_INSTALLED=true
     fi
     local -a launch=(
@@ -884,18 +910,23 @@ run_baseline_tests() {
 
 merge_rank_selections() {
     local phase="$1"
-    local output="$UNIT_TESTMON_CACHE_DIR/.testmon-work/$phase/selected-tests"
+    local work_dir="$UNIT_TESTMON_CACHE_DIR/.testmon-work/$phase"
+    local output="$work_dir/selected-tests"
     local expected_ranks=$((NUM_NODES * GPUS_PER_NODE))
-    local -a rank_selections
+    local rank path
+    local -a rank_selections=()
 
-    shopt -s nullglob
-    rank_selections=("$UNIT_TESTMON_CACHE_DIR/.testmon-work/$phase"/rank-*/selected-tests)
-    shopt -u nullglob
-    if [[ "${#rank_selections[@]}" -ne "$expected_ranks" ]]; then
+    for ((rank = 0; rank < expected_ranks; rank++)); do
+        path="$work_dir/rank-$rank/selected-tests"
+        if [[ -f "$path" ]]; then
+            rank_selections+=("$path")
+        fi
+    done
+    if (( expected_ranks < 1 || ${#rank_selections[@]} != expected_ranks )); then
         echo "Expected $expected_ranks Testmon selections for $phase, found ${#rank_selections[@]}."
         return 1
     fi
-    cat "${rank_selections[@]}" | LC_ALL=C sort -u > "$output"
+    awk 'NF && !seen[$0]++' "${rank_selections[@]}" > "$output"
 }
 
 # Unit tests mapped to changed source directories in

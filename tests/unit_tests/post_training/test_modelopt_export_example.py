@@ -5,8 +5,10 @@
 import json
 from types import SimpleNamespace
 
+import modelopt.torch.quantization as mtq
 import pytest
 import torch
+from modelopt.torch.export import quantized_weight_export
 from modelopt.torch.quantization.nn import TensorQuantizer
 from safetensors import safe_open
 from tokenizers import Tokenizer, models
@@ -61,10 +63,7 @@ class TestModelOptExportExample:
         assert route.draft == draft
         assert not route.quantized
 
-    @pytest.mark.parametrize("clamp_kv_scales", [True, False])
-    def test_kv_cache_quantized_model_routes_to_bridge_unless_unclamped(
-        self, tmp_path, clamp_kv_scales
-    ):
+    def test_kv_cache_quantized_model_routes_to_bridge(self, tmp_path):
         LlamaConfig(architectures=["LlamaForCausalLM"]).save_pretrained(tmp_path)
         attention = torch.nn.Module()
         attention.k_bmm_quantizer = TensorQuantizer()
@@ -75,19 +74,38 @@ class TestModelOptExportExample:
             modelopt_megatron_exporter=False,
             export_extra_modules=False,
             export_vllm_fq=False,
-            clamp_kv_scales=clamp_kv_scales,
             pretrained_model_name=str(tmp_path),
         )
 
         route = export_example.export_route([chunk], args, trust_remote_code=False)
 
+        # Megatron-Bridge exports the KV-cache scales, with or without --no-clamp-kv-scales.
         assert route.quantized
-        if clamp_kv_scales:
-            # Megatron-Bridge exports the KV-cache scales.
-            assert route.reason is None
-        else:
-            # It always clamps FP8 KV-cache scales, so ModelOpt's exporter keeps them.
-            assert route.reason.startswith("--no-clamp-kv-scales")
+        assert route.reason is None
+
+    @pytest.mark.parametrize("in_features", [64, 48])
+    def test_ggml_routes_to_bridge_when_it_packs_the_weights(self, tmp_path, in_features):
+        LlamaConfig(architectures=["LlamaForCausalLM"]).save_pretrained(tmp_path)
+        chunk = torch.nn.Sequential(torch.nn.Linear(in_features, 8))
+        q8_0 = {"num_bits": "q8_0", "block_sizes": {-1: 32}, "backend": "ggml"}
+        quant_cfg = [
+            {"quantizer_name": "*", "enable": False},
+            {"quantizer_name": "*weight_quantizer", "cfg": q8_0},
+        ]
+        mtq.quantize(chunk, {"quant_cfg": quant_cfg, "algorithm": "max"})
+        args = SimpleNamespace(
+            modelopt_megatron_exporter=False,
+            export_extra_modules=False,
+            export_vllm_fq=False,
+            pretrained_model_name=str(tmp_path),
+        )
+
+        route = export_example.export_route([chunk], args, trust_remote_code=False)
+
+        assert route.ggml and route.quantized
+        # Megatron-Bridge packs whole 32-weight blocks, with a ModelOpt that exports GGML.
+        packs = in_features % 32 == 0 and hasattr(quantized_weight_export, "GGML_FORMATS")
+        assert (route.reason is None) == packs, route.reason
 
     def test_bf16_export_drops_quant_config_and_keeps_quantizer_files(self, tmp_path):
         class FakeBridge:

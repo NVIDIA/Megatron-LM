@@ -20,7 +20,7 @@ ARG NEMO_FW_FINAL_BASE_IMAGE
 FROM ${NEMO_FW_FINAL_BASE_IMAGE} AS nemo_fw_final
 
 # The CI base image runs as UID 1000, while framework assembly writes to root-owned system paths.
-# Assembly runs as root; the Bridge layer restores ownership to UID 1000.
+# Keep the root runtime default: NeMo-Run creates /nemo_run when a job starts.
 USER root
 SHELL ["/bin/bash", "-e", "-o", "pipefail", "-c"]
 
@@ -164,6 +164,9 @@ RUN --mount=type=bind,source=docker/framework/common/with_driverless_cuda.sh,tar
     --mount=type=bind,source=docker/framework/common/check_flash_attn_4.py,target=/opt/check_flash_attn_4.py \
     python /opt/preserve_base_runtime.py check /opt/base-runtime-packages.json && \
     bash /tmp/with_driverless_cuda.sh python /opt/check_flash_attn_4.py && \
+    if [ "${MBRIDGE_INSTALL_DEEPEP:-False}" = "True" ]; then \
+        bash /tmp/with_driverless_cuda.sh python -c 'from deep_ep import HybridEPBuffer; import deep_ep_cpp; import hybrid_ep_cpp'; \
+    fi && \
     bash /tmp/with_driverless_cuda.sh python /opt/NeMo-FW/bridge_source.py --output /opt/NeMo-FW/bridge_source.json && \
     cd /opt/Megatron-Bridge && \
     bash /tmp/with_driverless_cuda.sh python /opt/NeMo-FW/bridge_source.py && \
@@ -188,6 +191,6 @@ RUN echo "This distribution includes open source which is archived at the follow
 LABEL com.nvidia.mcore.revision="${MCORE_SHA}" \
       com.nvidia.bridge.source="NVIDIA/Megatron-LM"
 
+# Keep these paths writable when a launcher explicitly selects UID 1000.
 RUN chown -R 1000:1000 /opt/NeMo-FW /opt/venv
-USER 1000
 WORKDIR /workspace

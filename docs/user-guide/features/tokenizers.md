@@ -131,8 +131,23 @@ MegatronTokenizer.write_metadata(
     tokenizer_path="/path/to/tokenizer.model",
     tokenizer_library="sentencepiece",
     tokenizer_class=CustomTokenizer,
+    trust_remote_class=True,
+)
+
+# Load the tokenizer with the custom class
+tokenizer = MegatronTokenizer.from_pretrained(
+    tokenizer_path="/path/to/tokenizer.model",
+    trust_remote_class=True,
 )
 ```
+
+> **Custom classes require `trust_remote_class=True`.** Only `MegatronTokenizerText` and
+> `MegatronTokenizerVision` are loaded by default. Any other tokenizer class, including a subclass
+> such as `CustomTokenizer`, is rejected with a `ValueError` unless you pass
+> `trust_remote_class=True` to both `write_metadata()` and `from_pretrained()`. Loading a custom
+> class imports and executes its code, so only enable this for tokenizer directories and metadata
+> files you trust. The setting is never read from the metadata file. In training scripts, set
+> `--trust-remote-class`.
 
 ### TikToken Tokenizers
 

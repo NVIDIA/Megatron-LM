@@ -1,6 +1,6 @@
 # Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 
-"""Translate MoE FC1 checkpoint rows between contiguous and runtime GLU layouts.
+"""Translate FC1 checkpoint rows between contiguous and configured runtime GLU layouts.
 
 Model weights are saved as [all gate rows, all up rows]. Optimizer tensors keep
 their runtime layout: changing that layout on resume would also require moving
@@ -17,7 +17,7 @@ import torch
 
 from megatron.core.dist_checkpointing.mapping import ShardedTensor, ShardedTensorFactory
 
-_FC1_KEY = re.compile(r'(?:^|\.)(experts|shared_experts)\.linear_fc1\.(weight|bias)\d*$')
+_FC1_KEY = re.compile(r'(?:^|\.)(experts|shared_experts|mlp)\.linear_fc1\.(weight|bias)\d*$')
 
 
 def _config_value(config, name, default=None):
@@ -39,12 +39,25 @@ def _interleave_sizes(config):
         or _config_value(config, "activation_func") == "swiglu"
     )
     if not gated_linear_unit:
-        return {"routed": None, "shared": None}
+        return {"routed": None, "shared": None, "dense": None}
     sizes = {
         'routed': _config_value(config, 'moe_mlp_glu_interleave_size'),
         'shared': (
             _config_value(config, 'moe_shared_expert_glu_interleave_size')
             if _config_value(config, 'use_grouped_gemm_for_shared_expert', False)
+            else None
+        ),
+        'dense': (
+            _config_value(config, 'mlp_glu_interleave_size')
+            if _config_value(config, 'use_grouped_gemm_for_dense_mlp', False)
+            and _config_value(
+                config,
+                'use_transformer_engine_op_fuser',
+                _config_value(config, 'use_te_op_fuser', False),
+            )
+            and _config_value(config, 'transformer_impl', 'transformer_engine')
+            == 'transformer_engine'
+            and _config_value(config, 'tensor_model_parallel_size', 1) == 1
             else None
         ),
     }
@@ -64,12 +77,10 @@ def _checkpoint_config(state_dict):
 def _parallel_sizes(config):
     tp = _config_value(config, 'tensor_model_parallel_size', 1)
     etp = _config_value(config, 'expert_tensor_parallel_size') or tp
-    return {'routed': etp, 'shared': tp}
+    return {'routed': etp, 'shared': tp, 'dense': tp}
 
 
-def validate_glu_optimizer_layout(
-    state_dict, args, *, loading_optimizer, checkpoint_config=None
-):
+def validate_glu_optimizer_layout(state_dict, args, *, loading_optimizer, checkpoint_config=None):
     """Reject incompatible runtime optimizer rows before loading any tensor storage.
 
     Saved configuration describes the optimizer's runtime layout. Model weights
@@ -128,7 +139,7 @@ def _convert_model_rows(model_state_dict, sizes, *, interleave):
         match = _FC1_KEY.search(key)
         if match is None:
             return value
-        kind = 'routed' if match[1] == 'experts' else 'shared'
+        kind = {'experts': 'routed', 'shared_experts': 'shared', 'mlp': 'dense'}[match[1]]
         if sizes[kind] is None:
             return value
         sharded = isinstance(value, (ShardedTensor, ShardedTensorFactory))

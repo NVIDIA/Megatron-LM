@@ -32,6 +32,7 @@ Usage::
 """
 
 import re
+from copy import copy
 from typing import Any, Mapping
 
 import torch
@@ -45,7 +46,9 @@ from megatron.bridge.conversion.param_mapping import (
     GatedMLPMapping,
     QKVMapping,
     ReplicatedMapping,
+    split_qkv_weights,
 )
+from megatron.bridge.conversion.peft_bridge import ABSENT_PROJECTION
 from megatron.bridge.conversion.transformers_compat import (
     rope_local_base_freq_from_hf,
     rope_theta_from_hf,
@@ -565,6 +568,61 @@ class Gemma4Bridge(MegatronModelBridge):
             hf_config.pop("num_experts_per_tok", None)
         return hf_config
 
+    def _get_fused_adapter_linear_out_slices(
+        self, megatron_model, base_hf_weight_names, linear_out_tensor, is_expert=False
+    ):
+        """Split LoRA B with this layer's QKV geometry and omit HF's shared projections."""
+        prefix = self._hf_layer_prefix() + "layers."
+        if not self._is_fused_qkv(base_hf_weight_names) or not all(
+            name.startswith(prefix) for name in base_hf_weight_names
+        ):
+            return super()._get_fused_adapter_linear_out_slices(
+                megatron_model, base_hf_weight_names, linear_out_tensor, is_expert
+            )
+
+        config = megatron_model[0].config
+        layer_index = int(base_hf_weight_names[0].removeprefix(prefix).split(".", 1)[0])
+        layer_types = getattr(self._text_config(), "layer_types", None)
+        if layer_types is None:
+            # Older HF configs omit layer_types. Infer the geometry from the fused rows as in Bridge.
+            sliding_rows = (
+                config.num_attention_heads + 2 * config.num_query_groups
+            ) * config.kv_channels
+            is_global = linear_out_tensor.shape[0] != sliding_rows
+        else:
+            is_global = layer_types[layer_index] == "full_attention"
+        if is_global:
+            config = copy(config)
+            if hasattr(config, "global_head_dim"):  # MoE
+                config.kv_channels = config.global_head_dim
+                config.num_query_groups = config.num_global_key_value_heads
+            else:  # Dense
+                config.kv_channels = config.global_kv_channels
+                config.num_query_groups = config.num_global_query_groups
+        q, k, v = split_qkv_weights(
+            config, linear_out_tensor, feature_dim=linear_out_tensor.shape[-1]
+        )
+        projections = {"q_proj": q, "k_proj": k, "v_proj": v}
+        return {
+            name: (
+                ABSENT_PROJECTION
+                if self._is_synthesized_kv_weight(name)
+                or (is_global and config.attention_k_eq_v and name.endswith(".v_proj.weight"))
+                else projections[self._infer_qkv_projection_from_name(name)]
+            )
+            for name in base_hf_weight_names
+        }
+
+    def _get_base_hf_param_names_for_adapter(
+        self, mapping_registry, global_base_prefix, adapter_key, base_suffix
+    ):
+        names = super()._get_base_hf_param_names_for_adapter(
+            mapping_registry, global_base_prefix, adapter_key, base_suffix
+        )
+        if adapter_key in ("adapter_k", "adapter_v"):
+            return [name for name in names if not self._is_synthesized_kv_weight(name)]
+        return names
+
     def _is_synthesized_kv_weight(self, hf_name: str) -> bool:
         """Return whether a K/V projection or K norm exists only in the Megatron model.
 
@@ -590,13 +648,12 @@ class Gemma4Bridge(MegatronModelBridge):
             return True
 
         layer_types = getattr(text_config, "layer_types", None)
-        return (
-            weight == "v_proj"
-            and getattr(text_config, "attention_k_eq_v", False)
-            and isinstance(layer_types, (list, tuple))
-            and layer_index < len(layer_types)
-            and layer_types[layer_index] == "full_attention"
-        )
+        if weight != "v_proj" or not getattr(text_config, "attention_k_eq_v", False):
+            return False
+        if layer_types is None:
+            # Gemma4TextConfig defaults to global attention every sixth layer and on the last.
+            return (layer_index + 1) % 6 == 0 or layer_index + 1 == num_hidden_layers
+        return layer_index < len(layer_types) and layer_types[layer_index] == "full_attention"
 
     def maybe_modify_converted_hf_weight(
         self,

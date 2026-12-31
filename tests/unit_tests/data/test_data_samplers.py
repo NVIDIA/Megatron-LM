@@ -27,6 +27,42 @@ from tests.unit_tests.test_utilities import Utils
 SEED = 1234
 
 
+@pytest.mark.parametrize("data_sharding", [False, True])
+def test_cyclic_sampler_requires_a_complete_distributed_microbatch(data_sharding):
+    sampler = data_samplers.MegatronPretrainingRandomSampler(
+        list(range(2)), 2, 0, 2, 0, 2, data_sharding
+    )
+    with pytest.raises(ValueError, match="complete distributed microbatch"):
+        list(sampler)
+
+
+@pytest.mark.parametrize("micro_batch_size,total_samples", [(1, 5), (2, 9)])
+def test_unsharded_cyclic_tail_keeps_ranks_aligned(micro_batch_size, total_samples):
+    first_epochs = []
+    for rank in (0, 1):
+
+        def sampler(consumed):
+            return data_samplers.MegatronPretrainingRandomSampler(
+                list(range(total_samples)),
+                total_samples,
+                consumed,
+                micro_batch_size,
+                rank,
+                2,
+                False,
+            )
+
+        continuous = sampler(0)
+        first = list(continuous)
+        second = list(continuous)
+        assert sum(map(len, first)) == sum(map(len, second)) == 2 * micro_batch_size
+        assert continuous.epoch == 1 and continuous.consumed_samples == 8 * micro_batch_size
+        resumed = sampler(2 * micro_batch_size)
+        assert list(resumed) + list(resumed) == first[1:] + second
+        first_epochs.append({index for batch in first for index in batch})
+    assert first_epochs[0].isdisjoint(first_epochs[1])
+
+
 def _set_random_seed():
     """What _set_random_seed does at process start (tp=pp=1, so it collapses to SEED)."""
     torch.manual_seed(SEED)

@@ -45,9 +45,10 @@ swap_model_weights(
 ### With MXFP8 inference model
 
 Call `prepare_swap_model_weights` once during initialization while the
-target model's parameters are still in BF16.  This quantizes the target
-decoder weights to persistent MXFP8Tensor buffers (whose device pointers
-are later captured by CUDA graphs) and caches the transform on the plan.
+target model's parameters are still in BF16.  This quantizes every target
+weight with MXFP8 storage, starting from the model root, to persistent
+MXFP8Tensor buffers (whose device pointers are later captured by CUDA
+graphs) and caches the transform on the plan.
 Subsequent `swap_model_weights` calls pick it up automatically.
 
 ```python

@@ -616,7 +616,7 @@ class TestFinalizeDpTransfers:
     """Tests for the DP/replicated parameter fallback planner."""
 
     def test_same_dp_local_copy(self):
-        """Same DP group → local copy from self."""
+        """A selected local owner yields a full local copy."""
         src = _meta(owner_rank=0, dp_ranks=[0, 1])
         dst = _meta(owner_rank=0, dp_ranks=[0, 1])
 
@@ -626,6 +626,17 @@ class TestFinalizeDpTransfers:
         # Full tensor copy
         assert ops[0][1] == (slice(None), slice(None))
         assert ops[0][2] == (slice(None), slice(None))
+
+    def test_same_dp_remote_expert_owner(self):
+        """The same local name can refer to different experts within a dense DP group."""
+        name = "experts.linear_fc2.weight0"
+        src = _meta(name=name, owner_rank=1, dp_ranks=[0, 1])
+        dst = _meta(name=name, owner_rank=0, dp_ranks=[0, 1])
+
+        ops = _finalize_dp_transfers(name, src, dst, my_global_rank=0)
+
+        full = (slice(None), slice(None))
+        assert ops == [(1, full, full)]
 
     def test_different_dp_uses_owner_rank(self):
         """Different DP groups → uses src_metadata.owner_rank."""

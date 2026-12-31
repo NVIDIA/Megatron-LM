@@ -42,8 +42,12 @@ def env_constructor(loader, node):
         value = value.replace(f"${{{group}}}", os.environ.get(group))
     return value
 if HAVE_YAML:
-    yaml.add_implicit_resolver("!pathex", env_pattern)
-    yaml.add_constructor("!pathex", env_constructor)
+
+    class _YamlArgumentsLoader(yaml.SafeLoader):
+        """SafeLoader scoped to YAML training arguments environment substitution."""
+
+    yaml.add_implicit_resolver("!pathex", env_pattern, Loader=_YamlArgumentsLoader)
+    yaml.add_constructor("!pathex", env_constructor, Loader=_YamlArgumentsLoader)
 
 
 str_dtype_to_torch = {
@@ -433,6 +437,10 @@ def core_transformer_config_from_yaml(args, transfomer_key = "language_model"):
         execution_bound = getattr(args, "seq_length", None)
     # Combine transfomer config with model parallel args
     args = SimpleNamespace(**vars(getattr(args, transfomer_key)), **vars(args.model_parallel))
+    # YAML configs written before moe_paged_stash_page_copy existed do not have the key. Use
+    # None (the TransformerConfig default: choose the copy kernels by row width).
+    if not hasattr(args, 'moe_paged_stash_page_copy'):
+        args.moe_paged_stash_page_copy = None
     # Translate args to core transformer configuration
     kw_args = core_config_from_args(args, TransformerConfig)    
     kw_args['max_seq_length_per_sample'] = execution_bound
@@ -478,7 +486,7 @@ def load_yaml(yaml_path):
             "Install via `pip install pyyaml`."
         )
     with open(yaml_path, "r") as f:
-        config = yaml.safe_load(f)
+        config = yaml.load(f, Loader=_YamlArgumentsLoader)
         # Convert to nested namespace
         config_namespace = json.loads(json.dumps(config), object_hook=lambda item: SimpleNamespace(**item))
         # Add config location to namespace

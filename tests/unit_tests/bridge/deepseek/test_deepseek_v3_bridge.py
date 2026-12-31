@@ -610,6 +610,56 @@ def _toy_hf_config(**overrides) -> DeepseekV3Config:
     return config
 
 
+def test_peft_reload_preserves_sparse_routed_and_dense_targets(tmp_path_dist_ckpt, monkeypatch):
+    """Only layer 1 has a routed gate/up adapter, and its rank is half the dense rank."""
+    peft = pytest.importorskip("peft", minversion="0.20.0")
+    from megatron.bridge.conversion.model_bridge import HFWeightTuple
+    from megatron.training.peft.config import LoRAConfig
+
+    hf = _toy_hf_config()
+    weights = []
+
+    def add(path, a, b):
+        weights.extend(
+            [HFWeightTuple(f"{path}.lora_A.weight", a), HFWeightTuple(f"{path}.lora_B.weight", b)]
+        )
+
+    for expert in range(hf.n_routed_experts):
+        a = torch.full((2, hf.hidden_size), float(expert + 1))
+        for projection, scale in [("gate_proj", 1.0), ("up_proj", 2.0)]:
+            add(
+                f"model.layers.1.mlp.experts.{expert}.{projection}",
+                a,
+                torch.full((hf.moe_intermediate_size, 2), scale),
+            )
+    for path, width in [
+        ("model.layers.0.mlp.down_proj", hf.intermediate_size),
+        ("model.layers.1.mlp.shared_experts.down_proj", hf.moe_intermediate_size),
+    ]:
+        add(path, torch.ones(4, width), torch.ones(hf.hidden_size, 4))
+
+    bridge = AutoBridge.from_hf_config(hf)
+    monkeypatch.setattr(bridge, "export_adapter_weights", lambda *args, **kwargs: iter(weights))
+    Utils.initialize_distributed()
+    path = tmp_path_dist_ckpt / "deepseek-selected-adapters"
+    bridge.save_hf_adapter([], path, LoRAConfig(dim=4, alpha=4), show_progress=False)
+    if Utils.rank != 0:
+        return
+    model = peft.PeftModel.from_pretrained(DeepseekV3ForCausalLM(hf), path)
+    layers = model.get_base_model().model.layers
+    # PEFT normally rewrites old projection names to target every routed layer.
+    assert not hasattr(layers[2].mlp.experts, "lora_A")
+    routed = layers[1].mlp.experts
+    assert routed.parameter_name == "gate_up_proj"
+    assert not hasattr(routed.base_layer, "lora_A")
+    gate, up = routed.get_delta_weight("default").chunk(2, dim=1)
+    for expert in range(hf.n_routed_experts):
+        assert torch.all(gate[expert] == 4 * (expert + 1))
+        assert torch.all(up[expert] == 8 * (expert + 1))
+    for down in [layers[0].mlp.down_proj, layers[1].mlp.shared_experts.down_proj]:
+        assert torch.all(down.get_delta_weight("default") == 4)
+
+
 class TestDeepSeekV3AutoBridge:
     """AutoBridge selection and checkpoint import for DeepSeek-V3."""
 

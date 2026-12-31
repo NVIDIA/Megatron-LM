@@ -33,7 +33,12 @@ from safetensors import safe_open
 from transformers import PretrainedConfig
 
 from megatron.bridge.conversion.mapping_registry import MegatronMappingRegistry
-from megatron.bridge.conversion.model_bridge import MegatronModelBridge, WeightConversionTask
+from megatron.bridge.conversion.model_bridge import (
+    ExportWeightDtype,
+    MegatronModelBridge,
+    WeightConversionTask,
+    validate_export_weight_dtype,
+)
 from megatron.bridge.conversion.param_mapping import (
     AutoMapping,
     ColumnParallelMapping,
@@ -502,7 +507,7 @@ class Inkling2Bridge(MegatronModelBridge):
         self,
         hf_pretrained: Any,
         megatron_model: list[torch.nn.Module],
-        weight_dtype: torch.dtype | None = None,
+        weight_dtype: ExportWeightDtype = "source",
         *,
         exclude_module_types: tuple[type[torch.nn.Module], ...] = (),
         exclude_param_patterns: tuple[str, ...] = (),
@@ -517,7 +522,11 @@ class Inkling2Bridge(MegatronModelBridge):
             ValueError: If a plain export requests a dtype other than BF16 or FP32, which
                 ``hf_quant_config.json`` cannot list. The export then stops before writing any weight.
         """
-        if weight_dtype is not None and weight_dtype not in _PLAIN_EXPORT_WEIGHT_DTYPES:
+        validate_export_weight_dtype(weight_dtype)
+        if (
+            isinstance(weight_dtype, torch.dtype)
+            and weight_dtype not in _PLAIN_EXPORT_WEIGHT_DTYPES
+        ):
             raise ValueError(
                 "Inkling2 plain exports write BF16 or FP32, the dtypes hf_quant_config.json can list; "
                 f"got {weight_dtype}."
@@ -529,7 +538,7 @@ class Inkling2Bridge(MegatronModelBridge):
             exclude_module_types=exclude_module_types,
             exclude_param_patterns=exclude_param_patterns,
         )
-        if weight_dtype is None:
+        if not isinstance(weight_dtype, torch.dtype):
             return tasks
         return [
             (
@@ -588,7 +597,7 @@ class Inkling2Bridge(MegatronModelBridge):
             hf_state_dict,
             grouped_sources,
         )
-        if merged is None or task.weight_dtype is not None:
+        if merged is None or task.skip_requantize:
             return merged
         keys = set(hf_state_dict.keys())
         result: dict[str, torch.Tensor] = {}

@@ -528,9 +528,15 @@ def _run_step_distopt(ddp_model, optim, rank):
         out, _ = layer(out, attention_mask=None)
     loss = out.float().mean()
     loss.backward()
-    # Production order (finalize_model_grads): reduce across DP first, THEN the gtp_remat
-    # finalize. The GTP/EGTP expert-grad correction lives in DDP's own
-    # expert_gradient_scaling_factor (computed once at construction) -- no separate step here.
+    # Production order (finalize_model_grads): fence GTP's wgrad reduce-scatters, reduce across DP,
+    # THEN the gtp_remat all-reduce of replicated grads. The fence matters once
+    # wgrad_finalize_depth > 1: collectives still queued behind the depth have not been accumulated
+    # into main_grad yet, and finish_grad_sync would reduce without them.
+    from megatron.core.tensor_parallel.generalized_tensor_parallelism import (
+        wait_for_gtp_grad_reduction_on_current_stream,
+    )
+
+    wait_for_gtp_grad_reduction_on_current_stream()
     ddp_model.finish_grad_sync()
     from megatron.core import parallel_state as ps
     from megatron.core.distributed.finalize_model_grads import (
@@ -665,6 +671,108 @@ def _make_moe_stack(config, pg_collection):
 
 def _is_expert_param(name, p):
     return ('experts' in name) or (not getattr(p, 'allreduce', True))
+
+
+def _worker_depth_grad_invariance(rank, world_size, port, moe=False):
+    """Verify main_grad invariance across wgrad finalize depths with multi-microbatch DDP."""
+    from contextlib import nullcontext
+
+    import megatron.core.tensor_parallel.generalized_tensor_parallelism as gtp_module
+    from megatron.core import parallel_state as ps
+    from megatron.core.process_groups_config import ProcessGroupCollection
+    from megatron.core.tensor_parallel.generalized_tensor_parallelism import (
+        wait_for_gtp_grad_reduction_on_current_stream,
+    )
+    from megatron.core.tensor_parallel.random import model_parallel_cuda_manual_seed
+
+    num_microbatches = 4
+    ps.destroy_model_parallel()
+    GTPShardedParam._chain_state = {}
+    if moe:
+        ps.initialize_model_parallel(
+            tensor_model_parallel_size=1,
+            pipeline_model_parallel_size=1,
+            expert_model_parallel_size=2,
+            gtp_remat_size=2,
+            expert_gtp_remat_size=2,
+        )
+        model_parallel_cuda_manual_seed(42)
+        pgc = ProcessGroupCollection.use_mpu_process_groups(required_pgs=None)
+        stack = _make_moe_stack(
+            _make_moe_config(
+                expert_model_parallel_size=2, gtp_remat_size=2, expert_gtp_remat_size=2
+            ),
+            pgc,
+        )
+        expert_params = [p for n, p in stack.named_parameters() if _is_expert_param(n, p)]
+        assert expert_params and all(not getattr(p, "allreduce", True) for p in expert_params)
+    else:
+        ps.initialize_model_parallel(
+            tensor_model_parallel_size=1, pipeline_model_parallel_size=1, gtp_remat_size=2
+        )
+        model_parallel_cuda_manual_seed(42)
+        pgc = ProcessGroupCollection.use_mpu_process_groups(required_pgs=['tp', 'cp', 'gtp_remat'])
+        stack = _make_stack(_make_config(), pgc)
+    for layer in stack:
+        layer.cuda()
+    for n, p in stack.named_parameters():
+        if not _is_expert_param(n, p):
+            dist.broadcast(p.data, src=0)
+
+    ddp_model, optim = _build_ddp_distopt_and_optim(
+        stack, overlap_grad_reduce=True, bucket_size=10_000
+    )
+    torch.manual_seed(1000 + rank)
+    inputs = [
+        torch.randn(SEQ, BATCH, HIDDEN, dtype=dtype, device='cuda') for _ in range(num_microbatches)
+    ]
+
+    def _grads_at_depth(depth):
+        saved = (
+            gtp_module.GTP_CONFIG.wgrad_finalize_depth,
+            gtp_module.GTP_CONFIG.grouped_wgrad_finalize_depth,
+        )
+        gtp_module.GTP_CONFIG.wgrad_finalize_depth = depth
+        gtp_module.GTP_CONFIG.grouped_wgrad_finalize_depth = depth if moe else 1
+        try:
+            optim.zero_grad()
+            ddp_model.zero_grad_buffer()
+            for mb, x in enumerate(inputs):
+                with nullcontext() if mb == num_microbatches - 1 else ddp_model.no_sync():
+                    out = x
+                    for layer in ddp_model.module.children():
+                        out, _ = layer(out, attention_mask=None)
+                    out.float().mean().backward()
+                assert all(
+                    not q for q in gtp_module._INFLIGHT_WGRAD_RS.values()
+                ), f"depth={depth}: leaked queued RS after microbatch {mb}"
+            wait_for_gtp_grad_reduction_on_current_stream()
+            ddp_model.finish_grad_sync()
+            torch.cuda.synchronize()
+            return {
+                n: p.main_grad.detach().clone()
+                for n, p in ddp_model.module.named_parameters()
+                if hasattr(p, 'main_grad')
+            }
+        finally:
+            (
+                gtp_module.GTP_CONFIG.wgrad_finalize_depth,
+                gtp_module.GTP_CONFIG.grouped_wgrad_finalize_depth,
+            ) = saved
+
+    def _worst_delta(a, b):
+        return max(((ref.float() - b[n].float()).abs().max().item(), n) for n, ref in a.items())
+
+    reference = _grads_at_depth(1)
+    assert reference and any(g.abs().max() > 0 for g in reference.values())
+    ctl_delta, _ = _worst_delta(reference, _grads_at_depth(1))
+    tol = ctl_delta * 4 if ctl_delta > 0 else 0.0
+    for depth in (2, 4):
+        delta, name = _worst_delta(reference, _grads_at_depth(depth))
+        assert delta <= tol, f"depth={depth}: max|delta|={delta:.6g} on {name} > tol={tol:.6g}"
+
+    ps.destroy_model_parallel()
+    GTPShardedParam._chain_state = {}
 
 
 def _worker_moe_distopt(rank, world_size, port):
@@ -1056,30 +1164,30 @@ def _fp32accum_probe():
     because ``_reduce_scatter_fp32_accum`` imports the primitive at call time.
     """
     import megatron.core.distributed.reduce_scatter_with_fp32_accumulation as rs_fp32_module
-    import megatron.core.tensor_parallel.generalized_tensor_parallelism as gtp_module
+    import megatron.core.tensor_parallel.gtp_placements as gtp_placements
 
     counts = {"dispatches": 0, "coalesced_composites": 0}
     orig_rs = rs_fp32_module.reduce_scatter_with_fp32_accumulation
-    orig_init = gtp_module._GTPCompositeWorkHandle.__init__
+    orig_init = gtp_placements.GTPCompositeWorkHandle.__init__
 
     def _counting_rs(*args, **kwargs):
         counts["dispatches"] += 1
         return orig_rs(*args, **kwargs)
 
     def _counting_init(self, handles):
-        # The batched path builds _GTPCompositeWorkHandle([cm, *sum_handles]): a coalescing
+        # The batched path builds GTPCompositeWorkHandle([cm, *sum_handles]): a coalescing
         # manager first, then the deferred FP32 sums.
         if handles and isinstance(handles[0], dist.distributed_c10d._CoalescingManager):
             counts["coalesced_composites"] += 1
         orig_init(self, handles)
 
     rs_fp32_module.reduce_scatter_with_fp32_accumulation = _counting_rs
-    gtp_module._GTPCompositeWorkHandle.__init__ = _counting_init
+    gtp_placements.GTPCompositeWorkHandle.__init__ = _counting_init
     try:
         yield counts
     finally:
         rs_fp32_module.reduce_scatter_with_fp32_accumulation = orig_rs
-        gtp_module._GTPCompositeWorkHandle.__init__ = orig_init
+        gtp_placements.GTPCompositeWorkHandle.__init__ = orig_init
 
 
 def _saved_unsharded_weights(moe=False):
@@ -1309,6 +1417,18 @@ class TestGTPGradCorrectness:
         if torch.cuda.device_count() < 4:
             pytest.skip("Requires 4 CUDA devices")
         _run_distributed(_worker_distopt, 4)
+
+    def test_depth_grad_invariance_through_ddp(self):
+        """wgrad_finalize_depth must not change main_grad, through DDP + microbatches."""
+        if torch.cuda.device_count() < 4:
+            pytest.skip("Requires 4 CUDA devices")
+        _run_distributed(_worker_depth_grad_invariance, 4)
+
+    def test_depth_grad_invariance_through_ddp_moe(self):
+        """Same invariant on the MoE/EGTP path: more chains, more queues, more buckets."""
+        if torch.cuda.device_count() < 4:
+            pytest.skip("Requires 4 CUDA devices")
+        _run_distributed(_worker_depth_grad_invariance, 4, True)
 
     def test_moe_egtp_distopt_grad_norm_matches_baseline(self):
         """GTP2/EGTP2 MoE dist-opt grad-norm must match GTP1/EGTP1 baseline (EP=2 both)."""
