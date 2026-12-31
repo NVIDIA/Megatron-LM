@@ -1024,6 +1024,15 @@ class TopKRouter(Router):
             # Skip Z loss calculations when using torch.no_grad() or checkpointing.
             moe_z_loss_coeff = self.config.moe_z_loss_coeff / self.tp_cp_group.size()
             z_loss = z_loss_func(logits, moe_z_loss_coeff, padding_mask=padding_mask)
+            # Average the shared router's contribution before attaching it to autograd.
+            # Scaling after apply() would affect only the logged value.
+            if (
+                self.is_mtp_layer
+                and self.config.mtp_use_repeated_layer
+                and self.config.mtp_num_layers is not None
+            ):
+                z_loss = z_loss / self.config.mtp_num_layers
+
             if self.calculate_per_token_loss:
                 # Same derivation as in attach_and_log_load_balancing_loss:
                 #   - Target final scaling on z_loss gradients: 1 / (num_micro_batches * dp_size).
@@ -1045,18 +1054,6 @@ class TopKRouter(Router):
                 )
             else:
                 logits = MoEAuxLossAutoScaler.apply(logits, z_loss)
-
-            # TODO: repeated-MTP z_loss is scaled after MoEAuxLossAutoScaler.apply(), so this
-            # adjusts logging only; move the scaling above the attach point if z_loss is used.
-            # When using repeated MTP layers, the same MTP layer is called mtp_num_layers times.
-            # To avoid accumulating the z_loss multiple times, we scale it by 1/mtp_num_layers
-            # so the total loss is correct.
-            if (
-                self.is_mtp_layer
-                and self.config.mtp_use_repeated_layer
-                and self.config.mtp_num_layers is not None
-            ):
-                z_loss = z_loss / self.config.mtp_num_layers
 
             num_layers = self.config.num_layers
             if self.config.mtp_num_layers is not None:
