@@ -19,7 +19,6 @@ from megatron.core.distributed.fsdp.mcore_fsdp_adapter import FullyShardedDataPa
 from megatron.core.distributed.fsdp.src.megatron_fsdp.experimental import (
     FsdpContext,
     GradientFinalizationMode,
-    PrefetchOrder,
     RuntimePolicy,
     fully_shard_context,
 )
@@ -580,9 +579,7 @@ def test_joins_shared_context(process_group_collection, distributed_setup):
     with fully_shard_context(
         FsdpContext(
             device=distributed_setup.device,
-            runtime_policy=RuntimePolicy(
-                prefetch_order=PrefetchOrder.RECORDED, autograd_completes_execution=False
-            ),
+            runtime_policy=RuntimePolicy(autograd_completes_execution=False),
         )
     ) as context:
         model = FullyShardedDataParallel(

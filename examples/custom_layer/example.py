@@ -11,18 +11,23 @@ import torch
 
 from megatron.core import parallel_state
 from megatron.core.models.hybrid.hybrid_model import HybridModel
-from megatron.core.packed_seq_params import PackedSeqParams
 from megatron.core.process_groups_config import ProcessGroupCollection
 from megatron.core.tensor_parallel.random import model_parallel_cuda_manual_seed
 from megatron.core.transformer.attention_layer_config import AttentionLayerConfig
 from megatron.core.transformer.enums import AttnBackend
+from megatron.core.transformer.layer_interface import (
+    AuxInputs,
+    LayerAuxOutputs,
+    LayerInterface,
+    LayerOutput,
+)
 from megatron.core.transformer.module import MegatronModule
 from megatron.core.transformer.transformer_config import TransformerConfig
 
 logger = logging.getLogger(__name__)
 
 
-class GainLayer(MegatronModule):
+class GainLayer(MegatronModule, LayerInterface):
     """Multiply each hidden channel by a learned scale."""
 
     def __init__(
@@ -38,6 +43,7 @@ class GainLayer(MegatronModule):
     ) -> None:
         super().__init__(config)
         self.layer_number = layer_number
+        self.pg_collection = pg_collection
         self.tp_group = pg_collection.tp
         self.gain = torch.nn.Parameter(
             torch.full((config.hidden_size,), config.gain_init, dtype=config.params_dtype)
@@ -58,18 +64,9 @@ class GainLayer(MegatronModule):
         reduction_adds = max(total_real_tokens_in_batch - 1, 0) * self.config.hidden_size
         return 3 * forward + reduction_adds
 
-    def forward(
-        self,
-        hidden_states: torch.Tensor,
-        *,
-        attention_mask: torch.Tensor | None = None,
-        rotary_pos_emb: torch.Tensor | tuple[torch.Tensor, torch.Tensor] | None = None,
-        packed_seq_params: PackedSeqParams | None = None,
-        padding_mask: torch.Tensor | None = None,
-        input_ids: torch.Tensor | None = None,
-    ) -> torch.Tensor:
-        """Preserve the input shape; channel scaling needs no attention metadata."""
-        return hidden_states * self.gain
+    def forward(self, hidden_states: torch.Tensor, aux_inputs: AuxInputs) -> LayerOutput:
+        """Accept AuxInputs for LayerInterface even though scaling only needs hidden states."""
+        return hidden_states * self.gain, LayerAuxOutputs()
 
 
 @dataclass

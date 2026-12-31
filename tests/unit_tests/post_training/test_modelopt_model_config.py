@@ -491,14 +491,13 @@ class TestModelOptCheckpointSelection:
         from megatron.training import checkpointing
         from megatron.training.config.training_config import CheckpointConfig
 
+        def checkpoint_exists(path, *, ckpt_step=None):
+            return path == "/pretrained" or (load_has_checkpoint and path == load)
+
         restore = Mock(return_value=lambda models: models)
         monkeypatch.setattr(model_hooks, "restore_modelopt_state_hook", restore)
         monkeypatch.setattr(model_hooks, "lsq_hook", lambda *_: lambda models: models)
-        monkeypatch.setattr(
-            checkpointing,
-            "checkpoint_exists",
-            lambda path: path == "/pretrained" or (load_has_checkpoint and path == load),
-        )
+        monkeypatch.setattr(checkpointing, "checkpoint_exists", checkpoint_exists)
         config = mc.modelopt_model_config_from_args(make_modelopt_test_args())
         checkpoint = CheckpointConfig(
             load=load, pretrained_checkpoint="/pretrained", ckpt_format="torch_dist"

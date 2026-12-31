@@ -232,7 +232,7 @@ class TestCompiledOps:
         assert all(
             kwargs["recompile_limit"] == ops._RECOMPILE_LIMIT for kwargs in compiled.values()
         )
-        assert all(kwargs["dynamic"] is False for kwargs in compiled.values())
+        assert all(kwargs["dynamic"] is None for kwargs in compiled.values())
 
     def test_each_operator_compiles_once(self, compile_calls, restore_dynamo_limits):
         x = torch.randn(4, 1, 8)
