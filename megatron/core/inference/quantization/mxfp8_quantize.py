@@ -17,6 +17,7 @@ import torch
 MXFP8_BLOCK_SIZE = 32
 MXFP8_SCALE_ROW_BLOCK = 128
 MXFP8_SCALE_COL_BLOCK = 4
+MXFP8_E8M0 = getattr(torch, "float8_e8m0fnu", None)
 
 try:
     import triton
@@ -34,6 +35,13 @@ except ImportError:
     triton.jit = null_decorator
     tl = MagicMock()
     HAVE_TRITON = False
+
+
+def require_e8m0_dtype() -> torch.dtype:
+    """Return the native scale dtype when the requested operation needs an E8M0 view."""
+    if MXFP8_E8M0 is None:
+        raise RuntimeError("MXFP8 E8M0 scales require torch.float8_e8m0fnu.")
+    return MXFP8_E8M0
 
 
 def _ceil_div(a, b):
@@ -219,7 +227,7 @@ def mxfp8_quantize_into(x: torch.Tensor, out_data: torch.Tensor, out_scale: torc
     assert out_data.is_contiguous()
     assert out_scale.is_cuda and out_scale.device == x.device
     assert out_scale.dim() == 1 and out_scale.is_contiguous()
-    assert out_scale.dtype in (torch.uint8, torch.float8_e8m0fnu)
+    assert out_scale.dtype in (torch.uint8, MXFP8_E8M0)
 
     scale_cols = K // MXFP8_BLOCK_SIZE
     n_row_blocks = _ceil_div(M, MXFP8_SCALE_ROW_BLOCK)
@@ -304,6 +312,7 @@ def mxfp8_quantize_rows(
     assert x.is_cuda and x.dim() == 2
     assert x.dtype in (torch.bfloat16, torch.float16, torch.float32)
     assert n_rows.is_cuda and n_rows.numel() == 1
+    scale_dtype = require_e8m0_dtype()
     M, K = x.shape
     assert K % MXFP8_BLOCK_SIZE == 0, f"K ({K}) must be divisible by {MXFP8_BLOCK_SIZE}"
     scale_cols = K // MXFP8_BLOCK_SIZE
@@ -327,7 +336,7 @@ def mxfp8_quantize_rows(
         NUM_PROGRAMS=num_programs,
         **pdl_kwargs(),
     )
-    return out_data, out_scale.view(torch.float8_e8m0fnu)
+    return out_data, out_scale.view(scale_dtype)
 
 
 def mxfp8_quantize(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
@@ -343,6 +352,7 @@ def mxfp8_quantize(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
     """
     assert x.is_cuda and x.dim() == 2
     assert x.dtype in (torch.bfloat16, torch.float16, torch.float32)
+    scale_dtype = require_e8m0_dtype()
     M, K = x.shape
     assert K % MXFP8_BLOCK_SIZE == 0, f"K ({K}) must be divisible by {MXFP8_BLOCK_SIZE}"
     scale_cols = K // MXFP8_BLOCK_SIZE
@@ -354,4 +364,4 @@ def mxfp8_quantize(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
     out_scale = torch.empty(total_scale_bytes, dtype=torch.uint8, device=x.device)
     mxfp8_quantize_into(x, out_data, out_scale)
 
-    return out_data, out_scale.view(torch.float8_e8m0fnu)
+    return out_data, out_scale.view(scale_dtype)
