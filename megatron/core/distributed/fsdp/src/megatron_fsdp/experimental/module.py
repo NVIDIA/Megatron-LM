@@ -30,6 +30,7 @@ from torch.distributed.tensor import Shard
 from torch.distributed.tensor.placement_types import Placement
 
 from ..mixed_precision import MixedPrecisionPolicy
+from .checkpointable import copy_checkpoint_coordinates
 from .context import FsdpContext, GradientFinalizationMode
 from .countdown import Countdown
 from .execution_order import ExecutionEvent, ExecutionOrder
@@ -117,6 +118,7 @@ class FsdpModule:
         # False (i.e. execution hooks are disabled), so it must not be turned off
         # together with the auto-execution hooks below.
         cast(nn.Module, self).register_load_state_dict_pre_hook(FsdpModule._pre_load_state_dict)
+        cast(nn.Module, self).register_state_dict_post_hook(FsdpModule._post_state_dict)
         if schedule_policy.register_hooks:
             self._register_hooks()
         context.register_module(cast(nn.Module, self))
@@ -271,6 +273,43 @@ class FsdpModule:
                 "load_state_dict(assign=True) is not supported after fully_shard(). "
                 "Load before fully_shard() or use an in-place load path with assign=False."
             )
+
+    @staticmethod
+    def _post_state_dict(
+        module: FsdpModule,
+        state_dict: dict[str, object],
+        prefix: str,
+        _local_metadata: dict[str, object],
+    ) -> None:
+        """Give the state-dict entries of this module's shards the shards' checkpoint coordinates.
+
+        The coordinates are attributes of the shard object, so a state dict loses them when it
+        holds another tensor object: ``state_dict()`` without ``keep_vars`` saves ``detach()``
+        results, and a submodule's post-hook may replace an entry with a view. A submodule's
+        post-hook may also rename an entry, so its key is no proof of what it holds. DCP would
+        take an entry without coordinates for a replicated tensor and keep one rank's copy.
+
+        This hook runs after every post-hook of its subtree, and finds entries by the memory
+        they view. Empty shards view no memory of their own, so it finds those by key.
+        """
+        shards_by_view: dict[tuple, nn.Parameter] = {}
+        for group in module._parameter_groups:
+            for parameter in group.fsdp_parameters:
+                shard = parameter.sharded
+                if shard.numel() > 0:
+                    shards_by_view[(shard.data_ptr(), shard.shape)] = shard
+                    continue
+                for fqn in parameter.fqns:
+                    value = state_dict.get(prefix + fqn)
+                    if isinstance(value, torch.Tensor):
+                        copy_checkpoint_coordinates(shard, value)
+        for key, value in state_dict.items():
+            # A shard is a parameter or its detach(); tensor subclasses can't be either.
+            if not key.startswith(prefix) or type(value) not in (torch.Tensor, nn.Parameter):
+                continue
+            shard = shards_by_view.get((value.data_ptr(), value.shape))
+            if shard is not None:
+                copy_checkpoint_coordinates(shard, value)
 
     def pre_forward(self) -> None:
         """Prepare full parameters for forward compute and prefetch the next FsdpModule.

@@ -90,6 +90,9 @@ from .one_logger_utils import on_save_checkpoint_start, on_save_checkpoint_succe
 from .utils import append_to_progress_log, is_last_rank, print_rank_0, print_rank_last, warn_rank_0
 
 try:
+    from megatron.core.distributed.fsdp.src.megatron_fsdp.experimental.checkpointable import (
+        require_checkpointable_tensor,
+    )
     from megatron.core.distributed.fsdp.src.megatron_fsdp.uneven_dtensor import (
         preprocess_state_dict_for_uneven_dtensor,
     )
@@ -2091,6 +2094,11 @@ def generate_state_dict(
                 )
             )
         else:  # torch, torch_dcp, fsdp_dtensor
+            if ckpt_format == "fsdp_dtensor" and get_run_config().ddp.megatron_fsdp_version == 2:
+                # MFSDP v2 shards record their place in the full tensor as attributes. Without
+                # PyTorch's CheckpointableTensor protocol, DCP ignores them and saves each rank's
+                # shard as the whole tensor.
+                require_checkpointable_tensor()
             model_sd = model[i].state_dict_for_save_checkpoint()
 
         state_dict[key] = model_sd

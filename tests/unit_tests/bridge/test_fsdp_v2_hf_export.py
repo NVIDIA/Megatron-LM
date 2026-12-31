@@ -7,13 +7,14 @@ also cover TP x DP, PP x DP and HSDP; they skip on smaller machines.
 """
 
 import hashlib
+import math
 from types import SimpleNamespace
 
 import pytest
 import torch
 from safetensors.torch import load_file, save_file
 from torch.distributed.device_mesh import DeviceMesh
-from torch.distributed.tensor import DTensor, Shard
+from torch.distributed.tensor import Shard
 from torch.distributed.tensor.debug import _clear_sharding_prop_cache
 from transformers import ExaoneMoeConfig, LlamaConfig, LlamaForCausalLM
 
@@ -147,7 +148,7 @@ def test_hyper_connection_export_saves_current_v2_weights(tmp_path):
         for update in (0.0, 0.125):
             with torch.no_grad():
                 for param in model.parameters():
-                    param.to_local().add_(update)
+                    param.add_(update)
             # Do not refresh compute storage: export must read current main weights.
             expected = {"model.layers.0.hc_scale": (source.float() + update).cpu()}
             for conversion_tasks in (cached_sharded_tasks, cached_compute_tasks):
@@ -260,23 +261,22 @@ def test_training_then_export_keeps_v2_weights_sharded(tmp_path, record_property
 
             def assert_sharded():
                 assert all(actual is saved for actual, saved in zip(model.parameters(), parameters))
-                assert all(isinstance(param, DTensor) for param in parameters)
                 assert all(
                     parameter.unsharded.untyped_storage().nbytes() == 0
                     for group in parameter_groups
                     for parameter in group.fsdp_parameters
                 )
-                assert sum(param.to_local().numel() for param in parameters) < sum(
-                    param.numel() for param in parameters
+                assert sum(param.numel() for param in parameters) < sum(
+                    math.prod(param.global_shape) for param in parameters
                 )
 
             assert_sharded()
-            shards = [param.to_local().clone() for param in parameters]
+            shards = [param.detach().clone() for param in parameters]
             actual = _export(bridge, models, cached_sharded_tasks)
             _assert_equal(_export(bridge, models, cached_compute_tasks), actual)
             assert_sharded()
             for param, saved in zip(parameters, shards):
-                torch.testing.assert_close(param.to_local(), saved, rtol=0, atol=0)
+                torch.testing.assert_close(param, saved, rtol=0, atol=0)
             changed = sum(not torch.equal(actual[name], previous[name]) for name in actual)
             assert changed > 0
             record_property(f"step_{step}_loss", losses[0].item())
@@ -489,7 +489,7 @@ def test_hf_export_matches_plain_after_update(tp, pp, ep, instances, tied, min_r
             _assert_equal(_export(bridge, models, tasks), expected)
         with torch.no_grad():
             for param in parameters:
-                param.to_local().mul_(0.5)
+                param.mul_(0.5)
         sync_model_weights_from_main_weights(parameters)
         expected = {name: tensor * 0.5 for name, tensor in expected.items()}
         for tasks in [cached_sharded_tasks, cached_compute_tasks]:

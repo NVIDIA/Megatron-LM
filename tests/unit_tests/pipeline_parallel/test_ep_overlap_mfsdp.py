@@ -274,11 +274,7 @@ def test_ep_overlap_mtp(distributed_setup, monkeypatch, delay_wgrad, mtp_num_lay
             expected = reference.get_parameter(name).grad
             assert actual is not None and expected is not None, name
             torch.testing.assert_close(
-                actual.to_local(),
-                expected.to_local(),
-                rtol=2e-2,
-                atol=1e-4,
-                msg=lambda message: f"{name}: {message}",
+                actual, expected, rtol=2e-2, atol=1e-4, msg=lambda message: f"{name}: {message}"
             )
     finally:
         destroy_model_parallel()
@@ -396,8 +392,8 @@ def test_ep_overlap_grouped_hybrid(
             if actual is None:
                 continue
             torch.testing.assert_close(
-                actual.to_local(),
-                expected.to_local(),
+                actual,
+                expected,
                 rtol=2e-2,
                 atol=1e-4,
                 msg=lambda message, name=name: f"{name}: {message}",
