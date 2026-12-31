@@ -251,6 +251,20 @@ class OutputRopeParams:
     ``(sq * b, ...)`` rows are sq-major and the kernel derives the token index
     as ``row // batch_size``.  For thd it must be None and ``cu_seqlens_q``
     supplies the segment boundaries instead.
+
+    ``undo_output_in_place`` lets the backward un-rotate the saved output in
+    place instead of in a private copy. The saved output is the storage the
+    Function returned, so every reader of it must be finished when the
+    Function's backward runs. Autograd guarantees that for every autograd node
+    that consumed the output: that node's backward produced the incoming
+    gradient. The only reader that can outlive it is a deferred weight-gradient
+    GEMM (``delay_wgrad_compute``) whose saved input aliases the output, so the
+    owner must leave this off whenever such a consumer may exist. The output
+    tensor the caller holds is left un-rotated after backward, and its version
+    counter is bumped so a second backward through the same graph fails loudly.
+    The output is a view returned by the Function, so after backward autograd
+    also rejects any differentiable use of it (for example ``output.view(...)``);
+    read its values through ``output.detach()``.
     """
 
     cos: Tensor
@@ -262,6 +276,7 @@ class OutputRopeParams:
     cp_size: int = 1
     position_ids: Optional[Tensor] = None
     sbhd_batch_size: Optional[int] = None
+    undo_output_in_place: bool = False
 
     def _kernel_view(self, out_flat: Tensor) -> Tensor:
         """View a flat ``(rows, heads, head_dim)`` output the way the kernel wants it."""
@@ -321,15 +336,24 @@ class OutputRopeParams:
 def undo_output_rope_for_backward(
     out_rope: Optional[OutputRopeParams], out_flat: Tensor, dO_flat: Tensor
 ) -> Tuple[Tensor, Tensor]:
-    """Reconstruct cuDNN inputs without mutating saved output or upstream gradient.
+    """Reconstruct cuDNN inputs without mutating the upstream gradient.
 
     Either input may be shared with another autograd consumer. ``contiguous()``
     alone does not establish exclusive ownership, so use separate destinations.
+
+    The one exception is the saved output under ``out_rope.undo_output_in_place``
+    (see :class:`OutputRopeParams` for the invariant): a dense output is then
+    un-rotated in place, so no output-sized buffer is allocated, and its version
+    counter is bumped so any later unpack of a tensor that saved it raises.
     """
     if out_rope is None:
         return out_flat, dO_flat
-    o_unrot = torch.empty_like(out_flat)
-    out_rope.undo(out_flat, out=o_unrot)
+    if out_rope.undo_output_in_place and out_flat.is_contiguous():
+        o_unrot = out_rope.undo(out_flat)
+        torch.autograd.graph.increment_version(out_flat)
+    else:
+        o_unrot = torch.empty_like(out_flat)
+        out_rope.undo(out_flat, out=o_unrot)
     dO_flat = dO_flat.contiguous()
     do_unrot = torch.empty_like(dO_flat)
     out_rope.undo(dO_flat, out=do_unrot)

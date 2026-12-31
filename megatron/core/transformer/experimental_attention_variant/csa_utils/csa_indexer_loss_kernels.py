@@ -263,6 +263,7 @@ def _sparse_kl_loss_impl(
     loss_coeff: float,
     calculate_per_token_loss: bool,
     loss_divisor: int | float | Tensor | None,
+    row_valid: Tensor | None = None,
 ) -> Tensor:
     """Compute sparse indexer KL with all rowwise glue kept in one graph."""
     target_clamped = target.clamp(min=_CLIP_PROB_MIN)
@@ -271,7 +272,8 @@ def _sparse_kl_loss_impl(
         dim=-1
     )
 
-    row_valid = (topk_indices >= 0).any(dim=-1)
+    if row_valid is None:
+        row_valid = (topk_indices >= 0).any(dim=-1)
     kl_per_row = torch.where(row_valid, kl_per_row, torch.zeros_like(kl_per_row))
     loss = kl_per_row.sum() if calculate_per_token_loss else kl_per_row.mean()
     loss = loss_coeff * loss
@@ -295,6 +297,26 @@ def _compiled_sparse_kl_loss(
     )
 
 
+# A separate compiled entry point for callers that supply ``row_valid``: each
+# compiled function has its own Dynamo cache, so the two call styles do not
+# double the specializations of one frame and exhaust its recompile limit
+# (a hard error under ``fullgraph=True``).
+@torch.compile(fullgraph=True)
+def _compiled_sparse_kl_loss_with_row_valid(
+    target: Tensor,
+    predict: Tensor,
+    topk_indices: Tensor,
+    loss_coeff: float,
+    calculate_per_token_loss: bool,
+    loss_divisor: int | float | Tensor | None,
+    row_valid: Tensor,
+) -> Tensor:
+    """Compile the sparse KL reductions with a precomputed row mask."""
+    return _sparse_kl_loss_impl(
+        target, predict, topk_indices, loss_coeff, calculate_per_token_loss, loss_divisor, row_valid
+    )
+
+
 def sparse_kl_loss(
     target: Tensor,
     predict: Tensor,
@@ -302,6 +324,7 @@ def sparse_kl_loss(
     loss_coeff: float,
     calculate_per_token_loss: bool = False,
     loss_divisor: int | float | Tensor | None = None,
+    row_valid: Tensor | None = None,
 ) -> Tensor:
     """Compute the sparse CSA indexer KL loss.
 
@@ -318,14 +341,19 @@ def sparse_kl_loss(
         calculate_per_token_loss: Return a row sum instead of the default row mean.
         loss_divisor: Optional divisor applied after ``loss_coeff``. This folds
             context-parallel loss normalization into the compiled reduction.
+        row_valid: Optional precomputed row mask, equal to
+            ``(topk_indices >= 0).any(-1)``. Callers whose index lowering already
+            produced it skip that reduction.
 
     Returns:
         A scalar loss tensor.
     """
-    implementation = _compiled_sparse_kl_loss if target.is_cuda else _sparse_kl_loss_impl
-    return implementation(
-        target, predict, topk_indices, loss_coeff, calculate_per_token_loss, loss_divisor
-    )
+    args = (target, predict, topk_indices, loss_coeff, calculate_per_token_loss, loss_divisor)
+    if not target.is_cuda:
+        return _sparse_kl_loss_impl(*args, row_valid)
+    if row_valid is None:
+        return _compiled_sparse_kl_loss(*args)
+    return _compiled_sparse_kl_loss_with_row_valid(*args, row_valid)
 
 
 __all__ = ["prepare_sparse_loss", "sparse_kl_loss"]

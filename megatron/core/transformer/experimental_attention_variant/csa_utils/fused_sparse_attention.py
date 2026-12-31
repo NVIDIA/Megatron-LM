@@ -63,7 +63,12 @@ from ..dsa_cudnn_kernels import (
     _pad_attn_target_heads,
     _pad_sparse_backward_topk,
 )
-from . import csa_indexer_loss_kernels, thd_indexer_kernels, thd_layout_kernels
+from . import (
+    csa_indexer_loss_kernels,
+    sbhd_lowering_kernels,
+    thd_indexer_kernels,
+    thd_layout_kernels,
+)
 from .aligned_hca import aligned_hca_backward
 from .csa_teacher_lse import csa_teacher_lse_unsupported_reason, fused_csa_teacher_lse
 
@@ -796,6 +801,26 @@ def _ensure_dsa_namespace():
     _DSA = _ns
 
 
+@lru_cache(maxsize=32)
+def _callable_accepts_kwarg(fn, name: str) -> bool:
+    """Whether ``fn`` declares a parameter called ``name``.
+
+    Feature detection for optional cuDNN Frontend keyword arguments: a newer
+    Frontend adds keywords to an existing wrapper, so the wrapper symbol alone
+    does not tell which keywords are available. A catch-all ``**kwargs`` does
+    not count, so stand-ins without the explicit parameter keep the old path.
+    """
+    try:
+        parameters = inspect.signature(fn).parameters
+    except (TypeError, ValueError):
+        return False
+    parameter = parameters.get(name)
+    return parameter is not None and parameter.kind in (
+        inspect.Parameter.POSITIONAL_OR_KEYWORD,
+        inspect.Parameter.KEYWORD_ONLY,
+    )
+
+
 # ---------------------------------------------------------------------------
 # Index helpers
 # ---------------------------------------------------------------------------
@@ -1338,6 +1363,21 @@ def build_flat_topk_idxs(
         is ``sq*b`` (SBHD) or ``total_q`` (THD), and ``topk_length`` is
         ``(rows,)`` int32 when ``compact``, else ``None``.
     """
+    if (
+        compact
+        and cu_seqlens_q is None
+        and cu_seqlens_kv is None
+        and len(idx_groups) == 2
+        and idx_groups[0].shape[0] == batch_size
+        and sbhd_lowering_kernels.can_lower_sbhd_topk(*idx_groups)
+    ):
+        # One fused launch, bitwise equal to the concat / globalize / compact
+        # chain below.
+        global_idxs, topk_length_flat, _ = sbhd_lowering_kernels.lower_sbhd_topk(
+            idx_groups[0], idx_groups[1], head_offset=0
+        )
+        return global_idxs, topk_length_flat
+
     combined = torch.cat(idx_groups, dim=-1)
 
     # Globalize first, compact second. Both ops are element-wise +
@@ -2099,8 +2139,15 @@ def _indexer_topk_core(
     precision: str = "bf16",
     deterministic: bool = False,
     scores_output: str = "full",
-) -> Tuple[Tensor, Tensor, Optional[Tensor], Optional[Tensor]]:
+    return_length: bool = True,
+    w_scale: float = 1.0,
+) -> Tuple[Tensor, Optional[Tensor], Optional[Tensor], Optional[Tensor]]:
     """Layout-agnostic core for :func:`indexer_topk`.
+
+    ``return_length=False`` skips the per-row valid-count reduction on the
+    compact path and returns ``None`` in its place; callers that only consume
+    the ``-1``-padded indices (Path B training) avoid its launches. The dense
+    fallback still returns the length it computes anyway.
 
     ``scores_output`` controls the third return on the dense fallback path
     (the compact path never materializes scores and always returns ``None``):
@@ -2125,8 +2172,8 @@ def _indexer_topk_core(
     BSHD layout (``cu_seqlens_q is None``):
         q: ``(b, sq, idx_nh, idx_hd)`` bf16, C-contiguous.
         k: ``(b, sk, idx_hd)`` bf16, C-contiguous.
-        w: ``(b, sq, idx_nh)`` bf16, C-contiguous, **already
-           ``indexer_softmax_scale``-scaled by the caller**.
+        w: ``(b, sq, idx_nh)`` bf16, C-contiguous, scaled by the caller
+           unless ``w_scale`` carries the ``indexer_softmax_scale``.
         Returns local ``topk_indices`` and ``topk_length``.  The third return
         is the dense score tensor for the fallback path (otherwise ``None``);
         the fourth is the compact kernel's Top-K softmax when requested
@@ -2135,12 +2182,21 @@ def _indexer_topk_core(
     THD packed layout (``cu_seqlens_q is not None``):
         q: ``(total_q, idx_nh, idx_hd)`` bf16.
         k: ``(total_k, idx_hd)`` bf16.
-        w: ``(total_q, idx_nh)`` bf16, already scaled.
+        w: ``(total_q, idx_nh)`` bf16, scaled as in BSHD.
         cu_seqlens_q/kv, max_seqlen_q/kv: standard packed args.
         The first two returns are ``topk_indices (total_q, topk)`` and
         ``topk_length (total_q,)``.  Indices are per-batch LOCAL ids in
         ``[0, seqlen_kv[batch])``; use :func:`local_to_global_flat` (with
         ``cu_seqlens_q/kv``) to promote them to flat-global ids.
+
+    ``w_scale`` is the ``indexer_softmax_scale`` that ``w`` does not carry yet.
+    ``relu(c·x) = c·relu(x)``, so the scale can be applied either to the head
+    weights or to the head-reduced score. When the installed cuDNN Frontend
+    compact wrapper accepts ``sm_scale`` the scale is applied in fp32 after the
+    head reduction, inside the kernel, and the unscaled ``w`` is passed as is.
+    Otherwise (older Frontend, dense fallback) ``w`` is scaled here with the
+    same rounding the callers used to apply. The two choices round differently,
+    so near-tied Top-K selections may differ between them.
 
     Two internal entry points besides :func:`indexer_topk`:
 
@@ -2213,6 +2269,14 @@ def _indexer_topk_core(
             "Prepare it during eager warmup before capture."
         )
 
+    scale_in_kernel = (
+        w_scale != 1.0
+        and compact_available
+        and _callable_accepts_kwarg(compact_wrapper, "sm_scale")
+    )
+    if w_scale != 1.0 and not scale_in_kernel:
+        w = (w.float() * w_scale).to(w.dtype)
+
     if compact_available:
         compact_kwargs = dict(
             ratio=ratio,
@@ -2221,6 +2285,8 @@ def _indexer_topk_core(
             topk_indices_global=False,
             deterministic=deterministic,
         )
+        if scale_in_kernel:
+            compact_kwargs["sm_scale"] = w_scale
         if is_thd:
             if compact_workspace is not None:
                 if not isinstance(compact_workspace, THDCompactIndexerWorkspace):
@@ -2363,11 +2429,15 @@ def _indexer_topk_core(
         del compact_logits, compact_result
 
         topk_indices = topk_indices.int()
-        topk_length = (topk_indices >= 0).sum(dim=-1).int()
+        # Accumulate the count directly in int32: the default int64 sum would add
+        # a widening copy and a narrowing cast around the reduction.
+        topk_length = (topk_indices >= 0).sum(dim=-1, dtype=torch.int32) if return_length else None
         if is_thd:
             return topk_indices, topk_length, None, compact_softmax
         b, sq = q.shape[:2]
-        return (topk_indices.view(b, sq, topk), topk_length.view(b, sq), None, compact_softmax)
+        if topk_length is not None:
+            topk_length = topk_length.view(b, sq)
+        return (topk_indices.view(b, sq, topk), topk_length, None, compact_softmax)
 
     if scores_output != "full":
         topk_indices, topk_length, topk_scores = _indexer_topk_row_chunked(
@@ -2450,7 +2520,7 @@ def _indexer_topk_core(
         if topk_k < topk:
             pad = torch.full((total_q, topk - topk_k), -1, dtype=torch.int32, device=device)
             topk_indices = torch.cat([topk_indices, pad], dim=-1)
-        topk_length = (topk_indices >= 0).sum(dim=-1).int()  # (total_q,)
+        topk_length = (topk_indices >= 0).sum(dim=-1, dtype=torch.int32)  # (total_q,)
 
     # ---------------- Layout-specific output reshape --------------------
     if is_thd:
@@ -2704,14 +2774,9 @@ def indexer_topk(
     if not is_thd and q_causal_offsets is not None:
         raise ValueError("q_causal_offsets is only supported in THD mode.")
 
-    # ``indexer_softmax_scale`` is applied via the
-    # ``relu(c·x) = c·relu(x)`` trick (the cudnn kernel does the relu),
-    # so we push the scale onto the weights tensor (small) instead of the
-    # score tensor (big). This is uniform across SBHD and THD; in SBHD
-    # the subsequent permute carries the scaled values into BSHD order.
-    if indexer_softmax_scale != 1.0:
-        weights = (weights.float() * indexer_softmax_scale).to(weights.dtype)
-
+    # ``indexer_softmax_scale`` is applied by ``_indexer_topk_core`` (``w_scale``):
+    # inside the compact kernel when the installed Frontend supports it, else
+    # on the (small) weights tensor via ``relu(c·x) = c·relu(x)``.
     if is_thd:
         q, k, w = q_indexer, k_indexer, weights
     else:
@@ -2737,6 +2802,7 @@ def indexer_topk(
         precision=precision,
         deterministic=deterministic,
         scores_output="none",
+        w_scale=indexer_softmax_scale,
     )
     if return_softmax:
         return topk_indices, topk_length, compact_softmax
@@ -2872,6 +2938,7 @@ def _kl_loss_from_target_predict(
     loss_coeff: float,
     calculate_per_token_loss: bool = False,
     loss_divisor: int | float | Tensor | None = None,
+    row_valid: Optional[Tensor] = None,
 ) -> Tensor:
     """KL(target || predict) reduced over ``(B, S_q)`` and scaled by loss_coeff.
 
@@ -2881,10 +2948,17 @@ def _kl_loss_from_target_predict(
     ``row_valid`` handling. The default mean is taken over all ``(B, S_q)``
     positions. Per-token-loss mode returns a raw local sum unless
     ``loss_divisor`` is supplied, in which case the global normalization is
-    folded into the same compiled reduction.
+    folded into the same compiled reduction. ``row_valid``, when given, must
+    equal ``(topk_indices >= 0).any(-1)`` and saves recomputing it.
     """
     return csa_indexer_loss_kernels.sparse_kl_loss(
-        target, predict, topk_indices, loss_coeff, calculate_per_token_loss, loss_divisor
+        target,
+        predict,
+        topk_indices,
+        loss_coeff,
+        calculate_per_token_loss,
+        loss_divisor,
+        row_valid=row_valid,
     )
 
 
@@ -3179,17 +3253,11 @@ class FusedCSAIndexerSparseAttnFunc(torch.autograd.Function):
             k_indexer_flat = k_indexer.permute(1, 0, 2).contiguous()
             w_indexer = weights.permute(1, 0, 2).contiguous()
 
-        # ``indexer_softmax_scale`` is applied via the
-        # ``relu(c·x) = c·relu(x)`` trick (the cudnn kernel does the relu),
-        # so we push the scale onto the weights tensor (small) instead of the
-        # score tensor (big). This is uniform across SBHD and THD; in SBHD
-        # the subsequent permute carries the scaled values into BSHD order.
-        if indexer_softmax_scale != 1.0:
-            w_indexer_scaled = (w_indexer.float() * indexer_softmax_scale).to(w_indexer.dtype)
-        else:
-            w_indexer_scaled = w_indexer
-
         # ---- 2. Indexer scoring + top-K. -------------------------------------
+        # ``w_indexer`` stays unscaled: the Top-K call applies
+        # ``indexer_softmax_scale`` (``w_scale``) inside the compact kernel when
+        # the installed Frontend supports it and scales the weights otherwise.
+        # The loss and its backward take the unscaled weights plus ``sm_scale``.
         # Compact THD requires physical K coverage and enough per-sequence K
         # rows for floor-compressed tails. Keep the original K/layout for the
         # loss and its backward, and pad only the non-differentiable Top-K call.
@@ -3217,7 +3285,7 @@ class FusedCSAIndexerSparseAttnFunc(torch.autograd.Function):
         topk_indices_cmp, _, indexer_scores, compact_predict = _indexer_topk_core(
             q_indexer_flat,
             topk_k_indexer,
-            w_indexer_scaled,
+            w_indexer,
             indexer_topk,
             ratio,
             cu_seqlens_q=cu_seqlens_q,
@@ -3232,6 +3300,10 @@ class FusedCSAIndexerSparseAttnFunc(torch.autograd.Function):
             # On the dense fallback, sparse loss only needs the selected scores,
             # so score rows in bounded chunks; dense loss keeps the full matrix.
             scores_output=("none" if loss_coeff <= 0 else ("topk" if sparse_loss else "full")),
+            # Lowering recomputes the length of the full attention set after the
+            # window is appended, so the indexer-only length is never read here.
+            return_length=False,
+            w_scale=indexer_softmax_scale,
         )
         indexer_topk_scores = None
         if loss_coeff > 0 and sparse_loss:
@@ -3240,7 +3312,24 @@ class FusedCSAIndexerSparseAttnFunc(torch.autograd.Function):
         # ---- 3. Combine indices (indexer first, then window) + globalize. ----
         indexer_physical_idxs = None
         padding_row_mask: Optional[Tensor] = None  # True = padding (excluded from loss)
-        if is_thd and thd_compressed_is_sequence_major:
+        # SBHD fast path: one Triton launch offsets the compressed ids, appends
+        # the window, globalizes and compacts (bitwise equal to the eager chain
+        # below). It also emits the sparse loss's row mask.
+        sbhd_lowered = (
+            not is_thd
+            and window_idxs is not None
+            and sbhd_lowering_kernels.can_lower_sbhd_topk(topk_indices_cmp, window_idxs)
+        )
+        loss_row_valid: Optional[Tensor] = None
+        topk_length: Optional[Tensor] = None
+        if sbhd_lowered:
+            global_idxs, topk_length, loss_row_valid = sbhd_lowering_kernels.lower_sbhd_topk(
+                topk_indices_cmp,
+                window_idxs,
+                kv_offset,
+                return_head_row_valid=loss_coeff > 0 and sparse_loss,
+            )
+        elif is_thd and thd_compressed_is_sequence_major:
             if compressed_kv is None or thd_window_size is None:
                 raise ValueError(
                     "Raw sequence-major THD lowering requires compressed_kv and thd_window_size."
@@ -3299,17 +3388,24 @@ class FusedCSAIndexerSparseAttnFunc(torch.autograd.Function):
         # longer needs that segment boundary because FlashMLA's partial
         # ``lse_indexer`` is not used, so compact the full attention set once
         # and share the resulting prefix length with forward and backward.
-        if padding_row_mask is not None:
-            # Padding queries are sink-only in forward; backward supplies a
-            # harmless tile after masking their output gradients.
-            global_idxs.masked_fill_(padding_row_mask.unsqueeze(-1), -1)
-        if is_thd and thd_compressed_is_sequence_major:
-            logical_window_width = int(thd_window_size)
+        if sbhd_lowered:
+            # Only the dense loss reads the window suffix; globalize it alone
+            # (the same values as the pre-compaction window columns).
+            window_global_idxs = (
+                local_to_global_flat(window_idxs, b) if loss_coeff > 0 and not sparse_loss else None
+            )
         else:
-            assert window_idxs is not None
-            logical_window_width = window_idxs.shape[-1]
-        window_global_idxs = global_idxs[:, indexer_topk : indexer_topk + logical_window_width]
-        global_idxs, topk_length = _compact_flat_topk_idxs(global_idxs)
+            if padding_row_mask is not None:
+                # Padding queries are sink-only in forward; backward supplies a
+                # harmless tile after masking their output gradients.
+                global_idxs.masked_fill_(padding_row_mask.unsqueeze(-1), -1)
+            if is_thd and thd_compressed_is_sequence_major:
+                logical_window_width = int(thd_window_size)
+            else:
+                assert window_idxs is not None
+                logical_window_width = window_idxs.shape[-1]
+            window_global_idxs = global_idxs[:, indexer_topk : indexer_topk + logical_window_width]
+            global_idxs, topk_length = _compact_flat_topk_idxs(global_idxs)
 
         # ---- 4. FlashMLA forward (flat layout for both SBHD and THD). --------
         if is_thd:
@@ -3449,8 +3545,15 @@ class FusedCSAIndexerSparseAttnFunc(torch.autograd.Function):
                     topk_indices_global=is_thd,
                 )
 
+                # ``loss_row_valid`` (SBHD fast lowering only) equals
+                # ``(topk_indices_cmp >= 0).any(-1)``; SBHD has no padding rows.
                 indexer_loss = _kl_loss_from_target_predict(
-                    target, predict, topk_indices_cmp, loss_coeff, calculate_per_token_loss
+                    target,
+                    predict,
+                    topk_indices_cmp,
+                    loss_coeff,
+                    calculate_per_token_loss,
+                    row_valid=loss_row_valid,
                 )
             else:
                 if indexer_scores is None:
@@ -3538,8 +3641,15 @@ class FusedCSAIndexerSparseAttnFunc(torch.autograd.Function):
             unit_grad_loss = torch.ones((), device=query.device, dtype=torch.float32)
 
             if sparse_loss:
-                attn_score_for_bwd = target.clone()
-                index_score_for_bwd = predict.clone()
+                # No defensive copies: ``indexer_backward_wrapper`` overwrites
+                # ``attn_score`` with its score gradient and treats ``index_score``
+                # as read-only. ``target`` is dead once the loss above is formed
+                # and is not saved; ``predict`` is only read. The deterministic
+                # dK/dW replacement below consumes both before the cuDNN call.
+                # ``FusedCSAIndexerSparseAttnFromTopkFunc`` and the DSA cuDNN
+                # path already pass these operands uncopied.
+                attn_score_for_bwd = target
+                index_score_for_bwd = predict
                 if is_thd:
                     if indexer_physical_idxs is not None:
                         topk_indices_cmp_global = indexer_physical_idxs
