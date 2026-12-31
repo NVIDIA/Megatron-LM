@@ -1308,16 +1308,18 @@ def validate_args(args, defaults={}):
                 "Dynamic context parallelism requires "
                 "--sequence-packing-scheduler default_dynamic_cp"
             )
-        dp_cp_size = args.data_parallel_size * args.context_parallel_size
-        from megatron.core.parallel_state import get_valid_dynamic_context_parallel_group_sizes
+        # DCP schedules all independent sample owners and context partitions.
+        # data_parallel_size excludes GTP weight shards; batch_parallel_size
+        # includes the GTP ranks that own distinct samples.
+        dp_cp_size = args.batch_parallel_size * args.context_parallel_size
+        from megatron.core.context_parallel.groups import get_dynamic_context_parallel_layout
 
-        valid_group_sizes = get_valid_dynamic_context_parallel_group_sizes(dp_cp_size)
-        if args.min_dynamic_context_parallel_size not in valid_group_sizes:
-            raise ValueError(
-                "--min-dynamic-context-parallel-size="
-                f"{args.min_dynamic_context_parallel_size} is invalid for DPxCP size "
-                f"{dp_cp_size}; expected one of {valid_group_sizes}"
-            )
+        get_dynamic_context_parallel_layout(
+            dp_cp_size,
+            args.min_dynamic_context_parallel_size,
+            args.max_dynamic_context_parallel_size,
+            args.dynamic_context_parallel_block_size,
+        )
 
     # Support for variable sequence lengths across batches/microbatches.
     # set it if the dataloader supports generation of variable sequence lengths
@@ -1606,7 +1608,11 @@ def validate_args(args, defaults={}):
         if args.max_seqlen_per_dp_cp_rank is not None:
             total_cp_ranks = args.context_parallel_size
             if args.sequence_packing_scheduler == 'default_dynamic_cp':
-                total_cp_ranks *= args.data_parallel_size
+                total_cp_ranks = (
+                    args.max_dynamic_context_parallel_size
+                    or args.dynamic_context_parallel_block_size
+                    or total_cp_ranks * args.batch_parallel_size
+                )
             assert total_cp_ranks * args.max_seqlen_per_dp_cp_rank >= input_length, (
                 f'Packed sequence buffer size ({total_cp_ranks * args.max_seqlen_per_dp_cp_rank}) '
                 f'must be >= physical sample length ({input_length})'
@@ -2418,6 +2424,8 @@ def _add_network_size_args(parser):
         "pad_packed_seq_alignment",  # integer/max CLI parsing is handled explicitly
         "dynamic_context_parallel",
         "min_dynamic_context_parallel_size",
+        "max_dynamic_context_parallel_size",
+        "dynamic_context_parallel_block_size",
         "sequence_packing_scheduler",
         # internal/derived: controlled only via --tensor-parallel-num-weight-shards
         "gtp_weight_remat_size",
@@ -3255,6 +3263,17 @@ def _add_distributed_args(parser):
                        help='Enable variable-sized CP groups selected per packed microbatch.')
     group.add_argument('--min-dynamic-context-parallel-size', type=int, default=1,
                        help='Minimum runtime CP group size used by dynamic CP.')
+    group.add_argument('--max-dynamic-context-parallel-size', type=int, default=None,
+                       help='Maximum runtime CP group size used by dynamic CP: the smallest '
+                       'size that holds the longest sample at --max-seqlen-per-dp-cp-rank '
+                       'tokens per rank. Bounds the CP groups created at startup. Default: the '
+                       'scheduling block, which is the full DPxCP domain unless set.')
+    group.add_argument('--dynamic-context-parallel-block-size', type=int, default=None,
+                       help='Number of adjacent DPxCP ranks that dynamic CP schedules together. '
+                       'Each block packs the samples its own ranks loaded, in CP groups of at '
+                       'most the block; the longest sample must fit one block. Meant for data '
+                       'that gives every rank the same number of tokens per step. '
+                       'Default: the full DPxCP domain is one block.')
     group.add_argument('--sequence-packing-scheduler', type=str, default=None,
                        choices=['dp_balanced', 'default_dynamic_cp'])
     group.add_argument('--pad-packed-seq-alignment', default=None,

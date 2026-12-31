@@ -20,7 +20,9 @@ from megatron.core.datasets.data_schedule_utils import (
     get_packed_sequence_alignment,
     get_packed_sequence_length,
     next_dynamic_cp_group_packing_aware,
+    pack_rank_microbatches,
     pad_packed_batch_before_cp_slice,
+    reroute_samples_to_dcp_blocks,
     reroute_samples_to_dcp_ranks,
 )
 from megatron.core.packed_seq_params import PackedSeqParams
@@ -38,6 +40,9 @@ try:
 except ImportError:
     # TE isn't installed or the torch wrapper is missing
     tex = None
+
+# Stands for the masked sequence of a block that has run out of samples.
+_FILLER_SAMPLE_ID = -1
 
 
 def _build_thd_padding_mask(
@@ -231,6 +236,52 @@ class DpBalancedScheduler(BasePackingScheduler):
                 sample_id_groups[i].append(packed_id_groups[seq_id])
         return sample_id_groups
 
+    def _schedule_and_pack(
+        self,
+        batch,
+        global_id_seqlens,
+        global_ids_this_rank,
+        offsets,
+        dp_group,
+        dp_cp_group,
+        sample_keys,
+        dev: torch.device,
+    ):
+        """Schedule the global batch and return this rank's packed microbatches."""
+        # Step 3: Schedule samples into groups
+        sample_id_groups = self.get_groups_and_subsamples(global_id_seqlens)
+
+        # Validate scheduling result
+        set_gbs = set()
+        for group in sample_id_groups:
+            for sub in group:
+                set_gbs.update(sub)
+        assert len(set_gbs) == len(global_id_seqlens), (
+            f"set_gbs length: {len(set_gbs)} != "
+            f"global_id_seqlens length: {len(global_id_seqlens)}"
+        )
+
+        # Step 4: Reroute samples to DCP ranks
+        samples_this_rank_with_id = reroute_samples_to_dcp_ranks(
+            batch,
+            global_ids_this_rank,
+            global_id_seqlens,
+            sample_id_groups,
+            offsets,
+            dp_group,
+            dp_cp_group,
+            sample_keys=sample_keys,
+        )
+
+        # Step 5: Build packed microbatches
+        return build_packed_microbatches(
+            samples_this_rank_with_id,
+            sample_id_groups,
+            dp_cp_group.rank(),
+            dev,
+            is_dynamic_cp=self.is_dynamic_cp,
+        )
+
     def run(
         self,
         data_iterator,
@@ -353,42 +404,18 @@ class DpBalancedScheduler(BasePackingScheduler):
                     if key not in keys_to_keep:
                         del sample[key]
 
-            # Step 3: Schedule samples into groups
-            sample_id_groups = self.get_groups_and_subsamples(global_id_seqlens)
-
-            # Validate scheduling result
-            set_gbs = set()
-            for group in sample_id_groups:
-                for sub in group:
-                    set_gbs.update(sub)
-            assert len(set_gbs) == len(global_id_seqlens), (
-                f"set_gbs length: {len(set_gbs)} != "
-                f"global_id_seqlens length: {len(global_id_seqlens)}"
-            )
-
-            # Step 4: Reroute samples to DCP ranks
-            samples_this_rank_with_id = reroute_samples_to_dcp_ranks(
+            # Steps 3-5: Schedule, reroute, and pack this rank's microbatches
+            new_samples = self._schedule_and_pack(
                 batch,
-                global_ids_this_rank,
                 global_id_seqlens,
-                sample_id_groups,
+                global_ids_this_rank,
                 offsets,
                 dp_group,
                 dp_cp_group,
-                sample_keys=keys_to_keep,
-            )
-
-            dcp_rank = dp_cp_group.rank()
-            num_micro_batches = len(sample_id_groups)
-
-            # Step 5: Build packed microbatches
-            new_samples = build_packed_microbatches(
-                samples_this_rank_with_id,
-                sample_id_groups,
-                dcp_rank,
+                keys_to_keep,
                 dev,
-                is_dynamic_cp=self.is_dynamic_cp,
             )
+            num_micro_batches = len(new_samples)
 
         else:
             (
@@ -438,11 +465,39 @@ class PackingSchedulerEnum(enum.Enum):
 
 
 class DefaultDynamicCPScheduler(DpBalancedScheduler):
-    """Balance packed samples while selecting a runtime CP size per microbatch."""
+    """Balance packed samples while selecting a runtime CP size per microbatch.
+
+    By default one schedule covers the full DPxCP domain and every rank computes
+    all of it. With ``block_size`` set, the domain is split into blocks of that
+    many adjacent ranks and every block packs the samples its own ranks loaded,
+    in CP groups of at most the block. Nothing moves between blocks, so the
+    cost of scheduling and the routing buffer do not grow with the number of
+    blocks. This fits data that gives every rank the same number of tokens per
+    step, such as fixed token windows cut into documents: every block then
+    carries the same load. The blocks agree on the number of microbatches with
+    one all-reduce.
+    """
 
     def __init__(
-        self, *args, min_cp_size: int = 1, cp_group_sizes: Sequence[int] | None = None, **kwargs
+        self,
+        *args,
+        min_cp_size: int = 1,
+        cp_group_sizes: Sequence[int] | None = None,
+        block_size: int | None = None,
+        block_group: Optional[torch.distributed.ProcessGroup] = None,
+        filler_seq_len: int = 32,
+        **kwargs,
     ):
+        """
+        Args:
+            min_cp_size: Smallest runtime CP group size.
+            cp_group_sizes: Runtime CP group sizes that exist; default all valid sizes.
+            block_size: Number of adjacent DPxCP ranks scheduled together; default all.
+            block_group: This rank's block; required with ``block_size``.
+            filler_seq_len: Length of the masked sequence a block runs, in CP groups
+                of ``min_cp_size`` ranks, when it has fewer microbatches than
+                another block.
+        """
         super().__init__(*args, **kwargs)
         self.is_dynamic_cp = True
         self.total_dpxcp_ranks = self.dp_size * self.cp_size
@@ -462,21 +517,93 @@ class DefaultDynamicCPScheduler(DpBalancedScheduler):
             )
         self.min_cp_size = min_cp_size
 
-    def get_groups_and_subsamples(self, sample_id_seqlens):
-        sample_id_seqlens = sorted(sample_id_seqlens, key=lambda item: item[1], reverse=True)
-        lengths_by_id = dict(sample_id_seqlens)
-        sample_id_groups = []
+        if block_size == self.total_dpxcp_ranks:
+            block_size = None
+        if block_size is not None:
+            if block_size not in self.cp_group_sizes or block_size < min_cp_size:
+                raise ValueError(
+                    f"block_size={block_size} is not one of the Dynamic CP group sizes "
+                    f"{list(self.cp_group_sizes)} from min_cp_size={min_cp_size} up"
+                )
+            if block_group is None or block_group.size() != block_size:
+                raise ValueError("Dynamic CP scheduling blocks require the block group")
+        self.block_size = block_size
+        self.block_group = block_group
+        self.filler_seq_len = filler_seq_len
 
+    def _pack_microbatches(
+        self, sample_id_seqlens, total_ranks, cp_group_sizes, fill_limit_per_rank=None
+    ):
+        """Pack samples, longest first, into microbatches over ``total_ranks`` ranks."""
+        sample_id_groups = []
         while sample_id_seqlens:
             _, sample_id_seqlens, _, sample_ids = next_dynamic_cp_group_packing_aware(
                 sample_id_seqlens,
-                self.total_dpxcp_ranks,
+                total_ranks,
                 max_seq_len_per_rank=self.max_seqlen_per_dp_cp_rank,
                 min_cp_size=self.min_cp_size,
-                cp_group_sizes=self.cp_group_sizes,
+                cp_group_sizes=cp_group_sizes,
                 pad_sequences=self.pad_sequences,
+                fill_limit_per_rank=fill_limit_per_rank,
             )
             sample_id_groups.append(sample_ids)
+        return sample_id_groups
+
+    def _spread_microbatches(
+        self, sample_id_groups, lengths, total_ranks, cp_group_sizes, num_microbatches=None
+    ):
+        """Spread the last microbatches' samples so that none is left nearly empty.
+
+        The packer fills one microbatch after another to the rank capacity, so the
+        last one gets what remains: often a few short samples, which the ranks run
+        as very small packed sequences. A microbatch costs about the same however
+        few tokens it has, so when the last one is under half full, the last two
+        are packed again with a lower fill limit and share their samples. With
+        ``num_microbatches`` above the number packed (a block that needs fewer
+        microbatches than another block), the last ones are spread over the
+        difference too, instead of leaving it to fillers.
+        """
+        num_packed = len(sample_id_groups)
+        num_target = max(num_packed, num_microbatches or 0)
+        if num_packed == 0:
+            return sample_id_groups
+
+        def get_samples(groups):
+            sample_ids = {
+                sample_id for group in groups for rank_ids in group for sample_id in rank_ids
+            }
+            return sorted(
+                ((sample_id, lengths[sample_id]) for sample_id in sample_ids),
+                key=lambda item: (-item[1], item[0]),
+            )
+
+        capacity = self.max_seqlen_per_dp_cp_rank
+        last_tokens = sum(length for _, length in get_samples(sample_id_groups[-1:]))
+        num_tail = 1
+        if num_packed > 1 and 2 * last_tokens < total_ranks * capacity:
+            num_tail = 2
+        num_spread = num_tail + num_target - num_packed
+        if num_spread == 1:
+            return sample_id_groups
+
+        tail = get_samples(sample_id_groups[-num_tail:])
+        fill_limit = sum(length for _, length in tail) / (num_spread * total_ranks)
+        while fill_limit < capacity:
+            fill_limit = min(int(fill_limit * 1.25) + 1, capacity)
+            spread = self._pack_microbatches(tail, total_ranks, cp_group_sizes, fill_limit)
+            if len(spread) <= num_spread:
+                return sample_id_groups[:-num_tail] + spread
+        return sample_id_groups
+
+    def get_groups_and_subsamples(self, sample_id_seqlens):
+        sample_id_seqlens = sorted(sample_id_seqlens, key=lambda item: item[1], reverse=True)
+        lengths_by_id = dict(sample_id_seqlens)
+        sample_id_groups = self._pack_microbatches(
+            sample_id_seqlens, self.total_dpxcp_ranks, self.cp_group_sizes
+        )
+        sample_id_groups = self._spread_microbatches(
+            sample_id_groups, lengths_by_id, self.total_dpxcp_ranks, self.cp_group_sizes
+        )
 
         if (
             self.microbatch_group_size_per_vp_stage is not None
@@ -492,6 +619,137 @@ class DefaultDynamicCPScheduler(DpBalancedScheduler):
             )
 
         return sample_id_groups
+
+    def schedule_block(self, sample_id_seqlens):
+        """Pack the samples one block loaded into microbatches; requires ``block_size``.
+
+        Returns the microbatches, each a list of sample IDs per rank of the block.
+        """
+        capacity = self.block_size * self.max_seqlen_per_dp_cp_rank
+        for sample_id, seq_len in sample_id_seqlens:
+            if get_packed_sequence_length(seq_len, self.block_size, self.pad_sequences) > capacity:
+                raise ValueError(
+                    f"Sample {sample_id} of {seq_len} tokens does not fit a scheduling block: "
+                    f"{self.block_size} ranks of {self.max_seqlen_per_dp_cp_rank} tokens. A CP "
+                    "group cannot span blocks; raise the block size or the tokens per rank."
+                )
+        return self._pack_microbatches(
+            sorted(sample_id_seqlens, key=lambda item: (-item[1], item[0])),
+            self.block_size,
+            tuple(size for size in self.cp_group_sizes if size <= self.block_size),
+        )
+
+    def get_rank_microbatches(self, own_microbatches, position: int, num_micro_batches: int):
+        """Return one rank's sample IDs and CP size for each of ``num_micro_batches``.
+
+        ``position`` is the rank's index inside its block. A block that has fewer
+        microbatches than ``num_micro_batches`` and could not spread its samples
+        over them runs a short sequence without loss in the smallest CP groups.
+        """
+        assert len(own_microbatches) <= num_micro_batches, "Too few microbatches for this block"
+        sample_ids_per_microbatch = []
+        local_cp_sizes = []
+        for microbatch in own_microbatches:
+            sample_ids = microbatch[position]
+            assert sample_ids, "Dynamic CP must assign at least one sample to every rank"
+            sample_ids_per_microbatch.append(sample_ids)
+            local_cp_sizes.append(sum(sample_ids[0] in rank_ids for rank_ids in microbatch))
+        for _ in range(num_micro_batches - len(own_microbatches)):
+            sample_ids_per_microbatch.append([_FILLER_SAMPLE_ID])
+            local_cp_sizes.append(self.min_cp_size)
+        return sample_ids_per_microbatch, local_cp_sizes
+
+    def _schedule_and_pack(
+        self,
+        batch,
+        global_id_seqlens,
+        global_ids_this_rank,
+        offsets,
+        dp_group,
+        dp_cp_group,
+        sample_keys,
+        dev: torch.device,
+    ):
+        """Schedule the global batch and return this rank's packed microbatches."""
+        if self.block_size is None:
+            return super()._schedule_and_pack(
+                batch,
+                global_id_seqlens,
+                global_ids_this_rank,
+                offsets,
+                dp_group,
+                dp_cp_group,
+                sample_keys,
+                dev,
+            )
+        assert dp_cp_group.size() == self.total_dpxcp_ranks
+        block, position = divmod(dp_cp_group.rank(), self.block_size)
+
+        # Step 3: Pack the samples this block's ranks loaded. A sample belongs to the rank
+        # that carries it: the CP sibling of the loading rank at ``global ID % CP size``.
+        # ``global_id_seqlens`` lists every sample of the job in ID order; only this
+        # block's are looked at.
+        offset_values = [int(value) for value in offsets.tolist()]
+        first_rank = block * self.block_size
+        last_rank = first_rank + self.block_size - 1
+        lengths = {
+            sample_id: global_id_seqlens[sample_id][1]
+            for dp_rank in range(first_rank // self.cp_size, last_rank // self.cp_size + 1)
+            for sample_id in range(offset_values[dp_rank], offset_values[dp_rank + 1])
+            if first_rank <= dp_rank * self.cp_size + sample_id % self.cp_size <= last_rank
+        }
+        own_microbatches = self.schedule_block(list(lengths.items()))
+
+        # All ranks run the same number of microbatches, that of the block with the most.
+        num_micro_batches = torch.tensor([len(own_microbatches)], dtype=torch.int32, device=dev)
+        torch.distributed.all_reduce(
+            num_micro_batches, op=torch.distributed.ReduceOp.MAX, group=dp_cp_group
+        )
+        num_micro_batches = int(num_micro_batches.item())
+        if self.microbatch_group_size_per_vp_stage is not None:
+            num_micro_batches += -num_micro_batches % self.microbatch_group_size_per_vp_stage
+        # A block with fewer microbatches spreads its last ones over the difference.
+        own_microbatches = self._spread_microbatches(
+            own_microbatches,
+            lengths,
+            self.block_size,
+            tuple(size for size in self.cp_group_sizes if size <= self.block_size),
+            num_micro_batches,
+        )
+        sample_ids_per_microbatch, local_cp_sizes = self.get_rank_microbatches(
+            own_microbatches, position, num_micro_batches
+        )
+
+        # Step 4: Reroute the block's samples to this rank
+        samples_this_rank_with_id = reroute_samples_to_dcp_blocks(
+            batch,
+            global_ids_this_rank,
+            lengths,
+            lengths.keys(),
+            {sample_id for sample_ids in sample_ids_per_microbatch for sample_id in sample_ids}
+            - {_FILLER_SAMPLE_ID},
+            offsets,
+            dp_group,
+            dp_cp_group,
+            self.block_group,
+            sample_keys=sample_keys,
+        )
+        filler = {
+            'tokens': torch.zeros(self.filler_seq_len, dtype=torch.int64, device=dev),
+            'labels': torch.zeros(self.filler_seq_len, dtype=torch.int64, device=dev),
+            'loss_mask': torch.zeros(self.filler_seq_len, dtype=torch.float32, device=dev),
+            'position_ids': torch.arange(self.filler_seq_len, dtype=torch.int64, device=dev),
+            'original_seq_len': torch.tensor([self.filler_seq_len], device=dev),
+            'padded_seq_len': torch.tensor([self.filler_seq_len], device=dev),
+        }
+        samples_this_rank_with_id[_FILLER_SAMPLE_ID] = {
+            key: value for key, value in filler.items() if key in sample_keys
+        }
+
+        # Step 5: Build packed microbatches
+        return pack_rank_microbatches(
+            samples_this_rank_with_id, sample_ids_per_microbatch, local_cp_sizes, dev
+        )
 
 
 scheduler_map: Dict[PackingSchedulerEnum, Type[BasePackingScheduler]] = {
@@ -539,10 +797,19 @@ def wrap_data_iterator(
         if not pg_collection.dynamic_cp:
             raise ValueError("pg_collection.dynamic_cp is required for dynamic CP scheduling")
         scheduler_kwargs['cp_group_sizes'] = tuple(pg_collection.dynamic_cp)
+        block_size = getattr(config, 'dynamic_context_parallel_block_size', None)
+        if block_size is not None and block_size < dp_cp_group.size():
+            scheduler_kwargs['block_size'] = block_size
+            scheduler_kwargs['block_group'] = pg_collection.dynamic_cp.get(block_size)
 
     capacity = config.max_seqlen_per_dp_cp_rank
     alignment, pad_enabled = get_packed_sequence_alignment(config, tp_group.size())
     scheduler_kwargs['pad_sequences'] = pad_enabled
+    if scheduler_type == PackingSchedulerEnum.DEFAULT_DYNAMIC_CP:
+        # At least 32 tokens per rank, in whole alignment units.
+        scheduler_kwargs['filler_seq_len'] = (
+            scheduler_kwargs['min_cp_size'] * alignment * -(-32 // alignment)
+        )
     if scheduler_type == PackingSchedulerEnum.DP_BALANCED:
         metadata_capacity = getattr(config, "cuda_graph_thd_max_packed_sequences", None)
         if metadata_capacity is not None:

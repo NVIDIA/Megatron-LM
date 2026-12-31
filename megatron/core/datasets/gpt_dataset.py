@@ -60,10 +60,10 @@ class GPTDatasetConfig(BlendedMegatronDatasetConfig):
     """
 
     dynamic_context_parallel: bool = False
-    """Option to enable dynamic context parallelism. When setting this to True,
-    each sample should be divisible by the data parallel size * context parallel size * 2.
-    If sequence parallel is enabled, it should be divisible by the
-    data parallel size * context parallel size * sequence parallel size * 2.
+    """Option to enable dynamic context parallelism. When setting this to True, samples are not
+    padded for context parallelism: each one is aligned to its runtime CP group when its
+    microbatch is packed. If sequence parallel is enabled, each sample should still be divisible
+    by the sequence parallel size.
     """
 
     sequences_per_dataset: Optional[Dict[str, int]] = None
