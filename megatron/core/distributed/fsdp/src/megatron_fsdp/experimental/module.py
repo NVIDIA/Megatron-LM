@@ -346,35 +346,42 @@ class FsdpModule:
                 for group in self._parameter_groups:
                     group.wait_for_unshard(phase)
 
-    def _prefetch_parameter_groups(
-        self, order: ExecutionOrder, prefetch_size: int | None, *, advance: bool = False
-    ) -> None:
-        """Prefetch this hook's window, or the next hook's window before releasing weights."""
+    def _prefetch_parameter_groups(self, order: ExecutionOrder, prefetch_size: int | None) -> None:
+        """Prefetch weights for future hooks in this pass."""
 
-        def weight_successors() -> Iterator[tuple[FsdpModule, Phase]]:
-            for event in order.remaining():
-                phase = _weight_prefetch_phase(event.kind)
-                if phase is not None:
-                    if advance and (phase is not self.phase or event.module is self):
-                        return
-                    yield cast(FsdpModule, event.module), phase
+        self._prefetch_weight_window(_weight_successors(order), prefetch_size)
 
-        successors = weight_successors()
-        if advance:
-            if prefetch_size is not None and prefetch_size <= 0:
-                return
-            # The current hook already prefetched this successor. Use its window next.
-            successor = next(successors, None)
-            if successor is None:
-                return
-            module, phase = successor
+    def _prefetch_next_parameter_groups(self, order: ExecutionOrder) -> None:
+        """Issue the next hook's prefetch before waiting to release this module's weights."""
+
+        def budget(module: FsdpModule) -> int | None:
             policy = module._schedule_policy
-            prefetch_size = (
+            return (
                 policy.forward_prefetch_size
-                if phase is Phase.FORWARD
+                if self.phase is Phase.FORWARD
                 else policy.backward_prefetch_size
             )
 
+        def same_phase_successors() -> Iterator[tuple[FsdpModule, Phase]]:
+            for module, phase in _weight_successors(order):
+                if phase is not self.phase or module is self:
+                    return
+                yield module, phase
+
+        prefetch_size = budget(self)
+        if prefetch_size is not None and prefetch_size <= 0:
+            return
+        successors = same_phase_successors()
+        # The current hook already prefetched the first successor.
+        successor = next(successors, None)
+        if successor is not None:
+            module, _ = successor
+            self._prefetch_weight_window(successors, budget(module))
+
+    @staticmethod
+    def _prefetch_weight_window(
+        successors: Iterator[tuple[FsdpModule, Phase]], prefetch_size: int | None
+    ) -> None:
         if prefetch_size is None:
             # An unspecified budget prefetches just one successor.
             successor = next(successors, None)
@@ -462,13 +469,7 @@ class FsdpModule:
             and cast(nn.Module, self).training
             and not context.is_recording_execution_order
         ):
-            policy = self._schedule_policy
-            prefetch_size = (
-                policy.forward_prefetch_size
-                if self.phase is Phase.FORWARD
-                else policy.backward_prefetch_size
-            )
-            self._prefetch_parameter_groups(context.execution_order, prefetch_size, advance=True)
+            self._prefetch_next_parameter_groups(context.execution_order)
         allgather_stream.wait_event(self._unsharded_weights_consumed)
         # Release on the all-gather stream where unsharded storage was allocated,
         # so no record_stream() call is required for the storage.
@@ -656,6 +657,13 @@ class FsdpModule:
             yield
         finally:
             torch.cuda.nvtx.range_pop()
+
+
+def _weight_successors(order: ExecutionOrder) -> Iterator[tuple[FsdpModule, Phase]]:
+    for event in order.remaining():
+        phase = _weight_prefetch_phase(event.kind)
+        if phase is not None:
+            yield cast(FsdpModule, event.module), phase
 
 
 def _weight_prefetch_phase(kind: ExecutionEvent.Kind) -> Phase | None:
