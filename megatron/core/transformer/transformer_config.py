@@ -1947,6 +1947,10 @@ class TransformerConfig(ModelParallelConfig):
     """The number of chunks along the sequence dimension to use for MLP computation
     during training."""
 
+    moe_recompute_per_chunk: bool = False
+    """Checkpoint each MoE chunk during full layer recomputation to reduce peak backward
+    memory at the cost of an extra forward pass per chunk."""
+
     heterogeneous_block_specs: bool = False
     """Whether to use heterogeneous block specs (nemotron-nas architecture)."""
 
@@ -3911,6 +3915,13 @@ class TransformerConfig(ModelParallelConfig):
         if self.cpu_offloading and self.recompute_granularity is not None:
             raise ValueError(
                 "CPU offloading does not work when activation recomputation is enabled"
+            )
+
+        if self.moe_recompute_per_chunk and (
+            self.recompute_granularity != "full" or self.mlp_chunks_for_training <= 1
+        ):
+            raise ValueError(
+                "moe_recompute_per_chunk requires full recomputation and mlp_chunks_for_training > 1"
             )
 
         if self.recompute_granularity is not None:

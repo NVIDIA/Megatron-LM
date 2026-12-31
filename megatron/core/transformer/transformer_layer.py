@@ -16,6 +16,7 @@ import torch
 import torch.distributed
 from torch import Tensor
 
+from megatron.core.activation_policy.recompute.checkpointing import is_activation_recomputing
 from megatron.core.context_parallel.module import (
     CPLayoutIntermediate,
     attention_cp_layout,
@@ -1903,6 +1904,18 @@ class _TransformerLayer(GraphableMegatronModule, BaseTransformerLayer, TwoStageA
             chunks_recompute=getattr(self.mlp, "moe_layer_recompute", False) and self.mlp.training,
         )
 
+        # The original full-checkpoint forward already runs without gradients. During
+        # recomputation, save each chunk's inputs instead of retaining all expert activations.
+        run_chunk = self._call_mlp_forward_interface
+        if (
+            self.is_moe_layer
+            and self.config.moe_recompute_per_chunk
+            and is_activation_recomputing()
+        ):
+            run_chunk = functools.partial(
+                precision_aware_checkpoint, run_chunk, self.config, self.pg_collection.tp
+            )
+
         # Compute outputs for each chunk, preserving sequence-aligned MoE metadata.
         outputs = []
         for i, (chunk, padding_mask_chunk, input_id_chunk) in enumerate(
@@ -1916,11 +1929,7 @@ class _TransformerLayer(GraphableMegatronModule, BaseTransformerLayer, TwoStageA
             replay_topk_idx = replay.chunk_indices(i)
             if replay_topk_idx is not None:
                 chunk_moe_kwargs["replay_topk_idx"] = replay_topk_idx
-            outputs.append(
-                self._call_mlp_forward_interface(
-                    chunk, padding_mask=padding_mask_chunk, **chunk_moe_kwargs
-                )
-            )
+            outputs.append(run_chunk(chunk, padding_mask=padding_mask_chunk, **chunk_moe_kwargs))
             replay.after_chunk()
         replay.finish()
 
