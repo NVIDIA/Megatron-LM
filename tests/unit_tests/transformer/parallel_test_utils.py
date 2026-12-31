@@ -18,6 +18,7 @@ from megatron.core.models.common.embeddings.rope_utils import (
 )
 from megatron.core.models.gpt.gpt_model import GPTModel
 from megatron.core.tensor_parallel.random import model_parallel_cuda_manual_seed
+from megatron.core.transformer.layer_interface import AuxInputs
 from megatron.core.utils import unwrap_model
 from megatron.training.arguments import parse_args
 from megatron.training.checkpointing import load_checkpoint, save_checkpoint
@@ -210,8 +211,8 @@ def _test_parallel_attention_correctness(
 
         # Calculate baseline output
         attention = gpt_model[0].decoder.layers[0].self_attention
-        output_hidden_states_baseline, bias_hidden_states_baseline = attention(
-            input_hidden_states, attention_mask=None
+        output_hidden_states_baseline, baseline_aux = attention.forward_interface(
+            input_hidden_states, AuxInputs()
         )
         output_hidden_states_baseline.sum().backward()
         parameter_grads_baseline = (
@@ -221,7 +222,7 @@ def _test_parallel_attention_correctness(
         # Save baseline output
         input_grad_baseline = input_hidden_states.grad.detach()
         output_hidden_states_baseline = output_hidden_states_baseline.detach()
-        bias_hidden_states_baseline = bias_hidden_states_baseline
+        bias_hidden_states_baseline = baseline_aux.bias
         if bias_hidden_states_baseline is not None:
             bias_hidden_states_baseline = bias_hidden_states_baseline.detach()
             has_bias = True
@@ -287,9 +288,10 @@ def _test_parallel_attention_correctness(
         input_hidden_states = get_tensor_on_this_rank(input_hidden_states)
         input_hidden_states = input_hidden_states.detach().requires_grad_(True)
         parallel_attention = gpt_model[0].decoder.layers[0].self_attention
-        output_hidden_states_parallel, bias_hidden_states_parallel = parallel_attention(
-            input_hidden_states, attention_mask=None, packed_seq_params=packed_seq_params
+        output_hidden_states_parallel, parallel_aux = parallel_attention.forward_interface(
+            input_hidden_states, AuxInputs(packed_seq_params=packed_seq_params)
         )
+        bias_hidden_states_parallel = parallel_aux.bias
         output_hidden_states_parallel.sum().backward()
         input_grad_parallel = input_hidden_states.grad.detach()
 
@@ -314,8 +316,8 @@ def _test_parallel_attention_correctness(
             static_attention.load_state_dict(parallel_attention.state_dict())
             static_input = input_hidden_states.detach().clone().requires_grad_(True)
             static_packed = replace(packed_seq_params, cp_group=None, local_cp_size=None)
-            static_output, _ = static_attention(
-                static_input, attention_mask=None, packed_seq_params=static_packed
+            static_output, _ = static_attention.forward_interface(
+                static_input, AuxInputs(packed_seq_params=static_packed)
             )
             static_output.sum().backward()
             static_gradients = parameter_gradient_shards(
