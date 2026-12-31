@@ -78,7 +78,9 @@ except ImportError:
 if HAVE_GTP:
     from megatron.core.tensor_parallel.gtp_api import (
         GTP_CONFIG,
+        capturing_recompute_graph,
         get_rs_stream,
+        in_activation_recompute_phase,
         initialize_graph_wgrad_rings,
         is_graphed_chain,
         preserve_gtp_prefetch_state,
@@ -92,7 +94,9 @@ else:
     # gtp_remat at runtime.
     is_graphed_chain = None
     GTP_CONFIG = None
+    capturing_recompute_graph = None
     get_rs_stream = None
+    in_activation_recompute_phase = None
     initialize_graph_wgrad_rings = None
     preserve_gtp_prefetch_state = None
     set_cuda_graph_mempool = None
@@ -829,7 +833,12 @@ class _CudagraphGlobalRecord:
             if graph_type == 'fwd':
                 args, kwargs, out = g[2:]
                 if runner.training:
-                    runner.create_fwd_graph(args, kwargs, out, clone_inputs=True)
+                    with (
+                        capturing_recompute_graph()
+                        if runner.gtp_replays_in_recompute
+                        else nullcontext()
+                    ):
+                        runner.create_fwd_graph(args, kwargs, out, clone_inputs=True)
                 else:
                     # Validation graphs capture eval-mode forwards.
                     module = runner.base_module
@@ -1236,6 +1245,8 @@ class _CudaGraphRunner(torch.nn.Module):
         self.needs_recompute_param_discovery = False
         self.use_stream = False
         self.gtp_remat = False
+        # Activation recompute recorded this runner: its forward graph replays in backward.
+        self.gtp_replays_in_recompute = False
         # Populated by create_bwd_graph: one entry per captured GTP wgrad-finalization occurrence.
         # Repeated parameters intentionally appear more than once so replay matches eager DDP
         # grad-ready accounting.
@@ -2510,6 +2521,8 @@ class CudaGraphManager(torch.nn.Module):
                         val_runner = self.get_cudagraph_runner(
                             megatron_module, args, kwargs, True, training=False
                         )
+                if runner.gtp_remat and in_activation_recompute_phase():
+                    runner.gtp_replays_in_recompute = True
                 out = runner.record_graph_capture(args, kwargs, val_runner=val_runner)
             else:
                 # No cudagraphs were found in training mode with grad disabled, so fallback to

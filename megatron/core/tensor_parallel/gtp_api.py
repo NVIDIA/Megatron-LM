@@ -21,6 +21,7 @@ try:
     )
     from megatron.core.tensor_parallel.generalized_tensor_parallelism import (
         attach_gtp_to_presharded_module,
+        capturing_recompute_graph,
         classify_gtp_remat_chains,
         configure_gtp_remat_from_recipe,
         dequantize_gtp_native_fp8,
@@ -32,6 +33,7 @@ try:
         gtp_remat_shard_dim0,
         gtp_remat_slice_rows,
         gtp_replica_rank,
+        in_activation_recompute_phase,
         initialize_graph_wgrad_rings,
         is_gtp_param,
         make_sharded_tensors_for_checkpoint_with_gtp_remat,
@@ -70,6 +72,7 @@ __all__ = [
     "GTPChain",
     "GTPEmbeddingWeight",
     "attach_gtp_to_presharded_module",
+    "capturing_recompute_graph",
     "classify_gtp_remat_chains",
     "configure_gtp_remat_from_recipe",
     "dequantize_gtp_native_fp8",
@@ -82,6 +85,7 @@ __all__ = [
     "gtp_remat_shard_dim0",
     "gtp_remat_slice_rows",
     "gtp_replica_rank",
+    "in_activation_recompute_phase",
     "is_gtp_param",
     "initialize_graph_wgrad_rings",
     "make_sharded_tensors_for_checkpoint_with_gtp_remat",

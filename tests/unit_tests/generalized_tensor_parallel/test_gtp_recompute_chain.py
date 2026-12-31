@@ -14,9 +14,12 @@ numerical one at this size. TestGroupedDoubleBuffer asserts cache keys for the s
 Test groups
 -----------
 TestGTPRecomputeChainBuffers         - adjacent recompute nodes never share a gather buffer
-TestGTPRecomputeCorrectness          - recompute reproduces the non-recompute dgrad and wgrads
+TestGTPRecomputeCorrectness          - recompute reproduces the non-recompute dgrad and wgrads;
+                                       a weight whose predecessor issued no prefetch gathers itself
 TestGroupedGTPRecomputeChainBuffers  - same invariant per expert on a grouped chain
 """
+
+from unittest import mock
 
 import pytest
 import torch
@@ -206,6 +209,58 @@ def _worker_recompute_matches_no_recompute(
         )
 
 
+def _worker_recompute_without_predecessor_prefetch(rank, world_size, port):
+    """A recompute-chain weight whose predecessor issued no prefetch gathers itself.
+
+    A predecessor whose recompute replays a forward CUDA graph issues no recompute-chain prefetch
+    (see capturing_recompute_graph), and the buffer then holds whatever was gathered into it
+    last. Model that once the chain is built: each predecessor zeroes its successor's recompute
+    buffer instead of prefetching into it, so a read without a new gather returns zeros.
+    """
+    torch.manual_seed(0)
+    gtp_module.reset_gtp_state()
+    layers = _build_layers(world_size)
+    recomputed = layers[0]
+
+    x = torch.randn(8, HIDDEN, dtype=DTYPE, device="cuda", requires_grad=True)
+    dist.broadcast(x, src=0)
+
+    # Build the chains, then end the iteration as finalize_model_grads does before a step.
+    for _ in range(2):
+        _forward_backward(layers, x, recompute=True)
+    gtp_module.wait_for_gtp_grad_reduction_on_current_stream()
+    assert sum(l.weight._recompute_prev is not None for l in recomputed) == NUM_LAYERS - 1
+
+    _zero_grads(layers)
+    x.grad = None
+    dgrad_ref = _forward_backward(layers, x, recompute=False)
+    gtp_module.wait_for_gtp_grad_reduction_on_current_stream()
+    grads_ref = [l.weight.main_grad.clone() for l in recomputed]
+
+    def zero_instead_of_prefetch(self, target, nvtx_label=None):
+        cache = gtp_module.get_global_GTP_cache()
+        cache._slots[target._ag_ticket_recompute].buf.zero_()
+
+    _zero_grads(layers)
+    x.grad = None
+    with mock.patch.object(
+        gtp_module.GTPShardedParam, "_recompute_prefetch_next", zero_instead_of_prefetch
+    ):
+        dgrad_rc = _forward_backward(layers, x, recompute=True)
+    gtp_module.wait_for_gtp_grad_reduction_on_current_stream()
+    grads_rc = [l.weight.main_grad.clone() for l in recomputed]
+
+    # Small grads at this depth: the tolerance scales with each one, not a fixed atol.
+    pairs = [("dgrad", dgrad_rc, dgrad_ref)]
+    pairs += [(f"layer {i} wgrad", *pair) for i, pair in enumerate(zip(grads_rc, grads_ref))]
+    for name, g_rc, g_ref in pairs:
+        scale = g_ref.float().abs().max().item()
+        assert scale > 0, f"{name} is zero"
+        torch.testing.assert_close(
+            g_rc.float(), g_ref.float(), rtol=1e-2, atol=1e-2 * scale, msg=f"{name} mismatch"
+        )
+
+
 class TestGTPRecomputeChainBuffers:
     @pytest.mark.parametrize("checkpoint_kind", ["native", "cwo", "cwo_no_te"])
     def test_adjacent_nodes_use_distinct_buffers(self, checkpoint_kind):
@@ -221,6 +276,10 @@ class TestGTPRecomputeCorrectness:
     def test_recompute_matches_no_recompute(self, registered, checkpoint_kind):
         _requires_multi_gpu(4)
         _run_distributed(_worker_recompute_matches_no_recompute, 4, registered, checkpoint_kind)
+
+    def test_recompute_without_predecessor_prefetch(self):
+        _requires_multi_gpu(4)
+        _run_distributed(_worker_recompute_without_predecessor_prefetch, 4)
 
 
 # ---------------------------------------------------------------------------

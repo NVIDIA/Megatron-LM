@@ -5,7 +5,8 @@
 This is the local-CUDA-graph counterpart of ``test_gtp_loss_correctness.py``. It compares eager
 execution with attention-only local CUDA graphs under the same GTP2 x DP2 topology, with and
 without cross-graph RS overlap. It verifies the complete loss trajectory and global gradient norm,
-including repeated replays of one backward.
+including repeated replays of one backward. MoE router graphs are covered too, also with MoE
+recompute, whose recompute graphs replay in backward.
 Validation between optimizer steps also checks separate forward-only graphs and resumed training.
 """
 
@@ -37,7 +38,9 @@ from tests.unit_tests.generalized_tensor_parallel.gtp_test_utils import (  # noq
 )
 
 
-def _worker_gtp_partial_cg_correctness(rank, world_size, port, partial_cg_modules, opt_in_modules):
+def _worker_gtp_partial_cg_correctness(
+    rank, world_size, port, partial_cg_modules, opt_in_modules, moe_recompute=False
+):
     """Compare eager and local CUDA graphs with GTP2 x DP2."""
     del port
     gtp_module._GTP_PARAMS.clear()
@@ -65,7 +68,9 @@ def _worker_gtp_partial_cg_correctness(rank, world_size, port, partial_cg_module
     num_heads = 8 if latent_projection_case else 32
     ffn_hidden = 512 if latent_projection_case else 16384
     # Use multiple layers to exercise repeated local CUDA-graph execution with GTP parameters.
-    num_layers = 1 if latent_projection_case else 4
+    # With MoE recompute, each MoE layer's first latent weight is prefetched by the previous
+    # layer's graph, and its gather buffer is shared with the other layers' copies.
+    num_layers = (3 if moe_recompute else 1) if latent_projection_case else 4
     sequence_length = 16 if latent_projection_case else 32
     batch_size = 1
     learning_rate = 0.01
@@ -88,6 +93,8 @@ def _worker_gtp_partial_cg_correctness(rank, world_size, port, partial_cg_module
                 "moe_aux_loss_coeff": 0.0,
                 "moe_latent_size": 128,
             }
+        if moe_recompute:
+            moe_options.update(recompute_granularity="selective", recompute_modules=["moe"])
         return TransformerConfig(
             num_attention_heads=num_heads,
             num_layers=num_layers,
@@ -126,10 +133,11 @@ def _worker_gtp_partial_cg_correctness(rank, world_size, port, partial_cg_module
                     MoETransformerLayer(
                         config,
                         spec.submodules,
-                        layer_number=1,
+                        layer_number=i + 1,
                         pg_collection=pg_collection,
-                        name="decoder.layers.0",
+                        name=f"decoder.layers.{i}",
                     )
+                    for i in range(num_layers)
                 ]
             )
 
@@ -244,7 +252,7 @@ def _worker_gtp_partial_cg_correctness(rank, world_size, port, partial_cg_module
     assert any(isinstance(param, GTPShardedParam) for param in eager.parameters())
     if latent_projection_case:
         eager_latent_params = get_latent_params(eager)
-        assert len(eager_latent_params) == 2
+        assert len(eager_latent_params) == 2 * num_layers
         assert all(isinstance(param, GTPShardedParam) for param in eager_latent_params)
     initialize_main_grads(eager)
     saved_local_weights = {name: param.data.clone() for name, param in eager.named_parameters()}
@@ -327,8 +335,16 @@ def _worker_gtp_partial_cg_correctness(rank, world_size, port, partial_cg_module
         assert _CudagraphGlobalRecord.cudagraph_created
         managers = get_cudagraph_managers(partial_cg)
         # Each manager has one training runner, followed by its forward-only validation runner.
+        # With MoE recompute, the forward runs without grad and recompute has its own runner.
+        expected_training = [True, True, False] if moe_recompute else [True, False]
         assert all(
-            [r.training for r in manager.cudagraph_runners] == [True, False] for manager in managers
+            [r.training for r in manager.cudagraph_runners] == expected_training
+            for manager in managers
+        )
+        assert all(
+            [r.gtp_replays_in_recompute for r in manager.cudagraph_runners]
+            == [moe_recompute and r.grad_enabled for r in manager.cudagraph_runners]
+            for manager in managers
         )
         runners = [manager.cudagraph_runners[0] for manager in managers]
         assert any(runner.gtp_remat for runner in runners)
@@ -417,14 +433,22 @@ def _worker_gtp_partial_cg_correctness(rank, world_size, port, partial_cg_module
 
 class TestGTPPartialCGCorrectness:
     @pytest.mark.parametrize(
-        "partial_cg_modules,opt_in_modules",
+        "partial_cg_modules,opt_in_modules,moe_recompute",
         [
-            pytest.param(["attn"], [], id="attention", marks=pytest.mark.flaky_in_dev),
-            pytest.param(["moe_router"], ["moe_latent_proj"], id="moe-router-latent-projections"),
+            pytest.param(["attn"], [], False, id="attention", marks=pytest.mark.flaky_in_dev),
+            pytest.param(
+                ["moe_router"], ["moe_latent_proj"], False, id="moe-router-latent-projections"
+            ),
+            pytest.param(
+                ["moe_router"],
+                ["moe_latent_proj"],
+                True,
+                id="moe-router-latent-projections-moe-recompute",
+            ),
         ],
     )
     def test_gtp_partial_cg_loss_and_grad_norm_match_eager(
-        self, partial_cg_modules, opt_in_modules
+        self, partial_cg_modules, opt_in_modules, moe_recompute
     ):
         """Local-CG loss trajectory and global grad norm must match eager execution.
 
@@ -434,4 +458,6 @@ class TestGTPPartialCGCorrectness:
         """
         if torch.cuda.device_count() < 4:
             pytest.skip("Requires at least 4 CUDA devices")
-        _run_distributed(_worker_gtp_partial_cg_correctness, 4, partial_cg_modules, opt_in_modules)
+        _run_distributed(
+            _worker_gtp_partial_cg_correctness, 4, partial_cg_modules, opt_in_modules, moe_recompute
+        )

@@ -2275,8 +2275,18 @@ class GTPShardedParam(torch.nn.Parameter):
         if not in_recompute and not type(self)._recompute_link_tables_flushed:
             type(self).flush_recompute_link_tables()
 
+        if _CAPTURING_RECOMPUTE_GRAPH and getattr(self, "_already_ag_drained", False):
+            # Another graph prefetched this weight; it does not run before a recompute replay.
+            self._already_ag_drained = False
+
         # Consume current weight.
-        if use_recompute_chain and self._recompute_prev is not None:
+        if (
+            use_recompute_chain
+            and self._recompute_prev is not None
+            and (self._recompute_prefetch_handle is not None or self._recompute_already_drained)
+        ):
+            # Only if the predecessor issued the prefetch. One whose recompute replays a forward
+            # graph (see capturing_recompute_graph) does not.
             result = self._get_recompute_prefetched_weight()
         elif not in_recompute and GTP_CONFIG.weight_prefetch and self._prefetch_available(True):
             # A predecessor's prefetch or a peek's own AG (chain head, first iteration, MTP
@@ -2284,14 +2294,16 @@ class GTPShardedParam(torch.nn.Parameter):
             # resident gather.
             result = self._get_prefetched_weight(True)
         elif use_recompute_chain:
-            # Recompute chain head. It still needs the recompute buffer, and on the first
-            # backward the chain links do not exist yet, so take the predecessor from the cursor.
+            # Recompute chain head, or a predecessor that issued no prefetch. It still needs the
+            # recompute buffer, and on the first backward the chain links do not exist yet, so
+            # take the predecessor from the cursor.
             result = self._all_gather_weight_on_demand(
                 True,
                 recompute=True,
                 recompute_prev=(
                     self._recompute_prev
-                    or type(self)._get_recompute_chain_state(self.chain_id)["last_weight"]
+                    if self._recompute_prev is not None
+                    else type(self)._get_recompute_chain_state(self.chain_id)["last_weight"]
                 ),
             )
         else:
@@ -3256,6 +3268,31 @@ def get_global_GTP_cache() -> GTPWeightCache:
     if _GTP_CACHE is None:
         _GTP_CACHE = GTPWeightCache()
     return _GTP_CACHE
+
+
+# True while capturing a forward graph that activation recompute replays (see
+# capturing_recompute_graph).
+_CAPTURING_RECOMPUTE_GRAPH = False
+
+
+@contextmanager
+def capturing_recompute_graph():
+    """Capture a forward graph that activation recompute replays in backward.
+
+    Such a graph is captured outside backward, so it would read a weight that another graph
+    prefetched, as the forward graph of the same layer does. At replay, during backward, that
+    other graph has not run before it, and the weight's buffer holds whatever was gathered into
+    it last. While this is active, a forward use gathers such a weight itself.
+
+    Such a graph also issues no recompute-chain prefetch, so the next weight on the recompute
+    chain gathers itself too (see all_gather_and_prefetch).
+    """
+    global _CAPTURING_RECOMPUTE_GRAPH
+    _CAPTURING_RECOMPUTE_GRAPH = True
+    try:
+        yield
+    finally:
+        _CAPTURING_RECOMPUTE_GRAPH = False
 
 
 def wait_async_comms(
