@@ -1150,6 +1150,15 @@ def test_whole_matrix_accepts_deprecated_full_iteration_scope():
     assert cfg.cuda_graph_impl == "full_iteration"
 
 
+@pytest.mark.parametrize("cuda_graph_impl", ["local", "transformer_engine"])
+@pytest.mark.parametrize("cuda_graph_modules", [["attn"], ["attn", "moe_router"]])
+def test_whole_matrix_accepts_partial_cg_with_eager_moe(cuda_graph_impl, cuda_graph_modules):
+    cfg = _make_whole_matrix_config(
+        cuda_graph_impl=cuda_graph_impl, cuda_graph_modules=cuda_graph_modules
+    )
+    assert cfg.cuda_graph_impl == cuda_graph_impl
+
+
 @pytest.mark.parametrize("num_experts, ep_size", [(3, 1), (6, 2), (4, 4)])
 def test_whole_matrix_rejects_uneven_expert_ownership(num_experts, ep_size):
     with pytest.raises(ValueError, match="whole_matrix' requires num_moe_experts .* divisible by"):
@@ -1189,13 +1198,15 @@ def test_whole_matrix_rejects_unaligned_expert_dimensions(overrides, field, gate
         (dict(fp8=None, fp8_param=False, params_dtype=torch.float32), "BF16 parameters"),
         (dict(first_last_layers_bf16=True), "native MXFP8"),
         (dict(use_kitchen=True), "native MXFP8"),
-        (dict(cuda_graph_impl="local"), "eager or full_iteration CUDA graph execution"),
+        (dict(cuda_graph_impl="local"), "routed MoE excluded"),
+        (dict(cuda_graph_impl="local", cuda_graph_modules=["moe"]), "routed MoE excluded"),
+        (dict(cuda_graph_impl="transformer_engine"), "routed MoE excluded"),
         (
-            dict(cuda_graph_impl="transformer_engine"),
-            "eager or full_iteration CUDA graph execution",
+            dict(cuda_graph_impl="transformer_engine", cuda_graph_modules=["attn", "moe"]),
+            "routed MoE excluded",
         ),
-        (dict(enable_cuda_graph=True), "eager or full_iteration CUDA graph execution"),
-        (dict(external_cuda_graph=True), "eager or full_iteration CUDA graph execution"),
+        (dict(enable_cuda_graph=True), "routed MoE excluded"),
+        (dict(external_cuda_graph=True), "routed MoE excluded"),
         (dict(use_cpu_initialization=True), "CUDA initialization"),
         (dict(init_model_with_meta_device=True), "CUDA initialization"),
     ],

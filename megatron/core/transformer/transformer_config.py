@@ -5062,13 +5062,14 @@ class TransformerConfig(ModelParallelConfig):
             setattr(self, migration_attr, migration_value)
         self.cuda_graph_modules = normalized_scopes
 
-        if self.gtp_storage_placement == "whole_matrix" and self.cuda_graph_impl not in (
-            "none",
-            "full_iteration",
+        if (
+            self.gtp_storage_placement == "whole_matrix"
+            and self.cuda_graph_impl not in ("none", "full_iteration")
+            and (not self.cuda_graph_modules or CudaGraphModule.moe in self.cuda_graph_modules)
         ):
             raise ValueError(
-                "gtp_storage_placement='whole_matrix' requires "
-                "eager or full_iteration CUDA graph execution."
+                "gtp_storage_placement='whole_matrix' requires eager, full_iteration, or "
+                "partial CUDA graphs with routed MoE excluded from cuda_graph_modules."
             )
 
         uses_mhc_recompute = self.recompute_granularity == "selective" and "mhc" in (
