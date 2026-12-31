@@ -44,6 +44,9 @@ from megatron.core.tensor_parallel.mappings import (
 )
 from megatron.core.transformer.attention import Attention
 from megatron.core.transformer.enums import AttnMaskType
+from megatron.core.transformer.experimental_attention_variant.dsa_layout import (
+    get_packed_qk_cu_seqlens,
+)
 from megatron.core.transformer.mla_qk_norm_config import QKNormConfigResolver
 from megatron.core.transformer.module import estimate_layer_flops
 from megatron.core.transformer.spec_utils import ModuleSpec, build_module, name_kwarg_if_accepted
@@ -441,6 +444,59 @@ class AbsorbedMLASelfAttention(Attention):
             eps=self.config.layernorm_epsilon,
         )
 
+    def _packed_adapter_ids(self, hidden_states, packed_seq_params):
+        """Snapshot the adapter route for this microbatch, including up-projection recompute.
+
+        A routed linear_kv_up_proj exposes the shared base as weight and one integer
+        absorbed_adapter_ids entry per packed sequence. Its absorbed_k_delta and
+        absorbed_v_delta methods receive [tokens, local_heads, channels] and the expanded
+        IDs. The wrapper owns the low-rank factors, scaling and TP gradient reductions.
+        Absorption moves K across the dot product and V across the weighted sum, so
+        a query and all its visible keys must select the same adapter.
+        """
+        projection = self.linear_kv_up_proj
+        ids = getattr(projection, "absorbed_adapter_ids", None)
+        if ids is None:
+            return None
+        if (
+            packed_seq_params is None
+            or packed_seq_params.qkv_format != "thd"
+            or self.attn_mask_type != AttnMaskType.causal
+        ):
+            raise ValueError("Routed absorbed MLA requires causal packed THD self-attention.")
+        if get_pg_size(resolve_cp_group(self.pg_collection.cp, packed_seq_params)) > 1:
+            raise NotImplementedError("Routed absorbed MLA requires context parallel size 1.")
+        if not all(
+            callable(getattr(projection, name, None))
+            for name in ("absorbed_k_delta", "absorbed_v_delta")
+        ):
+            raise TypeError(
+                "Routed projections must implement absorbed_k_delta and absorbed_v_delta."
+            )
+        q_offsets, kv_offsets = get_packed_qk_cu_seqlens(packed_seq_params)
+        if (
+            not isinstance(ids, torch.Tensor)
+            or ids.ndim != 1
+            or ids.numel() == 0
+            or ids.numel() != q_offsets.numel() - 1
+            or ids.dtype not in (torch.int32, torch.int64)
+        ):
+            raise ValueError("Expected one integer adapter ID per packed sequence.")
+        if q_offsets is not kv_offsets:
+            if q_offsets.shape != kv_offsets.shape:
+                raise ValueError("Routed MLA requires matching Q and KV boundaries.")
+            torch._assert_async((q_offsets == kv_offsets).all(), "Mismatched Q and KV boundaries")
+        tokens = hidden_states.size(0)
+        if self.config.sequence_parallel:
+            tokens *= self.config.tensor_model_parallel_size
+        # Only interior boundaries change the slot. Trailing padding uses the last
+        # slot and repeated boundaries (empty documents) are skipped.
+        positions = torch.arange(tokens, device=hidden_states.device, dtype=q_offsets.dtype)
+        sequence_ids = torch.searchsorted(
+            q_offsets[1:-1].to(positions.device), positions, right=True
+        )
+        return ids.to(positions.device).index_select(0, sequence_ids)
+
     def get_query_key_value_tensors(
         self,
         hidden_states,
@@ -449,10 +505,13 @@ class AbsorbedMLASelfAttention(Attention):
         inference_context=None,
         *,
         inference_params=None,
+        _adapter_ids=None,
     ):
         """
         Derives absorbed q, compressed q, and compressed kv tensors from `hidden_states`.
         """
+        if _adapter_ids is None:
+            _adapter_ids = self._packed_adapter_ids(hidden_states, packed_seq_params)
         # s = sequence length, b = batch size, h = hidden size
         assert (
             hidden_states.ndim == 3
@@ -618,13 +677,27 @@ class AbsorbedMLASelfAttention(Attention):
             # [num_tokens, kv_lora_rank] -> [num_tokens, 1, kv_lora_rank]
             kv_compressed = torch.unsqueeze(kv_compressed, -2)
 
+            if _adapter_ids is not None:
+                ensure_params_ready(self.linear_kv_up_proj.parameters())
             k_up_weight, _ = self._get_kv_up_weights()
 
+            if self.use_rope:
+                q_no_pe, q_pos_emb = torch.split(
+                    q, [self.config.qk_head_dim, self.config.qk_pos_emb_head_dim], dim=-1
+                )
+            else:
+                q_no_pe = q
+            q_absorbed = torch.einsum("...nd,ndk->...nk", q_no_pe, k_up_weight)
+            if _adapter_ids is not None:
+                delta = self.linear_kv_up_proj.absorbed_k_delta(q_no_pe, _adapter_ids)
+                if delta.shape != q_absorbed.shape:
+                    raise ValueError("Unexpected absorbed K delta shape.")
+                q_absorbed = q_absorbed + delta.to(q_absorbed.dtype)
+            q_absorbed = q_absorbed.contiguous()
+            assert q_absorbed.shape[:-1] == q.shape[:-1]
+            assert q_absorbed.size(-1) == self.config.kv_lora_rank
+
             if not self.use_rope:
-                q_absorbed = torch.einsum("...nd,ndk->...nk", q, k_up_weight)
-                q_absorbed = q_absorbed.contiguous()
-                assert q_absorbed.size(-1) == self.config.kv_lora_rank
-                assert q_absorbed.is_contiguous()
                 assert kv_compressed.is_contiguous()
                 # CheckpointWithoutOutput discards output storage; do not alias its saved input.
                 return q_absorbed, kv_compressed.clone()
@@ -633,20 +706,6 @@ class AbsorbedMLASelfAttention(Attention):
             k_pos_emb = torch.unsqueeze(k_pos_emb, -2)
 
             if self.config.apply_rope_fusion:
-                # q_no_pe: [num_tokens, n, qk_head_dim]
-                # q_pos_emb: [num_tokens, n, qk_pos_emb_head_dim]
-                q_no_pe, q_pos_emb = torch.split(
-                    q, [self.config.qk_head_dim, self.config.qk_pos_emb_head_dim], dim=-1
-                )
-
-                # Absorb k_up_weight into q_no_pe
-                # q_absorbed: [num_tokens, n, kv_lora_rank]
-                q_absorbed = torch.einsum("...nd,ndk->...nk", q_no_pe, k_up_weight)
-                q_absorbed = q_absorbed.contiguous()
-                assert q_absorbed.ndim == q.ndim
-                assert q_absorbed.shape[:-1] == q.shape[:-1]
-                assert q_absorbed.size(-1) == self.config.kv_lora_rank
-
                 # q_absorbed: [num_tokens, n, (kv_lora_rank + qk_pos_emb_head_dim)]
                 q_absorbed = torch.cat([q_absorbed, q_pos_emb], dim=-1)
                 # kv_compressed: [num_tokens, 1, (kv_lora_rank + qk_pos_emb_head_dim)]
@@ -691,20 +750,6 @@ class AbsorbedMLASelfAttention(Attention):
                     # the sequence length on this CP rank, but we need the full rotary_pos_emb
                     # to cover the full sequence, so we do not shorten it here.
                     rotary_pos_emb = rotary_pos_emb[0:q_len]
-
-                # q_no_pe: [num_tokens, n, qk_head_dim]
-                # q_pos_emb: [num_tokens, n, qk_pos_emb_head_dim]
-                q_no_pe, q_pos_emb = torch.split(
-                    q, [self.config.qk_head_dim, self.config.qk_pos_emb_head_dim], dim=-1
-                )
-
-                # Absorb k_up_weight into q_no_pe
-                # q_absorbed: [num_tokens, n, kv_lora_rank]
-                q_absorbed = torch.einsum("...nd,ndk->...nk", q_no_pe, k_up_weight)
-                q_absorbed = q_absorbed.contiguous()
-                assert q_absorbed.ndim == q.ndim
-                assert q_absorbed.shape[:-1] == q.shape[:-1]
-                assert q_absorbed.size(-1) == self.config.kv_lora_rank
 
                 # Apply RoPE to q_pos_emb: [num_tokens, n, qk_pos_emb_head_dim]
                 q_pos_emb = apply_rotary_pos_emb(
@@ -829,6 +874,7 @@ class AbsorbedMLASelfAttention(Attention):
         position_ids=None,
         attn_mask_type=None,
         packed_seq_params=None,
+        return_latent=False,
     ):
         """Forward method with selective activation checkpointing."""
 
@@ -849,6 +895,7 @@ class AbsorbedMLASelfAttention(Attention):
                 x=hidden_states,
                 qr=q_compressed,
                 up_v_weight=up_v_weight,
+                **({"return_latent": True} if return_latent else {}),
                 position_ids=position_ids,
                 attn_mask_type=attn_mask_type,
                 packed_seq_params=packed_seq_params,
@@ -906,14 +953,26 @@ class AbsorbedMLASelfAttention(Attention):
         # =====================
         # Query, Key, and Value
         # =====================
+        adapter_ids = self._packed_adapter_ids(hidden_states, packed_seq_params)
+        consumes_v = getattr(self.core_attention, "consumes_absorbed_v_up_projection", False)
+        return_latent = adapter_ids is not None and consumes_v
+        if return_latent and not getattr(
+            self.core_attention, "supports_absorbed_latent_output", False
+        ):
+            raise NotImplementedError("Routed V projection requires latent attention output.")
         q_absorbed, kv_compressed, q_compressed = self.get_query_key_value_tensors(
-            hidden_states, key_value_states, packed_seq_params, inference_context=inference_context
+            hidden_states,
+            key_value_states,
+            packed_seq_params,
+            inference_context=inference_context,
+            **({"_adapter_ids": adapter_ids} if adapter_ids is not None else {}),
         )
 
         assert q_absorbed.is_contiguous()
         assert q_compressed.is_contiguous()
         assert kv_compressed.is_contiguous()
         v_up_weight = self._get_v_up_weight()
+        core_v_weight = None if return_latent else v_up_weight
 
         # ==================================
         # Core attention computation
@@ -925,7 +984,8 @@ class AbsorbedMLASelfAttention(Attention):
                 hidden_states,
                 q_compressed,
                 attention_mask,
-                v_up_weight,
+                core_v_weight,
+                return_latent=return_latent,
                 position_ids=position_ids,
                 packed_seq_params=packed_seq_params,
             )
@@ -937,7 +997,8 @@ class AbsorbedMLASelfAttention(Attention):
                 attention_mask=attention_mask,
                 x=hidden_states,
                 qr=q_compressed,
-                up_v_weight=v_up_weight,
+                up_v_weight=core_v_weight,
+                **({"return_latent": True} if return_latent else {}),
                 position_ids=position_ids,
                 packed_seq_params=packed_seq_params,
                 attn_mask_type=self.attn_mask_type,
@@ -946,30 +1007,35 @@ class AbsorbedMLASelfAttention(Attention):
         # ==================================
         # Apply V up projection
         # ==================================
-        core_consumed_v_up_projection = getattr(
-            self.core_attention, "consumes_absorbed_v_up_projection", False
-        )
+        latent = core_attn_out
         core_attn_out = _apply_absorbed_v_up_projection(
             core_attn_out,
             v_up_weight,
             self.num_attention_heads_per_partition,
             self.config.kv_lora_rank,
             self.config.v_head_dim,
-            core_consumed_v_up_projection,
+            consumes_v and not return_latent,
         )
+        if adapter_ids is not None:
+            latent = latent.reshape(
+                -1, self.num_attention_heads_per_partition, self.config.kv_lora_rank
+            )
+            delta = self.linear_kv_up_proj.absorbed_v_delta(latent, adapter_ids)
+            if delta.shape != (*latent.shape[:-1], self.config.v_head_dim):
+                raise ValueError("Unexpected absorbed V delta shape.")
+            core_attn_out = core_attn_out + delta.reshape_as(core_attn_out).to(core_attn_out.dtype)
 
         core_attn_out = _restore_packed_thd_batch_dim(
             core_attn_out, hidden_states, packed_seq_params
         )
 
         assert core_attn_out.ndim == hidden_states.ndim
-        assert core_attn_out.shape[0] == (
-            hidden_states.shape[0] * self.config.tensor_model_parallel_size
-        ), (
-            f"{core_attn_out.shape[0]} != "
-            f"{hidden_states.shape[0]} * "
-            f"{self.config.tensor_model_parallel_size}"
-        )
+        expected_rows = hidden_states.shape[0]
+        if self.config.sequence_parallel:
+            expected_rows *= self.config.tensor_model_parallel_size
+        assert (
+            core_attn_out.shape[0] == expected_rows
+        ), f"{core_attn_out.shape[0]} != {expected_rows}"
         assert core_attn_out.shape[1:-1] == hidden_states.shape[1:-1]
         assert core_attn_out.size(-1) == (
             self.config.v_head_dim * self.num_attention_heads_per_partition

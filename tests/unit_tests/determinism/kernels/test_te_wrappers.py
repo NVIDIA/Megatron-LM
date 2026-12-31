@@ -582,12 +582,13 @@ class TestTEWrappers:
     @pytest.mark.parametrize(
         "backend", ["te", "torch"], ids=["te-general-gemm", "torch-mm-fallback"]
     )
-    def test_dsa_indexer_fp32_weights_projection_replays_fwd_bwd(self, backend):
-        """Projection outputs and gradients must be independent of the forward's carrier."""
+    @pytest.mark.parametrize("shape", [(4096, 2), (256, 1)], ids=["batched", "packed"])
+    def test_dsa_indexer_fp32_weights_projection_replays_fwd_bwd(self, backend, shape):
+        """Replay both batched and singleton-batch packed DSA indexer projections."""
         seeded()
-        x = torch.randn(4096, 2, 512, device="cuda", dtype=torch.bfloat16, requires_grad=True)
+        x = torch.randn(*shape, 512, device="cuda", dtype=torch.bfloat16, requires_grad=True)
         weight = torch.randn(64, 512, device="cuda", dtype=torch.bfloat16, requires_grad=True)
-        grad_output = torch.randn(4096, 2, 64, device="cuda", dtype=torch.float32)
+        grad_output = torch.randn(*shape, 64, device="cuda", dtype=torch.float32)
         linear = SimpleNamespace()
 
         te_gemm_supported = False
