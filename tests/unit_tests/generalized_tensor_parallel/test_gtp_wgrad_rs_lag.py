@@ -19,6 +19,7 @@ from megatron.core.tensor_parallel.gtp_symmetric_memory import (
     deregister_and_clear_gtp_symm_pools,
     register_gtp_symm_pool,
 )
+from megatron.core.transformer.transformer_config import TransformerConfig
 from tests.unit_tests.generalized_tensor_parallel.gtp_test_utils import (  # noqa: F401
     _torchrun_dist_init,
     reset_gtp_globals,
@@ -323,7 +324,10 @@ def test_full_iteration_schedule_drains_gtp_rs_once_at_no_sync_exit(monkeypatch)
     def finalize_grads(*_args, **_kwargs):
         gtp.wait_for_gtp_grad_reduction_on_current_stream()
 
-    config = ModelParallelConfig(
+    config = TransformerConfig(
+        num_layers=1,
+        hidden_size=64,
+        num_attention_heads=1,
         gtp_weight_remat_size=max(2, world_size),
         no_sync_func=fake_no_sync,
         finalize_model_grads_func=finalize_grads,
@@ -447,7 +451,10 @@ def test_pipeline_schedule_drains_gtp_rs_before_explicit_grad_sync(monkeypatch):
     def fake_no_sync():
         yield
 
-    config = ModelParallelConfig(
+    config = TransformerConfig(
+        num_layers=2,
+        hidden_size=64,
+        num_attention_heads=1,
         pipeline_model_parallel_size=2,
         pipeline_dtype=torch.bfloat16,
         gtp_weight_remat_size=max(2, world_size),
