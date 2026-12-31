@@ -282,31 +282,134 @@ def native_fused_add_3(a: Tensor, b: Tensor, c: Tensor) -> Tensor:
     return a + b + c
 
 
+#: Attribute of the residual alias returned by ``HyperConnectionModule.forward``
+#: that carries the alias's ``MHCStreamGradSink`` to ``fused_h_res_h_post_bda``.
+#: Any transformation in between (detach, clone, a CUDA Graph static buffer)
+#: produces a new tensor without it, and the BDA then returns its residual
+#: gradient through autograd as usual, which is always correct.
+MHC_GRAD_SINK_ATTR = "_mhc_stream_grad_sink"
+
+
+class MHCStreamGradSink:
+    """Shared dX buffer for the residual-stream aliases of one mHC forward call.
+
+    ``BroadcastTensorFused`` splits the n-stream input X into three autograd
+    aliases (mappings, aggregate, residual). Without a sink, each consumer's
+    backward writes its own full-size dX and ``BroadcastTensorFused`` sums the
+    three (3 reads + 1 write of X-sized tensors). With a sink, the first
+    sink-aware consumer backward to run stores its dX here, every later one
+    accumulates into that buffer inside its kernel, and each returns None to
+    autograd; ``BroadcastTensorFused`` then returns the buffer, adding any
+    gradient that still arrived through autograd.
+
+    Correctness does not depend on backward order: each producer decides on the
+    host, when its backward runs, whether it writes or accumulates. A consumer
+    that cannot accumulate in place (torch fallbacks, the dropout BDA path)
+    returns its gradient through autograd as usual. Autograd runs
+    ``BroadcastTensorFused.backward`` only after all three consumer edges are
+    done, so every write lands before ``take()``.
+
+    The sink holds no forward tensors (only the gradient buffer, during
+    backward), so activation offloading and recompute never see it; recompute
+    regions capture it in their closures and re-run with the same object. Under
+    CUDA Graph capture the write/accumulate decisions are made once at capture
+    time, which matches every replay because the backward order is static. A
+    sink must be created per forward call because micro-batches interleave.
+    """
+
+    __slots__ = ("_shape", "_dtype", "_device", "_buf", "_stream")
+
+    def __init__(self, like: Tensor) -> None:
+        self._shape = like.shape
+        self._dtype = like.dtype
+        self._device = like.device
+        self._buf: Optional[Tensor] = None
+        self._stream = None
+
+    def accepts(self, grad_like: Tensor) -> bool:
+        """Whether a gradient shaped like ``grad_like`` can live in this sink."""
+        return (
+            grad_like.dtype == self._dtype
+            and grad_like.device == self._device
+            and grad_like.numel() == self._shape.numel()
+        )
+
+    def claim(self, shape) -> Optional[Tensor]:
+        """Return the buffer viewed as ``shape`` to accumulate into, or None to write first."""
+        if self._buf is None:
+            return None
+        self._wait_for_last_writer()
+        return self._buf.view(shape)
+
+    def publish(self, grad: Tensor) -> None:
+        """Record the buffer a producer wrote (first write) or accumulated into."""
+        grad = grad.view(self._shape)
+        if self._buf is not None and grad.data_ptr() != self._buf.data_ptr():
+            raise RuntimeError(
+                "mHC gradient sink: a producer returned a new buffer instead of "
+                "accumulating into the claimed one"
+            )
+        self._buf = grad
+        self._stream = torch.cuda.current_stream(grad.device)
+
+    def take(self) -> Optional[Tensor]:
+        """Hand the accumulated dX to the caller and reset the sink."""
+        buf = self._buf
+        if buf is None:
+            return None
+        self._wait_for_last_writer()
+        self._buf = self._stream = None
+        return buf
+
+    def _wait_for_last_writer(self) -> None:
+        # Consumers can run their backward on different streams; autograd only
+        # orders the gradients it routes itself, so order the shared buffer here.
+        current = torch.cuda.current_stream(self._buf.device)
+        if self._stream is not None and current != self._stream:
+            current.wait_stream(self._stream)
+            self._buf.record_stream(current)
+
+
 class BroadcastTensorFused(torch.autograd.Function):
     """Split one tensor into 3 autograd-graph children sharing the same storage.
 
     During backward the three incoming gradients are summed with a caller-
     supplied fused-add function (cuTile or torch.compile fallback) instead of
-    PyTorch's default sequential accumulation.
+    PyTorch's default sequential accumulation. With an ``MHCStreamGradSink``,
+    the consumers accumulate their gradients into one buffer themselves and the
+    sum disappears (see ``MHCStreamGradSink``).
     """
 
     @staticmethod
-    def forward(ctx, x, fused_add_3_fn):
+    def forward(ctx, x, fused_add_3_fn, grad_sink=None):
         """Return three view aliases and save the fused gradient combiner."""
         ctx.fused_add_3_fn = fused_add_3_fn
+        ctx.grad_sink = grad_sink
+        # Sink-aware consumers return None for their alias. Without this,
+        # autograd would materialize a full-size zero tensor for each of them.
+        ctx.set_materialize_grads(False)
         return x.view_as(x), x.view_as(x), x.view_as(x)
 
     @staticmethod
     def backward(ctx, grad1, grad2, grad3):
         """Combine gradients from the three broadcast aliases."""
         grads = [g for g in (grad1, grad2, grad3) if g is not None]
+        sink_grad = ctx.grad_sink.take() if ctx.grad_sink is not None else None
+        if sink_grad is not None:
+            if len(grads) == 2:
+                # Two consumers fell back to autograd: one fused 3-way pass is
+                # cheaper than two in-place adds.
+                return ctx.fused_add_3_fn(sink_grad, *grads), None, None
+            for grad in grads:
+                sink_grad.add_(grad)
+            return sink_grad, None, None
         if len(grads) == 0:
-            return None, None
+            return None, None, None
         if len(grads) == 1:
-            return grads[0], None
+            return grads[0], None, None
         if len(grads) == 2:
-            return grads[0] + grads[1], None
-        return ctx.fused_add_3_fn(grad1, grad2, grad3), None
+            return grads[0] + grads[1], None, None
+        return ctx.fused_add_3_fn(grad1, grad2, grad3), None, None
 
 
 @torch.compile
@@ -398,6 +501,9 @@ class HyperConnectionModule(MegatronModule):
         # Full recompute forwards run under no_grad and replay with gradients. Use the
         # same FP32 arithmetic in both passes; compiling only one changes norm reductions.
         self._proj_rms_op = partial(_proj_rms_impl, eps_inside_sqrt=config.mhc_norm_eps_inside_sqrt)
+        # Whether the three residual-stream consumers share one dX buffer
+        # (MHCStreamGradSink). Only the fused ops accept a sink.
+        self._use_grad_sink = False
 
         if config.use_fused_mhc:
             if config.mhc_norm_eps_inside_sqrt or config.mhc_keep_mappings_in_fp32:
@@ -409,15 +515,24 @@ class HyperConnectionModule(MegatronModule):
                 fused_proj_rms_compute_h,
                 fused_sinkhorn,
                 log_fused_mhc_backend_once,
+                mhc_grad_sink_enabled,
             )
 
             backend = config.mhc_fused_backend
             log_fused_mhc_backend_once(backend)
-            self._sinkhorn_op = partial(fused_sinkhorn, backend=backend)
+            self._use_grad_sink = mhc_grad_sink_enabled()
+            deterministic = getattr(config, "deterministic_mode", False)
+            self._sinkhorn_op = partial(
+                fused_sinkhorn, backend=backend, deterministic=deterministic
+            )
             self._h_aggregate_op = partial(fused_h_aggregate, backend=backend)
             self._h_aggregate_into_op = partial(fused_h_aggregate_into, backend=backend)
-            self._h_post_bda_op = partial(fused_h_post_bda, backend=backend)
-            self._proj_rms_compute_h_op = partial(fused_proj_rms_compute_h, backend=backend)
+            self._h_post_bda_op = partial(
+                fused_h_post_bda, backend=backend, deterministic=deterministic
+            )
+            self._proj_rms_compute_h_op = partial(
+                fused_proj_rms_compute_h, backend=backend, deterministic=deterministic
+            )
         else:
             self._sinkhorn_op = native_sinkhorn
             self._h_aggregate_op = native_h_aggregate
@@ -506,7 +621,9 @@ class HyperConnectionModule(MegatronModule):
         return h_pre, h_post, h_res
 
     @nvtx_decorator(message="HyperConnection::compute_mappings")
-    def compute_mappings(self, x: Tensor) -> Tuple[Tensor, Tensor, Tensor]:
+    def compute_mappings(
+        self, x: Tensor, grad_sink: Optional[MHCStreamGradSink] = None
+    ) -> Tuple[Tensor, Tensor, Tensor]:
         """
         Compute mHC mappings from input hidden states.
 
@@ -514,6 +631,7 @@ class HyperConnectionModule(MegatronModule):
 
         Args:
             x: [s, b, n*C] - n-stream hidden states
+            grad_sink: Optional shared dX buffer of ``x`` (fused path only).
 
         Returns:
             h_pre: [s, b, n] - aggregation weights (sigmoid activated)
@@ -521,12 +639,21 @@ class HyperConnectionModule(MegatronModule):
             h_res: [s, b, n, n] - residual mixing matrix (doubly stochastic)
         """
         s, b, _ = x.shape
+        # The mixing weights are bounded (sigmoid outputs / doubly stochastic
+        # matrix), so after the FP32 computation they are safe to apply to the
+        # streams in the activation dtype unless FP32 mappings are requested
+        # (mhc_keep_mappings_in_fp32 is rejected on the fused path).
+        dtype = torch.float32 if self.config.mhc_keep_mappings_in_fp32 else x.dtype
 
         if self._proj_rms_compute_h_op is not None:
-            # Fused path: proj_rms + compute_h in one kernel launch sequence
+            # Fused path: proj_rms + compute_h in one kernel launch sequence.
+            # The fused kernels round their fp32 results straight to the
+            # activation dtype (bit-identical to a cast), so the `.to(dtype)`
+            # below is a no-op and no cast kernels run in forward or backward.
             x_2d = x.reshape(s * b, self.n * self.hidden_size)
             # The fused kernel reads mapping_proj.weight without calling mapping_proj.
             ensure_params_ready([self.mapping_proj.weight])
+            sink_kwargs = {} if grad_sink is None else {"grad_sink": grad_sink}
             with torch.cuda.nvtx.range("HyperConnection::fused_proj_rms_compute_h"):
                 h_pre, h_post, h_res, _ = self._proj_rms_compute_h_op(
                     x_2d,
@@ -538,10 +665,15 @@ class HyperConnectionModule(MegatronModule):
                     self.n,
                     self.norm_eps,
                     self.compute_h_eps,
+                    out_dtype=dtype,
+                    **sink_kwargs,
                 )
             h_pre = h_pre.view(s, b, self.n)
             h_post = h_post.view(s, b, self.n)
             h_res = h_res.view(s, b, self.n, self.n)
+            h_res = self._sinkhorn_op(
+                h_res, self.sinkhorn_iterations, self.sinkhorn_eps, out_dtype=dtype
+            )  # [s, b, n, n]
         else:
             # Native path: separate proj_rms + _compute_h
             with torch.cuda.nvtx.range("HyperConnection::projection_and_get_norm"):
@@ -549,12 +681,10 @@ class HyperConnectionModule(MegatronModule):
             with torch.cuda.nvtx.range("HyperConnection::compute_h"):
                 h_pre, h_post, h_res = self._compute_h(proj, r)
             h_res = h_res.view(s, b, self.n, self.n)
+            h_res = self._sinkhorn_op(
+                h_res, self.sinkhorn_iterations, self.sinkhorn_eps
+            )  # [s, b, n, n]
 
-        h_res = self._sinkhorn_op(
-            h_res, self.sinkhorn_iterations, self.sinkhorn_eps
-        )  # [s, b, n, n]
-
-        dtype = torch.float32 if self.config.mhc_keep_mappings_in_fp32 else x.dtype
         return h_pre.to(dtype), h_post.to(dtype), h_res.to(dtype)
 
     # dynamic=True handles the hybrid mHC variable-shape path (was blanket-disabled)
@@ -641,13 +771,21 @@ class HyperConnectionModule(MegatronModule):
 
         return x_out, bias_out
 
-    def aggregate(self, x: Tensor, h_pre: Tensor, out: Optional[Tensor] = None) -> Tensor:
+    def aggregate(
+        self,
+        x: Tensor,
+        h_pre: Tensor,
+        out: Optional[Tensor] = None,
+        grad_sink: Optional[MHCStreamGradSink] = None,
+    ) -> Tensor:
         """
         Aggregate n-stream to 1-stream.
 
         Args:
             x: [s, b, n*C] - n-stream hidden states
             h_pre: [s, b, n] - aggregation weights
+            out: Optional caller-owned output.
+            grad_sink: Optional shared dX buffer of ``x`` (fused path only).
 
         Returns:
             aggregated: [s, b, C] - single stream hidden states
@@ -655,9 +793,10 @@ class HyperConnectionModule(MegatronModule):
         s, b, _ = x.shape
         C = self.hidden_size
         x_streams = x.view(s, b, self.n, C)
+        sink_kwargs = {} if grad_sink is None else {"grad_sink": grad_sink}
         if out is None:
-            return self._h_aggregate_op(x_streams, h_pre)
-        return self._h_aggregate_into_op(x_streams, h_pre, out)
+            return self._h_aggregate_op(x_streams, h_pre, **sink_kwargs)
+        return self._h_aggregate_into_op(x_streams, h_pre, out, **sink_kwargs)
 
     # dynamic=True handles the hybrid mHC variable-shape path (was blanket-disabled)
     @torch.compile
@@ -702,6 +841,9 @@ class HyperConnectionModule(MegatronModule):
         children so that gradient accumulation from the 3 consumers
         (compute_mappings, aggregate, fused_h_res_h_post_bda) is handled by a
         single fused add instead of PyTorch's default sequential accumulation.
+        With the fused kernels, the consumers instead accumulate into one shared
+        dX buffer in their backward kernels (``MHCStreamGradSink``), which the
+        returned ``residual`` carries to ``fused_h_res_h_post_bda``.
 
         Args:
             hidden_states: [s, b, n*C] - n-stream hidden states
@@ -752,18 +894,37 @@ class HyperConnectionModule(MegatronModule):
             residual: [s, b, n*C] - residual view for fused_h_res_h_post_bda
         """
         # Split into 3 views to avoid extra grad accumulations in backward
+        grad_sink = self._new_grad_sink(hidden_states)
         hs_for_mappings, hs_for_aggregate, hs_for_residual = BroadcastTensorFused.apply(
-            hidden_states, self._fused_add_3_op
+            hidden_states, self._fused_add_3_op, grad_sink
         )
 
         # Compute mappings
-        h_pre, h_post, h_res = self.compute_mappings(hs_for_mappings)
+        h_pre, h_post, h_res = self.compute_mappings(hs_for_mappings, grad_sink=grad_sink)
 
         # Aggregate for layer input
         with torch.cuda.nvtx.range("HyperConnection::aggregate"):
-            aggregated = self.aggregate(hs_for_aggregate, h_pre)
+            aggregated = self.aggregate(hs_for_aggregate, h_pre, grad_sink=grad_sink)
 
+        self._attach_grad_sink(hs_for_residual, grad_sink)
         return aggregated, h_res, h_post, hs_for_residual
+
+    def _new_grad_sink(self, hidden_states: Tensor) -> Optional[MHCStreamGradSink]:
+        """Create the per-call shared dX buffer when the fused consumers can use it."""
+        if not (
+            self._use_grad_sink
+            and torch.is_grad_enabled()
+            and hidden_states.requires_grad
+            and hidden_states.is_cuda
+        ):
+            return None
+        return MHCStreamGradSink(hidden_states)
+
+    @staticmethod
+    def _attach_grad_sink(residual: Tensor, grad_sink: Optional[MHCStreamGradSink]) -> None:
+        """Let ``fused_h_res_h_post_bda`` find the sink of this exact residual alias."""
+        if grad_sink is not None:
+            setattr(residual, MHC_GRAD_SINK_ATTR, grad_sink)
 
     def _forward_with_checkpoint(
         self,
@@ -799,29 +960,39 @@ class HyperConnectionModule(MegatronModule):
         checkpoint_fn = _resolve_mhc_checkpoint(manager, checkpoint_fn, output_slot=output_slot)
 
         # Split into 3 views to avoid extra grad accumulations in backward
+        grad_sink = self._new_grad_sink(hidden_states)
         hs_for_mappings, hs_for_aggregate, hs_for_residual = BroadcastTensorFused.apply(
-            hidden_states, self._fused_add_3_op
+            hidden_states, self._fused_add_3_op, grad_sink
         )
 
-        h_pre, h_post, h_res = self.compute_mappings(hs_for_mappings)
+        h_pre, h_post, h_res = self.compute_mappings(hs_for_mappings, grad_sink=grad_sink)
 
+        # The recompute re-runs this closure, so the rebuilt aggregate backward
+        # sees the same sink as the forward call.
         def aggregate_function(x, h):
             # Both forward and recompute must populate the graph's captured input address.
             # Read writer per call so each invocation gets a fresh detached view.
             out = output_slot.writer
             if out.dtype == x.dtype:
-                return self.aggregate(x, h, out=out)
+                return self.aggregate(x, h, out=out, grad_sink=grad_sink)
 
             # FP32 residual streams can feed a lower-precision attention graph.
             # Preserve the aggregation precision and checkpoint the cast/copy too,
             # so recompute restores the captured bytes before attention backward.
-            return out.copy_(self.aggregate(x, h))
+            return out.copy_(self.aggregate(x, h, grad_sink=grad_sink))
 
         # Checkpoint aggregate - auto-registers to manager. Without an output slot, pass the
-        # bound aggregate so a caller-supplied checkpoint_fn receives the owner method.
-        aggregate_fn = self.aggregate if output_slot is None else aggregate_function
+        # bound aggregate so a caller-supplied checkpoint_fn receives the owner method; with
+        # a sink, bind it so the recompute's rebuilt aggregate backward writes the same sink.
+        if output_slot is not None:
+            aggregate_fn = aggregate_function
+        elif grad_sink is not None:
+            aggregate_fn = partial(self.aggregate, grad_sink=grad_sink)
+        else:
+            aggregate_fn = self.aggregate
         aggregated = checkpoint_fn(aggregate_fn, hs_for_aggregate, h_pre)
 
+        self._attach_grad_sink(hs_for_residual, grad_sink)
         return aggregated, h_res, h_post, hs_for_residual
 
     # ==================== Block-level utilities ====================
@@ -912,6 +1083,11 @@ class HyperConnectionModule(MegatronModule):
         Returns:
             output: [s, b, n*C] - final output after all operations
         """
+        # Set by forward() on the residual alias it returned; absent for any
+        # other tensor, in which case the residual gradient goes through autograd.
+        grad_sink = (
+            getattr(original_residual, MHC_GRAD_SINK_ATTR, None) if self._use_grad_sink else None
+        )
         if manager is not None or checkpoint_fn is not None:
             return self._fused_h_res_h_post_bda_with_checkpoint(
                 h_res,
@@ -923,6 +1099,7 @@ class HyperConnectionModule(MegatronModule):
                 fused,
                 manager,
                 checkpoint_fn=checkpoint_fn,
+                grad_sink=grad_sink,
             )
         else:
             return self._fused_h_res_h_post_bda_native(
@@ -933,6 +1110,7 @@ class HyperConnectionModule(MegatronModule):
                 dropout_prob,
                 training,
                 fused,
+                grad_sink=grad_sink,
             )
 
     def _fused_h_res_h_post_bda_native(
@@ -944,6 +1122,7 @@ class HyperConnectionModule(MegatronModule):
         dropout_prob: float,
         training: bool,
         fused: bool,
+        grad_sink: Optional[MHCStreamGradSink] = None,
     ) -> Tensor:
         """Run the shared write arithmetic eagerly."""
         x, bias = layer_output_with_bias
@@ -956,6 +1135,7 @@ class HyperConnectionModule(MegatronModule):
             dropout_prob=dropout_prob,
             training=training,
             fused=fused,
+            grad_sink=grad_sink,
         )
 
     def _compute_write(
@@ -969,6 +1149,7 @@ class HyperConnectionModule(MegatronModule):
         dropout_prob: float,
         training: bool,
         fused: bool,
+        grad_sink: Optional[MHCStreamGradSink] = None,
     ) -> Tensor:
         """
         Compute the residual update for eager execution and checkpoint replay.
@@ -986,6 +1167,8 @@ class HyperConnectionModule(MegatronModule):
             dropout_prob: Dropout probability
             training: Whether in training mode
             fused: Whether to use fused BDA implementation
+            grad_sink: Optional shared dX buffer of ``original_residual``; only
+                the fused no-dropout kernel uses it.
 
         Returns:
             output: [s, b, n*C] - final output
@@ -995,7 +1178,8 @@ class HyperConnectionModule(MegatronModule):
             n = self.n
             C = self.hidden_size
             orig_reshaped = original_residual.view(s, b, n, C)
-            output = self._h_post_bda_op(h_res, orig_reshaped, h_post, x, bias)
+            sink_kwargs = {} if grad_sink is None else {"grad_sink": grad_sink}
+            output = self._h_post_bda_op(h_res, orig_reshaped, h_post, x, bias, **sink_kwargs)
             return output.view(s, b, n * C)
 
         from megatron.core.fusions.fused_bias_dropout import get_bias_dropout_add
@@ -1023,6 +1207,7 @@ class HyperConnectionModule(MegatronModule):
         manager: Optional['MHCCheckpointManager'] = None,
         *,
         checkpoint_fn: Callable[..., Tensor] | None = None,
+        grad_sink: Optional[MHCStreamGradSink] = None,
     ) -> Tensor:
         """
         Checkpointed variant of _fused_h_res_h_post_bda_native.
@@ -1042,6 +1227,8 @@ class HyperConnectionModule(MegatronModule):
             fused: Whether to use fused BDA implementation
             manager: Optional MHCCheckpointManager for checkpoint management
             checkpoint_fn: Checkpoint callable, mutually exclusive with manager.
+            grad_sink: Optional shared dX buffer of ``original_residual``; only
+                the fused no-dropout kernel uses it.
 
         Returns:
             output: [s, b, n*C] - final output
@@ -1049,8 +1236,17 @@ class HyperConnectionModule(MegatronModule):
         checkpoint_fn = _resolve_mhc_checkpoint(manager, checkpoint_fn)
 
         x, bias = layer_output_with_bias
+        # Bound for replay, so the recomputed BDA backward writes the same sink as the
+        # forward call.
+        sink_kwargs = {} if grad_sink is None else {"grad_sink": grad_sink}
         return checkpoint_fn(
-            partial(self._compute_write, dropout_prob=dropout_prob, training=training, fused=fused),
+            partial(
+                self._compute_write,
+                dropout_prob=dropout_prob,
+                training=training,
+                fused=fused,
+                **sink_kwargs,
+            ),
             h_res,
             original_residual,
             h_post,
