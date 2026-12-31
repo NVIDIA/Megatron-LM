@@ -1,4 +1,6 @@
 # Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# Source https://github.com/inclusionAI/megatron-lm/commit/ff74d2a351b1ba02b7144eea28ce92e48d26d5fb
+# BSD-3-Clause, see LICENSE.
 
 """
 Absorbed Multi-Latent Attention implementation.
@@ -17,6 +19,7 @@ import inspect
 import math
 from contextlib import nullcontext
 from dataclasses import dataclass
+from types import ModuleType
 from typing import NoReturn, Optional, Union
 
 import torch
@@ -555,6 +558,8 @@ class AbsorbedMLASelfAttention(Attention):
             eps=self.config.attention_latent_norm_epsilon,
         )
 
+    _packed_ops: Optional[ModuleType] = None
+
     def get_query_key_value_tensors(
         self,
         hidden_states,
@@ -585,7 +590,14 @@ class AbsorbedMLASelfAttention(Attention):
         rotary_pos_cos = None
         rotary_pos_sin = None
         thd_packed_seq = packed_seq_params is not None and packed_seq_params.qkv_format == 'thd'
-        use_fused_rope = self.use_rope and should_use_fused_mla_rope(self.config)
+        packed_rope = (
+            self.use_rope
+            and self._packed_ops is not None
+            and self._packed_ops.can_fuse_packed_kpool_rope(
+                hidden_states, self.config, packed_seq_params, effective_cp_group
+            )
+        )
+        use_fused_rope = self.use_rope and (packed_rope or should_use_fused_mla_rope(self.config))
         if self.use_rope:
             rotary_seq_len = self.rotary_pos_emb.get_rotary_seq_len(
                 inference_context, None, hidden_states, self.config, packed_seq_params
@@ -746,7 +758,20 @@ class AbsorbedMLASelfAttention(Attention):
             # [num_tokens, qk_pos_emb_head_dim] -> [num_tokens, 1, qk_pos_emb_head_dim]
             k_pos_emb = torch.unsqueeze(k_pos_emb, -2)
 
-            if use_fused_rope:
+            if use_fused_rope and self._packed_ops is not None:
+                q_absorbed, kv_compressed = self._packed_ops.project_and_rotate(
+                    q,
+                    k_up_weight,
+                    kv_compressed,
+                    k_pos_emb,
+                    rotary_pos_cos,
+                    rotary_pos_sin,
+                    cu_seqlens_q,
+                    cu_seqlens_kv,
+                    effective_cp_group,
+                    packed_rope,
+                )
+            elif use_fused_rope:
                 # q_no_pe: [num_tokens, n, qk_head_dim]
                 # q_pos_emb: [num_tokens, n, qk_pos_emb_head_dim]
                 q_no_pe, q_pos_emb = torch.split(
