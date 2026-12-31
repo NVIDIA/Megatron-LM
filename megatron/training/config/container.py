@@ -1232,6 +1232,12 @@ class PretrainConfigContainer(ConfigContainerBase):
                 total_cp_ranks = transformer.context_parallel_size * (
                     data_parallel_size if scheduler == "default_dynamic_cp" else 1
                 )
+                if scheduler == "default_dynamic_cp":
+                    total_cp_ranks = (
+                        transformer.max_dynamic_context_parallel_size
+                        or transformer.dynamic_context_parallel_block_size
+                        or total_cp_ranks
+                    )
                 input_length = (
                     transformer.max_seq_length_per_sample or dataset.sequence_length
                     if self.data.is_sft()

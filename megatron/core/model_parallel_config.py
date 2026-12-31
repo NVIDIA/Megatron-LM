@@ -189,6 +189,19 @@ class ModelParallelConfig:
     min_dynamic_context_parallel_size: int = 1
     """Minimum CP group size used by dynamic context parallelism."""
 
+    max_dynamic_context_parallel_size: Optional[int] = None
+    """Maximum CP group size used by dynamic context parallelism. Bounds the runtime CP
+    groups that are created. Set it to the smallest size that holds the longest sample at
+    max_seqlen_per_dp_cp_rank tokens per rank. None allows a CP group over one scheduling
+    block, which is the full DPxCP domain unless dynamic_context_parallel_block_size is set."""
+
+    dynamic_context_parallel_block_size: Optional[int] = None
+    """Number of adjacent DPxCP ranks that dynamic context parallelism schedules together.
+    Each block packs the samples its own ranks loaded, in CP groups of at most the block, so
+    the schedule costs the same on every rank no matter how many blocks the job has. Meant
+    for data that gives every rank the same number of tokens per step. The longest sample
+    must fit one block. None schedules the full DPxCP domain as one block."""
+
     sequence_packing_scheduler: Optional[Literal['dp_balanced', 'default_dynamic_cp']] = None
     """
     Scheduler for sequence packing and dynamic context parallel.

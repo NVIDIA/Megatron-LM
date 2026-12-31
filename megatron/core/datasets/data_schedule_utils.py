@@ -1,5 +1,6 @@
 # Copyright (c) 2026, NVIDIA CORPORATION. All rights reserved.
 
+from bisect import bisect_right
 from math import lcm
 from typing import Dict, List, Optional, Sequence, Tuple, TypeVar
 
@@ -404,33 +405,15 @@ def create_data_iterator(
     return new_data_iterator
 
 
-def reroute_samples_to_dcp_ranks(
-    batch,
-    global_ids_this_rank,
-    global_id_seqlens,
-    sample_id_groups,
-    offsets,
-    dp_group,
-    dp_cp_group,
-    sample_keys=None,
-):
-    """
-    Reroutes the sub-samples to the correct rank after scheduling.
+def _prepare_reroute(batch, global_ids_this_rank, offsets, dp_group, sample_keys):
+    """Check this rank's loaded samples against the gathered layout.
 
-    Each CP lane gathers the samples from its DP group, then keeps only the
-    samples assigned to its DPxCP rank. Gathering within ``dp_group`` avoids
-    collecting the identical input held by every CP sibling and avoids the
-    fully connected P2P transport created by NCCL all-to-all.
-
-    The gather is issued one data key at a time to bound temporary memory to
-    one global field. Selected slices are cloned before the next key so the
-    full gather buffer can be released.
+    Returns the data keys to move, this rank's samples by global ID, and the
+    global ID offset of every DP rank.
 
     This is intentionally a text-only contract. Multimodal fields are rejected
     until their per-token, per-sample, or per-media routing layout is defined.
     """
-
-    dcp_rank = dp_cp_group.rank()
     dp_rank = dp_group.rank()
     dp_size = dp_group.size()
 
@@ -461,27 +444,40 @@ def reroute_samples_to_dcp_ranks(
     assert len(batch) == len(
         local_ids
     ), f"Local batch size {len(batch)} does not match sample-ID count {len(local_ids)}."
+    return data_keys, dict(zip(local_ids, batch)), offset_values
 
-    recv_ids = sorted(
-        {gid for sample_id_group in sample_id_groups for gid in sample_id_group[dcp_rank]}
-    )
-    recv_samples = {gid: {key: None for key in data_keys} for gid in recv_ids}
-    seq_len_by_gid = dict(global_id_seqlens)
+
+def _gather_samples(group, member_sample_ids, samples, seq_len_by_gid, data_keys, keep_ids):
+    """All-gather samples over ``group`` and keep those listed in ``keep_ids``.
+
+    ``member_sample_ids[m]`` lists, in transfer order, the global IDs that group
+    member ``m`` contributes; ``samples`` holds this rank's own contribution.
+
+    The gather is issued one data key at a time to bound temporary memory to
+    one field of the group's samples, every member padded to the busiest one.
+    Selected slices are cloned before the next key so the full gather buffer
+    can be released.
+    """
+    group_rank = group.rank()
+    group_size = group.size()
+    assert len(member_sample_ids) == group_size
+    recv_samples = {gid: {key: None for key in data_keys} for gid in keep_ids}
 
     def _build_layout(is_scalar):
         sample_numels = {
-            gid: 1 if is_scalar else int(seq_len_by_gid[gid]) for gid in range(offset_values[-1])
+            gid: 1 if is_scalar else int(seq_len_by_gid[gid])
+            for sample_ids in member_sample_ids
+            for gid in sample_ids
         }
         rank_numels = [
-            sum(sample_numels[gid] for gid in range(offset_values[rank], offset_values[rank + 1]))
-            for rank in range(dp_size)
+            sum(sample_numels[gid] for gid in sample_ids) for sample_ids in member_sample_ids
         ]
         max_rank_numel = max(rank_numels)
 
         sample_slices = {}
-        for source_rank in range(dp_size):
+        for source_rank, sample_ids in enumerate(member_sample_ids):
             cursor = source_rank * max_rank_numel
-            for gid in range(offset_values[source_rank], offset_values[source_rank + 1]):
+            for gid in sample_ids:
                 sample_numel = sample_numels[gid]
                 sample_slices[gid] = (cursor, sample_numel)
                 cursor += sample_numel
@@ -489,6 +485,7 @@ def reroute_samples_to_dcp_ranks(
         return rank_numels, max_rank_numel, sample_slices
 
     layouts = {False: _build_layout(is_scalar=False), True: _build_layout(is_scalar=True)}
+    batch = [samples[gid] for gid in member_sample_ids[group_rank]]
 
     for key in data_keys:
         rank_numels, max_rank_numel, sample_slices = layouts[key in _REROUTE_SCALAR_KEYS]
@@ -515,8 +512,8 @@ def reroute_samples_to_dcp_ranks(
             )
         )
         assert (
-            local_tensor.numel() == rank_numels[dp_rank]
-        ), f"Packed {key} has {local_tensor.numel()} elements, expected {rank_numels[dp_rank]}."
+            local_tensor.numel() == rank_numels[group_rank]
+        ), f"Packed {key} has {local_tensor.numel()} elements, expected {rank_numels[group_rank]}."
 
         if local_tensor.numel() < max_rank_numel:
             gather_input = local_tensor.new_zeros(max_rank_numel)
@@ -524,17 +521,99 @@ def reroute_samples_to_dcp_ranks(
         else:
             gather_input = local_tensor.contiguous()
 
-        if dp_size == 1:
+        if group_size == 1 or max_rank_numel == 0:
             gathered_tensor = gather_input
         else:
-            gathered_tensor = local_tensor.new_empty(dp_size * max_rank_numel)
-            torch.distributed.all_gather_into_tensor(gathered_tensor, gather_input, group=dp_group)
+            gathered_tensor = local_tensor.new_empty(group_size * max_rank_numel)
+            torch.distributed.all_gather_into_tensor(gathered_tensor, gather_input, group=group)
 
-        for gid in recv_ids:
+        for gid in keep_ids:
             start, sample_numel = sample_slices[gid]
             recv_samples[gid][key] = gathered_tensor[start : start + sample_numel].clone()
 
     return recv_samples
+
+
+def reroute_samples_to_dcp_ranks(
+    batch,
+    global_ids_this_rank,
+    global_id_seqlens,
+    sample_id_groups,
+    offsets,
+    dp_group,
+    dp_cp_group,
+    sample_keys=None,
+):
+    """
+    Reroutes the sub-samples to the correct rank after scheduling.
+
+    Each CP lane gathers the samples from its DP group, then keeps only the
+    samples assigned to its DPxCP rank. Gathering within ``dp_group`` avoids
+    collecting the identical input held by every CP sibling and avoids the
+    fully connected P2P transport created by NCCL all-to-all.
+    """
+    data_keys, samples, offset_values = _prepare_reroute(
+        batch, global_ids_this_rank, offsets, dp_group, sample_keys
+    )
+    dcp_rank = dp_cp_group.rank()
+    recv_ids = sorted(
+        {gid for sample_id_group in sample_id_groups for gid in sample_id_group[dcp_rank]}
+    )
+    loaded_ids = [
+        range(offset_values[rank], offset_values[rank + 1]) for rank in range(dp_group.size())
+    ]
+    return _gather_samples(
+        dp_group, loaded_ids, samples, dict(global_id_seqlens), data_keys, recv_ids
+    )
+
+
+def reroute_samples_to_dcp_blocks(
+    batch,
+    global_ids_this_rank,
+    seq_len_by_gid,
+    block_sample_ids,
+    recv_ids,
+    offsets,
+    dp_group,
+    dp_cp_group,
+    block_group,
+    sample_keys=None,
+):
+    """
+    Reroutes the sub-samples to the correct rank when scheduling by blocks.
+
+    A block schedules the samples its own ranks loaded, so one gather over the
+    block delivers them; its buffer holds what one block loads, whatever the
+    size of the job. With a static CP size above one, every CP sibling of the
+    loading rank holds the sample; the sibling at ``global ID % CP size``
+    carries it, which spreads the samples over them.
+
+    Args:
+        seq_len_by_gid: Sequence length of every sample of this rank's block.
+        block_sample_ids: Global IDs of the samples this rank's block schedules.
+        recv_ids: Global IDs assigned to this rank.
+        dp_group: The ranks that load different samples.
+        dp_cp_group: The full data domain, ``dp_group`` times the static CP
+            size; a block is ``block_group.size()`` adjacent ranks of it.
+        block_group: This rank's scheduling block.
+    """
+    data_keys, samples, offset_values = _prepare_reroute(
+        batch, global_ids_this_rank, offsets, dp_group, sample_keys
+    )
+    block_size = block_group.size()
+    cp_size = dp_cp_group.size() // dp_group.size()
+    assert dp_cp_group.rank() % block_size == block_group.rank()
+    assert dp_cp_group.rank() // cp_size == dp_group.rank()
+
+    # The block's samples by the position of the rank that carries them: the
+    # CP sibling of the loading rank at ``global ID % cp_size``.
+    carried_ids = [[] for _ in range(block_size)]
+    for gid in sorted(block_sample_ids):
+        source_rank = (bisect_right(offset_values, gid) - 1) * cp_size + gid % cp_size
+        carried_ids[source_rank % block_size].append(gid)
+    return _gather_samples(
+        block_group, carried_ids, samples, seq_len_by_gid, data_keys, sorted(recv_ids)
+    )
 
 
 def build_packed_microbatches(
@@ -545,29 +624,43 @@ def build_packed_microbatches(
     is_dynamic_cp: bool = False,
 ) -> List[Dict[str, torch.Tensor]]:
     """Build this rank's packed samples and attach its runtime CP size."""
-    num_micro_batches = len(sample_id_groups)
+    local_cp_sizes = None
+    if is_dynamic_cp:
+        local_cp_sizes = []
+        for sample_id_group in sample_id_groups:
+            sample_ids_this_rank = sample_id_group[dcp_rank]
+            assert sample_ids_this_rank, "Dynamic CP must assign at least one sample to every rank"
+            representative_id = sample_ids_this_rank[0]
+            local_cp_sizes.append(
+                sum(representative_id in rank_ids for rank_ids in sample_id_group)
+            )
+    return pack_rank_microbatches(
+        samples_this_rank_with_id,
+        [sample_id_group[dcp_rank] for sample_id_group in sample_id_groups],
+        local_cp_sizes,
+        dev,
+    )
+
+
+def pack_rank_microbatches(
+    samples_this_rank_with_id: Dict[int, Dict[str, torch.Tensor]],
+    sample_ids_per_microbatch: List[List[int]],
+    local_cp_sizes: Optional[List[int]],
+    dev: torch.device,
+) -> List[Dict[str, torch.Tensor]]:
+    """Pack this rank's samples of every microbatch and attach its runtime CP sizes, if any."""
+    num_micro_batches = len(sample_ids_per_microbatch)
     seg_starts: List[int] = [0]
     original_lens_tensors = []
     padded_lens_tensors = []
 
     grouped_samples = [
-        [
-            samples_this_rank_with_id[sub_sample_id]
-            for sub_sample_id in sample_id_groups[i][dcp_rank]
-        ]
-        for i in range(num_micro_batches)
+        [samples_this_rank_with_id[sub_sample_id] for sub_sample_id in sample_ids]
+        for sample_ids in sample_ids_per_microbatch
     ]
 
-    local_cp_sizes = None
+    is_dynamic_cp = local_cp_sizes is not None
     if is_dynamic_cp:
-        local_cp_sizes = []
-        for i in range(num_micro_batches):
-            sample_ids_this_rank = sample_id_groups[i][dcp_rank]
-            assert sample_ids_this_rank, "Dynamic CP must assign at least one sample to every rank"
-            representative_id = sample_ids_this_rank[0]
-            local_cp_sizes.append(
-                sum(representative_id in rank_ids for rank_ids in sample_id_groups[i])
-            )
         local_cp_sizes = torch.tensor(local_cp_sizes, dtype=torch.int32, device=dev)
 
     for i in range(num_micro_batches):

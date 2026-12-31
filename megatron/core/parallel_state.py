@@ -537,13 +537,15 @@ def create_dynamic_dp_cp_groups(
     pg_options: object,
     min_cp_size: int = 1,
     timeout: Optional[timedelta] = None,
+    max_cp_size: Optional[int] = None,
 ) -> Dict[int, torch.distributed.ProcessGroup]:
     """
     Creates runtime CP groups within the full DP x GTP x CP data domain.
-    For every valid power of 2 from min_cp_size up to the full domain, creates
-    the one group of that size that ``rank`` belongs to. Only the members of a
-    group create it, so the number of groups a rank creates does not grow with
-    the size of the domain. The full group reuses the existing data communicator.
+    For every valid power of 2 from min_cp_size up to max_cp_size (default: the
+    full domain), creates the one group of that size that ``rank`` belongs to.
+    Only the members of a group create it, so the number of groups a rank
+    creates does not grow with the size of the domain. The full group reuses
+    the existing data communicator.
     Returns a dictionary indexed by group size.
     """
     dynamic_dp_cp_groups = {}
@@ -554,7 +556,10 @@ def create_dynamic_dp_cp_groups(
             f"for DPxCP size {len(ranks)}; expected one of {valid_group_sizes}"
         )
     group_sizes = [
-        group_size for group_size in valid_group_sizes if min_cp_size <= group_size < len(ranks)
+        group_size
+        for group_size in valid_group_sizes
+        if min_cp_size <= group_size < len(ranks)
+        and (max_cp_size is None or group_size <= max_cp_size)
     ]
     if rank not in ranks:
         return dynamic_dp_cp_groups
@@ -786,6 +791,8 @@ def initialize_model_parallel(
     local_world_size: Optional[int] = None,
     dynamic_context_parallel: bool = False,
     min_dynamic_context_parallel_size: int = 1,
+    max_dynamic_context_parallel_size: Optional[int] = None,
+    dynamic_context_parallel_block_size: Optional[int] = None,
     gtp_remat_num_sequence_shards: int = 1,
     expert_num_distributed_optimizer_instances: Optional[int] = None,
     create_separate_param_all_gather_groups: bool = False,
@@ -864,6 +871,15 @@ def initialize_model_parallel(
         min_dynamic_context_parallel_size (int, default = 1):
             Smallest runtime CP group to create. It must be one of the valid
             subgroup sizes for the DPxCP domain.
+
+        max_dynamic_context_parallel_size (int, optional):
+            Largest runtime CP group to create. Defaults to the scheduling
+            block.
+
+        dynamic_context_parallel_block_size (int, optional):
+            Number of adjacent DPxCP ranks that schedule their samples together.
+            Defaults to the full DPxCP domain. When smaller, it is also the
+            largest runtime CP group: a CP group does not span blocks.
 
         expert_model_parallel_size (int, default = 1):
             The number of Mixture of Experts parallel GPUs in each expert
@@ -1263,6 +1279,14 @@ def initialize_model_parallel(
         global _DYNAMIC_TENSOR_DATA_CONTEXT_PARALLEL_GROUPS
         dp_cp_rank_groups = token_rank_generator.get_ranks("gtp_remat-dp-cp")
         full_data_domain_size = len(dp_cp_rank_groups[0])
+        from megatron.core.context_parallel.groups import get_dynamic_context_parallel_layout
+
+        dynamic_cp_sizes, _ = get_dynamic_context_parallel_layout(
+            full_data_domain_size,
+            min_dynamic_context_parallel_size,
+            max_dynamic_context_parallel_size,
+            dynamic_context_parallel_block_size,
+        )
         for ranks_with_cp in dp_cp_rank_groups:
             _DYNAMIC_DP_CP_GROUPS.update(
                 create_dynamic_dp_cp_groups(
@@ -1271,6 +1295,7 @@ def initialize_model_parallel(
                     get_nccl_options("dp_cp", nccl_comm_cfgs),
                     min_cp_size=min_dynamic_context_parallel_size,
                     timeout=timeout,
+                    max_cp_size=dynamic_cp_sizes[-1],
                 )
             )
 
@@ -1279,18 +1304,13 @@ def initialize_model_parallel(
         # Match the full-data CP lanes at each TP coordinate. Only TP and PP
         # stay fixed in a runtime CP group; GTP weight groups are unchanged.
         if tensor_model_parallel_size > 1:
-            valid_group_sizes = get_valid_dynamic_context_parallel_group_sizes(
-                full_data_domain_size
-            )
             for tp_dp_cp_ranks in token_rank_generator.get_ranks('tp-gtp_remat-dp-cp'):
                 parent_ranks = set(tp_dp_cp_ranks)
                 dp_cp_lanes = [
                     lane for lane in dp_cp_rank_groups if set(lane).issubset(parent_ranks)
                 ]
                 assert len(dp_cp_lanes) == tensor_model_parallel_size
-                for group_size in valid_group_sizes:
-                    if group_size < min_dynamic_context_parallel_size:
-                        continue
+                for group_size in dynamic_cp_sizes:
                     for start in range(0, len(dp_cp_lanes[0]), group_size):
                         subgroup_ranks = [
                             lane[dp_cp_index]
@@ -1368,19 +1388,13 @@ def initialize_model_parallel(
 
     if dynamic_context_parallel:
         # Snapshot the full data domain only after its communicator exists.
-        _DYNAMIC_DP_CP_GROUPS[full_data_domain_size] = _DATA_PARALLEL_GROUP_WITH_CP_WITH_GTP_REMAT
+        if full_data_domain_size in dynamic_cp_sizes:
+            _DYNAMIC_DP_CP_GROUPS[full_data_domain_size] = (
+                _DATA_PARALLEL_GROUP_WITH_CP_WITH_GTP_REMAT
+            )
         # NCCL initializes communicators lazily. Touch every local runtime
         # group, including the singleton CP-off group, in a deterministic order.
-        valid_group_sizes = get_valid_dynamic_context_parallel_group_sizes(full_data_domain_size)
-        if min_dynamic_context_parallel_size not in valid_group_sizes:
-            raise ValueError(
-                "min_dynamic_context_parallel_size="
-                f"{min_dynamic_context_parallel_size} is not a valid group size for "
-                f"full data-domain size {full_data_domain_size}; expected one of {valid_group_sizes}"
-            )
-        for group_size in valid_group_sizes:
-            if group_size < min_dynamic_context_parallel_size:
-                continue
+        for group_size in dynamic_cp_sizes:
             group = get_dynamic_data_context_parallel_groups(group_size=group_size)
             torch.distributed.barrier(group=group, device_ids=[torch.cuda.current_device()])
             torch.cuda.synchronize()

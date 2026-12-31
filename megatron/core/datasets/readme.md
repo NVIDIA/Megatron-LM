@@ -258,6 +258,12 @@ This module contains the high-level scheduling logic and entry points:
 - **`DpBalancedScheduler`**: A concrete scheduler that packs sequences in their original order until reaching the max sequence length limit per DPxCP rank. Supports aligning the number of microbatches to DP size and VPP stage multiples.
 
 - **`DefaultDynamicCPScheduler`**: Selects a valid runtime CP group for each packed microbatch while balancing sequences across the DP×CP domain.
+  By default one schedule covers the whole DP×CP domain and every rank computes all of it, which stops scaling at a few hundred ranks. With `--dynamic-context-parallel-block-size B` the domain is split into blocks of `B` adjacent ranks:
+  1. Each block packs the samples its own ranks loaded, with the same packing algorithm as before, in CP groups of at most `B` ranks. Nothing moves between blocks. This fits data that gives every rank the same number of tokens per step (fixed token windows cut into documents, as `--dataloader-inter-document-masking` produces): every block then carries the same load. The longest sample must fit one block, `B` times `--max-seqlen-per-dp-cp-rank` tokens.
+  2. One all-reduce makes every rank run the microbatch count of the block with the most. A block with fewer spreads its last samples over the remaining microbatches, or runs a short sequence without loss when it has too few samples.
+  3. Samples reach their ranks with one gather inside the block (`pg_collection.dynamic_cp[B]`).
+
+  With a block smaller than the domain, `B` is also the largest runtime CP group, so `--max-dynamic-context-parallel-size` must equal `B` or be left unset. Without blocks it bounds the runtime CP groups created at startup.
 
 - **`wrap_data_iterator()`**: Top-level entry point that wraps an existing `data_iterator`. It creates the appropriate scheduler, runs the scheduling pipeline, broadcast metadata and new num_microbatches, returns a new data iterator along with the updated number of microbatches and FLOPs statistics.
 

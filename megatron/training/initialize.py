@@ -576,6 +576,8 @@ def _initialize_distributed(get_embedding_ranks, get_position_embedding_ranks, s
                 hierarchical_context_parallel_sizes=model_config.hierarchical_context_parallel_sizes,
                 dynamic_context_parallel=model_config.dynamic_context_parallel,
                 min_dynamic_context_parallel_size=model_config.min_dynamic_context_parallel_size,
+                max_dynamic_context_parallel_size=model_config.max_dynamic_context_parallel_size,
+                dynamic_context_parallel_block_size=model_config.dynamic_context_parallel_block_size,
                 expert_model_parallel_size=model_config.expert_model_parallel_size,
                 num_distributed_optimizer_instances=num_distributed_optimizer_instances,
                 expert_num_distributed_optimizer_instances=expert_num_distributed_optimizer_instances,

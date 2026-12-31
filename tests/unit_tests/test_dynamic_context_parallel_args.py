@@ -128,7 +128,7 @@ def test_dynamic_cp_rejects_minimum_larger_than_full_data_domain(monkeypatch):
         global_batch_size=4,
         min_dynamic_context_parallel_size=8,
     )
-    with pytest.raises(ValueError, match="invalid for DPxCP size 4"):
+    with pytest.raises(ValueError, match="not a valid group size for DPxCP size 4"):
         validate_args(args)
 
 
