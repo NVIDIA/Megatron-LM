@@ -434,8 +434,9 @@ class VarlenDataset(SFTDataset):
 
         original_seq_len = len(tokens_list) - 1  # length after the shift below
 
-        # 5b. THD path: pad to pad_granularity (dp_size * cp_size * 2 * sp),
-        #     the minimum alignment required by CP slicing. We deliberately
+        # 5b. THD path: pad to pad_granularity (2 * cp_size * sp for static CP;
+        #     sp only under Dynamic CP, where a sequence is aligned for CP
+        #     slicing when its microbatch is packed). We deliberately
         #     do NOT pad to sequence_length — the upstream packing scheduler
         #     will combine variable-length samples up to
         #     max_seqlen_per_dp_cp_rank.

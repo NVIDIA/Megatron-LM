@@ -1014,8 +1014,11 @@ class PretrainConfigContainer(ConfigContainerBase):
                 if self.ddp.average_in_collective:
                     raise ValueError("SFT with CP > 1 requires ddp.average_in_collective=False.")
             tp = transformer.tensor_model_parallel_size if transformer.sequence_parallel else 1
-            pool = self.get_data_parallel_size() if transformer.dynamic_context_parallel else 1
-            alignment = math.lcm(2 * cp * pool if cp * pool > 1 else 1, cp * pool * tp)
+            if transformer.dynamic_context_parallel:
+                # Dynamic CP aligns a sequence to its CP group when it packs the microbatch.
+                alignment = tp
+            else:
+                alignment = math.lcm(2 * cp if cp > 1 else 1, cp * tp)
             dataset.validate_alignment(alignment)
             if not self.data.yields_unpacked_samples() and width % alignment:
                 raise ValueError("The dataset output width must satisfy CP/SP padding alignment.")
@@ -1212,19 +1215,8 @@ class PretrainConfigContainer(ConfigContainerBase):
         if dataset is not None and not isinstance(dataset, CustomDatasetConfig):
             # The world size is known here: data_parallel_size gets the agreement check the other
             # fields got at validation, before anything is written.
-            data_parallel_size = self.get_data_parallel_size()
-            if self.data.is_sft() and transformer.dynamic_context_parallel:
-                # SFT pads each document to DP*CP alignment, then truncates to the pack
-                # width. That final width must preserve the same alignment.
-                divisor = 2 * data_parallel_size * transformer.context_parallel_size
-                if transformer.sequence_parallel:
-                    divisor *= transformer.tensor_model_parallel_size
-                pack_length = transformer.max_seq_length_per_sample or dataset.sequence_length
-                if pack_length % divisor:
-                    raise ValueError(
-                        f"SFT pack width ({pack_length}) must be divisible by the dynamic "
-                        f"CP/SP padding alignment ({divisor})"
-                    )
+            # GTP batch peers own distinct samples and participate in runtime CP.
+            data_parallel_size = self.get_batch_parallel_size()
             if dataset.data_parallel_size not in (1, data_parallel_size):
                 raise ValueError(
                     f"data.dataset.data_parallel_size={dataset.data_parallel_size} disagrees with "
@@ -1389,8 +1381,11 @@ class PretrainConfigContainer(ConfigContainerBase):
             # Dataset implementations own how the run's CP/SP alignment is applied.
             cp = transformer.context_parallel_size
             tp = transformer.tensor_model_parallel_size if transformer.sequence_parallel else 1
-            pool = self.get_data_parallel_size() if transformer.dynamic_context_parallel else 1
-            alignment = math.lcm(2 * cp * pool if cp * pool > 1 else 1, cp * pool * tp)
+            if transformer.dynamic_context_parallel:
+                # Dynamic CP aligns a sequence to its CP group when it packs the microbatch.
+                alignment = tp
+            else:
+                alignment = math.lcm(2 * cp if cp > 1 else 1, cp * tp)
             dataset.finalize_alignment(alignment)
         elif dataset is not None:
             # Fields other sections own (CONTAINER_WRITTEN_FIELDS): the validation flags

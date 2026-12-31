@@ -31,6 +31,8 @@ def get_packed_sequence_alignment(config, tp_size: int) -> tuple[int, bool]:
 
     The user-facing alignment is in pre-SP units. MXFP8's quantization
     block constraint applies after SP and must therefore include the TP size.
+    Dynamic CP always pads after packing: only then is the CP size of a
+    sequence known, so the dataset does not pad for CP.
     """
     requested = getattr(config, 'pad_packed_seq_alignment', None)
     mxfp8 = (
@@ -42,7 +44,8 @@ def get_packed_sequence_alignment(config, tp_size: int) -> tuple[int, bool]:
         if int(requested) <= 0:
             raise ValueError("pad_packed_seq_alignment must be positive")
         alignment = lcm(alignment, int(requested))
-    return alignment, requested is not None or mxfp8
+    dynamic_cp = bool(getattr(config, 'dynamic_context_parallel', False))
+    return alignment, requested is not None or mxfp8 or dynamic_cp
 
 
 def get_packed_sequence_length(
@@ -124,7 +127,12 @@ def pad_packed_batch_before_cp_slice(batch: Dict, config, cp_size: int, tp_size:
         padded_boundaries = torch.cat((padded_boundaries, padded_boundaries[-1:] + tail))
     batch['cu_seqlens'] = logical
     batch['cu_seqlens_padded'] = padded_boundaries
-    batch['max_seqlen'] = padded_boundaries.diff().max().to(torch.int32)
+    max_seqlen = padded_boundaries.diff().max().to(torch.int32)
+    # Keep the shape the batch came with: the other ranks of the TP group receive one element.
+    previous = batch.get('max_seqlen')
+    batch['max_seqlen'] = (
+        max_seqlen.reshape(previous.shape) if torch.is_tensor(previous) else max_seqlen
+    )
     _pad_packed_graph_metadata(batch, max_num_seqs)
 
 
