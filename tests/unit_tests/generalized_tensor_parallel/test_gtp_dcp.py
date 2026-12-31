@@ -2410,3 +2410,99 @@ class TestGtpDcpHelper:
         _worker_save_with_gtp_padded_load_without_gtp_shape_mismatch(
             dist.get_rank(), 4, tmp_path_dist_ckpt
         )
+
+
+@pytest.mark.launch_on_gb200
+@pytest.mark.usefixtures("run_config")
+@pytest.mark.parametrize(
+    "saved_placement,loaded_placement,singleton_local_shards,saved_egtp,loaded_egtp,ep",
+    [
+        ("whole_matrix", "row_shard", False, 2, 2, 1),
+        ("row_shard", "whole_matrix", False, 2, 2, 1),
+        ("whole_matrix", "row_shard", True, 2, 2, 1),
+        pytest.param("whole_matrix", "whole_matrix", False, 2, 4, 2, id="whole-to-whole-egtp2to4"),
+        pytest.param("whole_matrix", "row_shard", False, 4, 2, 2, id="whole-to-row-egtp4to2"),
+        pytest.param("row_shard", "whole_matrix", False, 2, 4, 2, id="row-to-whole-egtp2to4"),
+    ],
+)
+@pytest.mark.parametrize("storage", ["bf16", "mxfp8"])
+def test_whole_matrix_restart_across_placements(
+    tmp_path_dist_ckpt,
+    monkeypatch,
+    saved_placement,
+    loaded_placement,
+    singleton_local_shards,
+    saved_egtp,
+    loaded_egtp,
+    ep,
+    storage,
+):
+    """Restart global SwiGLU expert tensors across layouts and EGTP group sizes."""
+    from megatron.core import dist_checkpointing
+    from megatron.core.utils import unwrap_model
+    from tests.unit_tests.dist_checkpointing import TempNamedDir
+    from tests.unit_tests.generalized_tensor_parallel.gtp_whole_matrix_test_utils import (
+        _assert_state_close,
+        _case_kwargs,
+        _expert_state,
+        _owner_harness,
+    )
+    from tests.unit_tests.test_utilities import Utils
+
+    if Utils.world_size != 4 * ep:
+        pytest.skip(f"requires {4 * ep} ranks")
+    if storage == "mxfp8":
+        _requires_mxfp8()
+    monkeypatch.setenv("NVTE_ALLOW_UNSAFE_PICKLE_EXTRA_STATE", "1")
+    ckpt_meta = {"singleton_local_shards": singleton_local_shards}
+    opt_meta = {
+        "distrib_optim_sharding_type": "fully_reshardable",
+        "singleton_local_shards": singleton_local_shards,
+    }
+    Utils.initialize_distributed()
+    with TempNamedDir(tmp_path_dist_ckpt / "gtp_whole_matrix_restart", sync=True) as checkpoint:
+        with _owner_harness() as harness:
+            case_kwargs = _case_kwargs(saved_placement, ep, storage=storage)
+            case_kwargs.update(
+                num_experts=4 * ep,
+                global_batch_size=Utils.world_size,
+                expert_tensor_parallel_num_weight_shards=saved_egtp,
+            )
+            harness._run_test_helper(1, "mxfp8", num_steps=2, swiglu=True, **case_kwargs)
+            saved = _expert_state(harness)
+            model_sd = unwrap_model(harness.model).sharded_state_dict(metadata=ckpt_meta)
+            dist_checkpointing.save(
+                {
+                    "model": model_sd,
+                    "optimizer": harness.optimizer.sharded_state_dict(model_sd, metadata=opt_meta),
+                },
+                checkpoint,
+            )
+            harness.run_train_steps(harness.args, [harness.model], harness.optimizer, num_steps=1)
+            expected = _expert_state(harness)
+
+        with _owner_harness() as harness:
+            case_kwargs = _case_kwargs(loaded_placement, ep, storage=storage)
+            case_kwargs.update(
+                num_experts=4 * ep,
+                global_batch_size=Utils.world_size,
+                expert_tensor_parallel_num_weight_shards=loaded_egtp,
+            )
+            harness._run_test_helper(1, "mxfp8", num_steps=0, swiglu=True, **case_kwargs)
+            model_sd = unwrap_model(harness.model).sharded_state_dict(metadata=ckpt_meta)
+            state = dist_checkpointing.load(
+                {
+                    "model": model_sd,
+                    "optimizer": harness.optimizer.sharded_state_dict(
+                        model_sd, is_loading=True, metadata=opt_meta
+                    ),
+                },
+                checkpoint,
+            )
+            with gtp_native_fp8_load_context(harness.model):
+                harness.model.load_state_dict(state["model"], strict=True)
+            harness.optimizer.load_state_dict(state["optimizer"])
+            harness.optimizer.quantize_and_sync_model_params_from_main_params()
+            _assert_state_close(saved, _expert_state(harness))
+            harness.run_train_steps(harness.args, [harness.model], harness.optimizer, num_steps=1)
+            _assert_state_close(expected, _expert_state(harness))

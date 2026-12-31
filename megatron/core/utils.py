@@ -1289,24 +1289,21 @@ def make_tp_sharded_tensor_for_checkpoint(
     if HAVE_GTP:
         from megatron.core.fp8_utils import is_float8tensor
         from megatron.core.tensor_parallel.gtp_api import (
+            apply_gtp_checkpoint_offsets,
             dequantize_gtp_native_fp8,
             gtp_replica_rank,
             is_gtp_param,
         )
 
         if is_gtp_param(tensor):
-            gtp_rank = get_pg_rank(tensor.group)
-            gtp_remat_size = get_pg_size(tensor.group)
-            if tp_axis == 0:
-                # same axis as TP → one composite axis-0 offset
-                new_offsets[0] = (
-                    prepend_axis_num,
-                    tp_rank * gtp_remat_size + gtp_rank,
-                    tp_size * gtp_remat_size,
-                )
-            else:
-                # GTP shards axis 0, TP shards a different axis → add a separate axis-0 offset
-                new_offsets.append((prepend_axis_num, gtp_rank, gtp_remat_size))
+            apply_gtp_checkpoint_offsets(
+                tensor,
+                new_offsets,
+                tp_axis=tp_axis,
+                tp_rank=tp_rank,
+                tp_size=tp_size,
+                prepend_axis_num=prepend_axis_num,
+            )
             # Elect the writer over the gtp_remat-EXCLUDED DP group (its true replicas): the
             # group stamped on the param by the caller's pg_collection, else the MPU globals.
             dp_replica_id = gtp_replica_rank(tensor)

@@ -547,6 +547,52 @@ def test_step_matches_duplicated_mode(case):
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.parametrize('mode', ['layer_sharded', 'auto'])
+def test_persistent_owners_match_local_reference_bitwise(monkeypatch, mode):
+    """Complete owner inputs retain GTP tags but must never enter matrix exchanges."""
+    _require_multi_rank()
+    torch.manual_seed(_SEED)
+    full = [torch.randn(32, 16), torch.randn(16, 32)]
+    params = [_gtp_param(full[i].clone()) for i in range(2) if i == dist.get_rank()]
+    from megatron.core.tensor_parallel.gtp_placements import WholeMatrixPlacement
+
+    for p in params:
+        p.gtp_placement = WholeMatrixPlacement(has_local_shard=True, matrix_shape=tuple(p.shape))
+    opt = (
+        _muon([{'params': params}], gtp_remat_group=_world())
+        if mode == 'layer_sharded'
+        else eo_mod.TensorParallelMuon(
+            [{'params': params}],
+            tp_mode=mode,
+            pg_collection=_pg_stub(gtp_remat=_world()),
+            **_MUON_KW,
+        )
+    )
+    ref = [p.detach().clone() for p in params]
+    mom = [torch.zeros_like(p) for p in params]
+    for name in (
+        'all_gather',
+        'all_gather_into_tensor',
+        'all_to_all_single',
+        'all_reduce',
+        'broadcast',
+        'reduce',
+        'reduce_scatter_tensor',
+    ):
+        monkeypatch.setattr(
+            dist, name, lambda *a, **kw: (_ for _ in ()).throw(AssertionError('collective called'))
+        )
+    for _ in range(2):
+        for p, r, buf in zip(params, ref, mom):
+            p.grad = torch.randn_like(p)
+            buf.lerp_(p.grad, 1 - 0.95)
+            ns = newton_schulz(p.grad.lerp(buf, 0.95).float(), steps=5, coefficient_type='quintic')
+            r.add_(ns * max(r.shape) ** 0.5, alpha=-1e-2)
+        opt.step()
+        for p, r, buf in zip(params, ref, mom):
+            assert torch.equal(p, r) and torch.equal(opt.state[p]['momentum_buffer'], buf)
+
+
 @pytest.mark.launch_on_gb200
 @pytest.mark.parametrize("ns_batch", [1, 32], ids=["ns_batch1", "ns_batch32"])
 def test_2d_domain_matches_full_matrix_reference(ns_batch):
