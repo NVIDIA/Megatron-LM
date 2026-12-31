@@ -462,21 +462,70 @@ class DefaultDynamicCPScheduler(DpBalancedScheduler):
             )
         self.min_cp_size = min_cp_size
 
-    def get_groups_and_subsamples(self, sample_id_seqlens):
-        sample_id_seqlens = sorted(sample_id_seqlens, key=lambda item: item[1], reverse=True)
-        lengths_by_id = dict(sample_id_seqlens)
+    def _pack_microbatches(
+        self, sample_id_seqlens, total_ranks, cp_group_sizes, fill_limit_per_rank=None
+    ):
+        """Pack samples, longest first, into microbatches over ``total_ranks`` ranks."""
         sample_id_groups = []
-
         while sample_id_seqlens:
             _, sample_id_seqlens, _, sample_ids = next_dynamic_cp_group_packing_aware(
                 sample_id_seqlens,
-                self.total_dpxcp_ranks,
+                total_ranks,
                 max_seq_len_per_rank=self.max_seqlen_per_dp_cp_rank,
                 min_cp_size=self.min_cp_size,
-                cp_group_sizes=self.cp_group_sizes,
+                cp_group_sizes=cp_group_sizes,
                 pad_sequences=self.pad_sequences,
+                fill_limit_per_rank=fill_limit_per_rank,
             )
             sample_id_groups.append(sample_ids)
+        return sample_id_groups
+
+    def _spread_microbatches(self, sample_id_groups, lengths, total_ranks, cp_group_sizes):
+        """Spread the last microbatches' samples so that none is left nearly empty.
+
+        The packer fills one microbatch after another to the rank capacity, so the
+        last one gets what remains: often a few short samples, which the ranks run
+        as very small packed sequences. A microbatch costs about the same however
+        few tokens it has, so when the last one is under half full, the last two
+        are packed again with a lower fill limit and share their samples.
+        """
+        num_packed = len(sample_id_groups)
+        if num_packed == 0:
+            return sample_id_groups
+
+        def get_samples(groups):
+            sample_ids = {
+                sample_id for group in groups for rank_ids in group for sample_id in rank_ids
+            }
+            return sorted(
+                ((sample_id, lengths[sample_id]) for sample_id in sample_ids),
+                key=lambda item: (-item[1], item[0]),
+            )
+
+        capacity = self.max_seqlen_per_dp_cp_rank
+        last_tokens = sum(length for _, length in get_samples(sample_id_groups[-1:]))
+        if num_packed == 1 or 2 * last_tokens >= total_ranks * capacity:
+            return sample_id_groups
+
+        num_spread = 2
+        tail = get_samples(sample_id_groups[-num_spread:])
+        fill_limit = sum(length for _, length in tail) / (num_spread * total_ranks)
+        while fill_limit < capacity:
+            fill_limit = min(int(fill_limit * 1.25) + 1, capacity)
+            spread = self._pack_microbatches(tail, total_ranks, cp_group_sizes, fill_limit)
+            if len(spread) <= num_spread:
+                return sample_id_groups[:-num_spread] + spread
+        return sample_id_groups
+
+    def get_groups_and_subsamples(self, sample_id_seqlens):
+        sample_id_seqlens = sorted(sample_id_seqlens, key=lambda item: item[1], reverse=True)
+        lengths_by_id = dict(sample_id_seqlens)
+        sample_id_groups = self._pack_microbatches(
+            sample_id_seqlens, self.total_dpxcp_ranks, self.cp_group_sizes
+        )
+        sample_id_groups = self._spread_microbatches(
+            sample_id_groups, lengths_by_id, self.total_dpxcp_ranks, self.cp_group_sizes
+        )
 
         if (
             self.microbatch_group_size_per_vp_stage is not None
