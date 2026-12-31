@@ -42,8 +42,12 @@ def env_constructor(loader, node):
         value = value.replace(f"${{{group}}}", os.environ.get(group))
     return value
 if HAVE_YAML:
-    yaml.add_implicit_resolver("!pathex", env_pattern)
-    yaml.add_constructor("!pathex", env_constructor)
+
+    class _YamlArgumentsLoader(yaml.SafeLoader):
+        """SafeLoader scoped to YAML training arguments environment substitution."""
+
+    yaml.add_implicit_resolver("!pathex", env_pattern, Loader=_YamlArgumentsLoader)
+    yaml.add_constructor("!pathex", env_constructor, Loader=_YamlArgumentsLoader)
 
 
 str_dtype_to_torch = {
@@ -482,7 +486,7 @@ def load_yaml(yaml_path):
             "Install via `pip install pyyaml`."
         )
     with open(yaml_path, "r") as f:
-        config = yaml.safe_load(f)
+        config = yaml.load(f, Loader=_YamlArgumentsLoader)
         # Convert to nested namespace
         config_namespace = json.loads(json.dumps(config), object_hook=lambda item: SimpleNamespace(**item))
         # Add config location to namespace

@@ -19,7 +19,7 @@ import torch.distributed as dist
 import torch.distributed._symmetric_memory as symm_mem
 
 from . import multi_mem_kernel
-from .symm_mem_utils import has_full_lsa_coverage, view_offset
+from .symm_mem_utils import has_full_lsa_coverage, window_offset
 
 
 def _pull_from_peers(handle, src: torch.Tensor, out: torch.Tensor, start: int) -> None:
@@ -27,9 +27,7 @@ def _pull_from_peers(handle, src: torch.Tensor, out: torch.Tensor, start: int) -
     numel = out.numel()
     if not numel:
         return
-    # get_buffer() offsets count from the window start, as in
-    # uneven_all_gather._copy_to_peers.
-    offset = handle.offset // src.element_size() + view_offset(src) + start
+    offset = window_offset(handle, src, start)
     parts = src.new_empty((handle.world_size, numel))
     for peer in range(handle.world_size):
         parts[peer].copy_(handle.get_buffer(peer, (numel,), src.dtype, offset))

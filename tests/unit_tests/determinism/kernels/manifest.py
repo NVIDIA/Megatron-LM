@@ -687,6 +687,7 @@ KERNELS: Tuple[KernelEntry, ...] = (
         name="moe_experts",
         sources=("megatron/core/transformer/moe/experts.py",),
         tests=(
+            "tests/unit_tests/test_custom_recipe_numerics.py",
             "tests/unit_tests/inference/test_moe_dispatching_and_routing.py",
             K + "test_moe_kernels.py",
             K + "test_inference_kernels.py",
@@ -1312,6 +1313,7 @@ KERNELS: Tuple[KernelEntry, ...] = (
             K + "test_optimizer_kernels.py",
             K + "test_ordered_reduce_kernels.py",
             K + "test_te_wrappers.py",
+            "tests/unit_tests/test_custom_recipe_numerics.py",
         ),
         kind="dispatch",
         notes="TE cast_master_weights_to_fp8 / cast_to_fp8 (covered at model level by "
@@ -1722,6 +1724,18 @@ KERNELS: Tuple[KernelEntry, ...] = (
         kind="torch-op",
         exempt_reason="bincount counts integer owner ids; table rows move through all_to_all, "
         "index_select and index_copy_ without arithmetic: exact regardless of order.",
+    ),
+    # ---------------------------------------------------------------- Ergo bridge blocks
+    KernelEntry(
+        name="ergo_blocks",
+        sources=("megatron/bridge/models/ergo/modeling/blocks.py",),
+        tests=(K + "test_ergo_blocks.py",),
+        kind="torch-op",
+        notes="FP32 TE and Torch RMSNorm behind ergo_norm (BF16 and FP32 inputs and outputs); "
+        "ErgoExpertNorm's per-row expert scale gathered in row chunks, whose weight gradient "
+        "accumulates each chunk's rows into experts with index_put_ (replayed with and without "
+        "deterministic algorithms); ErgoResidualGate's gate gradient reduced over every row with its "
+        "FP32 post-norm.",
     ),
     # ------------------------------------------------------------ DeepSeek-V4.1 (megatron.bridge)
     KernelEntry(
