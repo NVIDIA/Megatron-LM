@@ -20,6 +20,7 @@ from megatron.core.transformer.hyper_connection_transformer_layer import (
     HyperConnectionTransformerLayer,
 )
 from megatron.core.transformer.identity_op import IdentityFuncOp, IdentityOp
+from megatron.core.transformer.layer_interface import LayerAuxOutputs
 from megatron.core.transformer.module import TwoStageAttentionLayer
 from megatron.core.transformer.residual_recompute import (
     ResidualStreamRecomputeContext,
@@ -30,6 +31,8 @@ from megatron.core.transformer.transformer_layer import TransformerLayer, Transf
 from megatron.core.transformer.wide_residual_config import WideResidualConfig
 from megatron.core.transformer.wide_residual_transformer_layer import WideResidualTransformerLayer
 from tests.unit_tests.test_utilities import Utils
+
+pytestmark = pytest.mark.single_rank
 
 
 class _NormContext(nullcontext):
@@ -48,6 +51,10 @@ class _Branch(nn.Module):
     def forward(self, value, **kwargs):
         assert value.shape[-1] == self.hidden_size
         return self.projection(value).sin(), None
+
+    def forward_interface(self, hidden_states, aux_inputs):
+        output, bias = self(hidden_states)
+        return output, LayerAuxOutputs(bias=bias)
 
 
 class _Norm(nn.LayerNorm):

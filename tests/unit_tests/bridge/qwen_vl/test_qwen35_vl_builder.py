@@ -23,28 +23,34 @@ import pytest
 import torch
 import yaml
 
-from megatron.bridge.models.conversion.checkpoint import load_model_config
-from megatron.bridge.models.qwen_vl.modeling_qwen35.hybrid_model import Qwen35VLHybridLanguageModel
-from megatron.bridge.models.qwen_vl.modelling_qwen3_vl.attention import Qwen3VLSelfAttention
-from megatron.bridge.models.qwen_vl.qwen35_vl_builder import Qwen35VLModelBuilder
-from megatron.bridge.models.qwen_vl.qwen35_vl_config import (
+from megatron.bridge.conversion.checkpoint import load_model_config
+from megatron.bridge.models.qwen.qwen3.modeling.attention import Qwen3VLSelfAttention
+from megatron.bridge.models.qwen.qwen35.modeling.hybrid_model import Qwen35VLHybridLanguageModel
+from megatron.bridge.models.qwen.qwen35.qwen35_vl_builder import Qwen35VLModelBuilder
+from megatron.bridge.models.qwen.qwen35.qwen35_vl_config import (
     Qwen35VLModelConfig,
     Qwen35VLTransformerConfig,
 )
 from megatron.core.dist_checkpointing.core import CheckpointingConfig, save_config
 from megatron.core.dist_checkpointing.mapping import ShardedTensor
+from megatron.core.transformer.layer_interface import AuxInputs
+from megatron.core.transformer.multi_token_prediction import (
+    MultiTokenPredictionBlock,
+    MultiTokenPredictionLayer,
+)
 from megatron.core.transformer.spec_utils import ModuleSpec
+from megatron.core.transformer.transformer_config import TransformerConfig
 from megatron.training.config.utils import serialize_value
 from megatron.training.config.yaml_utils import safe_yaml_representers
 
-_BUILDER_MODULE = "megatron.bridge.models.qwen_vl.qwen35_vl_builder"
+_BUILDER_MODULE = "megatron.bridge.models.qwen.qwen35.qwen35_vl_builder"
 
 
 def _model_config(**overrides) -> Qwen35VLModelConfig:
     """Map a small Qwen3.5 MoE vision-language HF config to its builder config."""
     from transformers.models.qwen3_5_moe.configuration_qwen3_5_moe import Qwen3_5MoeConfig
 
-    from megatron.bridge.models.qwen_vl.qwen35_vl_bridge import Qwen35VLMoEBridge
+    from megatron.bridge.models.qwen.qwen35.qwen35_vl_bridge import Qwen35VLMoEBridge
 
     hf_config = Qwen3_5MoeConfig(
         text_config=dict(
@@ -297,7 +303,7 @@ class TestQwen35VLModelBuilder:
         )
 
     def test_build_model_rejects_other_configs(self, build_calls):
-        from megatron.bridge.models.transformer_config import TransformerConfig
+        from megatron.bridge.models.common.transformer_config import TransformerConfig
         from megatron.training.models.gpt import GPTModelConfig
 
         text_config = GPTModelConfig(
@@ -317,6 +323,41 @@ class TestQwen35VLModelBuilder:
 
         with pytest.raises(ValueError, match="transformer_layer_spec"):
             Qwen35VLModelBuilder(config).build_model(_pg_collection())
+
+
+def test_vl_mtp_uses_shifted_tokens_at_image_positions():
+    # Expose both shifted embeddings by reusing a depth with an identity projection.
+    config = TransformerConfig(num_layers=1, hidden_size=1, num_attention_heads=1, mtp_num_layers=2)
+    layer = MultiTokenPredictionLayer.__new__(MultiTokenPredictionLayer)
+    torch.nn.Module.__init__(layer)
+    layer.config = config
+    layer.cp_group = None
+    layer._proj_and_transformer_layer = lambda states, decoder_input, inputs: decoder_input
+
+    block = MultiTokenPredictionBlock.__new__(MultiTokenPredictionBlock)
+    torch.nn.Module.__init__(block)
+    block.config = config
+    block.layers = torch.nn.ModuleList([layer])
+    block.cp_group = block.tp_group = block.vp_stage = None
+    block.pp_rank = 0
+    block.sequence_parallel = False
+    block.mtp_use_repeated_layer = True
+    block.register_forward_pre_hook(
+        Qwen35VLHybridLanguageModel._mtp_token_embedding_inputs, with_kwargs=True
+    )
+
+    composed = torch.tensor([1.0, 99.0, 3.0]).view(3, 1, 1)
+    output = block(
+        composed,
+        AuxInputs(),
+        input_ids=torch.tensor([[1, 2, 3]]),
+        position_ids=torch.arange(3).unsqueeze(0),
+        embedding=lambda input_ids, position_ids: input_ids.T.unsqueeze(-1).float(),
+        decoder_input=composed,
+    )
+
+    torch.testing.assert_close(output[3:, 0, 0], torch.tensor([2.0, 3.0, 0.0, 3.0, 0.0, 0.0]))
+    torch.testing.assert_close(output[:3], composed)
 
 
 @pytest.mark.parametrize("pre_process", [False, True])

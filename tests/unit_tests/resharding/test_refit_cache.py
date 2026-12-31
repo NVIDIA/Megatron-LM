@@ -493,7 +493,7 @@ class TestSetupMxfp8TransformOnPlan:
 
         captured = {}
 
-        def _quantize(_decoder, *, backend):
+        def _quantize(_model, *, backend):
             captured["backend"] = backend
             return {}
 

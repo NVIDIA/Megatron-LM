@@ -24,6 +24,7 @@ from megatron.core.inference.contexts.attention_context.triton.tensor_ops import
 from megatron.core.inference.utils import InferenceMode
 from megatron.core.packed_seq_params import PackedSeqParams, resolve_cp_group
 from megatron.core.process_groups_config import ProcessGroupCollection
+from megatron.core.quantization.context import get_dense_gemm_alignment
 from megatron.core.ssm.causal_conv1d import assert_causal_conv1d_deterministic
 from megatron.core.ssm.ops.common.causal_conv1d_triton import causal_conv1d_update
 from megatron.core.ssm.ops.common.causal_conv1d_varlen import causal_conv1d_varlen_carry_states
@@ -44,6 +45,7 @@ from megatron.core.ssm.utils import _split_tensor_factory, _validate_dynamic_cp_
 from megatron.core.tensor_parallel import get_cuda_rng_tracker
 from megatron.core.tensor_parallel.gtp_api import HAVE_GTP
 from megatron.core.transformer import TransformerConfig
+from megatron.core.transformer.layer_interface import AuxInputs
 from megatron.core.transformer.module import MegatronModule, TwoStageAttentionLayer
 from megatron.core.transformer.spec_utils import ModuleSpec, build_module
 from megatron.core.transformer.utils import (
@@ -309,6 +311,28 @@ class MambaMixerSubmodules:
     interface; None picks the one for ``config.mamba_kernel_backend``."""
 
 
+def _mamba_mixer_flops(
+    config: TransformerConfig, tokens: float, *, hidden: int, inner: int, heads: int
+) -> float:
+    """Estimate projection and scan FLOPs using the existing SSD approximation."""
+    return (
+        2
+        * tokens
+        * hidden
+        * (2 * inner + 2 * config.mamba_num_groups * config.mamba_state_dim + heads)
+        + 7 * tokens * inner * config.mamba_state_dim  # Approximate scan cost.
+        + 2 * tokens * inner * hidden
+    )
+
+
+def mamba_mixer_flops(config: TransformerConfig, tokens: float) -> float:
+    """Estimate a standard Mamba mixer from its configured dimensions."""
+    hidden = config.hidden_size
+    head_dim = config.mamba_head_dim
+    heads = config.mamba_num_heads or (2 * hidden // head_dim)
+    return _mamba_mixer_flops(config, tokens, hidden=hidden, inner=heads * head_dim, heads=heads)
+
+
 class MambaMixer(SSMDynamicInferenceMixin, MegatronModule, TwoStageAttentionLayer):
     """
     Args:
@@ -341,27 +365,22 @@ class MambaMixer(SSMDynamicInferenceMixin, MegatronModule, TwoStageAttentionLaye
             parallel.
     """
 
-    @classmethod
     def estimate_flops(
-        cls,
-        config: TransformerConfig,
+        self,
         *,
         total_real_tokens_in_batch: float,
         seqlen_squared_sum_in_batch: float,
+        include_backward: bool = False,
     ) -> float:
-        """Estimate forward projection and scan FLOPs using the existing SSD approximation."""
-        tokens = total_real_tokens_in_batch
-        hidden = config.hidden_size
-        inner = 2 * hidden
-        heads = config.mamba_num_heads or inner // config.mamba_head_dim
-        return (
-            2
-            * tokens
-            * hidden
-            * (2 * inner + 2 * config.mamba_num_groups * config.mamba_state_dim + heads)
-            + 7 * tokens * inner * config.mamba_state_dim  # Approximate scan cost.
-            + 2 * tokens * inner * hidden
+        """Estimate projection and scan FLOPs using the existing SSD approximation."""
+        forward = _mamba_mixer_flops(
+            self.config,
+            total_real_tokens_in_batch,
+            hidden=self.d_model,
+            inner=self.d_inner,
+            heads=self.nheads,
         )
+        return (3 if include_backward else 1) * forward
 
     def __init__(
         self,
@@ -448,10 +467,14 @@ class MambaMixer(SSMDynamicInferenceMixin, MegatronModule, TwoStageAttentionLaye
             assert self.d_inner % self.headdim == 0, "d_inner must be evenly divisible by headdim"
             self.nheads = self.d_inner // self.headdim
 
-        if self.config.fp8:
-            assert (2 * self.d_inner + 2 * self.ngroups * self.d_state + self.nheads) % 16 == 0, (
-                "For FP8, the innermost dimension of the Mamba layer "
-                "input projection output tensor must be a multiple of 16."
+        # Dense GEMM requirement of in_proj itself, not the recipe's grouped-padding alignment.
+        dense_alignment = get_dense_gemm_alignment(self.config)
+        if dense_alignment is not None:
+            assert (
+                2 * self.d_inner + 2 * self.ngroups * self.d_state + self.nheads
+            ) % dense_alignment == 0, (
+                "For quantized execution, the innermost dimension of the Mamba layer "
+                f"input projection output tensor must be a multiple of {dense_alignment}."
             )
 
         tp_size = self.pg_collection.tp.size()
@@ -696,7 +719,7 @@ class MambaMixer(SSMDynamicInferenceMixin, MegatronModule, TwoStageAttentionLaye
             A_log_cp1=self.A_log,
             D_cp1=self.D,
             D_has_hdim=self.D_has_hdim,
-            sequence_is_contiguous=self.config.linear_cp_layout == "contiguous",
+            sequence_is_contiguous=self.config.linear_attention_cp_layout == "contiguous",
         )
         self.tp_group = pg_collection.tp
 
@@ -786,22 +809,29 @@ class MambaMixer(SSMDynamicInferenceMixin, MegatronModule, TwoStageAttentionLaye
     def forward_pre_attn_and_core_attn(
         self,
         hidden_states,
+        inference_context=None,
         *,
+        inference_params: Optional[BaseInferenceContext] = None,
         packed_seq_params: Optional[PackedSeqParams] = None,
-        packed_sequence_cp_metadata=None,
     ):
         """Run the training pre-attention and core-attention stage."""
+        inference_context = deprecate_inference_params(inference_context, inference_params)
         assert (
-            packed_sequence_cp_metadata is None
-        ), "MambaMixer does not support packed-sequence chunkwise CP metadata."
-        assert (
-            not InferenceMode.is_active()
+            inference_context is None and not InferenceMode.is_active()
         ), "Two-stage mixer execution does not support inference."
         return self._mamba_chunk(hidden_states, packed_seq_params=packed_seq_params)
 
     def forward_post_core_attn(self, y):
         """Apply the Mamba output projection to an SSM output tensor."""
         return self._out_proj(y, self._use_batch_first_ssm(inference_mode=False))
+
+    def _call_with_aux_inputs(self, forward, hidden_states: torch.Tensor, aux_inputs: AuxInputs):
+        """Pass inference state and packed sequence boundaries to the Mamba mixer."""
+        return forward(
+            hidden_states,
+            inference_context=aux_inputs.inference_context,
+            packed_seq_params=aux_inputs.packed_seq_params,
+        )
 
     def forward(
         self,
@@ -1722,6 +1752,16 @@ class MambaMixer(SSMDynamicInferenceMixin, MegatronModule, TwoStageAttentionLaye
         Gated Delta Product answers 64 regardless of its `chunk_size`.
         """
         return self.chunk_size
+
+    def backward_dw(self):
+        """Compute weight gradients for the linear layers wrapped by this mixer.
+
+        Mirrors ``GatedDeltaNet.backward_dw``. The selective-scan kernel is a
+        single autograd function whose wgrad runs in the regular backward pass,
+        so only the input/output projections need delayed wgrad here.
+        """
+        self.in_proj.backward_dw()
+        self.out_proj.backward_dw()
 
     def _get_states_from_cache(self, inference_context, batch_size, *, inference_params=None):
         """Initializes or retrieves the SSM state tensors from the cache.

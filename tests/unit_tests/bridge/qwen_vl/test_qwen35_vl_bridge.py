@@ -20,15 +20,15 @@ from unittest.mock import Mock
 import pytest
 import torch
 
-from megatron.bridge.models.conversion.mapping_registry import MegatronMappingRegistry
-from megatron.bridge.models.conversion.model_bridge import WeightConversionTask
-from megatron.bridge.models.hf_pretrained.causal_lm import PreTrainedCausalLM
-from megatron.bridge.models.qwen_vl.qwen35_vl_bridge import (
+from megatron.bridge.conversion.mapping_registry import MegatronMappingRegistry
+from megatron.bridge.conversion.model_bridge import WeightConversionTask
+from megatron.bridge.hf_pretrained.causal_lm import PreTrainedCausalLM
+from megatron.bridge.models.qwen.qwen35.qwen35_vl_bridge import (
     Qwen35VLBridge,
     Qwen35VLMoEBridge,
     _get_vision_mappings,
 )
-from megatron.bridge.models.qwen_vl.qwen35_vl_config import (
+from megatron.bridge.models.qwen.qwen35.qwen35_vl_config import (
     Qwen35VLModelConfig,
     Qwen35VLTransformerConfig,
 )
@@ -287,7 +287,7 @@ class TestQwen35VLMoEBridgeExport:
         bridge.hf_config.text_config.num_experts = 256
 
         monkeypatch.setattr(
-            "megatron.bridge.models.conversion.model_bridge.parallel_state.get_expert_model_parallel_world_size",
+            "megatron.bridge.conversion.model_bridge.parallel_state.get_expert_model_parallel_world_size",
             lambda: 8,
         )
 
@@ -349,7 +349,7 @@ class TestQwen35VLMoEBridgeExport:
             lambda self, *_args, **_kwargs: _args[1],
         )
         monkeypatch.setattr(
-            "megatron.bridge.models.conversion.model_bridge.unwrap_model",
+            "megatron.bridge.conversion.model_bridge.unwrap_model",
             lambda model, *_args, **_kwargs: (
                 [model[0]] if isinstance(model, list) else getattr(model, "module", model)
             ),
@@ -409,7 +409,7 @@ class TestQwen35VLMoEBridgeExport:
             lambda self, *_args, **_kwargs: _args[1],
         )
         monkeypatch.setattr(
-            "megatron.bridge.models.conversion.model_bridge.unwrap_model",
+            "megatron.bridge.conversion.model_bridge.unwrap_model",
             lambda model, *_args, **_kwargs: (
                 [model[0]] if isinstance(model, list) else getattr(model, "module", model)
             ),
@@ -469,7 +469,7 @@ class TestQwen35VLMoEBridgeExport:
             lambda self, *_args, **_kwargs: _args[1],
         )
         monkeypatch.setattr(
-            "megatron.bridge.models.conversion.model_bridge.unwrap_model",
+            "megatron.bridge.conversion.model_bridge.unwrap_model",
             lambda model, *_args, **_kwargs: (
                 [model[0]] if isinstance(model, list) else getattr(model, "module", model)
             ),
@@ -553,8 +553,8 @@ def _qwen35_vl_config(*, moe: bool, tie_word_embeddings: bool = False, **text_ov
 class TestQwen35VLBridgeModelConfig:
     @pytest.mark.parametrize(("bridge_class", "moe"), _BRIDGE_CASES, ids=_BRIDGE_IDS)
     def test_export_overrides_reference_language_config(self, bridge_class, moe):
-        from megatron.bridge.models.conversion.auto_bridge import _drop_readonly_config_properties
-        from megatron.bridge.models.conversion.utils import (
+        from megatron.bridge.conversion.auto_bridge import _drop_readonly_config_properties
+        from megatron.bridge.conversion.utils import (
             carry_rope_into_rope_parameters,
             conform_config_to_reference,
         )

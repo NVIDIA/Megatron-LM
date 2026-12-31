@@ -6,8 +6,9 @@ from copy import deepcopy
 
 import pytest
 import torch
+from transformer_engine.pytorch import is_mxfp8_available
 
-from megatron.core.distributed import DistributedDataParallelConfig
+from megatron.core.distributed import DistributedDataParallelConfig, finalize_model_grads
 from megatron.core.distributed.fsdp.fsdp_unit_collector import FsdpUnitCollector
 from megatron.core.distributed.fsdp.mcore_fsdp_adapter import FullyShardedDataParallel
 from megatron.core.distributed.fsdp.src.megatron_fsdp.experimental.uneven_dtensor import (
@@ -17,11 +18,17 @@ from megatron.core.extensions.transformer_engine import TEColumnParallelLinear, 
 from megatron.core.models.hybrid.hybrid_layer_specs import hybrid_stack_spec
 from megatron.core.models.hybrid.hybrid_model import HybridModel
 from megatron.core.models.hybrid.layers.hybrid_hyper_connection import HyperConnectionHybridLayer
+from megatron.core.num_microbatches_calculator import (
+    destroy_num_microbatches_calculator,
+    init_num_microbatches_calculator,
+)
 from megatron.core.optimizer import OptimizerConfig, get_megatron_optimizer
 from megatron.core.process_groups_config import ProcessGroupCollection
 from megatron.core.ssm.mamba_layer import MambaLayer
 from megatron.core.tensor_parallel.random import model_parallel_cuda_manual_seed
+from megatron.core.transformer.cuda_graphs import TECudaGraphHelper
 from megatron.core.transformer.enums import AttnBackend
+from megatron.core.transformer.module import convert_module_to_dtype_except_fp32_marked
 from megatron.core.transformer.transformer_config import TransformerConfig
 from tests.unit_tests.distributed.mfsdp_v2.mcore_training_utils import (
     run_forward_backward_on_microbatches,
@@ -240,3 +247,116 @@ def test_mhc_training_matches_reference(process_group_collection, recompute_mhc,
             torch.testing.assert_close(
                 parameter.to_local(), reference_parameters[name][reference_slices[name]], msg=name
             )
+
+
+@pytest.mark.parametrize("mxfp8", [False, True], ids=["bf16", "mxfp8"])
+def test_mhc_attention_graph_matches_eager(
+    process_group_collection, distributed_setup, mxfp8, request
+):
+    """Replay three sharded attention layers across weight updates, deletion and recapture."""
+    if mxfp8 and not is_mxfp8_available():
+        pytest.skip("MXFP8 is unavailable.")
+    world = distributed_setup.world_size
+    init_num_microbatches_calculator(
+        rank=distributed_setup.rank,
+        global_batch_size=2 * world,
+        micro_batch_size=1,
+        data_parallel_size=world,
+    )
+    request.addfinalizer(destroy_num_microbatches_calculator)
+    # A standalone input norm gets its own FSDP hooks, which replay must bypass.
+    spec = deepcopy(hybrid_stack_spec)
+    attention = spec.submodules.attention_layer.submodules
+    attention.input_layernorm = TENorm
+    attention.self_attention.submodules.linear_qkv = TEColumnParallelLinear
+    batches = torch.randint(0, 128, (5, 2, 1, 33), device="cuda")
+    positions = torch.arange(32, device="cuda").unsqueeze(0)
+
+    def train(graphs):
+        torch.manual_seed(1234)
+        model_parallel_cuda_manual_seed(1234, te_rng_tracker=True, force_reset_rng=True)
+        config = TransformerConfig(
+            num_layers=4,
+            hidden_size=64,
+            num_attention_heads=4,
+            num_moe_experts=2,
+            moe_ffn_hidden_size=128,
+            moe_grouped_gemm=True,
+            moe_token_dispatcher_type="alltoall",
+            add_bias_linear=False,
+            attention_backend=AttnBackend.unfused,
+            bf16=True,
+            params_dtype=torch.bfloat16,
+            fp8="hybrid" if mxfp8 else None,
+            fp8_recipe="mxfp8",
+            fp8_param=mxfp8,
+            use_te_rng_tracker=True,
+            enable_mhc_connections=True,
+            use_fused_mhc=True,
+            mhc_num_residual_streams=2,
+            mhc_sinkhorn_iterations=3,
+            recompute_granularity="selective",
+            recompute_modules=["mhc"],
+            mhc_recompute_layer_num=2,
+            cuda_graph_impl="transformer_engine" if graphs else "none",
+            cuda_graph_modules=["attn"],
+            mhc_recompute_attn_cuda_graph_split=graphs,
+        )
+        module = HybridModel(
+            config=config,
+            hybrid_stack_spec=spec,
+            hybrid_layer_pattern="***E",
+            vocab_size=128,
+            max_sequence_length=32,
+            position_embedding_type="rope",
+            pg_collection=process_group_collection,
+        ).cuda()
+        convert_module_to_dtype_except_fp32_marked(module, torch.bfloat16)
+        model = FullyShardedDataParallel(
+            config=config,
+            ddp_config=DistributedDataParallelConfig(
+                use_megatron_fsdp=True,
+                megatron_fsdp_version=2,
+                data_parallel_sharding_strategy="optim_grads_params",
+                megatron_fsdp_main_grads_dtype=torch.float32,
+                fp8_param_gather=mxfp8,
+            ),
+            module=module,
+            pg_collection=process_group_collection,
+        )
+        optimizer = get_megatron_optimizer(
+            OptimizerConfig(lr=1e-3, bf16=True, params_dtype=torch.bfloat16, clip_grad=0.0), [model]
+        )
+        inputs = iter(batches.flatten(0, 1))
+
+        def forward():
+            tokens = next(inputs)
+            return model(tokens[:, :-1], positions, None, labels=tokens[:, 1:]).float().mean()
+
+        def step():
+            optimizer.zero_grad()
+            losses = run_forward_backward_on_microbatches(
+                model, forward, num_microbatches=2, loss_scale=0.5
+            )
+            finalize_model_grads([model], pg_collection=process_group_collection)
+            grads = [p.grad.to_local().clone() for p in model.parameters()]
+            success, _, _ = optimizer.step()
+            assert success
+            return losses, grads, [p.to_local().detach().clone() for p in model.parameters()]
+
+        def replay(count):
+            helper = TECudaGraphHelper(
+                [model], config, 32, 1, [optimizer], process_group_collection
+            )
+            helper.create_cudagraphs()
+            assert helper.graphs_created()
+            try:
+                return [step() for _ in range(count)]
+            finally:
+                helper.delete_cuda_graphs()
+
+        if graphs:
+            return [step(), *replay(2), step(), *replay(1)]
+        return [step() for _ in batches]
+
+    torch.testing.assert_close(train(True), train(False), rtol=0, atol=0)

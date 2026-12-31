@@ -258,7 +258,8 @@ For ad-hoc runs, prefer the direct `torch.distributed.run` invocations above.
    and normal training steps and golden comparisons. **"Run functional tests"**
    requests five repetitions and bypasses cadence filtering. Apply the label
    before the synthetic PR push or rerun the workflow after changing labels;
-   labels alone do not start CI.
+   labels alone do not start CI. `/ci <sha>` on the PR does (see
+   [mcore-cicd](../mcore-cicd/SKILL.md)).
 5. After a successful run, download golden values:
 
    ```bash

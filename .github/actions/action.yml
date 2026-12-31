@@ -39,6 +39,10 @@ inputs:
   test_case:
     description: Test case to launch
     required: true
+  unit_test_shard:
+    description: "Shard K/N of a unit-test bucket with `shards: N` in its recipe; empty runs the whole bucket."
+    required: false
+    default: ""
   model:
     description: Model to launch
     required: false
@@ -66,6 +70,10 @@ inputs:
     description: "Git ref to check out. Must match the SHA used by the upstream parse step so recipes don't diverge between scheduling and execution."
     required: false
     default: ""
+  unit_test_scope:
+    description: "Recipe scope of a unit-test bucket: unit-tests, or unit-tests-large for the tests marked large."
+    required: false
+    default: "unit-tests"
   unit_testmon_mode:
     description: "Unit-test mode: full, enforce, preselected (CPU plan), or baseline (main producer only)."
     required: false
@@ -86,6 +94,18 @@ inputs:
     description: "Optional PR checkout prepared on a shared Testmon baseline."
     required: false
     default: ""
+  unit_testmon_prepared_sha:
+    description: "Commit of the prepared checkout, when the caller restored it before loading this action. When empty, this action checks out sha and restores unit_testmon_checkout_artifact_id itself."
+    required: false
+    default: ""
+  unit_testmon_baseline_sha:
+    description: "Source commit of the pinned Testmon cache for unit_testmon_prepared_sha."
+    required: false
+    default: ""
+  unit_testmon_generation:
+    description: "Pinned Testmon cache generation for unit_testmon_prepared_sha."
+    required: false
+    default: ""
 runs:
   using: "composite"
   steps:
@@ -93,7 +113,10 @@ runs:
       shell: bash -x -e -u -o pipefail {0}
       run: echo "node_name=$NODE_NAME" | tee -a "$GITHUB_OUTPUT"
 
+    # A caller that passes unit_testmon_prepared_sha has already switched the workspace to
+    # the prepared checkout; checking out inputs.sha here would discard it.
     - name: Checkout repository
+      if: inputs.unit_testmon_prepared_sha == ''
       uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
       with:
         ref: ${{ inputs.sha }}
@@ -110,15 +133,20 @@ runs:
         sleep 5
         sudo chown -R $(whoami) /home/runner/ 2>/dev/null || true
 
+    # Fallback for a caller that did not restore the prepared checkout itself. A PR branch
+    # from before the unit-test workflow restored it still loads this action from its merge
+    # commit and passes only the artifact. Restoring here replaces this file while the action
+    # runs, which is why the workflow now restores first.
     - name: Restore prepared unit-test checkout
       id: testmon-checkout
-      if: inputs.is_unit_test == 'true' && inputs.unit_testmon_checkout_artifact_id != ''
+      if: inputs.is_unit_test == 'true' && inputs.unit_testmon_checkout_artifact_id != '' && inputs.unit_testmon_prepared_sha == ''
       uses: ./.github/actions/testmon-checkout
       with:
         artifact-id: ${{ inputs.unit_testmon_checkout_artifact_id }}
         original-sha: ${{ inputs.sha }}
 
     - name: Setup python
+      if: inputs.is_unit_test == 'true'
       uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
       with:
         python-version: '3.12'
@@ -129,15 +157,6 @@ runs:
         for i in 1 2 3; do
           apt-get update && apt-get install -y uuid-runtime && break
           echo "apt attempt $i failed, retrying..."
-          sleep 10
-        done
-
-    - name: Install uv
-      shell: bash -x -e -u -o pipefail {0}
-      run: |
-        for i in 1 2 3; do
-          curl -LsSf https://astral.sh/uv/install.sh | UV_INSTALL_DIR=/usr/local/bin sh && break
-          echo "uv install attempt $i failed, retrying..."
           sleep 10
         done
 
@@ -178,6 +197,7 @@ runs:
       continue-on-error: true
       env:
         BUCKET: ${{ inputs.test_case }}
+        BUCKET_SHARD: ${{ inputs.unit_test_shard }}
         RECIPE_PLATFORM: ${{ inputs.platform }}
         TARGET_BRANCH: ${{ inputs.unit_testmon_target_branch }}
         SUITE_TAG: ${{ inputs.tag }}
@@ -187,7 +207,8 @@ runs:
         sudo rm -rf -- assets_dir/testmon
         IMAGE_ID=$(docker image inspect --format '{{.Id}}' "$CONTAINER_IMAGE") || IMAGE_ID=unknown
         python tests/unit_tests/testmon_cache.py identity \
-          --bucket "$BUCKET" --platform "$RECIPE_PLATFORM" --image-id "$IMAGE_ID" \
+          --bucket "$BUCKET" ${BUCKET_SHARD:+--shard "$BUCKET_SHARD"} --platform "$RECIPE_PLATFORM" \
+          --image-id "$IMAGE_ID" \
           --output "$RUNNER_TEMP/unit-testmon-identity.json" | tee -a "$GITHUB_OUTPUT"
 
     - name: Download CPU unit Testmon plan
@@ -204,11 +225,12 @@ runs:
       shell: bash -e -u -o pipefail {0}
       env:
         BUCKET: ${{ inputs.test_case }}
+        BUCKET_SHARD: ${{ inputs.unit_test_shard }}
         RECIPE_PLATFORM: ${{ inputs.platform }}
       run: |
         python tests/unit_tests/testmon_selector.py prepare \
           --plan assets_dir/testmon/plan.json --cache-dir assets_dir/testmon \
-          --bucket "$BUCKET" --platform "$RECIPE_PLATFORM" \
+          --bucket "$BUCKET" ${BUCKET_SHARD:+--shard "$BUCKET_SHARD"} --platform "$RECIPE_PLATFORM" \
           --source-sha "$(git rev-parse HEAD)"
 
     # Only main publishes this namespace. Synthetic PR pushes can read caches
@@ -220,8 +242,8 @@ runs:
       continue-on-error: true
       with:
         path: assets_dir/testmon
-        key: ${{ steps.unit-testmon-identity.outputs.cache_prefix }}${{ steps.testmon-checkout.outputs.generation || format('lookup-{0}-{1}', github.run_id, github.run_attempt) }}
-        restore-keys: ${{ steps.testmon-checkout.outputs.generation == '' && steps.unit-testmon-identity.outputs.cache_prefix || '' }}
+        key: ${{ steps.unit-testmon-identity.outputs.cache_prefix }}${{ inputs.unit_testmon_generation || steps.testmon-checkout.outputs.generation || format('lookup-{0}-{1}', github.run_id, github.run_attempt) }}
+        restore-keys: ${{ inputs.unit_testmon_generation == '' && steps.testmon-checkout.outputs.generation == '' && steps.unit-testmon-identity.outputs.cache_prefix || '' }}
 
     - name: Prepare PR file download
       id: unit-test-pr-files-directory
@@ -255,9 +277,9 @@ runs:
         MATCHED_KEY: ${{ steps.restore-unit-testmon.outputs.cache-matched-key }}
         PR_FILES_OUTCOME: ${{ steps.download-unit-test-pr-files.outcome }}
         PR_FILES_DIR: ${{ steps.unit-test-pr-files-directory.outputs.path }}
-        TESTED_SHA: ${{ steps.testmon-checkout.outputs.sha || inputs.sha || github.sha }}
-        TESTMON_BASE_SHA: ${{ steps.testmon-checkout.outputs.baseline_sha }}
-        TESTMON_GENERATION: ${{ steps.testmon-checkout.outputs.generation }}
+        TESTED_SHA: ${{ inputs.unit_testmon_prepared_sha || steps.testmon-checkout.outputs.sha || inputs.sha || github.sha }}
+        TESTMON_BASE_SHA: ${{ inputs.unit_testmon_baseline_sha || steps.testmon-checkout.outputs.baseline_sha }}
+        TESTMON_GENERATION: ${{ inputs.unit_testmon_generation || steps.testmon-checkout.outputs.generation }}
         PLAN_OUTCOME: ${{ steps.validate-unit-testmon-plan.outcome }}
       run: |
         FALLBACK_REASON=""
@@ -327,6 +349,21 @@ runs:
           fi
         } >> "$GITHUB_STEP_SUMMARY"
 
+    # The launcher's container mounts this checkout at /opt/megatron-lm, where run_ci_test.sh
+    # reads the shard (UNIT_TEST_BUCKET_SHARD_FILE). Remove a stale file for unsharded buckets.
+    - name: Select unit-test bucket shard
+      if: inputs.is_unit_test == 'true'
+      shell: bash -x -e -u -o pipefail {0}
+      env:
+        BUCKET_SHARD: ${{ inputs.unit_test_shard }}
+      run: |
+        mkdir -p assets_dir
+        if [[ -n "${BUCKET_SHARD:-}" ]]; then
+          printf '%s\n' "$BUCKET_SHARD" > assets_dir/unit-test-shard
+        else
+          rm -f assets_dir/unit-test-shard
+        fi
+
     - name: Create run-script (unit test)
       shell: bash -x -e -u -o pipefail {0}
       if: inputs.is_unit_test == 'true'
@@ -338,21 +375,15 @@ runs:
         export PYTHONPATH=$(pwd)
         export NEMORUN_HOME=$(pwd)
         export NCCL_DEBUG=INFO
-        export PIP_DEFAULT_TIMEOUT=120
-        export PIP_RETRIES=5
-        export UV_HTTP_TIMEOUT=120
-        uv venv .venv
-        uv cache clean
-        uv sync --no-cache --only-group test
-        uv run python tests/test_utils/python_scripts/launch_nemo_run_workload.py \
-          --scope unit-tests \
+        exec /opt/venv/bin/python tests/test_utils/python_scripts/launch_nemo_run_workload.py \
+          --scope "${{ inputs.unit_test_scope }}" \
           --model unit-tests \
           --test-case "${{ inputs.test_case }}" \
           --environment dev \
           --platform ${{ inputs.platform }} \
           --tag ${{ inputs.tag }} \
           --unit-testmon-mode "${{ steps.unit-testmon.outputs.mode }}" \
-          --container-image ${{ inputs.container-image }} \
+          --container-image "$IMAGE_ID" \
           --hf-home /mnt/datadrive/TestData/nemo-fw/TestData/HF_HOME
 
         RUN_TEST_EOF
@@ -384,19 +415,13 @@ runs:
 
         export PYTHONPATH=$(pwd)
         export NEMORUN_HOME=$(pwd)
-        export PIP_DEFAULT_TIMEOUT=120
-        export PIP_RETRIES=5
-        export UV_HTTP_TIMEOUT=120
-        uv venv .venv
-        uv cache clean
-        uv sync --no-cache --only-group test
-        uv run python tests/test_utils/python_scripts/launch_nemo_run_workload.py \
+        exec /opt/venv/bin/python tests/test_utils/python_scripts/launch_nemo_run_workload.py \
           ${ARGS[@]} \
           --model ${{ inputs.model }} \
           --test-case ${{ inputs.test_case }} \
           --environment dev \
           --platform ${{ inputs.platform }} \
-          --container-image ${{ inputs.container-image }} \
+          --container-image "$IMAGE_ID" \
           --data-dir /mnt/datadrive/TestData/megatron-lm/artifacts \
           --hf-home /mnt/datadrive/TestData/nemo-fw/TestData/HF_HOME
 
@@ -413,17 +438,28 @@ runs:
     - name: Run main script
       shell: bash -x -e -u -o pipefail {0}
       id: run-main-script
+      env:
+        CONTAINER_IMAGE: ${{ inputs.container-image }}
+        TEST_LABEL: ${{ inputs.unit_test_shard && format('{0} [{1}]', inputs.test_case, inputs.unit_test_shard) || inputs.test_case }}
       run: |
         { set +x; } 2>/dev/null
         echo -e "\033[1;34m┌─ launching test ─────────────────────────────────────────────────────────┐\033[0m"
-        echo -e "\033[1;34m│  test case : ${{ inputs.test_case }}\033[0m"
+        echo -e "\033[1;34m│  test case : ${TEST_LABEL}\033[0m"
         echo -e "\033[1;34m│  platform  : ${{ inputs.platform }}   scope: ${{ inputs.scope }}\033[0m"
         echo -e "\033[1;34m│  container : ${{ inputs.container-image }}\033[0m"
         echo -e "\033[1;34m└──────────────────────────────────────────────────────────────────────────┘\033[0m"
         { set -x; } 2>/dev/null
         echo "::group::Logs"
         EXIT_CODE=0
-        /bin/bash job.sh || EXIT_CODE=$?
+        # NeMo Run asks the runner's Docker daemon to bind the checkout and job directory
+        # into the test container. Keep their absolute paths identical in the launcher.
+        # The launcher reads UNIT_TEST_RECIPE_BUCKET, so pass it through when it is set.
+        IMAGE_ID=$(docker image inspect --format '{{.Id}}' "$CONTAINER_IMAGE")
+        docker run --rm --init --env NVIDIA_VISIBLE_DEVICES=void --env IMAGE_ID="$IMAGE_ID" \
+          --env UNIT_TEST_RECIPE_BUCKET \
+          --mount type=bind,src=/var/run/docker.sock,dst=/var/run/docker.sock \
+          --volume "$PWD:$PWD" --workdir "$PWD" \
+          --entrypoint /bin/bash "$IMAGE_ID" job.sh || EXIT_CODE=$?
         echo "exit_code=$EXIT_CODE" | tee -a "$GITHUB_OUTPUT"
         echo "::endgroup::"
         exit $EXIT_CODE
@@ -500,14 +536,17 @@ runs:
       shell: bash -e -u -o pipefail {0}
       if: always()
       env:
+        CONTAINER_IMAGE: ${{ inputs.container-image }}
         IS_UNIT_TEST: ${{ inputs.is_unit_test == 'true' }}
         TESTMON_MODE: ${{ steps.unit-testmon.outputs.mode }}
         CACHE_PUBLICATION: ${{ steps.confirm-unit-testmon-cache.outcome }}
         IS_MERGE_GROUP: ${{ github.event_name == 'merge_group' }}
         MAIN_CONCLUSION: ${{ steps.run-main-script.conclusion }}
         MAIN_EXIT_CODE: ${{ steps.run-main-script.outputs.exit_code }}
+        BUCKET_SHARD: ${{ inputs.unit_test_shard }}
+        TEST_LABEL: ${{ inputs.unit_test_shard && format('{0} [{1}]', inputs.test_case, inputs.unit_test_shard) || inputs.test_case }}
       run: |
-        logs_report=logs-${{ inputs.test_case }}-${{ github.run_id }}-$(cat /proc/sys/kernel/random/uuid)
+        logs_report=logs-${{ inputs.test_case }}${BUCKET_SHARD:+-shard-$BUCKET_SHARD}-${{ github.run_id }}-$(cat /proc/sys/kernel/random/uuid)
         echo "logs_report=$logs_report" | sed 's/\//-/g' | sed 's/\*/-/g' | tee -a "$GITHUB_OUTPUT"
         if [[ "$IS_UNIT_TEST" == "true" && -f .coverage ]]; then
           coverage_report=coverage-unit-test-${{ github.run_id }}-$(cat /proc/sys/kernel/random/uuid)
@@ -550,7 +589,9 @@ runs:
 
         if [[ "$coverage_report" != "none" ]]; then
           echo "::group::Coverage report"
-          uv run coverage report -i || true
+          docker run --rm --env NVIDIA_VISIBLE_DEVICES=void \
+            --volume "$PWD:/opt/megatron-lm" --workdir /opt/megatron-lm \
+            --entrypoint /opt/venv/bin/python "$CONTAINER_IMAGE" -m coverage report -i || true
           echo "::endgroup::"
         fi
 
@@ -558,19 +599,19 @@ runs:
           echo -e "\033[1;32m╔══════════════════════════════════════════════════════════════════════════╗\033[0m"
           echo -e "\033[1;32m║                                                                          ║\033[0m"
           echo -e "\033[1;32m║   ✅  PASSED                                                             ║\033[0m"
-          echo -e "\033[1;32m║   ${{ inputs.test_case }}\033[0m"
+          echo -e "\033[1;32m║   ${TEST_LABEL}\033[0m"
           echo -e "\033[1;32m║                                                                          ║\033[0m"
           echo -e "\033[1;32m╚══════════════════════════════════════════════════════════════════════════╝\033[0m"
-          echo "::notice title=Result::✅ ${{ inputs.test_case }} — PASSED"
+          echo "::notice title=Result::✅ ${TEST_LABEL} — PASSED"
           exit 0
         else
           echo -e "\033[1;31m╔══════════════════════════════════════════════════════════════════════════╗\033[0m"
           echo -e "\033[1;31m║                                                                          ║\033[0m"
           echo -e "\033[1;31m║   ❌  FAILED  (exit code: ${EXIT_CODE})                                  ║\033[0m"
-          echo -e "\033[1;31m║   ${{ inputs.test_case }}\033[0m"
+          echo -e "\033[1;31m║   ${TEST_LABEL}\033[0m"
           echo -e "\033[1;31m║                                                                          ║\033[0m"
           echo -e "\033[1;31m╚══════════════════════════════════════════════════════════════════════════╝\033[0m"
-          echo "::error title=Result::❌ ${{ inputs.test_case }} — FAILED (exit $EXIT_CODE)"
+          echo "::error title=Result::❌ ${TEST_LABEL} — FAILED (exit $EXIT_CODE)"
           exit 1
         fi
 

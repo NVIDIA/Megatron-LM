@@ -9,7 +9,10 @@ from megatron.core.resharding.copy_services.nccl_m2n_copy_service import NCCLM2N
 from megatron.core.resharding.utils import TensorReshardSpec
 from tests.unit_tests.determinism.kernels.harness import assert_replays_bit_exact
 
-pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
+pytestmark = [
+    pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU"),
+    pytest.mark.single_rank,
+]
 
 
 @pytest.mark.parametrize("adjacent", [False, True])

@@ -12,6 +12,9 @@ with pattern ``D-D-...`` stores them as two separate layers:
 This script loads a GPTModel Distributed Checkpoint (DCP), remaps the state-dict
 keys, and saves a new DCP that can be loaded by HybridModel.
 
+Only convert checkpoints from trusted sources: PyTorch DCP deserializes pickled
+metadata and non-tensor state when loading the input.
+
 Usage
 -----
 ::
@@ -35,8 +38,6 @@ Dense layers use ``IdentityOp`` for ``pre_mlp_layernorm``, which produces no sta
 """
 
 import argparse
-import os
-import re
 import shutil
 from pathlib import Path
 from typing import Dict
@@ -99,52 +100,26 @@ def convert(input_path: Path, output_path: Path, num_gpt_layers: int) -> None:
     """Load a GPTModel DCP checkpoint, remap keys, and save as HybridModel DCP.
 
     Args:
-        input_path: Path to the GPTModel DCP checkpoint directory.
+        input_path: Path to a trusted GPTModel DCP checkpoint directory.
         output_path: Destination directory for the HybridModel DCP checkpoint.
         num_gpt_layers: Number of GPT decoder layers in the original model.
     """
     try:
-        import torch
         import torch.distributed.checkpoint as dcp
-        from torch.distributed.checkpoint.format_utils import (
-            dcp_to_torch_save,
-            torch_save_to_dcp,
-        )
+        from torch.distributed.checkpoint.state_dict_loader import _load_state_dict_from_keys
     except ImportError as exc:
-        raise SystemExit(
-            "PyTorch distributed checkpoint (torch.distributed.checkpoint) is required. "
-            "Please upgrade to PyTorch >= 2.0."
-        ) from exc
+        raise SystemExit("PyTorch distributed checkpoint support is required.") from exc
 
     print(f"Loading GPTModel checkpoint from: {input_path}")
+    # Load the whole state dict without a model template.
+    gpt_sd = _load_state_dict_from_keys(checkpoint_id=input_path)
+    print(f"Loaded {len(gpt_sd)} keys from GPTModel checkpoint.")
 
-    # --- Load the flat state dict from DCP ---
-    # We use dcp_to_torch_save to materialize the DCP into a regular .pt file,
-    # then remap keys, then convert back to DCP.
-    tmp_flat = output_path.parent / "_tmp_gpt_flat.pt"
-    try:
-        dcp_to_torch_save(str(input_path), str(tmp_flat))
-        gpt_sd = torch.load(tmp_flat, map_location="cpu")
-        print(f"Loaded {len(gpt_sd)} keys from GPTModel checkpoint.")
+    mamba_sd = _remap_state_dict(gpt_sd, num_gpt_layers)
+    print(f"Remapped state dict: {len(gpt_sd)} GPT keys → {len(mamba_sd)} Mamba keys.")
 
-        # --- Remap keys ---
-        mamba_sd = _remap_state_dict(gpt_sd, num_gpt_layers)
-        print(
-            f"Remapped state dict: {len(gpt_sd)} GPT keys → {len(mamba_sd)} Mamba keys."
-        )
-
-        # --- Save remapped state dict as a new flat .pt then convert to DCP ---
-        tmp_mamba = output_path.parent / "_tmp_mamba_flat.pt"
-        torch.save(mamba_sd, tmp_mamba)
-
-        output_path.mkdir(parents=True, exist_ok=True)
-        torch_save_to_dcp(str(tmp_mamba), str(output_path))
-        print(f"HybridModel DCP checkpoint saved to: {output_path}")
-
-    finally:
-        for tmp in (tmp_flat, output_path.parent / "_tmp_mamba_flat.pt"):
-            if tmp.exists():
-                tmp.unlink()
+    dcp.save(mamba_sd, checkpoint_id=output_path)
+    print(f"HybridModel DCP checkpoint saved to: {output_path}")
 
 
 def main() -> None:
@@ -153,7 +128,7 @@ def main() -> None:
     )
     parser.add_argument(
         "--input", required=True, type=Path,
-        help="Path to the source GPTModel DCP checkpoint directory.",
+        help="Path to a trusted GPTModel DCP checkpoint directory.",
     )
     parser.add_argument(
         "--output", required=True, type=Path,

@@ -1,20 +1,27 @@
 # Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 
 import pytest
+import torch
 
 from megatron.core.tuning import AutotunePolicy, install
 from megatron.core.tuning.policy import DEFAULT_MODULES
-from tests.unit_tests.test_utilities import Utils
+from tests.unit_tests.test_utilities import Utils, frozen_heap
+
+
+@pytest.fixture(scope="package", autouse=True)
+def rank_device():
+    """Select this rank's GPU before torch.cuda.graph caches its default capture stream."""
+    if torch.cuda.is_available():
+        torch.cuda.set_device(Utils.local_rank % torch.cuda.device_count())
 
 
 @pytest.fixture(scope="package", autouse=True)
 def lean_process_groups():
-    """Inference tests never use Gloo groups, so their model-parallel setup skips them, and each
-    test's NCCL groups are destroyed when its model parallelism is torn down."""
-    defaults = Utils.create_gloo_process_groups, Utils.destroy_nccl_process_groups
-    Utils.create_gloo_process_groups, Utils.destroy_nccl_process_groups = False, True
+    """Inference tests never use Gloo groups, so their model-parallel setup skips them."""
+    default = Utils.create_gloo_process_groups
+    Utils.create_gloo_process_groups = False
     yield
-    Utils.create_gloo_process_groups, Utils.destroy_nccl_process_groups = defaults
+    Utils.create_gloo_process_groups = default
 
 
 @pytest.fixture(scope="package", autouse=True)
@@ -28,3 +35,10 @@ def pinned_triton_autotune():
     install(AutotunePolicy(mode="pinned", modules=DEFAULT_MODULES + ("fla",)))
     yield
     install()
+
+
+@pytest.fixture(scope="package", autouse=True)
+def frozen_import_heap():
+    """Garbage collections in these tests skip what the process imported (frozen_heap)."""
+    with frozen_heap():
+        yield

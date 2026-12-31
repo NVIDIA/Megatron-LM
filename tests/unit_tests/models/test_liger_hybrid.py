@@ -48,6 +48,7 @@ def hybrid_models():
     models = {}
     for impl in ("te", "liger"):
         # The Liger model takes HybridModel's default spec, which follows config.rmsnorm_impl.
+        torch.manual_seed(123)  # use_cpu_initialization draws the weights from the CPU generator
         model_parallel_cuda_manual_seed(123)
         config = TransformerConfig(
             num_layers=2,
@@ -57,6 +58,7 @@ def hybrid_models():
             normalization="RMSNorm",
             rmsnorm_impl=impl,
             num_moe_experts=2,
+            moe_token_dispatcher_type="alltoall",
             hidden_dropout=0.0,
             attention_dropout=0.0,
             use_cpu_initialization=True,
@@ -107,4 +109,6 @@ def test_hybrid_forward_backward_parity(hybrid_models):
         if parameter.grad is None or expected is None:  # e.g. an expert that got no tokens
             assert parameter.grad is expected is None, name
             continue
-        torch.testing.assert_close(parameter.grad, expected, atol=2e-4, rtol=2e-4, msg=name)
+        torch.testing.assert_close(
+            parameter.grad, expected, atol=2e-4, rtol=2e-4, msg=lambda message: f"{name}: {message}"
+        )

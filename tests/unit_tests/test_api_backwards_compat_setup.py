@@ -56,7 +56,7 @@ def test_decorator_module():
 def test_checker_script():
     """Test that the checker script exists"""
     print("\n3. Testing checker script...", end=" ")
-    script_path = Path("scripts/check_api_backwards_compatibility.py")
+    script_path = Path("tools/check_api_backwards_compatibility.py")
     if script_path.exists():
         print("✅ Checker script found")
         print(f"   Location: {script_path}")
@@ -160,7 +160,7 @@ def main():
         print(f"✅ All tests passed ({passed}/{total})")
         print("\nYou're ready to use the API compatibility checker!")
         print("\nNext steps:")
-        print("  1. Run: python scripts/check_api_backwards_compatibility.py --baseline <ref>")
+        print("  1. Run: python tools/check_api_backwards_compatibility.py --baseline <ref>")
         print("  2. See: docs/api-backwards-compatibility-check.md for full documentation")
         return 0
     else:

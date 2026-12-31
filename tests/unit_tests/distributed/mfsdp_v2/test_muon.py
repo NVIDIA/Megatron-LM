@@ -61,7 +61,15 @@ def _train(
     return torch.stack(losses)
 
 
-@pytest.mark.parametrize("dp_mode", ["fsdp", "hsdp", "hfsdp"])
+@pytest.mark.parametrize(
+    "dp_mode",
+    [
+        "fsdp",
+        # CUDA 999 during NVLS setup: https://github.com/NVIDIA/Megatron-LM/issues/9572
+        pytest.param("hsdp", marks=pytest.mark.flaky_in_dev),
+        pytest.param("hfsdp", marks=pytest.mark.flaky_in_dev),
+    ],
+)
 @pytest.mark.parametrize("num_groups_in_flight", [0, 2, 8])
 @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16], ids=["fp32", "bf16"])
 @pytest.mark.parametrize("weight_decay_method", ["decoupled", "independent", "l2", "palm"])

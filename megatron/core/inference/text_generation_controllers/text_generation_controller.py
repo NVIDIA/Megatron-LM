@@ -322,17 +322,20 @@ class TextGenerationController(MTPControllerMixin):
         # Use padded vocab size because tokenizer vocab size might pad to nearest power of 2.
         self.vocab_size = self._language_model.vocab_size
 
-        if getattr(self.inference_wrapped_model.inference_context, "enable_mtp_kv_cache", False):
-            language_model = self._language_model
-            if language_model.position_embedding_type != "none":
+        inference_context = self.inference_wrapped_model.inference_context
+        multi_latent_attention = getattr(
+            self._language_model.config, "multi_latent_attention", False
+        )
+        enable_mtp_kv_cache = getattr(inference_context, "enable_mtp_kv_cache", False)
+        if enable_mtp_kv_cache:
+            # The draft forwards give attention no rotary embeddings, and the commit pass gives the
+            # embedding zero positions. MLA applies its own RoPE from the context's token
+            # positions, and the model builds no other position embedding for it under 'rope'.
+            position_embedding_types = ("none", "rope") if multi_latent_attention else ("none",)
+            if self._language_model.position_embedding_type not in position_embedding_types:
                 raise ValueError(
-                    "MTP KV caching requires position_embedding_type='none'; positional "
-                    "embeddings are not supported."
-                )
-            if language_model.config.multi_latent_attention:
-                # MLA constructs its own RoPE/YaRN, independently of the model's position type.
-                raise ValueError(
-                    "MTP KV caching does not support MLA's rotary position embeddings."
+                    "MTP KV caching requires position_embedding_type='none' (or 'rope' with MLA, "
+                    "which applies its own RoPE); positional embeddings are not supported."
                 )
 
         # Build and seed sampling RNG. Optionally offset by DP rank so each rank gets a
@@ -362,6 +365,22 @@ class TextGenerationController(MTPControllerMixin):
                 self.num_mtp_depths = min(
                     self.num_speculative_tokens, self.model_config.mtp_num_layers
                 )
+
+        # Dynamic-batching MLA attends over its latent cache, so an MLA head drafts only on the
+        # draft KV plane; without one, a draft would attend over none of the request's history.
+        if (
+            self.num_mtp_depths > 0
+            and multi_latent_attention
+            and inference_context.is_dynamic_batching()
+            and not enable_mtp_kv_cache
+        ):
+            raise ValueError(
+                "MLA MTP heads need the MTP draft KV cache (one plain MLA layer drafting every "
+                "depth: mtp_use_repeated_layer=True or mtp_num_layers=1, and in a hybrid head no "
+                "other attention or recurrent layer). This head gets none: mtp_num_layers="
+                f"{self.model_config.mtp_num_layers}, mtp_use_repeated_layer="
+                f"{self.model_config.mtp_use_repeated_layer}."
+            )
 
         if (
             self.model_config.cuda_graph_impl == "local"
@@ -709,6 +728,9 @@ class TextGenerationController(MTPControllerMixin):
                         top_n_logprobs_dict,
                     )
 
+        if sampling_params.is_greedy:
+            return torch.argmax(last_token_logits, dim=-1)
+
         top_p = sampling_params.top_p
         top_k = sampling_params.top_k
         temperature = sampling_params.temperature
@@ -842,7 +864,7 @@ class TextGenerationController(MTPControllerMixin):
 
         # Remove Float16Module wrapper if it exists
         unwrapped_model = unwrap_model(self.inference_wrapped_model.model)
-        model_config = get_model_config(unwrapped_model)
+        set_moe_metadata_sync(unwrapped_model)
 
         # Initialize attention state and optionally publish CPU bookkeeping to GPU.
         range_push("initialize_attention_state")
@@ -853,8 +875,6 @@ class TextGenerationController(MTPControllerMixin):
             record_bookkeeping_done_event=record_bookkeeping_done_event,
         )
         range_pop()
-
-        set_moe_metadata_sync(unwrapped_model)
 
         # Derive the MTP padded batch size from the existing padded graph dimensions.
         # For MoE models this is post EP sync. In eager mode MTP uses locally SP-aligned
@@ -882,12 +902,9 @@ class TextGenerationController(MTPControllerMixin):
                 "moe_pad_experts_for_cuda_graph_inference cannot be True when "
                 "transformer_impl is 'inference_optimized'"
             )
-        if moe_pad_experts_for_cuda_graph_inference:
-            if context.using_cuda_graph_this_step():
-                capacity_factor = model_config.num_moe_experts / model_config.moe_router_topk
-                set_decode_expert_padding(unwrapped_model, True, capacity_factor=capacity_factor)
-            else:
-                set_decode_expert_padding(unwrapped_model, False)
+        self._set_expert_padding_for_graph_decision(
+            context.using_cuda_graph_this_step(), unwrapped_model
+        )
 
         if nccl_all_reduce_for_prefill and symmetric_ar_type is not None:
             if context.is_decode_only():
@@ -1769,31 +1786,68 @@ class TextGenerationController(MTPControllerMixin):
 
         self._run_dummy_serial_mtp_forward()
 
-    def _run_dummy_async_sched_step(self, input_ids: Tensor, position_ids: Tensor) -> None:
-        """Run an async-scheduling dummy step in MTP then base-forward order.
+    def _set_expert_padding_for_graph_decision(self, graphed: bool, unwrapped_model=None) -> None:
+        """Turn MoE expert padding on for a CUDA-graphed step and off for an eager one.
+
+        The graphs were captured with drop-and-pad on. The choice also changes the MoE
+        collectives (a dropless dispatcher gathers per-expert token counts, a padded one does
+        not), so every EP rank must take it from the same EP-synced graph decision.
 
         Args:
-            input_ids (Tensor): Dummy input token IDs.
-            position_ids (Tensor): Dummy input position IDs.
+            graphed (bool): Whether the step the MoE passes belong to uses CUDA graphs.
+            unwrapped_model: The model whose MoE layers to update (default: this controller's).
         """
-        context = self.inference_wrapped_model.inference_context
-        if self.model_config.moe_pad_experts_for_cuda_graph_inference:
-            if not context.using_cuda_graph_this_step():
-                set_decode_expert_padding(self._unwrapped_model, False)
+        if not self.model_config.moe_pad_experts_for_cuda_graph_inference:
+            return
+        if unwrapped_model is None:
+            unwrapped_model = self._unwrapped_model
+        if graphed:
+            model_config = get_model_config(unwrapped_model)
+            capacity_factor = model_config.num_moe_experts / model_config.moe_router_topk
+            set_decode_expert_padding(unwrapped_model, True, capacity_factor=capacity_factor)
+        else:
+            set_decode_expert_padding(unwrapped_model, False)
 
+    def _run_dummy_async_sched_mtp(self) -> None:
+        """Run the MTP half of an async-scheduling dummy step.
+
+        An async-scheduling step with a pending forward runs that forward's MTP passes before
+        this step's context initialization (``MTP -> init -> forward``). The initialization
+        can issue blocking host-side expert-parallel collectives: the batch-dimension sync
+        with the NCCL dispatcher, and the decode-only sync with
+        ``inference_flashinfer_mxfp8_token_capacity``. Every rank must reach those at the
+        same point relative to the MTP passes' MoE collectives, else a rank blocked in the
+        host sync never issues the MoE collectives a peer's MTP pass is waiting on. Dummy and
+        primer steps therefore run their MTP mirror before their context initialization too,
+        with the graph decision of the previous initialization, as the real ranks' MTP does.
+
+        That decision is `_mtp_resolved_padded_count` (None iff the previous step was eager),
+        which also sizes the mirror. It sets the MoE expert padding too, as the previous
+        initialization did on every rank. The context's own graph flag cannot be used: an idle
+        rank's previous dummy step reset it, so it reads eager after a graphed step.
+        """
+        self._set_expert_padding_for_graph_decision(
+            getattr(self, "_mtp_resolved_padded_count", None) is not None
+        )
         self._run_dummy_serial_mtp_forward()
-        self._run_dummy_base_forward(input_ids, position_ids)
 
     @torch.inference_mode()
     def dummy_forward(self) -> None:
-        """Run the mode-specific dummy step used by idle expert-parallel ranks."""
+        """Run the mode-specific dummy step used by idle expert-parallel ranks.
+
+        Collective order matches the real steps of the same mode: legacy steps run
+        ``init -> forward -> MTP``, async-scheduling steps ``MTP -> init -> forward``.
+        """
         context = self.inference_wrapped_model.inference_context
+        async_sched = context.config.async_sched_mode == AsyncScheduleMode.ASYNC
+        if async_sched:
+            self._run_dummy_async_sched_mtp()
         input_ids, position_ids, _ = self._dynamic_step_context_init(is_dummy_forward=True)
 
         if context.config.async_sched_mode == AsyncScheduleMode.LEGACY:
             self._run_dummy_legacy_step(input_ids, position_ids)
-        elif context.config.async_sched_mode == AsyncScheduleMode.ASYNC:
-            self._run_dummy_async_sched_step(input_ids, position_ids)
+        elif async_sched:
+            self._run_dummy_base_forward(input_ids, position_ids)
         else:
             raise AssertionError(
                 f"Unexpected async scheduling mode: {context.config.async_sched_mode}"
@@ -2209,11 +2263,23 @@ class TextGenerationController(MTPControllerMixin):
             else None
         )
 
-        compacted_logits = self._all_logits_cuda[:, survivor_token_idxs_cuda, :].contiguous()
-        if self._enable_cuda_graph:
-            self._all_logits_cuda[:, : survivor_token_idxs.numel(), :].copy_(compacted_logits)
-        else:
-            self._all_logits_cuda = compacted_logits
+        # Survivors keep their rows except the few moved into finished rows' slots: copy just
+        # those. index_select reads every source before index_copy_ writes.
+        moved_token_idxs = torch.nonzero(
+            survivor_token_idxs
+            != torch.arange(survivor_token_idxs.numel(), device=survivor_token_idxs.device),
+            as_tuple=True,
+        )[0]
+        logits_device = self._all_logits_cuda.device
+        self._all_logits_cuda.index_copy_(
+            1,
+            moved_token_idxs.to(logits_device),
+            self._all_logits_cuda.index_select(
+                1, survivor_token_idxs[moved_token_idxs].to(logits_device)
+            ),
+        )
+        if not self._enable_cuda_graph:
+            self._all_logits_cuda = self._all_logits_cuda[:, : survivor_token_idxs.numel(), :]
 
         context = self.inference_wrapped_model.inference_context
         gpu_view = context.gpu_view
@@ -2226,9 +2292,11 @@ class TextGenerationController(MTPControllerMixin):
         compacted_temperature = gpu_view.temperature[survivor_idxs_cuda].contiguous()
         compacted_top_k = gpu_view.top_k[survivor_idxs_cuda].contiguous()
         compacted_top_p = gpu_view.top_p[survivor_idxs_cuda].contiguous()
+        compacted_is_greedy = gpu_view.is_greedy[survivor_idxs_cuda].contiguous()
         gpu_view.temperature[:survivor_count].copy_(compacted_temperature)
         gpu_view.top_k[:survivor_count].copy_(compacted_top_k)
         gpu_view.top_p[:survivor_count].copy_(compacted_top_p)
+        gpu_view.is_greedy[:survivor_count].copy_(compacted_is_greedy)
 
         self._async_sched_forward.token_row_indices = survivor_token_row_indices
 
@@ -2873,13 +2941,15 @@ class TextGenerationController(MTPControllerMixin):
         if self._async_sched_forward.is_valid:
             return False, None
 
-        # Initialize, forward, and record the pending logits state.
+        # Initialize, forward, and record the pending logits state. The MTP mirror runs
+        # before the initialization, in the order of a step with a pending forward
+        # (see `_run_dummy_async_sched_mtp`).
         with torch.inference_mode():
+            if self.num_speculative_tokens > 0 and self._moe_dispatch_spans_ranks():
+                self._run_dummy_async_sched_mtp()
             input_ids_gpu_view, position_ids_gpu_view, bookkeeping_done_event = (
                 self._dynamic_step_context_init(record_bookkeeping_done_event=True)
             )
-            if self.num_speculative_tokens > 0 and self._moe_dispatch_spans_ranks():
-                self._run_dummy_serial_mtp_forward()
             self._run_async_sched_forward(input_ids_gpu_view, position_ids_gpu_view)
 
         return True, bookkeeping_done_event
@@ -3599,9 +3669,7 @@ class TextGenerationController(MTPControllerMixin):
                 "top_n_logprobs": top_n_logprobs,
                 "cuda_graph_request_count": cuda_graph_request_count,
             }
-            if self.num_speculative_tokens > 0:
-                self._accepted_tokens_per_request.fill_(-1)
-                self._accepted_token_counts_per_request.fill_(0)
+            self._reset_mtp_step_state()
             ret.update(request_bookkeeping)
             return DynamicBatchControllerStepResult(
                 decode_only=DecodeOnly(consumed=is_decode_only, launched=is_decode_only), output=ret

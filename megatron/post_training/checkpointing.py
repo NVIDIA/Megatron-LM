@@ -4,15 +4,8 @@ import os
 from pathlib import Path
 from typing import Optional
 
-import modelopt
 import modelopt.torch.opt as mto
 import torch.nn as nn
-from modelopt.torch.opt.plugins import (
-    restore_sharded_modelopt_state as restore_sharded_modelopt_state_legacy,
-)
-from modelopt.torch.opt.plugins.mcore_dist_checkpointing import (
-    _load_extra_state_from_sharded_checkpoint,
-)
 
 from megatron.core import dist_checkpointing
 from megatron.core.post_training.modelopt.checkpointing import restore_sharded_modelopt_state

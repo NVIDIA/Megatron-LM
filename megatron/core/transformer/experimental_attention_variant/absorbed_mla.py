@@ -21,6 +21,7 @@ from typing import NoReturn, Optional, Union
 import torch
 
 from megatron.core import tensor_parallel
+from megatron.core.extensions.te_quantization import te_supports_save_original_input
 from megatron.core.extensions.transformer_engine import HAVE_TE
 from megatron.core.fp8_utils import get_fp8_disabled_context
 from megatron.core.models.common.embeddings import (
@@ -34,6 +35,7 @@ from megatron.core.process_groups_config import (
     ProcessGroupCollection,
     warn_global_process_group_fallback,
 )
+from megatron.core.quantization.utils import is_quantization_enabled
 from megatron.core.tensor_parallel.layers import ColumnParallelLinear
 from megatron.core.tensor_parallel.mappings import (
     gather_from_sequence_parallel_region,
@@ -43,9 +45,10 @@ from megatron.core.tensor_parallel.mappings import (
 from megatron.core.transformer.attention import Attention
 from megatron.core.transformer.enums import AttnMaskType
 from megatron.core.transformer.mla_qk_norm_config import QKNormConfigResolver
-from megatron.core.transformer.spec_utils import ModuleSpec, build_module
+from megatron.core.transformer.module import estimate_layer_flops
+from megatron.core.transformer.spec_utils import ModuleSpec, build_module, name_kwarg_if_accepted
 from megatron.core.transformer.transformer_config import MLATransformerConfig
-from megatron.core.utils import deprecate_inference_params, get_pg_size, is_te_min_version
+from megatron.core.utils import deprecate_inference_params, ensure_params_ready, get_pg_size
 
 try:
     from megatron.core.fusions.fused_mla_yarn_rope_apply import (
@@ -144,31 +147,26 @@ class AbsorbedMLASelfAttention(Attention):
     computation which can be more efficient for certain attention variants.
     """
 
-    @classmethod
     def estimate_flops(
-        cls,
-        config: MLATransformerConfig,
+        self,
         *,
-        total_real_tokens_in_batch: float,
-        seqlen_squared_sum_in_batch: float,
+        include_backward: bool = False,
+        forward_grad_enabled: bool | None = None,
+        **batch_stats: float,
     ) -> float:
-        """Estimate forward absorbed DSA attention, excluding its separately counted indexer."""
-        from megatron.core.transformer.experimental_attention_variant.dsa import DSAttention
-        from megatron.core.transformer.experimental_attention_variant.dsa_layer_config import (
-            DSALayerConfig,
-        )
-        from megatron.core.transformer.multi_latent_attention import MLASelfAttention
+        """Include the constructed sparse core's indexer and optional backward work."""
+        if getattr(self.core_attention, "requires_dsa_inputs", False):
+            return estimate_layer_flops(
+                self.core_attention,
+                absorbed_mla=True,
+                include_backward=include_backward,
+                forward_grad_enabled=forward_grad_enabled,
+                **batch_stats,
+            )
+        from megatron.core.transformer.multi_latent_attention import mla_attention_flops
 
-        estimator = (
-            DSAttention
-            if isinstance(config, DSALayerConfig) or config.experimental_attention_variant == "dsa"
-            else MLASelfAttention
-        )
-        return estimator.estimate_flops(
-            config,
-            total_real_tokens_in_batch=total_real_tokens_in_batch,
-            seqlen_squared_sum_in_batch=seqlen_squared_sum_in_batch,
-        )
+        forward = mla_attention_flops(self.config, absorbed_mla=True, **batch_stats)
+        return (3 if include_backward else 1) * forward
 
     def _mla_projection_context(self, *, is_init: bool = False):
         """Use high precision for MLA projections only when explicitly requested."""
@@ -272,6 +270,9 @@ class AbsorbedMLASelfAttention(Attention):
             v_channels=self.config.kv_lora_rank,
             cp_comm_type=cp_comm_type,
             pg_collection=self.pg_collection,
+            **name_kwarg_if_accepted(
+                submodules.core_attention, (name + ".core_attention") if name is not None else None
+            ),
         )
 
         # Output.
@@ -302,16 +303,9 @@ class AbsorbedMLASelfAttention(Attention):
         if (
             HAVE_TE
             and isinstance(self.linear_proj, TELinear)
-            and (
-                (
-                    self.config.fp8
-                    and self.config.fp8_recipe != 'delayed'
-                    and is_te_min_version("2.6.0dev0")
-                )
-                or (self.config.fp4 and is_te_min_version("2.7.0.dev0"))
-            )
+            and te_supports_save_original_input(self.config)
         ):
-            # For fp8/fp4 training, the output of the fused core_attn is saved by itself, and
+            # For quantized training, the output of the fused core_attn is saved by itself, and
             # linear_proj also saves the quantized tensor of this output. Here we set the
             # linear_proj to save the original input tensors to avoid the extra memory usage of
             # the quantized tensor.
@@ -746,7 +740,7 @@ class AbsorbedMLASelfAttention(Attention):
             return q_absorbed, kv_compressed
 
         if self.recompute_up_proj:
-            quantization = self.config.fp8 or self.config.fp4
+            quantization = is_quantization_enabled(self.config)
             assert not quantization, "FP8/FP4 is not supported for AbsorbedMLA"
             self.qkv_up_checkpoint = tensor_parallel.CheckpointWithoutOutput(fp8=quantization)
             q_absorbed, kv_compressed = self.qkv_up_checkpoint.checkpoint(
@@ -770,6 +764,9 @@ class AbsorbedMLASelfAttention(Attention):
         expected_rows = self.num_attention_heads_per_partition * (
             self.config.qk_head_dim + self.config.v_head_dim
         )
+        # Read the weight directly, ahead of linear_kv_up_proj's own forward pre-hook, so
+        # finish its param all-gather (overlap_param_gather) first.
+        ensure_params_ready((self.linear_kv_up_proj.weight,))
         assert self.linear_kv_up_proj.weight.size(0) == expected_rows
         assert self.linear_kv_up_proj.weight.size(1) == self.config.kv_lora_rank
         kv_up_weight = self.linear_kv_up_proj.weight.view(

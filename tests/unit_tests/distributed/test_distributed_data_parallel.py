@@ -50,6 +50,24 @@ def test_invalid_buffer_reuse_is_rejected_before_ddp_setup(fp8_param_gather):
         DistributedDataParallel(model_config, ddp_config, TestModel(8, 8))
 
 
+@pytest.mark.parametrize("overlap_grad_reduce", [False, True])
+def test_ddp_requires_torch_2_6_before_setup(monkeypatch, overlap_grad_reduce):
+    """Reject unsupported autograd scheduling before allocating DDP buffers or hooks."""
+    model_config = TransformerConfig(num_layers=1, hidden_size=8, num_attention_heads=1)
+    ddp_config = DistributedDataParallelConfig(overlap_grad_reduce=overlap_grad_reduce)
+    monkeypatch.setattr("megatron.core.utils._torch_version", version.parse("2.5.1"))
+    with pytest.raises(RuntimeError, match=r"PyTorch >= 2\.6\.0"):
+        DistributedDataParallel(model_config, ddp_config, TestModel(8, 8))
+
+
+def test_ddp_accepts_torch_2_6(monkeypatch):
+    """Accept the supported minimum version, including overlapping gradient reduction."""
+    model_config = TransformerConfig(num_layers=1, hidden_size=8, num_attention_heads=1)
+    ddp_config = DistributedDataParallelConfig(overlap_grad_reduce=True)
+    monkeypatch.setattr("megatron.core.utils._torch_version", version.parse("2.6.0"))
+    DistributedDataParallel._validate_config(model_config, ddp_config)
+
+
 class TestDistributedDataParallel:
     @classmethod
     def setup_class(cls):

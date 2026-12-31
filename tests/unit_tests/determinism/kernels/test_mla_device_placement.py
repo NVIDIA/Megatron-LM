@@ -1,6 +1,10 @@
 # Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+import pytest
+
 from megatron.core.extensions.transformer_engine import TELayerNormColumnParallelLinear
 from tests.unit_tests.inference.engines import batch_invariant_test_utils as bi
+
+pytestmark = pytest.mark.single_rank
 
 
 def test_mla_split_device_first_prefill():

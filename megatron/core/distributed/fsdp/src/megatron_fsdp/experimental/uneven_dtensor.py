@@ -27,6 +27,9 @@ local tensor. This module derives each shard's true position from the
 :class:`~.layout.GlobalLayout` that already backs the buffer -- it records every logical tensor's
 global element offset, and the buffer records this rank's owned element range -- and attaches those
 hooks. The derivation is pure rank-local arithmetic, so it needs no collective.
+
+The same packing means a sharded parameter cannot be gathered with ``DTensor.full_tensor()``.
+:func:`uneven_dtensor_to_full_tensor` gathers it through the buffer that backs it instead.
 """
 
 from typing import Any
@@ -39,13 +42,18 @@ from torch.distributed.checkpoint.metadata import (
     TensorProperties,
 )
 from torch.distributed.checkpoint.planner import TensorWriteData, WriteItem, WriteItemType
-from torch.distributed.tensor import DTensor
+from torch.distributed.tensor import DTensor, Replicate
 
 from .dbuffer import DBuffer
 from .layout import non_leading_numel
 from .module import FsdpModule
+from .parameter_group import get_containing_parameter_group
 
-__all__ = ["attach_uneven_dtensor_metadata", "chunk_metadata_by_fqn"]
+__all__ = [
+    "attach_uneven_dtensor_metadata",
+    "chunk_metadata_by_fqn",
+    "uneven_dtensor_to_full_tensor",
+]
 
 # Key of the per-parameter optimizer state in a torch DCP optimizer state dict.
 _OPTIMIZER_STATE_KEY = "state"
@@ -135,6 +143,58 @@ def attach_uneven_dtensor_metadata(
     metadata_by_fqn = chunk_metadata_by_fqn(model)
     _attach_by_fqn(model_state_dict, metadata_by_fqn)
     _attach_by_fqn(optimizer_state_dict[_OPTIMIZER_STATE_KEY], metadata_by_fqn)
+
+
+def uneven_dtensor_to_full_tensor(dtensor: DTensor) -> torch.Tensor:
+    """Gather a Megatron-FSDP sharded parameter into a full tensor.
+
+    Drop-in counterpart of the Megatron-FSDP v1 function of the same name, for parameters
+    sharded by :func:`~.fully_shard.fully_shard`. Each sharded parameter is a view of its
+    group's ``main_weight`` buffer, so this all-gathers that buffer and copies the parameter
+    out of it. The copy releases the gathered buffer, which holds the whole parameter group,
+    as soon as this function returns.
+
+    This is a collective: every rank of the parameter's device mesh must call it, and every
+    rank receives the full tensor.
+
+    Args:
+        dtensor: A sharded parameter of a module sharded with ``fully_shard``, as bound on the
+            module between steps.
+
+    Returns:
+        The full parameter, with the dtype of the group's optimizer weights (``main_weight``),
+        which may differ from the compute dtype.
+
+    Raises:
+        TypeError: If ``dtensor`` is not a sharded parameter owned by Megatron-FSDP.
+    """
+    if not isinstance(dtensor, DTensor):
+        raise TypeError(f"Input must be a DTensor, got {type(dtensor).__name__}.")
+    parameter_group = get_containing_parameter_group(dtensor)
+    if parameter_group is None:
+        raise TypeError(
+            "[Megatron-FSDP] uneven_dtensor_to_full_tensor() expects a sharded parameter owned "
+            "by Megatron-FSDP."
+        )
+    index = next(
+        (
+            index
+            for index, fsdp_parameter in enumerate(parameter_group.fsdp_parameters)
+            if fsdp_parameter.sharded is dtensor
+        ),
+        None,
+    )
+    if index is None:
+        raise TypeError(
+            "[Megatron-FSDP] uneven_dtensor_to_full_tensor() expects the sharded parameter, "
+            "not another tensor of its parameter group."
+        )
+
+    main_weight = parameter_group.main_weight
+    # TODO: All-gather only this parameter, not the whole buffer, to avoid redundant communication
+    # when gathering every parameter of a group.
+    replicated = main_weight.redistribute((Replicate(),) * main_weight.mesh.ndim)
+    return replicated.get_tensor_view(index).clone()
 
 
 def _build_chunk_metadata(row_offset: int, rows: int, shape: torch.Size) -> ChunkStorageMetadata:

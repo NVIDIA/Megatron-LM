@@ -38,6 +38,18 @@ class DistributedDataParallelConfig:
     gtp_remat_reduce_scatter_with_fp32_accumulation: bool = False
     """Accumulate the GTP weight-rematerialization reduce-scatter in FP32."""
 
+    param_gather_in_forward_order: bool = field(default=False, kw_only=True)
+    """If true, the param all-gathers of all bucket groups are dispatched in forward order: the
+    bucket group whose first parameter is registered first goes first. This applies to
+    DistributedDataParallel.start_param_sync and to the distributed optimizers' bucket-group
+    param sync. By default they are dispatched in bucket order, which starts at the end of the
+    model, so the first forward waits for every all-gather of its model chunk. Only the dispatch
+    order changes: the collectives and their results are the same. Does not apply to
+    force_sync=True. The timing changes only with overlap_param_gather; without it, every
+    all-gather finishes before the forward pass. All ranks of a data-parallel group must use the
+    same value (DistributedDataParallel checks this at setup).
+    """
+
     use_distributed_optimizer: bool = False
     """If true, issue reduce-scatter collectives to aggregate gradients and clean up
        originally allocated model parameters, otherwise issue all-reduce collectives.
@@ -51,6 +63,18 @@ class DistributedDataParallelConfig:
     expert_num_distributed_optimizer_instances: Optional[int] = None
     """Same as `num_distributed_optimizer_instances`, for experts; only MFSDP v2 supports a
        different value. None is replaced with `num_distributed_optimizer_instances`.
+    """
+
+    shard_embedding_grad_allreduce: bool = field(default=False, kw_only=True)
+    """If true, the all-reduce of tied embedding (and position-embedding) gradients across
+       pipeline stages only covers the part of the gradient inside the embedding group's
+       distributed-optimizer shards, instead of the whole gradient. After the DP reduce-scatter
+       nothing else reads the rest of the gradient, so the optimizer sees the same values while
+       the all-reduce moves about 1/DP of the bytes. Only takes effect when the grad buffers
+       are reduce-scattered into optimizer shards (distributed optimizer with a sharded buffer
+       layout); otherwise (and when gradient reduction is forced to an all-reduce) the whole
+       gradient is reduced. Keyword-only, so that positional arguments
+       of the fields after it keep their meaning.
     """
 
     check_for_nan_in_grad: bool = False
@@ -106,8 +130,13 @@ class DistributedDataParallelConfig:
        perform the param all-gather in fp4."""
 
     reuse_grad_buf_for_mxfp8_param_ag: bool = False
-    """If true, reuse the grad buffer for param AG when using mxfp8 recipe. Should be 
-       set to True only when fp8_recipe is mxfp8 and fp8_param_gather is True."""
+    """Stage MXFP8 parameter all-gathers in gradient storage. Enable only for the MXFP8
+    recipe with ``fp8_param_gather``, or for an FP4 model with ``fp4_param_gather`` whose
+    quant_recipe gives some linears MXFP8 params (fp8_quantization_recipe mxfp8 with
+    fp8_param). In the FP4 case only the buffers that hold MXFP8 params use gradient storage;
+    NVFP4 and high-precision buffers keep their own param buffer. Compact LayerWise also
+    receives into gradient storage whenever ``overlap_param_gather`` is enabled, even if this
+    field is False."""
 
     use_megatron_fsdp: bool = False
     """If true, use the FSDP code path for DDP."""
@@ -315,34 +344,6 @@ class DistributedDataParallelConfig:
     DP-Outer is prefetched one additional FSDP unit beyond the DP-Inner frontier.
     Only effective with ``outer_dp_sharding_strategy='optim'``.
     """
-
-    @property
-    def param_sync_via_bucket_group(self) -> bool:
-        """Whether DP parameter synchronization is dispatched through DDP bucket groups.
-
-        ``True``:
-        ``_ParamAndGradBucketGroup.start_param_sync()`` is the collective entry point. This is
-        the standard DistributedOptimizer path. LayerWise also uses it when overlap needs
-        bucket-level prefetch, or when MXFP8 reuse needs ``bucket.grad_data`` as the gather
-        buffer. With overlap, the current bucket's forward pre-hook waits for its gather and
-        dispatches the next bucket's gather before computation starts, allowing communication
-        for the next bucket to overlap with the current computation.
-
-        ``False``:
-        DDP bucket groups do not launch parameter all-gather. Then either:
-
-        - No gather is needed because every DP rank runs the same optimizer update.
-        - Another component performs the gather. With ``LayerWiseDistributedOptimizer``, this
-          happens when ``use_layer_wise_param_layout=False``, parameter-gather overlap is disabled,
-          and MXFP8 grad-buffer reuse is disabled. Each rank updates only its assigned parameters,
-          then the optimizer calls ``allgather_params()`` synchronously after the step.
-        """
-        if self.use_distributed_optimizer:
-            return True
-
-        # When standard DistOpt is disabled, these flags select the legacy LayerWise
-        # bucket-group path: forward-scheduled overlap or synchronous grad-buffer reuse.
-        return self.overlap_param_gather or self.reuse_grad_buf_for_mxfp8_param_ag
 
     def finalize(self) -> None:
         """Resolve local defaults after recipe edits and before wrapper construction.

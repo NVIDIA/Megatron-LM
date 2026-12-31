@@ -10,6 +10,7 @@ sys.path.append(os.path.abspath(os.path.join(os.path.dirname(__file__), "../../.
 
 import modelopt.torch.speculative as mtsp
 import torch
+from transformers import AutoConfig
 
 from megatron.core.parallel_state import destroy_model_parallel
 from megatron.core.utils import unwrap_model
@@ -30,6 +31,29 @@ ALGO_TO_CONFIG = {
     "eagle3": mtsp.config.EAGLE3_DEFAULT_CFG,
     "eagle-mtp": mtsp.config.EAGLE_MTP_DEFAULT_CFG,
 }
+
+
+def set_draft_max_position_embeddings(arch_config, tokenizer_model, trust_remote_code):
+    """Default the draft's max_position_embeddings to the base model's, as in HF conversion.
+
+    Draft export reads it from here. A tokenizer-only --tokenizer-model has no model config, so the
+    draft then keeps ModelOpt's default (the Megatron max sequence length).
+    """
+    if "max_position_embeddings" in arch_config:
+        return
+    try:
+        hf_config = AutoConfig.from_pretrained(tokenizer_model, trust_remote_code=trust_remote_code)
+    except (OSError, ValueError) as e:
+        warnings.warn(
+            f"No model config at --tokenizer-model {tokenizer_model} ({e}); the draft's "
+            "max_position_embeddings falls back to the max sequence length. Set it in "
+            "--eagle-config to match the base model.",
+            UserWarning,
+        )
+        return
+    arch_config["max_position_embeddings"] = getattr(
+        hf_config, "text_config", hf_config
+    ).max_position_embeddings
 
 
 def add_convert_args(parser):
@@ -130,6 +154,11 @@ if __name__ == "__main__":
             with open(args.eagle_config) as f:
                 eagle_config = json.load(f)
             mtsp_config["config"]["eagle_architecture_config"].update(eagle_config)
+        set_draft_max_position_embeddings(
+            mtsp_config["config"]["eagle_architecture_config"],
+            args.tokenizer_model,
+            cfg.tokenizer.trust_remote_code,
+        )
 
         if args.export_offline_model:
             mtsp_config["config"]["eagle_offline"] = True

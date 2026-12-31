@@ -42,7 +42,10 @@ from tests.unit_tests.test_utilities import Utils
 
 logger = logging.getLogger(__name__)
 
-pytestmark = pytest.mark.skipif(not HAVE_TRITON, reason="Triton is required")
+pytestmark = [
+    pytest.mark.skipif(not HAVE_TRITON, reason="Triton is required"),
+    pytest.mark.single_rank,
+]
 
 
 HIDDEN_SIZE = 1024

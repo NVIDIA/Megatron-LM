@@ -21,7 +21,8 @@ MODEL_ARGS:
   --linear-num-value-heads: 8
   --gdn-kernel-backend: fla
   --linear-cp-mode: headwise
-  --linear-cp-layout: contiguous
+  --global-cp-layout: contiguous
+  --linear-attention-cp-layout: zigzag
   --attention-cp-layout: zigzag
   --mtp-num-layers: 1
   --mtp-loss-scaling-factor: 0.1

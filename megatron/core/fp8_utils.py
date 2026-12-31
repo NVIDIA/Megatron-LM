@@ -2,22 +2,17 @@
 
 """Utility functions related to FP8 that are used throughout Megatron core"""
 
-import importlib
 import weakref
 from contextlib import nullcontext
 from functools import wraps
-from typing import List, Optional, Union
+from typing import List, Optional
 
 import torch
 
-from megatron.core.enums import Fp4Recipe, Fp8Recipe
-from megatron.core.ops.collectives.ordered_reduce import use_ordered_tp_reduce
-from megatron.core.tensor_parallel import (
-    ColumnParallelLinear,
-    RowParallelLinear,
-    gather_from_sequence_parallel_region,
-    reduce_scatter_to_sequence_parallel_region,
-)
+from megatron.core.enums import Fp8Recipe
+from megatron.core.extensions.te_quantization import get_cached_custom_recipe
+from megatron.core.process_groups_config import ProcessGroupCollection, amax_reduction_group
+from megatron.core.tensor_parallel import ColumnParallelLinear, RowParallelLinear
 from megatron.core.transformer.transformer_config import TransformerConfig
 from megatron.core.utils import get_te_version, is_te_min_version
 
@@ -63,6 +58,13 @@ try:
 except (ImportError, ModuleNotFoundError):
     # MXFP8Tensor not found
     HAVE_TE_MXFP8TENSOR = False
+
+try:
+    from transformer_engine.pytorch.tensor.float8_blockwise_tensor import Float8BlockwiseQTensor
+
+    HAVE_TE_BLOCKWISE_FP8TENSOR = True
+except (ImportError, ModuleNotFoundError):
+    HAVE_TE_BLOCKWISE_FP8TENSOR = False
 
 try:
     from transformer_engine.pytorch.tensor.grouped_tensor import GroupedTensor
@@ -136,6 +138,40 @@ def is_float8tensor(tensor: torch.Tensor) -> bool:
 def is_mxfp8tensor(tensor: torch.Tensor) -> bool:
     """Check if a tensor is a Transformer Engine MXFP8Tensor"""
     return HAVE_TE_MXFP8TENSOR and _is_instance_or_param_data(tensor, MXFP8Tensor)
+
+
+def is_blockwise_float8tensor(tensor: torch.Tensor) -> bool:
+    """Check if a tensor is a Transformer Engine Float8BlockwiseQTensor."""
+    return HAVE_TE_BLOCKWISE_FP8TENSOR and _is_instance_or_param_data(
+        tensor, Float8BlockwiseQTensor
+    )
+
+
+def requantize_whole_params_from_high_precision(
+    params: List[torch.Tensor], srcs: List[torch.Tensor]
+) -> None:
+    """Requantize whole high-precision values into plain MXFP8 or blockwise FP8 params.
+
+    Used by parameter gathers that move whole parameters as BF16 staged from FP32 masters
+    (the compact LayerWise layout). Every rank, owner included, requantizes the
+    same values, so all replicas hold identical quantized data. Both rowwise and columnwise
+    data are rebuilt: MXFP8 columnwise data cannot be derived from rowwise data, so its
+    quantizer is set to produce both, and blockwise columnwise data is recreated afterwards.
+
+    Raises:
+        TypeError: For other quantized storage (per-tensor FP8, NVFP4, GroupedTensor), whose
+            quantization depends on state this path does not reproduce.
+    """
+    for param in params:
+        if is_mxfp8tensor(param):
+            _unwrap_parameter_data(param)._get_quantizer().set_usage(rowwise=True, columnwise=True)
+        elif not is_blockwise_float8tensor(param):
+            raise TypeError(
+                "Whole-parameter requantization supports plain MXFP8 and blockwise FP8 "
+                f"parameters only, got {type(_unwrap_parameter_data(param)).__name__}."
+            )
+    copy_tensors_to_quantized_params(params, srcs)
+    post_all_gather_processing(params)
 
 
 def is_grouped_tensor(tensor: torch.Tensor) -> bool:
@@ -325,51 +361,6 @@ def dequantize_fp8_tensor(fp8_tensor: torch.Tensor) -> torch.Tensor:
         return fp8_tensor.dequantize()
     else:
         return fp8_tensor.from_float8()
-
-
-def _resolve_callable_from_python_import_path(dotted_path: str):
-    """Resolve a Python import path like 'pkg.mod.func' to a callable.
-
-    Raises ValueError with clear message on failure.
-    """
-    if not isinstance(dotted_path, str) or not dotted_path:
-        raise ValueError(
-            "fp8_quantizer_factory must be a non-empty string with format 'pkg.mod.func'."
-        )
-
-    parts = dotted_path.rsplit(".", 1)
-    if len(parts) == 1:
-        raise ValueError(f"Invalid fp8_quantizer_factory '{dotted_path}'. Expected 'pkg.mod.func'.")
-    module_path, attr = parts[0], parts[1]
-
-    try:
-        mod = importlib.import_module(module_path)
-    except Exception as exc:
-        raise ValueError(
-            f"Failed to import module '{module_path}' for fp8_quantizer_factory: {exc}"
-        ) from exc
-
-    fn = getattr(mod, attr, None)
-    if fn is None:
-        raise ValueError(
-            f"Attribute '{attr}' not found in module '{module_path}' for fp8_quantizer_factory."
-        )
-    if not callable(fn):
-        raise ValueError(
-            f"Resolved attribute '{module_path}.{attr}' is not callable for fp8_quantizer_factory."
-        )
-    return fn
-
-
-def _get_custom_recipe(quantizer_factory_python_path: str) -> Union[Fp8Recipe, Fp4Recipe]:
-    quantizer_factory = _resolve_callable_from_python_import_path(quantizer_factory_python_path)
-    try:
-        custom_recipe = transformer_engine.common.recipe.CustomRecipe(qfactory=quantizer_factory)
-    except AttributeError:
-        raise ValueError("""CustomRecipe recipe is not available in this version of 
-            Transformer Engine. Please make sure you are using TE version 
-            >= 2.9.0.dev0.""")
-    return custom_recipe
 
 
 def get_fp8_align_size(fp8_recipe: Fp8Recipe) -> int:
@@ -810,7 +801,12 @@ if HAVE_TE:
                 )
             elif config.fp8_recipe == Fp8Recipe.custom:
                 assert config.fp8_quantizer_factory is not None
-                fp8_recipe = _get_custom_recipe(config.fp8_quantizer_factory)
+                fp8_recipe = get_cached_custom_recipe(
+                    config,
+                    config.fp8_quantizer_factory,
+                    fp8_dpa=config.fp8_dot_product_attention,
+                    fp8_mha=config.fp8_multi_head_attention,
+                )
             else:
                 raise ValueError(
                     "Float8CurrentScaling, MXFP8BlockScaling, Float8BlockwiseScaling and "
@@ -859,7 +855,13 @@ if HAVE_TE:
             return transformer_engine.common.recipe.NVFP4BlockScaling()
         raise ValueError(f"Unsupported a2a wire dtype: {a2a_dtype!r}.")
 
-    def get_fp8_context(config: TransformerConfig, layer_no: int = -1, is_init: bool = False):
+    def get_fp8_context(
+        config: TransformerConfig,
+        layer_no: int = -1,
+        is_init: bool = False,
+        *,
+        pg_collection: Optional[ProcessGroupCollection] = None,
+    ):
         """Return fp8 context manager.
 
         Arguments:
@@ -867,6 +869,12 @@ if HAVE_TE:
             layer_no (int): *Global* layer index (including layers on other
                 pipeline-parallel ranks).
             is_init (bool): Whether the context is fp8_model_init (True) or fp8_autocast (False).
+            pg_collection (ProcessGroupCollection, optional): Process groups of the model that
+                owns the layer. The autocast context reduces amaxes over
+                ``amax_reduction_group(pg_collection, config.tp_only_amax_red)``. When omitted,
+                it uses the global amax reduction group of ``parallel_state`` if model
+                parallelism is initialized, and passes no group otherwise. Unused by
+                fp8_model_init, which does not reduce amaxes.
 
         Returns:
             FP8 context.
@@ -884,13 +892,15 @@ if HAVE_TE:
             # fp8 training and this layer_no is in fp8
             fp8_recipe = get_fp8_recipe(config)
 
-            fp8_group = None
-            if parallel_state.model_parallel_is_initialized():
-                fp8_group = parallel_state.get_amax_reduction_group(
-                    with_context_parallel=True, tp_only_amax_red=config.tp_only_amax_red
-                )
-
             if not is_init:
+                if pg_collection is not None:
+                    fp8_group = amax_reduction_group(pg_collection, config.tp_only_amax_red)
+                elif parallel_state.model_parallel_is_initialized():
+                    fp8_group = parallel_state.get_amax_reduction_group(
+                        with_context_parallel=True, tp_only_amax_red=config.tp_only_amax_red
+                    )
+                else:
+                    fp8_group = None
                 fp8_context = transformer_engine.pytorch.fp8_autocast(
                     enabled=True, fp8_recipe=fp8_recipe, fp8_group=fp8_group
                 )
@@ -919,29 +929,6 @@ if HAVE_TE:
 
         return fp8_context
 
-    def get_fp8_disabled_context(config: TransformerConfig, is_init: bool = False):
-        """Return a context manager that disables TE quantization.
-
-        Use this around submodule construction or execution that must stay in a higher
-        precision while its enclosing module uses an FP8 or FP4 context.
-
-        Args:
-            config: Transformer configuration that controls quantization.
-            is_init: Whether to disable the parameter-initialization context instead of
-                the forward autocast context.
-
-        Returns:
-            A disabled TE quantization context when quantization is active, otherwise a
-            no-op context.
-        """
-        if is_init:
-            if not (config.fp8_param or config.fp4_param):
-                return nullcontext()
-            return transformer_engine.pytorch.fp8_model_init(enabled=False)
-        if not (config.fp8 or config.fp4):
-            return nullcontext()
-        return transformer_engine.pytorch.fp8_autocast(enabled=False)
-
 else:
 
     def get_fp8_recipe(config: TransformerConfig):
@@ -956,13 +943,25 @@ else:
             f"a2a wire dtype {a2a_dtype!r} requires TransformerEngine, which is not available."
         )
 
-    def get_fp8_context(config: TransformerConfig, layer_no: int = -1, is_init: bool = False):
+    def get_fp8_context(
+        config: TransformerConfig,
+        layer_no: int = -1,
+        is_init: bool = False,
+        *,
+        pg_collection: Optional[ProcessGroupCollection] = None,
+    ):
         """Returns dummy fp8 context manager since TE is not available."""
         return nullcontext()
 
-    def get_fp8_disabled_context(config: TransformerConfig, is_init: bool = False):
-        """Return a no-op context manager since TE is not available."""
-        return nullcontext()
+
+def get_fp8_disabled_context(config: TransformerConfig, is_init: bool = False):
+    """Compatibility alias for the format-neutral quantization-disabled context.
+
+    New callers should use ``quantization.context.get_quantization_disabled_context``.
+    """
+    from megatron.core.quantization.context import get_quantization_disabled_context
+
+    return get_quantization_disabled_context(config, is_init)
 
 
 if HAVE_TE:
@@ -979,15 +978,30 @@ if HAVE_TE:
         2. Run the original forward pass
         3. Unpad outputs to original sequence length
 
+        With sequence parallelism, the module itself all-gathers its input (column-parallel)
+        or reduce-scatters its output (row-parallel) along the sequence, one chunk per
+        tensor-parallel rank. Each chunk is then padded separately, so that the chunk
+        boundaries stay aligned with the ranks and the module's communication is unchanged.
+
         Args:
             module: A Transformer Engine linear layer (TELinear, TEColumnParallelLinear, etc.)
         """
         if module in _fp8_inference_wrapped_modules:
             return
-        _pad_func = Fp8Padding(1)
-        _unpad_func = Fp8Unpadding(1)
 
-        # Ordered TP reductions must see the unpadded local GEMM output.
+        # Number of per-rank sequence chunks in the input and the output with sequence
+        # parallelism: a column-parallel module gathers its input chunks into TP output
+        # chunks, and a row-parallel module scatters TP input chunks into one output chunk.
+        # TE's parallel_mode is what selects the collective, so it decides the chunks.
+        parallel_mode = getattr(module, "parallel_mode", None)
+        tp_size = getattr(module, "tp_size", 1)
+        sp_input_chunks = tp_size if parallel_mode == "row" else 1
+        sp_output_chunks = tp_size if parallel_mode == "column" else 1
+        _pad_funcs = {n: Fp8Padding(n) for n in {1, sp_input_chunks}}
+        _unpad_funcs = {n: Fp8Unpadding(n) for n in {1, sp_output_chunks}}
+
+        # Ordered TP reductions must see the unpadded local GEMM output. Such a layer builds TE
+        # with parallel_mode None, so TE does no communication and the wrapper pads one chunk.
         wrap_te_forward = type(module).forward is TELinear.forward
         original_forward = module._te_forward if wrap_te_forward else module.forward
 
@@ -1002,24 +1016,23 @@ if HAVE_TE:
             if not module_uses_quant:
                 return original_forward(input_tensor, *args, **kwargs)
 
-            # With sequence parallelism we need to all-gather before padding
-            # and reduce-scatter after unpadding
-            if is_sequence_parallel := getattr(module, "sequence_parallel", False):
-                if is_column_parallel_linear(module):
-                    input_tensor = gather_from_sequence_parallel_region(
-                        input_tensor, group=module.tp_group
-                    )
-
-                # Disable sequence parallelism on the module because we are handling the
-                # all-gather and reduce-scatter externally
-                module.sequence_parallel = False
+            if getattr(module, "sequence_parallel", False):
+                input_chunks, output_chunks = sp_input_chunks, sp_output_chunks
+            else:
+                input_chunks, output_chunks = 1, 1
 
             seq_len, batch_size, hidden_size = input_tensor.shape
+            assert seq_len % input_chunks == 0, (
+                f"Sequence length {seq_len} is not divisible by the {input_chunks} "
+                f"tensor-parallel ranks that {type(module).__name__} reduce-scatters it to"
+            )
+            chunk_len = seq_len // input_chunks
             # Reshape to (S, B*H) to pad sequence dimension
             input_2d = input_tensor.reshape(seq_len, -1)
-            # Pad the sequence dimension
-            padded_input_2d, _ = _pad_func(input_2d, [seq_len])
+            # Pad each chunk of the sequence dimension
+            padded_input_2d, _ = _pad_funcs[input_chunks](input_2d, [chunk_len] * input_chunks)
             padded_seq_len = padded_input_2d.shape[0]
+            padded_chunk_len = padded_seq_len // input_chunks
 
             # Reshape back to (padded_S, B, H)
             padded_input_3d = padded_input_2d.view(padded_seq_len, batch_size, hidden_size)
@@ -1033,23 +1046,13 @@ if HAVE_TE:
                 output_tensor = output
                 other_outputs = ()
 
-            # Unpad output - reshape to 2D, unpad, reshape back
+            # Unpad output - reshape to 2D, unpad each chunk, reshape back
             _, _, output_hidden_size = output_tensor.shape
-            output_2d = output_tensor.reshape(padded_seq_len, -1)
-            unpadded_output_2d = _unpad_func(output_2d, [seq_len])
-            unpadded_output = unpadded_output_2d.reshape(seq_len, batch_size, output_hidden_size)
-
-            if is_sequence_parallel:
-                # Reduce-scatter after unpadding
-                if is_row_parallel_linear(module):
-                    unpadded_output = reduce_scatter_to_sequence_parallel_region(
-                        unpadded_output,
-                        group=module.tp_group,
-                        ordered=use_ordered_tp_reduce(module.tp_group, unpadded_output.dtype),
-                    )
-
-                # Reset sequence parallelism flag on the module
-                module.sequence_parallel = True
+            output_2d = output_tensor.reshape(padded_chunk_len * output_chunks, -1)
+            unpadded_output_2d = _unpad_funcs[output_chunks](output_2d, [chunk_len] * output_chunks)
+            unpadded_output = unpadded_output_2d.reshape(
+                chunk_len * output_chunks, batch_size, output_hidden_size
+            )
 
             if other_outputs:
                 return (unpadded_output,) + other_outputs

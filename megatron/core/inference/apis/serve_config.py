@@ -14,12 +14,16 @@ class ServeConfig:
     ``MegatronLLM`` / ``MegatronAsyncLLM`` constructor.
     """
 
-    host: str = "0.0.0.0"
+    host: str = "127.0.0.1"
     """HTTP bind host for the OpenAI-compatible frontend.
 
+    The default is loopback, so only this machine can connect. Pass ``"0.0.0.0"`` to serve
+    clients on other machines, but only on an isolated or secure network: the server has no
+    authentication.
+
     Distinct from the ``MegatronLLM`` / ``MegatronAsyncLLM`` constructor's
-    ``coordinator_host`` argument: ``coordinator_host`` is the internal/routable
-    address used for coordinator ZMQ traffic, whereas ``host`` is the
+    ``coordinator_host`` argument: ``coordinator_host`` is the address
+    that the coordinator and engine ZMQ sockets bind to, whereas ``host`` is the
     externally-visible interface where the HTTP server accepts client
     connections.
     """

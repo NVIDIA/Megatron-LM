@@ -1,5 +1,6 @@
 # Copyright (c) 2023, NVIDIA CORPORATION. All rights reserved.
 import functools
+import inspect
 import types
 from collections.abc import Callable
 from dataclasses import dataclass, field
@@ -20,6 +21,9 @@ class ModuleSpec:
             module class itself e.g. `ModuleClass` (which is already imported
             using `from module.location import ModuleClass`).
         params (dict): A dictionary of params that need to be passed while init.
+        build_hook: Optional wrapper for class construction. It receives the resolved class
+            followed by its constructor arguments (including spec params and submodules),
+            and returns the constructed instance.
 
     """
 
@@ -27,6 +31,7 @@ class ModuleSpec:
     params: dict = field(default_factory=lambda: {})
     submodules: object = None
     metainfo: dict = field(default_factory=lambda: {})
+    build_hook: Callable[..., Any] | None = None
 
     def __call__(self, *args: Any, **kwargs: Any) -> Any:
         """Builds an instance of the module from the spec.
@@ -79,6 +84,33 @@ def get_module(spec_or_module: Union[ModuleSpec, type], **additional_kwargs):
     return import_module(spec_or_module.module)
 
 
+def name_kwarg_if_accepted(
+    spec_or_module: Union[ModuleSpec, type, Callable[..., Any]], name: str | None
+) -> dict[str, str]:
+    """Return ``{"name": name}`` only when the module built from ``spec_or_module`` accepts it.
+
+    Semantic module names are threaded top-down so per-module quantization recipes can match
+    them, but not every pluggable module (for example a custom core attention) declares a
+    ``name`` parameter. Passing it unconditionally would raise ``TypeError`` even when no
+    quantization is configured, so modules that cannot take a name are built without one.
+    """
+    if name is None:
+        return {}
+    target = spec_or_module
+    if isinstance(target, ModuleSpec):
+        target = get_module(target)
+    try:
+        parameters = inspect.signature(target).parameters
+    except (TypeError, ValueError):
+        # Signature unavailable: keep forwarding the name, as before this check existed.
+        return {"name": name}
+    if "name" in parameters or any(
+        parameter.kind is inspect.Parameter.VAR_KEYWORD for parameter in parameters.values()
+    ):
+        return {"name": name}
+    return {}
+
+
 def build_module(spec_or_module: Union[ModuleSpec, type], *args, **kwargs):
     """Builds an instance of the module from the spec.
 
@@ -124,8 +156,11 @@ def build_module(spec_or_module: Union[ModuleSpec, type], *args, **kwargs):
     if hasattr(spec_or_module, "submodules") and spec_or_module.submodules is not None:
         kwargs["submodules"] = spec_or_module.submodules
 
+    constructor = module
+    if isinstance(spec_or_module, ModuleSpec) and spec_or_module.build_hook is not None:
+        constructor = functools.partial(spec_or_module.build_hook, module)
     try:
-        return module(
+        return constructor(
             *args, **spec_or_module.params if hasattr(spec_or_module, "params") else {}, **kwargs
         )
     except Exception as e:

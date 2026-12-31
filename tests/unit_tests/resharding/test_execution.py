@@ -23,6 +23,17 @@ _HAS_CUDA = torch.cuda.is_available()
 pytestmark = pytest.mark.skipif(not _HAS_CUDA, reason="CUDA required")
 
 
+@pytest.fixture(autouse=True)
+def _distributed():
+    """Bind this rank's GPU before a test creates tensors.
+
+    Tensors created with ``device="cuda"`` land on the current device. Without
+    this, a test that runs first in its process creates tensors on cuda:0 and,
+    after binding, more on cuda:<local_rank>, so the result depends on test order.
+    """
+    Utils.initialize_distributed()
+
+
 # ---------------------------------------------------------------------------
 # Mock CopyService that records calls and performs local copies
 # ---------------------------------------------------------------------------
@@ -123,8 +134,7 @@ def _make_transfer_op(param_name, peer_rank, is_send, my_slice, peer_slice, task
 
 
 def _run(plan, src_module, dst_module, service, transform=None):
-    """Execute a reshard plan, initializing a temporary process group if needed."""
-    Utils.initialize_distributed()
+    """Execute a reshard plan."""
     execute_reshard_plan(plan, src_module, dst_module, service, transform=transform)
 
 
@@ -242,7 +252,6 @@ class TestExecuteReshard:
 
     def test_quantized_destination_negotiates_bf16_staging_dtype(self, monkeypatch):
         """Logical FP32 destinations that stage quantization receive BF16."""
-        Utils.initialize_distributed()
         target = torch.nn.Parameter(torch.zeros(1, dtype=torch.float32, device="cuda"))
         target_module = torch.nn.Module()
         target_module.register_parameter("weight", target)
@@ -352,6 +361,49 @@ class TestExecutionBatches:
             _run(plan, None, None, service)
 
         assert service.runs == []
+
+    def test_transport_failure_is_propagated_and_not_transactional(self):
+        """A failed later batch leaves earlier writes visible until caller recovery."""
+
+        class FailSecondRun(MockCopyService):
+            def run(self):
+                if len(self.runs) == 1:
+                    self.runs.append(
+                        (
+                            [task_id for _, _, task_id in self.sends],
+                            [task_id for _, _, task_id in self.recvs],
+                        )
+                    )
+                    raise RuntimeError("injected transport failure")
+                super().run()
+
+        src_module = _make_module_with_params(
+            {
+                "first": torch.tensor([1.0, 2.0], device="cuda"),
+                "second": torch.tensor([3.0, 4.0], device="cuda"),
+            }
+        )
+        dst_module = _make_module_with_params(
+            {"first": torch.zeros(2, device="cuda"), "second": torch.zeros(2, device="cuda")}
+        )
+        service = FailSecondRun()
+
+        with (
+            patch("megatron.core.resharding.execution.dist.barrier") as barrier,
+            patch("megatron.core.resharding.execution.refresh_module_caches") as refresh,
+            pytest.raises(RuntimeError, match="injected transport failure"),
+        ):
+            execute_reshard_plan(self._two_parameter_plan(), src_module, dst_module, service)
+
+        destination = dict(dst_module.named_parameters())
+        assert torch.equal(
+            destination["first"], torch.tensor([1.0, 2.0], device=destination["first"].device)
+        )
+        assert torch.equal(destination["second"], torch.zeros_like(destination["second"]))
+        assert service.runs == [([0], [0]), ([1], [1])]
+        assert service.sends and service.recvs
+        barrier.assert_not_called()
+        refresh.assert_not_called()
 
 
 # ===========================================================================
@@ -469,7 +521,6 @@ class TestEdgeCases:
 
     def test_service_can_skip_process_group_barrier(self):
         """A self-synchronizing backend does not use the executor's barrier."""
-        Utils.initialize_distributed()
         service = MockCopyService()
         service.requires_process_group_barrier = False
 

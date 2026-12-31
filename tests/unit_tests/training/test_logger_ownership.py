@@ -12,7 +12,6 @@ import pytest
 
 from megatron.training import arguments, global_vars
 from megatron.training.argument_utils import _default_config_from_args
-from megatron.training.async_utils import build_otel_worker_bootstrap
 from megatron.training.config import LoggerConfig
 from megatron.training.initialize import setup_logging, write_args_to_tensorboard
 from megatron.training.training import _should_compute_params_norm
@@ -39,10 +38,13 @@ def test_cli_aliases_and_native_config_match(run_config):
             '--otel-span-groups',
             'checkpoint',
             '--no-barrier-with-level-1-timing',
+            '--dump-param-to-param-group-map',
+            'param-groups',
         ]
     )
     config = _default_config_from_args(LoggerConfig, args)
     expected = LoggerConfig(
+        dump_param_to_param_group_map='param-groups',
         enable_one_logger=False,
         one_logger_project='project',
         one_logger_run_name='run',
@@ -105,6 +107,7 @@ def test_native_memory_interval_validation(interval, valid, run_config):
 
 @pytest.mark.parametrize('rank,enabled', [(0, False), (1, True)])
 def test_tensorboard_uses_owned_directory_and_queue(monkeypatch, rank, enabled, run_config):
+    monkeypatch.setattr(global_vars, 'safe_get_rank', lambda: rank)
     monkeypatch.setattr(global_vars, 'safe_get_world_size', lambda: 2)
     factory = Mock()
     monkeypatch.setitem(
@@ -122,6 +125,7 @@ def test_tensorboard_uses_owned_directory_and_queue(monkeypatch, rank, enabled, 
 
 
 def test_wandb_uses_owned_settings_and_legacy_metadata(monkeypatch, tmp_path, run_config):
+    monkeypatch.setattr(global_vars, 'safe_get_rank', lambda: 0)
     monkeypatch.setattr(global_vars, 'safe_get_world_size', lambda: 1)
     wandb = SimpleNamespace(init=Mock())
     monkeypatch.setitem(sys.modules, 'wandb', wandb)
@@ -153,6 +157,7 @@ def test_wandb_uses_owned_settings_and_legacy_metadata(monkeypatch, tmp_path, ru
 
 @pytest.mark.parametrize('wandb_project,asynchronous', [(None, False), ('project', True)])
 def test_one_logger_async_policy(monkeypatch, wandb_project, asynchronous, run_config):
+    monkeypatch.setattr(global_vars, 'safe_get_rank', lambda: 0)
     monkeypatch.setattr(global_vars, 'safe_get_world_size', lambda: 1)
     factory = Mock()
     monkeypatch.setitem(sys.modules, 'one_logger', SimpleNamespace(OneLogger=factory))
@@ -176,39 +181,6 @@ def test_timers_use_owned_settings(monkeypatch, run_config):
     factory.assert_called_once_with(2, 'all')
 
 
-def test_finetune_reuses_registered_config(monkeypatch, run_config):
-    import torch
-
-    from megatron.training.state import TrainState
-    from tasks import finetune_utils
-
-    parser = ArgumentParser()
-    arguments.add_megatron_arguments(parser)
-    args = parser.parse_args([])
-    args.epochs = 0
-    train_state = TrainState(iteration=1)
-    args.main_grads_dtype = args.main_params_dtype = torch.float32
-    args.exp_avg_dtype = args.exp_avg_sq_dtype = torch.float32
-    timers = Mock()
-    monkeypatch.setattr(global_vars, '_GLOBAL_ARGS', args)
-    monkeypatch.setattr(global_vars, '_GLOBAL_TRAIN_STATE', train_state)
-    monkeypatch.setattr(global_vars, '_GLOBAL_TIMERS', None)
-    monkeypatch.setattr(global_vars, 'Timers', Mock(return_value=timers))
-    global_vars._set_timers(args)
-    model, optimizer, scheduler = Mock(), Mock(), Mock()
-
-    def setup(*unused):
-        assert global_vars.get_run_config() is run_config
-        return model, optimizer, scheduler
-
-    monkeypatch.setattr(finetune_utils, 'setup_model_and_optimizer', setup)
-    callback = Mock()
-    finetune_utils.finetune(Mock(), Mock(), end_of_epoch_callback_provider=lambda: callback)
-    callback.assert_called_once_with(model, epoch=-1, output_predictions=True)
-    assert global_vars.get_run_config() is run_config
-    assert global_vars.get_timers() is timers
-
-
 def test_tensorboard_metadata_preserves_legacy_args(monkeypatch):
     from megatron.training import initialize
     from megatron.training.state import TrainState
@@ -216,7 +188,7 @@ def test_tensorboard_metadata_preserves_legacy_args(monkeypatch):
     args = Namespace(log_interval=99, run_workload_inspector_server=False)
     train_state = TrainState(iteration=13)
     writer = Mock()
-    monkeypatch.setattr(initialize, 'get_args', lambda: args)
+    monkeypatch.setattr(global_vars, '_GLOBAL_ARGS', args)
     monkeypatch.setattr(initialize, 'get_train_state', lambda: train_state)
     monkeypatch.setattr(initialize, 'get_tensorboard_writer', lambda: writer)
     monkeypatch.setattr(global_vars, '_GLOBAL_RUN_CONFIG', None)
@@ -226,30 +198,6 @@ def test_tensorboard_metadata_preserves_legacy_args(monkeypatch):
         writer.add_text.assert_any_call(name, str(value), global_step=13)
     assert args.log_interval == 99
     assert args.run_workload_inspector_server is False
-
-
-def test_async_worker_telemetry_uses_config(monkeypatch, run_config):
-    monkeypatch.setattr('megatron.training.async_utils.safe_get_world_size', lambda: 8)
-    monkeypatch.delenv('OTEL_SERVICE_NAME', raising=False)
-    attrs = Mock(return_value={'test': 'resource'})
-    monkeypatch.setattr(global_vars, 'build_telemetry_resource_attrs', attrs)
-    args = Namespace(rank=0, world_size=2, otel_enabled=False, otel_service_name='stale')
-    config = LoggerConfig(otel_enabled=True, otel_service_name='owned')
-    run_config.logger = config
-    result = build_otel_worker_bootstrap(args)
-    assert result['enabled'] is True and result['service_name'] == 'owned'
-    assert result['world_size'] == 8
-    assert result['resource_attrs'] == {'test': 'resource'}
-    attrs.assert_called_once_with(args)
-
-
-def test_disabled_async_telemetry_does_not_read_resource_metadata(monkeypatch, run_config):
-    attrs = Mock(side_effect=AssertionError('disabled telemetry must not query NVML'))
-    monkeypatch.setattr(global_vars, 'build_telemetry_resource_attrs', attrs)
-    run_config.logger = LoggerConfig()
-    result = build_otel_worker_bootstrap(Namespace(rank=0, world_size=1))
-    assert result['enabled'] is False and result['resource_attrs'] == {}
-    attrs.assert_not_called()
 
 
 def test_native_parameter_norm_cadence(run_config):

@@ -17,11 +17,15 @@ import torch
 import torch.nn as nn
 
 from megatron.core import tensor_parallel
-from megatron.core.fp8_utils import get_fp8_align_size, get_fp8_disabled_context
 from megatron.core.inference.contexts import BaseInferenceContext
 from megatron.core.jit import jit_fuser
 from megatron.core.packed_seq_params import PackedSeqParams
 from megatron.core.process_groups_config import ProcessGroupCollection
+from megatron.core.quantization.context import (
+    get_dense_gemm_alignment,
+    get_quantization_disabled_context,
+)
+from megatron.core.quantization.utils import is_quantization_enabled
 from megatron.core.ssm.kda_layer_config import KDALayerConfig
 from megatron.core.ssm.mamba_context_parallel import (
     _all_to_all_cp2hp,
@@ -33,6 +37,7 @@ from megatron.core.ssm.utils import _split_tensor_factory, _validate_dynamic_cp_
 from megatron.core.tensor_parallel import get_cuda_rng_tracker
 from megatron.core.transformer import TransformerConfig
 from megatron.core.transformer.identity_op import IdentityOp
+from megatron.core.transformer.layer_interface import AuxInputs
 from megatron.core.transformer.module import MegatronModule, TwoStageAttentionLayer
 from megatron.core.transformer.spec_utils import ModuleSpec, build_module
 from megatron.core.transformer.utils import (
@@ -102,7 +107,7 @@ def _kda_fp8_disabled(config: TransformerConfig) -> bool:
 def _build_with_kda_fp8_disabled(fp8_config, module_spec, *args, **kwargs):
     """Build a KDA projection without quantized parameter initialization when requested."""
     init_context = (
-        get_fp8_disabled_context(fp8_config, is_init=True)
+        get_quantization_disabled_context(fp8_config, is_init=True)
         if _kda_fp8_disabled(fp8_config)
         else nullcontext()
     )
@@ -145,6 +150,39 @@ class GatedDeltaRuleInterface(Protocol):
     ) -> tuple[torch.Tensor, torch.Tensor | None]: ...
 
 
+def conv_and_recurrence_macs_per_token(
+    kernel_size: int, qkv_dim: int, key_head_dim: int, value_dim: int
+) -> int:
+    """Count depthwise QKV convolution and approximate the recurrent state updates."""
+    # Each value head maintains a key_head_dim by value_head_dim state.
+    return kernel_size * qkv_dim + 4 * key_head_dim * value_dim
+
+
+def gdn_flops(
+    config: TransformerConfig, total_real_tokens_in_batch: float, *, use_gdn2: bool
+) -> float:
+    """Count GDN or GDN2 projections, convolution, and recurrent work."""
+    key_head_dim = config.linear_key_head_dim or 128
+    qk_dim = key_head_dim * (config.linear_num_key_heads or 16)
+    value_head_dim = config.linear_value_head_dim or 128
+    value_heads = config.linear_num_value_heads or 32
+    value_dim = value_head_dim * value_heads
+    input_dim = (
+        4 * qk_dim + 3 * value_dim if use_gdn2 else 2 * qk_dim + 2 * value_dim + 2 * value_heads
+    )
+    return (
+        2
+        * total_real_tokens_in_batch
+        * (
+            config.hidden_size * input_dim
+            + conv_and_recurrence_macs_per_token(
+                config.linear_conv_kernel_dim or 4, 2 * qk_dim + value_dim, key_head_dim, value_dim
+            )
+            + config.hidden_size * value_dim
+        )
+    )
+
+
 class _GDNBase(MegatronModule, TwoStageAttentionLayer):
     """Common base class for the Gated Delta Net (GDN) family of layers.
 
@@ -164,28 +202,8 @@ class _GDNBase(MegatronModule, TwoStageAttentionLayer):
 
     gated_delta_rule: GatedDeltaRuleInterface
 
-    @classmethod
-    def _estimate_flops(
-        cls, config: TransformerConfig, total_real_tokens_in_batch: float, *, use_gdn2: bool
-    ) -> float:
-        """Share the GDN/GDN2 forward estimate without enabling it for other variants."""
-        qk_dim = (config.linear_key_head_dim or 128) * (config.linear_num_key_heads or 16)
-        value_head_dim = config.linear_value_head_dim or 128
-        value_heads = config.linear_num_value_heads or 32
-        value_dim = value_head_dim * value_heads
-        input_dim = (
-            4 * qk_dim + 3 * value_dim if use_gdn2 else 2 * qk_dim + 2 * value_dim + 2 * value_heads
-        )
-        return (
-            2
-            * total_real_tokens_in_batch
-            * (
-                config.hidden_size * input_dim
-                + (config.linear_conv_kernel_dim or 4) * (2 * qk_dim + value_dim)
-                + value_heads * value_head_dim**2 * 4  # KK^T, VK^T, S(a(I-bKK^T)), and SQ.
-                + config.hidden_size * value_dim
-            )
-        )
+    # A new kernel may override this declaration without relaxing every GDN implementation.
+    supported_cp_layouts = {"headwise": ("zigzag",), "chunkwise": ("contiguous",)}
 
     def __init__(
         self,
@@ -247,6 +265,13 @@ class _GDNBase(MegatronModule, TwoStageAttentionLayer):
         self.pg_collection = pg_collection
         self.tp_group = pg_collection.tp
         self.cp_size = self.pg_collection.cp.size()
+        if self.cp_size > 1 or config.dynamic_context_parallel:
+            supported = self.supported_cp_layouts[config.linear_cp_mode]
+            if config.linear_attention_cp_layout not in supported:
+                raise ValueError(
+                    f"{type(self).__name__} {config.linear_cp_mode} CP supports {supported}; "
+                    "select a kernel that supports the requested layout instead of overriding it"
+                )
         self.tp_size = self.pg_collection.tp.size()
         self.sp_size = self.tp_size if config.sequence_parallel else 1
 
@@ -270,7 +295,7 @@ class _GDNBase(MegatronModule, TwoStageAttentionLayer):
 
         # Chunkwise KDA partitions tokens and keeps all TP-local heads, so only
         # headwise variants require divisibility by the selected CP group size.
-        if not (isinstance(config, KDALayerConfig) and config.linear_cp_mode == "chunkwise"):
+        if config.linear_cp_mode != "chunkwise":
             _validate_dynamic_cp_head_geometry(
                 config,
                 self.pg_collection,
@@ -299,11 +324,12 @@ class _GDNBase(MegatronModule, TwoStageAttentionLayer):
             self.in_proj_qkvg_dim = self.qk_dim * 2 + self.v_dim * 2
         self.in_proj_dim = self.in_proj_qkvg_dim + self.in_proj_extra_dim
 
-        if self.config.fp8 and not _kda_fp8_disabled(self.config):
-            fp8_align_size = get_fp8_align_size(self.config.fp8_recipe)
-            assert self.in_proj_dim % fp8_align_size == 0, (
-                "For FP8, the innermost dimension of the GDN layer "
-                "input projection output tensor must be a multiple of 16."
+        # Dense GEMM requirement of in_proj itself, not the recipe's grouped-padding alignment.
+        dense_alignment = get_dense_gemm_alignment(self.config)
+        if dense_alignment is not None and not _kda_fp8_disabled(self.config):
+            assert self.in_proj_dim % dense_alignment == 0, (
+                "For quantized execution, the innermost dimension of the GDN layer "
+                f"input projection output tensor must be a multiple of {dense_alignment}."
             )
         self.in_proj = _build_with_kda_fp8_disabled(
             self.config,
@@ -398,13 +424,18 @@ class _GDNBase(MegatronModule, TwoStageAttentionLayer):
         )
         # TODO: Packed sequence cu_seqlens can vary per batch; cache only static SBHD
         # cp_context entries here and revisit routing metadata lifetime in the CP layout refactor.
-        self._chunkwise_cp_context_cache: dict[tuple[int, int], tuple[torch.Tensor, object]] = {}
+        self._chunkwise_cp_context_cache: dict[tuple[int, ...], tuple[torch.Tensor, object]] = {}
 
         self.reset_parameters()
 
     def supports_two_stage_attention(self) -> bool:
         """Recomputation requires the original atomic forward path."""
         return not (self.recompute_norm_out or self.recompute_gdn)
+
+    @property
+    def cp_input_layout(self):
+        """Headwise kernels consume dual chunks; chunkwise kernels consume causal rank order."""
+        return self.config.linear_attention_cp_layout
 
     def forward_post_core_attn(
         self, norm_out: torch.Tensor
@@ -473,16 +504,20 @@ class _GDNBase(MegatronModule, TwoStageAttentionLayer):
                 ).uniform_(*self.A_init_range)
                 self.A_log.data.copy_(torch.log(A))
 
+    def _call_with_aux_inputs(self, forward, hidden_states: torch.Tensor, aux_inputs: AuxInputs):
+        """Pass inference state and sequence boundaries to the GDN variant."""
+        return forward(
+            hidden_states,
+            inference_context=aux_inputs.inference_context,
+            packed_seq_params=aux_inputs.packed_seq_params,
+        )
+
     def forward(
         self,
         hidden_states: torch.Tensor,
-        attention_mask: torch.Tensor,
+        *,
         inference_context: Optional[BaseInferenceContext] = None,
         packed_seq_params: Optional[PackedSeqParams] = None,
-        sequence_len_offset: Optional[int] = None,
-        *,
-        inference_params: Optional[BaseInferenceContext] = None,
-        **kwargs,
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
         """Run a GDN variant's recurrence followed by its output projection."""
         if self.recompute_gdn and self.training:
@@ -490,16 +525,12 @@ class _GDNBase(MegatronModule, TwoStageAttentionLayer):
             def _checkpointed_forward(hidden_states):
                 norm_out = self.forward_pre_attn_and_core_attn(
                     hidden_states,
-                    attention_mask,
                     inference_context=inference_context,
                     packed_seq_params=packed_seq_params,
-                    sequence_len_offset=sequence_len_offset,
-                    inference_params=inference_params,
-                    **kwargs,
                 )
                 return self.forward_post_core_attn(norm_out)
 
-            if self.config.fp8 or self.config.fp4:
+            if is_quantization_enabled(self.config):
                 from megatron.core.extensions.transformer_engine import te_checkpoint
 
                 return te_checkpoint(
@@ -510,17 +541,14 @@ class _GDNBase(MegatronModule, TwoStageAttentionLayer):
                     hidden_states,
                 )
             return tensor_parallel.checkpoint(
-                _checkpointed_forward, self.config.distribute_saved_activations, hidden_states
+                _checkpointed_forward,
+                self.config.distribute_saved_activations,
+                hidden_states,
+                tp_group=self.pg_collection.tp,
             )
 
         norm_out = self.forward_pre_attn_and_core_attn(
-            hidden_states,
-            attention_mask,
-            inference_context=inference_context,
-            packed_seq_params=packed_seq_params,
-            sequence_len_offset=sequence_len_offset,
-            inference_params=inference_params,
-            **kwargs,
+            hidden_states, inference_context=inference_context, packed_seq_params=packed_seq_params
         )
         return self.forward_post_core_attn(norm_out)
 

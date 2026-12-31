@@ -547,6 +547,52 @@ def test_step_matches_duplicated_mode(case):
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.parametrize('mode', ['layer_sharded', 'auto'])
+def test_persistent_owners_match_local_reference_bitwise(monkeypatch, mode):
+    """Complete owner inputs retain GTP tags but must never enter matrix exchanges."""
+    _require_multi_rank()
+    torch.manual_seed(_SEED)
+    full = [torch.randn(32, 16), torch.randn(16, 32)]
+    params = [_gtp_param(full[i].clone()) for i in range(2) if i == dist.get_rank()]
+    from megatron.core.tensor_parallel.gtp_placements import WholeMatrixPlacement
+
+    for p in params:
+        p.gtp_placement = WholeMatrixPlacement(has_local_shard=True, matrix_shape=tuple(p.shape))
+    opt = (
+        _muon([{'params': params}], gtp_remat_group=_world())
+        if mode == 'layer_sharded'
+        else eo_mod.TensorParallelMuon(
+            [{'params': params}],
+            tp_mode=mode,
+            pg_collection=_pg_stub(gtp_remat=_world()),
+            **_MUON_KW,
+        )
+    )
+    ref = [p.detach().clone() for p in params]
+    mom = [torch.zeros_like(p) for p in params]
+    for name in (
+        'all_gather',
+        'all_gather_into_tensor',
+        'all_to_all_single',
+        'all_reduce',
+        'broadcast',
+        'reduce',
+        'reduce_scatter_tensor',
+    ):
+        monkeypatch.setattr(
+            dist, name, lambda *a, **kw: (_ for _ in ()).throw(AssertionError('collective called'))
+        )
+    for _ in range(2):
+        for p, r, buf in zip(params, ref, mom):
+            p.grad = torch.randn_like(p)
+            buf.lerp_(p.grad, 1 - 0.95)
+            ns = newton_schulz(p.grad.lerp(buf, 0.95).float(), steps=5, coefficient_type='quintic')
+            r.add_(ns * max(r.shape) ** 0.5, alpha=-1e-2)
+        opt.step()
+        for p, r, buf in zip(params, ref, mom):
+            assert torch.equal(p, r) and torch.equal(opt.state[p]['momentum_buffer'], buf)
+
+
 @pytest.mark.launch_on_gb200
 @pytest.mark.parametrize("ns_batch", [1, 32], ids=["ns_batch1", "ns_batch32"])
 def test_2d_domain_matches_full_matrix_reference(ns_batch):
@@ -737,23 +783,27 @@ class _DenseAndExperts(torch.nn.Module):
 def _layer_wise_muon(ns_batch_size, nesterov):
     """TP1, expert TP1 and no GTP_remat (every domain one rank), with layer-sharded Muon
     for both dense and expert buckets."""
-    from megatron.core.distributed import DistributedDataParallel, DistributedDataParallelConfig
+    from megatron.core.distributed import DistributedDataParallelConfig
     from megatron.core.optimizer import OptimizerConfig, get_megatron_optimizer
     from megatron.core.process_groups_config import ProcessGroupCollection
     from megatron.core.transformer import TransformerConfig
+    from megatron.training.training import wrap_model_chunks_with_ddp
 
     torch.manual_seed(_SEED + 900)
-    model = DistributedDataParallel(
+    model = wrap_model_chunks_with_ddp(
+        [_DenseAndExperts(n_experts=64).bfloat16().cuda()],  # >= 4 per shape per rank at DP 8
         TransformerConfig(num_attention_heads=1, num_layers=1),
-        DistributedDataParallelConfig(use_distributed_optimizer=False),
-        _DenseAndExperts(n_experts=64).bfloat16().cuda(),  # >= 4 per shape per rank at DP 8
-    )
+        DistributedDataParallelConfig(),
+        use_layer_wise_distributed_optimizer=True,
+        layer_wise_param_layout='compact',
+    )[0]
     config = OptimizerConfig(
         optimizer='muon',
         lr=1e-2,
         bf16=True,
         use_distributed_optimizer=False,
         use_layer_wise_distributed_optimizer=True,
+        layer_wise_param_layout='compact',
         muon_tp_mode='layer_sharded',
         muon_split_qkv=False,
         muon_ns_batch_size=ns_batch_size,
@@ -1013,6 +1063,9 @@ def test_param_shard_spec_reads_model_attributes_once():
     s = spec(dup, gtp_remat_size=2, tp_size=2)
     assert s.sharding is ParamSharding.REPLICATED and s.tp_dim is None
     assert s.full_shape == (6, 4)
+    # A dimension alone does not opt a parameter into TP, even before defaults are set.
+    del dup.tensor_model_parallel
+    assert spec(dup, 2, 2).sharding is ParamSharding.REPLICATED
 
     col = _mark_tp(_gtp_param(torch.randn(6, 4)), 0)
     col.pad_length = 2

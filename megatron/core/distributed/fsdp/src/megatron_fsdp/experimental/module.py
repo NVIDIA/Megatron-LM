@@ -17,8 +17,10 @@
 # Postpone annotations so FsdpModule can refer to itself in method signatures.
 from __future__ import annotations
 
+from collections import defaultdict
 from collections.abc import Callable, Iterator, Sequence
 from contextlib import ExitStack, contextmanager
+from functools import cached_property
 from typing import cast
 from weakref import ref
 
@@ -27,6 +29,7 @@ from torch import nn
 from torch.distributed import DeviceMesh
 from torch.distributed.tensor import Shard
 from torch.distributed.tensor.placement_types import Placement
+from torch.utils.hooks import RemovableHandle
 
 from ..mixed_precision import MixedPrecisionPolicy
 from .context import FsdpContext, GradientFinalizationMode
@@ -42,69 +45,27 @@ from .parameter_group import (
 )
 from .phase import Phase
 from .placement import BlockAtomic, RowAtomic, ShardLayout
-from .runtime_policy import PrefetchOrder
 from .schedule_policy import SchedulePolicy
 
 
 class CudaGraphWeightSlot:
-    """Gathered-weight storage shared by FSDP units whose captured CUDA graphs run one at a time.
+    """Share fixed gather addresses among layers that never compute at the same time."""
 
-    Captured graphs read gathered weights at fixed addresses, so each captured unit keeps its
-    gathered buffers. Units assigned to one slot share that storage instead: a unit gathers
-    into the slot only after the previous occupant released it, which orders the gather after
-    that occupant's compute. Prefetching into a slot that is still occupied is skipped, and the
-    unit gathers on demand. Alternating two slots lets one unit's gather overlap the previous
-    unit's compute.
-    """
+    owner: FsdpModule | None = None
 
-    def __init__(self) -> None:
-        self._nbytes: dict[tuple, int] = {}
-        self._storages: dict[tuple, torch.UntypedStorage] = {}
-        self.owner: FsdpModule | None = None
+    def __init__(self, layers: Sequence[FsdpModule], buffers: ExitStack) -> None:
+        planes: dict[tuple[torch.dtype, bool, int], list[DBuffer]] = defaultdict(list)
+        for layer in layers:
+            for group in layer.parameter_groups:
+                for index, plane in enumerate(group.gathered_weight_planes()):
+                    planes[group.dtype, group.requires_grad, index].append(plane)
 
-    @staticmethod
-    def _planes(unit: FsdpModule) -> Iterator[tuple[tuple, DBuffer]]:
-        for group in unit.parameter_groups:
-            for index, plane in enumerate(group.gathered_weight_planes()):
-                yield (group.dtype, group.requires_grad, index), plane
-
-    def reserve(self, unit: FsdpModule) -> None:
-        """Grow the slot to fit ``unit``'s gathered weights; call before any unit binds it."""
-        if self._storages:
-            raise RuntimeError("Reserve every unit before binding a CUDA graph weight slot.")
-        for key, plane in self._planes(unit):
-            nbytes = plane.local_buffer.numel() * plane.local_buffer.element_size()
-            self._nbytes[key] = max(self._nbytes.get(key, 0), nbytes)
-
-    def bind(self, unit: FsdpModule) -> None:
-        """Back ``unit``'s gathered weights with this slot's storage."""
-        for key, plane in self._planes(unit):
-            storage = self._storages.get(key)
-            if storage is None:
-                # Zeroed: capture warmup may read another unit's bytes through these views,
-                # and zero MXFP8 scales stay finite.
-                storage = torch.zeros(
-                    self._nbytes[key], dtype=torch.uint8, device=plane.device
-                ).untyped_storage()
-                self._storages[key] = storage
-            plane.use_storage(storage)
-
-    @classmethod
-    def unbind(cls, unit: FsdpModule) -> None:
-        """Give ``unit``'s gathered weights new private storage again."""
-        for _, plane in cls._planes(unit):
-            plane.use_storage(None)
-
-
-def assign_cuda_graph_weight_slots(
-    units: Sequence[FsdpModule], num_slots: int = 2
-) -> list[CudaGraphWeightSlot]:
-    """Assign captured units, in execution order, to ``num_slots`` alternating shared slots."""
-    slots = [CudaGraphWeightSlot() for _ in range(num_slots)]
-    assigned = [slots[index % num_slots] for index in range(len(units))]
-    for unit, slot in zip(units, assigned):
-        slot.reserve(unit)
-    return assigned
+        for views in planes.values():
+            largest = max(views, key=lambda plane: plane.local_buffer.numel())
+            shared = torch.zeros_like(largest.local_buffer)
+            for plane in views:
+                buffers.callback(setattr, plane, "local_buffer", plane.local_buffer)
+                plane.local_buffer = shared[: plane.local_buffer.numel()]
 
 
 class FsdpModule:
@@ -112,9 +73,11 @@ class FsdpModule:
 
     _parameter_groups: tuple[FsdpParameterGroup, ...]
     _context: FsdpContext
-    _trainable_parameter_countdown: Countdown
-    _num_trainable_parameters: int
     _schedule_policy: SchedulePolicy
+    # Called once per backward, after every owned trainable gradient completes.
+    _post_accumulate_grad_hooks: list[Callable[[FsdpModule], None]]
+    # Recorded after preallocating and zeroing fused partial_grad buffers.
+    _partial_grad_preallocated: torch.cuda.Event
     # ``phase`` is FORWARD between pre_forward() and post_forward(), BACKWARD
     # between pre_backward() and post_backward(), and RESTING otherwise. The only
     # exception is non-reentrant activation recomputation: it runs between pre_backward()
@@ -141,13 +104,12 @@ class FsdpModule:
                 See ``fully_shard``.
         """
         self._context = context
+        self._partial_grad_preallocated = torch.cuda.Event()
         self._phase = Phase.RESTING
         self._schedule_policy = schedule_policy
+        self._post_accumulate_grad_hooks = []
         self._fsdp_cuda_graph_capturing = False
-        self._execution_hooks: list[tuple[str, int]] = []
-        # FSDP units that run only inside this unit's captured CUDA graphs.
         self._cuda_graph_nested_units: tuple[FsdpModule, ...] = ()
-        # Storage shared with other captured units; see CudaGraphWeightSlot.
         self._cuda_graph_weight_slot: CudaGraphWeightSlot | None = None
         owned_parameters = _collect_owned_parameters(self)
         if grad_scale <= 0:
@@ -176,18 +138,14 @@ class FsdpModule:
                 )
             )
         self._parameter_groups = tuple(parameter_groups)
-        self._trainable_parameter_countdown = Countdown(
-            schedule_policy.grad_accumulation_count
-            if schedule_policy.grad_accumulation_count is not None
-            else sum(1 for _ in self._trainable_fsdp_parameters())
-        )
         # The state-dict safety hook is registered unconditionally. It is still
         # required to keep loading a state dict safe when ``schedule_policy.register_hooks`` is
         # False (i.e. execution hooks are disabled), so it must not be turned off
         # together with the auto-execution hooks below.
-        self.register_load_state_dict_pre_hook(FsdpModule._pre_load_state_dict)
+        cast(nn.Module, self).register_load_state_dict_pre_hook(FsdpModule._pre_load_state_dict)
         if schedule_policy.register_hooks:
             self._register_hooks()
+            self.register_post_accumulate_grad_hook(FsdpModule.post_accumulate_grad)
         context.register_module(cast(nn.Module, self))
 
     @property
@@ -226,27 +184,29 @@ class FsdpModule:
         module = cast(nn.Module, self)
         # Use PyTorch's callback module argument instead of capturing self so
         # these hooks do not retain a deleted FSDP module.
-        handle = module.register_forward_pre_hook(
-            lambda hooked_module, _args: cast(FsdpModule, hooked_module).pre_forward()
+        self._execution_hooks = (
+            module.register_forward_pre_hook(
+                lambda hooked_module, _args: cast(FsdpModule, hooked_module).pre_forward()
+            ),
+            module.register_forward_hook(
+                lambda hooked_module, _args, _output: cast(FsdpModule, hooked_module).post_forward()
+            ),
+            module.register_full_backward_pre_hook(
+                lambda hooked_module, _grad_output: cast(FsdpModule, hooked_module).pre_backward()
+            ),
+            self.register_post_backward_hook(FsdpModule.post_backward),
         )
-        self._execution_hooks.append(("_forward_pre_hooks", handle.id))
-        handle = module.register_forward_hook(
-            lambda hooked_module, _args, _output: cast(FsdpModule, hooked_module).post_forward()
-        )
-        self._execution_hooks.append(("_forward_hooks", handle.id))
-        handle = module.register_full_backward_pre_hook(
-            lambda hooked_module, _grad_output: cast(FsdpModule, hooked_module).pre_backward()
-        )
-        self._execution_hooks.append(("_backward_pre_hooks", handle.id))
-        self.register_post_backward_hook(FsdpModule.post_backward)
-        self.register_post_accumulate_grad_hook(FsdpModule.post_accumulate_grad)
 
-    def register_post_backward_hook(self, post_backward_hook: Callable[[FsdpModule], None]) -> None:
+    def register_post_backward_hook(
+        self, post_backward_hook: Callable[[FsdpModule], None]
+    ) -> RemovableHandle:
         """Register weight-consumption completion, independently of parameter gradients.
 
         Without input gradients, PyTorch's module hook fires before internal
         backward. Defer that case to autograd completion instead.
-        Custom schedulers must call context.post_backward() after each microbatch's backward.
+        Custom schedulers that bypass the autograd completion callback must call
+        ``context.post_microbatch()`` after each microbatch's backward to release deferred
+        weights, then ``context.post_backward()`` once after the complete schedule.
         """
 
         def grad_checking_post_backward_hook(module, grad_input, _grad_output):
@@ -256,22 +216,33 @@ class FsdpModule:
             else:
                 post_backward_hook(module)
 
-        handle = cast(nn.Module, self).register_full_backward_hook(grad_checking_post_backward_hook)
-        self._execution_hooks.append(("_backward_hooks", handle.id))
+        return cast(nn.Module, self).register_full_backward_hook(grad_checking_post_backward_hook)
 
     def register_post_accumulate_grad_hook(
         self, post_accumulate_grad_hook: Callable[["FsdpModule"], None]
     ) -> None:
-        """Register completion of owned gradients via parameter or delayed TE hooks."""
+        """Register a callback for when all owned gradients are complete.
+
+        Registrations run in order, once per backward. The first one installs the single
+        per-parameter hook that counts completed gradients, via parameter or delayed TE hooks.
+        """
+        if not self._post_accumulate_grad_hooks:
+            self._register_gradient_completion_hooks()
+        self._post_accumulate_grad_hooks.append(post_accumulate_grad_hook)
+
+    def _register_gradient_completion_hooks(self) -> None:
+        """Hook each owned gradient once, however many callbacks are registered."""
         module = cast(nn.Module, self)
         module_ref = ref(self)
+        countdown = Countdown(sum(1 for _ in self._trainable_fsdp_parameters()))
 
         def post_accumulate_grad_hook_per_parameter(_: nn.Parameter) -> None:
             module = module_ref()
             if module is None or module._fsdp_cuda_graph_capturing:
                 return
-            if module._trainable_parameter_countdown.decrement():
-                post_accumulate_grad_hook(module)
+            if countdown.decrement():
+                for post_accumulate_grad_hook in module._post_accumulate_grad_hooks:
+                    post_accumulate_grad_hook(module)
 
         for group in self._parameter_groups:
             if not group.requires_grad:
@@ -306,115 +277,54 @@ class FsdpModule:
     @contextmanager
     def fsdp_cuda_graph_capture(
         self,
-        nested_units: Sequence[FsdpModule] = (),
-        weight_slot: CudaGraphWeightSlot | None = None,
+        buffers: ExitStack,
+        slot: CudaGraphWeightSlot | None = None,
+        nested_units: tuple[FsdpModule, ...] = (),
     ) -> Iterator[None]:
-        """Expose stable compute weights without capturing FSDP's execution hooks.
-
-        Captured units retain their existing gathered buffers until graph deletion.
-        Other units, including routed experts outside attention capture, keep their
-        normal storage lifecycle. Replay runs the original FSDP hooks outside the graph.
-
-        Args:
-            nested_units: FSDP units inside this one that run only within its graphs, such
-                as a norm with its own unit for activation recomputation. They are captured
-                the same way. Their hooks cannot run on replay, so this unit's replay
-                gathers their weights and the execution order no longer expects them.
-            weight_slot: Storage for this unit's gathered weights, shared with other captured
-                units (see assign_cuda_graph_weight_slots). Without it, the unit keeps its own
-                gathered buffers.
-        """
-        if self._fsdp_cuda_graph_capturing or self.phase is not Phase.RESTING:
-            raise RuntimeError("FSDP CUDA graph capture requires an idle module.")
-        if self._cuda_graph_nested_units:
-            raise RuntimeError("Release this module's CUDA graph buffers before recapturing.")
+        """Capture compute without FSDP hooks, retaining the weights until graph deletion."""
+        buffers.callback(self._release_cuda_graph_weights)
         for group in self._parameter_groups:
-            # MXFP8 weights (uint8 planes) are retained like unquantized weights; other
-            # quantized formats are not supported.
-            if (
-                group.dtype not in (torch.bfloat16, torch.float16, torch.float32, torch.uint8)
-                or self.context.use_symmetric_memory
-            ):
-                raise ValueError(
-                    "FSDP partial CUDA graphs require unquantized or MXFP8 weights without "
-                    "symmetric memory."
-                )
-        with ExitStack() as nested_captures:
-            for unit in nested_units:
-                nested_captures.enter_context(unit.fsdp_cuda_graph_capture())
-            saved_hooks = {}
-            capture_error = None
-            self._fsdp_cuda_graph_capturing = True
-            try:
-                for group in self._parameter_groups:
-                    group._retain_unsharded_storage = True
-                self.context.allgather_stream.wait_stream(self.context.current_stream())
-                if weight_slot is not None:
-                    weight_slot.bind(self)
-                    self._cuda_graph_weight_slot = weight_slot
-                # Gather every MXFP8 plane: the captured backward reads the columnwise ones.
-                # Units sharing a slot overwrite each other here; capture records only addresses.
-                self.unshard()
-                if weight_slot is not None:
-                    weight_slot.owner = None
-                for name, hook_id in self._execution_hooks:
-                    if name not in saved_hooks:
-                        saved_hooks[name] = getattr(self, name)
-                        setattr(self, name, saved_hooks[name].copy())
-                    getattr(self, name).pop(hook_id, None)
-                yield
-            except BaseException as error:
-                capture_error = error
-                raise
-            finally:
-                for name, hooks in saved_hooks.items():
-                    setattr(self, name, hooks)
-                self._fsdp_cuda_graph_capturing = False
-                # The graph owner releases retained storage after resetting failed graphs.
-                try:
-                    self.reshard()
-                except BaseException as error:
-                    if capture_error is None:
-                        raise
-                    capture_error.add_note(
-                        f"FSDP CUDA graph capture-exit reshard also failed: {error!r}"
-                    )
-        self._cuda_graph_nested_units = tuple(nested_units)
-        self.context.exclude_from_execution_order(self._cuda_graph_nested_units)
+            group.retain_unsharded_storage = True
+        for hook in self._execution_hooks:
+            hook.remove()
+        self._fsdp_cuda_graph_capturing = True
+        try:
+            self.unshard()  # Capture both MXFP8 planes, including backward's columnwise data.
+            yield
+        finally:
+            self._fsdp_cuda_graph_capturing = False
+            self._register_hooks()
+            self.reshard()
+        self._cuda_graph_nested_units = nested_units
+        if any(group.gathered_weight_planes() for group in self._parameter_groups):
+            self._cuda_graph_weight_slot = slot
 
-    def release_cuda_graph_buffers(self) -> None:
-        """Release captured compute-weight storage after the graphs have been deleted."""
-        nested_units, self._cuda_graph_nested_units = self._cuda_graph_nested_units, ()
-        self.context.include_in_execution_order(nested_units)
-        for unit in nested_units:
-            unit.release_cuda_graph_buffers()
-        self.reshard()
-        if self._cuda_graph_weight_slot is not None:
-            CudaGraphWeightSlot.unbind(self)
-            self._cuda_graph_weight_slot = None
+    def _release_cuda_graph_weights(self) -> None:
+        self._cuda_graph_nested_units = ()
+        self._cuda_graph_weight_slot = None
         for group in self._parameter_groups:
-            group._retain_unsharded_storage = False
+            group.retain_unsharded_storage = False
         self.reshard()
 
     def _call_cuda_graph(self, graph_func, *args, **kwargs):
-        """Keep normal module hooks around replay, including backward-pre hooks."""
+        """Run the normal module hooks around replay, including backward-pre hooks."""
         if self._fsdp_cuda_graph_capturing:
             return graph_func(*args, **kwargs)
-        # Units inside the graph run without their hooks. Their retained weights are
-        # refreshed once per optimizer step: finish_grad_sync() clears their readiness.
+        # Nested units run inside the graph, so their own pre-forward hooks never fire.
         for unit in self._cuda_graph_nested_units:
             unit.unshard()
-        had_forward = "forward" in self.__dict__
-        original_forward = self.forward
-        self.forward = graph_func
+        module = cast(nn.Module, self)
+        forward = vars(module).get("forward")
+        module.forward = graph_func
         try:
-            return nn.Module.__call__(self, *args, **kwargs)
+            return nn.Module.__call__(module, *args, **kwargs)
         finally:
-            if had_forward:
-                self.forward = original_forward
+            if forward is None:
+                del module.forward
             else:
-                del self.forward
+                module.forward = forward
 
+    @cached_property
     def _has_delayed_weight_gradients(self) -> bool:
         """Whether any owned trainable parameter computes its gradient in backward_dw()."""
         return any(
@@ -452,9 +362,6 @@ class FsdpModule:
         # This is the first MFSDP hook to run, so finalize the context here once
         # before any module begins communication.
         context.ensure_finalized()
-        # A reentrant checkpoint recomputes before the child module's backward-pre
-        # hook runs. The active autograd GraphTask identifies that recomputation.
-        is_recomputing = self.phase is Phase.BACKWARD or is_in_backward()
         if self.phase is not Phase.BACKWARD:
             self.phase = Phase.FORWARD
         # forward/backward each span multiple lifecycle methods (pre_forward ->
@@ -465,110 +372,117 @@ class FsdpModule:
         if self.is_root():
             context.allgather_stream.wait_stream(context.current_stream())
 
-        if context.is_recording_execution_order:
+        event = ExecutionEvent(cast(nn.Module, self), ExecutionEvent.Kind.PRE_FORWARD)
+        order = context.execution_order
+        recording = context.is_recording_execution_order
+
+        # Evaluation usually runs forward only, so it needs a different execution
+        # order from the training trace, which includes backward events.
+        # Disabling prefetch may slow evaluation by losing all-gather/compute overlap.
+        # TODO: Use a separate forward-only execution order to restore that overlap.
+        prefetch = not recording and cast(nn.Module, self).training
+        if recording:
             # The first iteration is training. Include recomputation so replay
             # prefetches its forward weight planes.
-            context.execution_order.append(ExecutionEvent(cast(nn.Module, self), Phase.FORWARD))
+            order.append(event)
+        elif prefetch:
+            order.consume(event)
 
-        def should_prefetch() -> bool:
-            """Whether this call can prefetch using the established training trace."""
-            if context.is_recording_execution_order:
-                return False
-            # Evaluation usually runs forward only, so it needs a different execution
-            # order from the training trace, which includes backward events.
-            # Disabling prefetch may slow evaluation by losing all-gather/compute overlap.
-            # TODO: Use a separate forward-only execution order to restore that overlap.
-            if not cast(nn.Module, self).training:
-                return False
-            if context.prefetch_order is PrefetchOrder.RECORDED:
-                return True
-            # A REGISTRATION order has no recomputation events.
-            return not is_recomputing
+        self.unshard(Phase.FORWARD, wait=True)
+        if prefetch:
+            self._prefetch_parameter_groups(order, self._schedule_policy.forward_prefetch_size)
 
-        self.unshard(Phase.FORWARD, prefetch=should_prefetch())
-
-    def unshard(self, phase: Phase | None = None, prefetch: bool = False) -> None:
-        """Unshard this FsdpModule's parameter groups immediately.
+    def unshard(self, phase: Phase | None = None, *, wait: bool = True) -> None:
+        """Enqueue this module's all-gather and optionally make compute wait for it.
 
         Args:
-            phase: In what phase this module runs. None unshards for every phase.
-            prefetch: Whether to also prefetch successors in the module order of
-                ``phase``, which must then be FORWARD or BACKWARD.
+            phase: Select the weights for this phase. None gathers both phases.
+            wait: Make the compute stream wait for the gather. Prefetch uses False.
 
-        External schedulers invoking this directly (rather than through the
-        automatic ``pre_forward`` hook) must first synchronize the all-gather
-        stream on the root by calling
-        ``context.allgather_stream.wait_stream(context.current_stream())``
-        before this when ``self.is_root()``; the automatic forward path
-        performs that root sync in ``pre_forward()`` immediately before this.
+        External schedulers must order the root's all-gather stream after the current
+        stream before issuing the gather.
         """
         with self._nvtx_range("unshard"):
-            compute_stream = self.context.current_stream()
-            self._unshard_parameter_groups(phase)
-            # Compute waits only for this FsdpModule's all-gather (the prefetch below is
-            # issued afterwards, so it is free to run concurrently with this FsdpModule).
-            with torch.cuda.stream(compute_stream):
+            if phase not in (Phase.FORWARD, Phase.BACKWARD, None):
+                raise ValueError(
+                    f"Unsharding requires a FORWARD, BACKWARD, or None phase, got {phase!r}."
+                )
+            slot = self._cuda_graph_weight_slot
+            if slot is not None:
+                if slot.owner is not None and slot.owner is not self:
+                    if not wait:
+                        return  # Skip this prefetch; the hook gathers on demand.
+                    raise RuntimeError(
+                        f"{self.name} needs the slot still used by {slot.owner.name}."
+                    )
+                slot.owner = self
+            # Recomputation that does not re-enter this module's pre_forward reads MXFP8 rowwise
+            # planes in backward, so gather them together with columnwise ones. Other dtype
+            # weights serve both phases already.
+            gather_phase = phase
+            if phase is Phase.BACKWARD and self._schedule_policy.unshard_all_planes_in_backward:
+                gather_phase = None
+            with torch.cuda.stream(self.context.allgather_stream):
+                for group in self._parameter_groups:
+                    group.unshard_parameters(gather_phase)
+
+            if not wait:
+                return
+            with torch.cuda.stream(self.context.current_stream()):
                 for group in self._parameter_groups:
                     group.wait_for_unshard(phase)
 
-            if not prefetch:
-                return
-            match phase:
-                case Phase.FORWARD:
-                    prefetch_size = self._schedule_policy.forward_prefetch_size
-                case Phase.BACKWARD:
-                    prefetch_size = self._schedule_policy.backward_prefetch_size
-                case _:
-                    raise ValueError(
-                        f"Prefetching requires a FORWARD or BACKWARD phase, got {phase!r}."
-                    )
-            order = self.context.execution_order
-            event = ExecutionEvent(cast(nn.Module, self), phase)
-            if order.peek() != event:
-                raise RuntimeError(
-                    "FSDP module calls diverged from the expected execution order "
-                    f"at position {order.position}: expected {order.peek()}, got {event}."
-                )
-            self._prefetch_parameter_groups(order, prefetch_size)
-
     def _prefetch_parameter_groups(self, order: ExecutionOrder, prefetch_size: int | None) -> None:
-        """Prefetch successors of the current event and advance once."""
-        prefetched_size = 0
-        for next_event in order.successors():
-            if prefetch_size is not None and prefetched_size >= prefetch_size:
-                break
-            fsdp_module = cast(FsdpModule, next_event.module)
-            fsdp_module._unshard_parameter_groups(next_event.phase, prefetch=True)
-            if prefetch_size is None:
-                break
-            prefetched_size += fsdp_module.num_parameter_elements
-        order.advance()
+        """Prefetch weights for future hooks in this pass."""
 
-    def _unshard_parameter_groups(self, phase: Phase | None, *, prefetch: bool = False) -> None:
-        """Ask each group to gather missing weights on the all-gather stream."""
-        if phase not in (Phase.FORWARD, Phase.BACKWARD, None):
-            raise ValueError(
-                f"Unsharding requires a FORWARD, BACKWARD, or None phase, got {phase!r}."
-            )
-        slot = self._cuda_graph_weight_slot
-        if slot is not None and not self._fsdp_cuda_graph_capturing:
-            if slot.owner is not None and slot.owner is not self:
-                if prefetch:
-                    # Gather on demand once the occupant has released the slot.
-                    return
-                raise RuntimeError(
-                    f"{self.name} needs its CUDA graph weight slot, but "
-                    f"{slot.owner.name} has not released it."
-                )
-            slot.owner = self
-        # Recomputation that does not re-enter this module's pre_forward reads MXFP8 rowwise
-        # planes in backward, so gather them together with columnwise ones. Other dtype
-        # weights serve both phases already.
-        if phase is Phase.BACKWARD and self._schedule_policy.unshard_all_planes_in_backward:
-            phase = None
-        with torch.cuda.stream(self.context.allgather_stream):
-            for group in self._parameter_groups:
-                group.unshard_parameters(phase)
+        def weight_successors() -> Iterator[tuple[FsdpModule, Phase]]:
+            for event in order.remaining():
+                phase = _weight_prefetch_phase(event.kind)
+                if phase is not None:
+                    yield cast(FsdpModule, event.module), phase
+
+        successors = weight_successors()
+        if prefetch_size is None:
+            # An unspecified budget prefetches just one successor.
+            successor = next(successors, None)
+            if successor is not None:
+                module, phase = successor
+                module.unshard(phase, wait=False)
+            return
+
+        while prefetch_size > 0:
+            successor = next(successors, None)
+            if successor is None:
+                return
+            module, phase = successor
+            # If we're below the target, gather the entire next module.
+            # That gather can put us over the target. Keep this behavior from
+            # MFSDP v1 for now to avoid changing which gathers are issued.
+            module.unshard(phase, wait=False)
+            prefetch_size -= module.num_parameter_elements
+
+    def _preallocate_partial_gradients(self) -> None:
+        """Prepare the destination for fused weight gradients before backward."""
+        inner_reduction_stream = self.context.inner_reduction_stream
+        for group in self._parameter_groups:
+            if not group.requires_grad:
+                continue
+            if not group.fuse_wgrad_accumulation:
+                continue
+            # The previous module may have already prepared this buffer during backward prefetch.
+            if group.partial_grad is not None:
+                continue
+            if not group.requires_inner_reduction:
+                group.partial_grad = group.main_grad
+                continue
+            with torch.cuda.stream(inner_reduction_stream):
+                group.allocate_partial_gradients()
+                inner_reduction_stream.record_event(self._partial_grad_preallocated)
+
+    def _bind_partial_gradients(self) -> None:
+        for group in self._parameter_groups:
+            if group.requires_grad and group.fuse_wgrad_accumulation:
+                group.bind_partial_gradients()
 
     def post_forward(self) -> None:
         """Return parameters to their sharded resting state after forward compute."""
@@ -614,9 +528,9 @@ class FsdpModule:
         with torch.cuda.stream(allgather_stream):
             for group in groups_to_release:
                 group.release_unsharded_storage(rowwise_only=rowwise_only)
+        # The stream wait above orders the next occupant's gather after this compute.
         slot = self._cuda_graph_weight_slot
         if not rowwise_only and slot is not None and slot.owner is self:
-            # The wait above orders later gathers into the slot after this unit's compute.
             slot.owner = None
 
     def pre_backward(self) -> None:
@@ -627,37 +541,90 @@ class FsdpModule:
         if (
             self.context.gradient_finalization_mode
             is GradientFinalizationMode.REDUCE_OUTER_AND_WAIT
-            and self._has_delayed_weight_gradients()
+            and self._has_delayed_weight_gradients
         ):
             raise RuntimeError(
                 "Delayed weight gradients require "
                 "context.finalize_gradients(mode=GradientFinalizationMode.REDUCE_OUTER) "
                 "around backward and backward_dw(), then finish_grad_sync() before "
-                "the optimizer step. Use SKIP_OUTER for earlier accumulation calls."
+                "the optimizer step. Use REDUCE_INNER_ONLY for earlier accumulation calls."
             )
+        if self.context.autograd_completes_execution and self._has_delayed_weight_gradients:
+            raise RuntimeError(
+                "Delayed weight gradients require "
+                "RuntimePolicy(autograd_completes_execution=False) and context.post_backward() "
+                "after backward_dw(): backward_dw() produces gradients after autograd completes."
+            )
+        context = self.context
+        event = ExecutionEvent(cast(nn.Module, self), ExecutionEvent.Kind.PRE_BACKWARD)
+        order = context.execution_order
+        recording = context.is_recording_execution_order
+        if recording:
+            order.append(event)
+        else:
+            order.consume(event)
+
         self.phase = Phase.BACKWARD
         torch.cuda.nvtx.range_push(self._nvtx_label("backward"))
-        context = self.context
-        if context.is_recording_execution_order:
-            context.execution_order.append(ExecutionEvent(cast(nn.Module, self), Phase.BACKWARD))
         if self.is_root():
             context.register_post_backward_hook()
             context.pre_backward()
 
-        self.unshard(Phase.BACKWARD, prefetch=not context.is_recording_execution_order)
+        self.unshard(Phase.BACKWARD, wait=True)
+        if not recording:
+            self._prefetch_parameter_groups(order, self._schedule_policy.backward_prefetch_size)
+
+        # The previous module in backward order allocated this module's fused partial_grads;
+        # the first module allocates its own. Wait even when the previous module is this one's
+        # parent, whose reductions have not run yet.
+        self._preallocate_partial_gradients()
+        self._bind_partial_gradients()
+        # With no fused reduce-scatter inputs, the event stays unrecorded and the wait is a no-op.
+        context.current_stream().wait_event(self._partial_grad_preallocated)
+
+        if not recording:
+            # Allocate and zero the next module's fused buffer before queuing this module's
+            # reduce-scatter. Both run on the same stream, so allocating later would make
+            # the next backward wait for this reduce-scatter and lose the overlap.
+            # https://github.com/NVIDIA/Megatron-LM/blob/main/megatron/core/distributed/fsdp/src/docs/runtime_schedule.md#fused-weight-gradients
+            # Keep using backward order here. A follow-up could use the next
+            # post_accumulate_grad event to choose which module's buffer to allocate early.
+            for next_event in order.remaining():
+                phase = _weight_prefetch_phase(next_event.kind)
+                if phase is None:
+                    continue
+                if phase is Phase.BACKWARD:
+                    cast(FsdpModule, next_event.module)._preallocate_partial_gradients()
+                break
 
     def post_backward(self) -> None:
         """Finish this module's backward and release weights when safe."""
         if self.phase is not Phase.BACKWARD:
             return
-        self.release_unsharded_storage()
+        if self._has_delayed_weight_gradients:
+            # Transformer Engine's backward_dw() still needs the full parameter binding.
+            self.release_unsharded_storage()
+        else:
+            self.reshard()
         self.phase = Phase.RESTING
         torch.cuda.nvtx.range_pop()
 
     def post_accumulate_grad(self) -> None:
         """Pack completed gradients and immediately launch their reductions."""
-        self.context.validate_grad_sync()
+        context = self.context
+        event = ExecutionEvent(cast(nn.Module, self), ExecutionEvent.Kind.POST_ACCUMULATE_GRAD)
+        if context.is_recording_execution_order:
+            context.execution_order.append(event)
+        else:
+            context.execution_order.consume(event)
+        context.validate_grad_sync()
         self._reduce_gradient_groups()
+        if self._has_delayed_weight_gradients:
+            # For two microbatches A and B, backward(A), backward(B), backward_dw(A), backward_dw(B)
+            # would make backward_dw(B) see the shard installed by backward_dw(A).
+            # Supporting that order is YAGNI for now: Megatron drains each microbatch's
+            # delayed wgrads before the next backward for this module.
+            self.bind_sharded_parameters()
 
     def _reduce_gradient_groups(self) -> None:
         """Pack gradients and launch their reductions.
@@ -679,7 +646,7 @@ class FsdpModule:
                 else:
                     self._accumulate_local_gradients(group)
 
-                if context.gradient_finalization_mode is GradientFinalizationMode.SKIP_OUTER:
+                if context.gradient_finalization_mode is GradientFinalizationMode.REDUCE_INNER_ONLY:
                     continue
                 # Finalize the DP-outer reduction. When overlap is enabled its stream is
                 # distinct, so it overlaps the following group's DP-inner reduce; the
@@ -705,18 +672,20 @@ class FsdpModule:
     def _reduce_inner_gradients(self, group: FsdpParameterGroup) -> None:
         """Pack on compute and enqueue reduction on the inner reduction stream.
 
-        Allocate the packing buffer on the inner stream. On return, that stream
+        Fused groups prepare the buffer before backward; unfused groups allocate it here to
+        avoid extending its lifetime through backward compute. On return, the inner stream
         contains the queued reduction and accumulation into main_grad.
         """
         current_stream = self.context.current_stream()
         inner_reduction_stream = self.context.inner_reduction_stream
-        with torch.cuda.stream(inner_reduction_stream):
-            partial_grad = group.allocate_partial_grad_buffer()
-        current_stream.wait_stream(inner_reduction_stream)
-        group.copy_gradients_to_partial_buffer(partial_grad)
+        if group.partial_grad is None:
+            with torch.cuda.stream(inner_reduction_stream):
+                group.allocate_partial_gradients()
+            current_stream.wait_stream(inner_reduction_stream)
+        group.copy_partial_gradients()
         inner_reduction_stream.wait_stream(current_stream)
         with torch.cuda.stream(inner_reduction_stream):
-            group.reduce_inner_gradients(partial_grad)
+            group.reduce_inner_gradients()
 
     @property
     def parameter_groups(self) -> tuple[FsdpParameterGroup, ...]:
@@ -744,6 +713,19 @@ class FsdpModule:
             yield
         finally:
             torch.cuda.nvtx.range_pop()
+
+
+def _weight_prefetch_phase(kind: ExecutionEvent.Kind) -> Phase | None:
+    """Return the weight phase for a hook, or None if it does not gather weights."""
+    match kind:
+        case ExecutionEvent.Kind.PRE_FORWARD:
+            return Phase.FORWARD
+        case ExecutionEvent.Kind.PRE_BACKWARD:
+            return Phase.BACKWARD
+        case ExecutionEvent.Kind.POST_ACCUMULATE_GRAD:
+            return None
+        case _:
+            raise ValueError(f"Unexpected execution event kind: {kind!r}.")
 
 
 def _collect_owned_parameters(root_module: nn.Module) -> dict[str, nn.Parameter]:

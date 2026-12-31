@@ -1,14 +1,6 @@
 # Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 
-"""Schedule-plan helpers shared by GPTModel and HybridModel.
-
-These pieces used to live in ``core/models/gpt/fine_grained_callables.py`` and
-were imported by ``core/models/common/model_chunk_schedule_plan.py`` and the
-hybrid schedule plan via that path. They are model-agnostic in practice — the
-``Pre/PostProcessNode`` classes call the model's ``_preprocess`` /
-``_postprocess`` methods and don't otherwise care which model implements
-them — so they live here now.
-"""
+"""Shared schedule nodes for model preprocessing, layer execution, and postprocessing."""
 
 import weakref
 from functools import partial
@@ -18,6 +10,7 @@ import torch
 
 from megatron.core.extensions.te_cuda_graphs import _TECudaGraphBackwardDWWrapperMixin
 from megatron.core.pipeline_parallel.utils import ScheduleNode, make_viewless
+from megatron.core.quantization.utils import is_custom_recipe_selected, is_quantization_enabled
 from megatron.core.transformer.enums import CudaGraphModule
 from megatron.core.transformer.module import float16_to_fp32
 from megatron.core.utils import internal_api, make_viewless_tensor, nvtx_range_pop, nvtx_range_push
@@ -83,9 +76,11 @@ def should_free_input(name, is_moe, config, num_local_experts):
     # The input and output of A2A are not needed anymore after the forward pass,
     # so we can free the input memory after the forward pass.
 
-    # When low precision fp8/4 is enabled, the casted tensors are saved and the
-    # original bf16 tensors are safe to be freed.
-    free_mlp = config.fp8 is not None or config.fp4 is not None
+    # Built-in FP8/FP4 recipes save quantized copies of the expert inputs, so the
+    # original bf16 tensors are safe to free. A custom recipe may return Identity
+    # quantizers whose "quantized" tensors alias the original storage, so custom
+    # recipes keep the high-precision rule below.
+    free_mlp = is_quantization_enabled(config) and not is_custom_recipe_selected(config)
     if not free_mlp:
         # AlltoAll dispatcher with local_num_experts=1, HybridEP, and NCCL EP all use
         # identity operation for `dispatch_postprocess`, hence the mlp inputs will be
@@ -224,8 +219,7 @@ class TransformerLayerNode(ScheduleNode):
     ``moe_dispatch``, ``mlp``, and ``moe_combine`` slots; this class is the scheduler-side
     handle for one slot. It owns the slot's stream / event, the per-slot
     ``free_input`` policy, and the optional delayed weight-gradient hook.
-    Subclasses override ``_resolve_free_input`` to specialize the policy
-    (HybridStackNode does this for grouped layers).
+    Subclasses can override ``_resolve_free_input`` to specialize the policy.
     """
 
     def __init__(
@@ -244,7 +238,9 @@ class TransformerLayerNode(ScheduleNode):
         is_moe = extra_args.get("is_moe", False)
         num_local_experts = extra_args.get("num_local_experts", None)
         free_input = self._resolve_free_input(name, is_moe, config, num_local_experts)
-        self.delay_wgrad_compute = extra_args.get("delay_wgrad_compute", False)
+        self.delay_wgrad_compute = (
+            extra_args.get("delay_wgrad_compute", False) and bwd_dw_callables is not None
+        )
 
         super().__init__(
             weak_method(self.forward_impl),

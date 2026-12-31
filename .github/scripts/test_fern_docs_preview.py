@@ -79,11 +79,14 @@ def fixture():
 
 
 class TestFernDocsPreview(unittest.TestCase):
-    def test_accepts_current_fork_pr_synchronized_with_base(self):
-        _, api = fixture()
-        self.assertEqual(
-            preview.resolve(api, REPOSITORY, 100), preview.PreviewRequest(123, SOURCE, HEAD)
-        )
+    def test_accepts_synchronized_draft_and_ready_fork_prs(self):
+        for draft in (True, False):
+            with self.subTest(draft=draft):
+                state, api = fixture()
+                state["pr"]["draft"] = draft
+                self.assertEqual(
+                    preview.resolve(api, REPOSITORY, 100), preview.PreviewRequest(123, SOURCE, HEAD)
+                )
 
     def test_skips_ineligible_requests(self):
         cases = [
@@ -94,21 +97,22 @@ class TestFernDocsPreview(unittest.TestCase):
             ("not PR branch", ("run", "head_branch"), "main"),
             ("invalid SHA", ("run", "head_sha"), "main"),
             ("closed", ("pr", "state"), "closed"),
-            ("draft", ("pr", "draft"), True),
             ("different base", ("pr", "base", "repo", "full_name"), "other/repo"),
             ("superseded", ("ref", "object", "sha"), "c" * 40),
             ("new fork commit", ("comparison", "status"), "diverged"),
             ("unrelated history", ("comparison", "merge_base_commit", "sha"), "c" * 40),
             ("no docs changes", ("files",), [{"filename": "megatron/core/model.py"}]),
         ]
-        for label, keys, value in cases:
-            with self.subTest(label=label):
-                state, api = fixture()
-                target = state
-                for key in keys[:-1]:
-                    target = target[key]
-                target[keys[-1]] = value
-                self.assertIsNone(preview.resolve(api, REPOSITORY, 100))
+        for draft in (True, False):
+            for label, keys, value in cases:
+                with self.subTest(draft=draft, label=label):
+                    state, api = fixture()
+                    state["pr"]["draft"] = draft
+                    target = state
+                    for key in keys[:-1]:
+                        target = target[key]
+                    target[keys[-1]] = value
+                    self.assertIsNone(preview.resolve(api, REPOSITORY, 100))
 
     def test_recognizes_docs_renamed_out_of_tree_and_python_helper_changes(self):
         for filename, previous in [

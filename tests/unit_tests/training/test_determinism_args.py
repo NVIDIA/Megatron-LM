@@ -66,7 +66,12 @@ def test_guard_agrees_with_config_resolution(
     )
     fusion_flags = dict(moe_router_fusion=router_fusion, moe_router_aux_loss_fusion=aux_loss_fusion)
     config = TransformerConfig(
-        num_layers=1, hidden_size=8, num_attention_heads=1, num_moe_experts=4, **fusion_flags
+        num_layers=1,
+        hidden_size=8,
+        num_attention_heads=1,
+        num_moe_experts=4,
+        moe_token_dispatcher_type="alltoall",
+        **fusion_flags,
     )
 
     args = make_args(**fusion_flags)

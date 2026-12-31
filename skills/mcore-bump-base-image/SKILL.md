@@ -35,7 +35,7 @@ For a dev-only base-image bump, lead with the synchronization rule:
 - [ ] Step 1: Update the GitHub CI pin (docker/.ngc_version.dev)
 - [ ] Step 2: Update the GitLab CI pin (.gitlab/stages/01.build.yml)
 - [ ] Step 3: Open the PR with the `Run functional tests` label
-- [ ] Step 4: Re-run failing tests via `/ok to test <commit-sha>`
+- [ ] Step 4: Start CI on each new commit via `/ci <commit-sha>`
 - [ ] Step 5: For golden-value drift → refresh with the `update-golden-values` skill
 - [ ] Step 6: For hangs / real regressions → mark tests `mr-broken` and file tracking issues
 - [ ] Step 7: Verify both pins are in sync before merging
@@ -84,7 +84,7 @@ rg -n '^\s*BASE_IMAGE: nvcr\.io/nvidia/pytorch:' .gitlab/stages/01.build.yml
 
 ### Step 4 — Re-running CI on a new commit
 
-For PRs from forks (the typical contributor case), each new commit needs an explicit `/ok to test <commit-sha>` PR comment to authorize NVIDIA runners (see the `copy-pr-bot` flow in #4611). One comment per commit. If `copy-pr-bot` reports "had a problem deploying to test", just push another commit (or re-issue the comment after the next push); the deploy is per-commit, not per-comment.
+Each new commit needs an explicit `/ci <commit-sha>` PR comment. It copies the commit to `pull-request/<PR number>` when needed (Autobot posts the `copy-pr-bot` request for you; never post `/ok to test` yourself) and starts CI on NVIDIA runners. One comment per commit. If `copy-pr-bot` reports "had a problem deploying to test", just push another commit and post `/ci` for it; the copy is per-commit, not per-comment.
 
 ### Step 5 — Golden-value drift
 
@@ -155,11 +155,11 @@ All three lines should show `nvcr.io/nvidia/pytorch:<YY.MM>-py3`. If they don't,
 - **Don't bump LTS along with dev.** The `FILE: Dockerfile.ci.lts` rows, `docker/Dockerfile.ci.lts`, `docker/lts/requirements.txt`, and `docker/.ngc_version.lts` are stability-pinned for the `container::lts` label path. Bump them in a dedicated PR with its own LTS validation. LTS Python deps are pinned in `docker/lts/requirements.txt` (not in `pyproject.toml`) — edit that file when an LTS dependency needs to move.
 - **Don't fix golden-value drift by hand.** Use `tests/test_utils/python_scripts/download_golden_values.py` via the `update-golden-values` skill. Hand-editing the JSONs invites diff noise and relative-difference regressions on subsequent bumps.
 - **`mr-broken` is a real scope, not a comment marker.** It keeps the recipe wired into the matrix (so it stays discoverable and runnable on demand) without gating merges. Don't delete the test case from the recipe.
-- **`/ok to test` is per-commit.** A new force-push or fixup commit needs a fresh `/ok to test <sha>` comment to re-trigger NVIDIA-runner CI on a fork PR.
+- **`/ci` is per-commit.** A new force-push or fixup commit needs a fresh `/ci <sha>` comment to start NVIDIA-runner CI on it.
 - **Don't merge until the GitLab pin matches.** Use the Step 7 grep before requesting review.
 
 ## Related skills
 
 - [update-golden-values](../update-golden-values/SKILL.md) — call this as soon as the first post-bump CI run finishes and you have a workflow run ID with failing golden checks. Produces the per-metric relative-difference summary you paste into the PR description.
 - [build-and-dependency](../build-and-dependency/SKILL.md) — for verifying the new image builds locally before opening the PR (`docker build --target main --build-arg FROM_IMAGE_NAME=$(cat docker/.ngc_version.dev) ...`).
-- [cicd](../cicd/SKILL.md) — for the PR scope-label semantics (`Run functional tests`, `complexity::*`) and the `copy-pr-bot` flow.
+- [mcore-cicd](../mcore-cicd/SKILL.md) — for the PR scope-label semantics (`Run functional tests`, `complexity::*`) and the `copy-pr-bot` flow.

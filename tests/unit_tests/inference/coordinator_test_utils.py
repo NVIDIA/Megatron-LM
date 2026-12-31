@@ -30,6 +30,7 @@ def make_coordinator_direct(
     vision_embedding_cache_enabled=True,
     tokenizer=None,
     rank_name_template="rank_{}",
+    expandable_token_ids=None,
 ):
     """Create a coordinator with mock ZMQ, for unit testing routing logic.
 
@@ -49,12 +50,16 @@ def make_coordinator_direct(
         tokenizer: Optional tokenizer instance (set on the coordinator).
         rank_name_template: Format string for rank names, e.g. ``"rank_{}"``
             or ``"rank-{}"``.  The integer rank index is substituted.
+        expandable_token_ids: Compact media placeholder token IDs that the engine expands
+            later. Runs of these are collapsed when hashing a prompt. Defaults to none,
+            i.e. a text-only model, which hashes every token as given.
     """
     coordinator = object.__new__(DataParallelInferenceCoordinator)
     coordinator.request_id_to_rank = {}
     coordinator.request_id_to_sampling_params = {}
     coordinator.handoff_ownership = HandoffOwnership()
     coordinator.tokenizer = tokenizer
+    coordinator.expandable_token_ids = set(expandable_token_ids or ())
     coordinator.data_parallel_size = data_parallel_size
     coordinator.block_size_tokens = block_size_tokens
     coordinator.enable_prefix_caching = enable_prefix_caching
@@ -85,6 +90,7 @@ def make_coordinator_direct(
     coordinator._hash_assignment_counter = 0
     coordinator._media_cache_affinity = OrderedDict()
     coordinator._media_cache_affinity_max_entries = 65536
+    coordinator._media_affinity_expiry = deque()
 
     sorted_identities = sorted(coordinator.identities_of_data_parallel_ranks)
     coordinator.identity_to_rank_index = {

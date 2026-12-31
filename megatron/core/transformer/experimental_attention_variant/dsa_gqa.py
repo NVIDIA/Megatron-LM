@@ -14,17 +14,29 @@ from megatron.core.models.common.embeddings import (
     YarnRotaryEmbedding,
     apply_rotary_pos_emb,
 )
-from megatron.core.packed_seq_params import PackedSeqParams
+from megatron.core.packed_seq_params import PackedSeqParams, resolve_cp_group
 from megatron.core.process_groups_config import ProcessGroupCollection
 from megatron.core.tensor_parallel.mappings import gather_from_sequence_parallel_region
 from megatron.core.transformer.attention import SelfAttention
+from megatron.core.transformer.custom_layers.batch_invariant_kernels import (
+    is_batch_invariant_mode_enabled,
+)
 from megatron.core.transformer.enums import AttnMaskType
 from megatron.core.transformer.experimental_attention_variant.dsa import (
     DSAIndexerLossAutoScaler,
     DSAIndexerLossLoggingHelper,
 )
+from megatron.core.transformer.experimental_attention_variant.dsa_layout import (
+    build_packed_allgather_cp_query_positions_and_key_reorder,
+    build_zigzag_allgather_cp_key_reorder,
+    ensure_sbhd,
+    get_packed_qk_cu_seqlens,
+    normalize_cp_comm_type,
+)
 from megatron.core.transformer.experimental_attention_variant.dsa_min_memory import (
     _apply_rope_at_positions,
+    _gather_sequence_parallel_hidden_states,
+    _module_weight,
     dsa_dense_indexer_loss,
     dsa_min_memory_gqa,
     dsa_min_memory_gqa_forward_only,
@@ -32,6 +44,8 @@ from megatron.core.transformer.experimental_attention_variant.dsa_min_memory imp
 from megatron.core.transformer.module import MegatronModule
 from megatron.core.transformer.spec_utils import ModuleSpec, build_module
 from megatron.core.transformer.transformer_config import TransformerConfig
+from megatron.core.transformer.utils import capped_causal_attention_fraction, causal_window_max_keys
+from megatron.core.utils import get_pg_size
 
 # pylint: disable=line-too-long,missing-class-docstring,missing-function-docstring
 
@@ -418,16 +432,29 @@ class SimplifiedDSGQAIndexer(MegatronModule):
                 skip_weight_param_allocation=False,
                 parallel_mode="duplicated",
             )
-        if self.pg_collection.tp.size() > 1:
+        if self.pg_collection.tp is not None and self.pg_collection.tp.size() > 1:
             for param in self.parameters():
+                # Indexer inputs are gathered to the full sequence on every TP rank, so these
+                # duplicated weights compute full gradients (averaged across TP, not SP-summed).
+                setattr(param, "sequence_parallel", False)
                 setattr(param, "average_gradients_across_tp_domain", True)
 
     def _apply_rope(self, q: torch.Tensor, use_rope: bool, packed_seq_params=None):
         if not use_rope or self.rotary_pos_emb is None or self.index_rotary_dim == 0:
             return q
-        rotary_seq_len = self.rotary_pos_emb.get_rotary_seq_len(
-            None, None, q, self.config, packed_seq_params
-        )
+        if packed_seq_params is not None:
+            rotary_seq_len = self.rotary_pos_emb.get_rotary_seq_len(
+                None, None, q, self.config, packed_seq_params
+            )
+        else:
+            # forward_qk gathers SP shards before calling _apply_rope, so q.size(0) is already
+            # the full TP sequence length rather than S // TP.
+            cp_size = (
+                self.pg_collection.cp.size()
+                if self.pg_collection.cp is not None
+                else self.config.context_parallel_size
+            )
+            rotary_seq_len = q.size(0) * cp_size
         if _dsa_rope_setting(self.config, "rope_type") == "rope":
             rotary_pos_emb = self.rotary_pos_emb(rotary_seq_len, packed_seq=False)
             mscale = 1.0
@@ -451,18 +478,29 @@ class SimplifiedDSGQAIndexer(MegatronModule):
         hidden_states: torch.Tensor,
         use_rope: bool,
         packed_seq_params: Optional[PackedSeqParams] = None,
+        gather_sp: Optional[bool] = None,
     ) -> Tuple[torch.Tensor, torch.Tensor]:
         """Project the indexer's Q and its separately learned K from the layer input."""
-        if self.config.sequence_parallel and self.pg_collection.tp.size() > 1:
+        tp_size = self.pg_collection.tp.size() if self.pg_collection.tp is not None else 1
+        should_gather_sp = (
+            self.config.sequence_parallel and tp_size > 1 if gather_sp is None else gather_sp
+        )
+        if should_gather_sp:
             hidden_states = gather_from_sequence_parallel_region(
                 hidden_states, group=self.pg_collection.tp
             )
         seqlen, batch_size, _ = hidden_states.shape
         # Matches the construction context above: high-precision parameters would still be
         # multiplied in FP8 inside an enclosing autocast.
-        with get_fp8_disabled_context(self.config):
-            q, _ = self.linear_q(hidden_states)
-            k, _ = self.linear_k(hidden_states)
+        if is_batch_invariant_mode_enabled():
+            # The min-memory training kernels project with the raw weights; generation must
+            # use the same GEMM to reproduce their indexer Q/K bitwise.
+            q = F.linear(hidden_states, _module_weight(self.linear_q))
+            k = F.linear(hidden_states, _module_weight(self.linear_k))
+        else:
+            with get_fp8_disabled_context(self.config):
+                q, _ = self.linear_q(hidden_states)
+                k, _ = self.linear_k(hidden_states)
         q = q.reshape(seqlen, batch_size, 1, self.index_head_dim)
         k = k.reshape(seqlen, batch_size, 1, self.index_head_dim)
         return (
@@ -554,8 +592,75 @@ def _simplified_qk_topk_naive(
     return scores, scores.topk(min(topk, scores.size(-1)), dim=-1).indices
 
 
+def dsa_inference_attention(backend: str):
+    """The ``dynamic_sparse_attention`` of DSA inference backend ``backend``
+    (``InferenceConfig.dsa_backend``): Megatron's Triton/Gluon kernels (``dsa_gqa_inference``,
+    "triton") or FlashInfer's DSA kernels (``dsa_gqa_flashinfer``, "flashinfer")."""
+    if backend == "triton":
+        from .dsa_gqa_inference import dynamic_sparse_attention
+    elif backend == "flashinfer":
+        from .dsa_gqa_flashinfer import dynamic_sparse_attention
+    else:
+        raise ValueError(f"Unknown DSA inference backend {backend!r}.")
+    return dynamic_sparse_attention
+
+
 class DSGQACoreAttention(MegatronModule):
     """Token-level DSA core attention for grouped-query attention."""
+
+    def estimate_flops(
+        self,
+        *,
+        total_real_tokens_in_batch: float,
+        seqlen_squared_sum_in_batch: float,
+        include_backward: bool = False,
+        forward_grad_enabled: bool | None = None,
+    ) -> float:
+        """Count attention, indexer and auxiliary-loss matmuls, excluding kernel recomputation."""
+        config = self.config
+        reference = config.dsa_kernel_backend == "reference"
+        warmup = not reference and config.dsa_fwd_use_dense_attn
+        # Reference BMMs compute the full square before masking. The min-memory
+        # kernels route over the causal triangle and attend only to selected keys.
+        pairs = seqlen_squared_sum_in_batch if reference else seqlen_squared_sum_in_batch / 2
+        support = 1.0
+        if not reference:
+            support = capped_causal_attention_fraction(
+                total_real_tokens_in_batch,
+                seqlen_squared_sum_in_batch,
+                (
+                    causal_window_max_keys(config, self.layer_number)
+                    if warmup
+                    else self.indexer.index_topk
+                ),
+            )
+        head_width = config.num_attention_heads * config.kv_channels
+        attention = 4 * pairs * head_width * support
+        flops = (3 if include_backward else 1) * attention
+        # A frozen MTP backbone stays in training mode but skips the indexer loss.
+        train_indexer = (
+            self.training
+            and (include_backward or forward_grad_enabled is not False)
+            and (config.dsa_indexer_loss_coeff or 0) > 0
+        )
+        if warmup and not train_indexer:
+            return flops
+
+        width = self.indexer.index_head_dim
+        projections = 4 * total_real_tokens_in_batch * config.hidden_size * width
+        if not warmup:
+            flops += projections + 2 * pairs * width  # Top-k routing.
+        if train_indexer:
+            loss_pairs = pairs * support
+            if not reference and not config.dsa_indexer_use_sparse_loss:
+                # Dense KL projects its own indexer Q/K and scores the full square before masking.
+                loss_pairs = seqlen_squared_sum_in_batch
+                flops += projections + 2 * loss_pairs * width
+            flops += 2 * loss_pairs * head_width  # Detached teacher's QK scores.
+            if include_backward:
+                # Detached indexer input needs weight gradients only; scores need dQ and dK.
+                flops += projections + 4 * loss_pairs * width
+        return flops
 
     def __init__(
         self,
@@ -584,6 +689,7 @@ class DSGQACoreAttention(MegatronModule):
             "remains available for DSA over MLA."
         )
         self.layer_number = layer_number
+        self.cp_comm_type = normalize_cp_comm_type(cp_comm_type)
         self.indexer = build_module(submodules.indexer, config=config, pg_collection=pg_collection)
         self.dense_core_attention = None
         if (
@@ -621,20 +727,20 @@ class DSGQACoreAttention(MegatronModule):
     ):
         """Run DSA over the grouped-query Q/K/V, returning attention output and indexer loss."""
         assert attention_bias is None, "attention_bias is not supported for DSA-GQA."
-        assert packed_seq_params is None, "Packed sequence is not supported for DSA-GQA."
-        if key.size(0) != hidden_states.size(0):
-            if self.config.sequence_parallel:
-                raise NotImplementedError(
-                    "DSA-GQA supports sequence parallelism in dynamic-batching inference only; "
-                    "training and static inference need sequence_parallel=False."
-                )
+        pg_collection = getattr(self.indexer, "pg_collection", None)
+        tp_group = getattr(pg_collection, "tp", None)
+        tp_size = tp_group.size() if tp_group is not None else 1
+        sp_sharded = (
+            getattr(self.config, "sequence_parallel", False)
+            and tp_size > 1
+            and hidden_states.size(0) * tp_size == key.size(0)
+        )
+        if key.size(0) != hidden_states.size(0) and not sp_sharded:
             raise NotImplementedError(
                 "DSA-GQA currently supports full-sequence attention only. Decode-time "
                 "indexer caching is not implemented yet."
             )
 
-        sq, b, _, _ = query.size()
-        skv = key.size(0)
         dsa_kernel_backend = getattr(self.config, "dsa_kernel_backend", "reference")
         if dsa_kernel_backend in ("min-memory-triton", "min-memory-torch"):
             return self._forward_min_memory(
@@ -648,7 +754,12 @@ class DSGQACoreAttention(MegatronModule):
                 attn_mask_type=attn_mask_type,
                 attention_bias=attention_bias,
                 packed_seq_params=packed_seq_params,
+                sequence_parallel=sp_sharded,
             )
+
+        assert packed_seq_params is None, "Packed sequence is not supported for DSA-GQA."
+        sq, b, _, _ = query.size()
+        skv = key.size(0)
 
         hidden_states = hidden_states.detach()
         if _simplified_indexer_uses_main_input_norm(self.config):
@@ -670,10 +781,16 @@ class DSGQACoreAttention(MegatronModule):
             sparse_attention_mask = routing_mask
 
         indexer_loss_coeff = getattr(self.config, 'dsa_indexer_loss_coeff', 0.0) or 0.0
+        forward_qk_kwargs = (
+            {"gather_sp": sp_sharded} if getattr(self.config, "sequence_parallel", False) else {}
+        )
         if self.training and torch.is_grad_enabled():
             sparse_indexer_loss = getattr(self.config, "dsa_indexer_use_sparse_loss", False)
             q_index, k_index = self.indexer.forward_qk(
-                hidden_states, use_rope=use_indexer_rope, packed_seq_params=packed_seq_params
+                hidden_states,
+                use_rope=use_indexer_rope,
+                packed_seq_params=packed_seq_params,
+                **forward_qk_kwargs,
             )
             index_scores, topk_indices = _simplified_qk_topk_naive(
                 q_index, k_index, self.indexer.index_topk, self.indexer.softmax_scale, routing_mask
@@ -711,7 +828,10 @@ class DSGQACoreAttention(MegatronModule):
             return output
 
         q_index, k_index = self.indexer.forward_qk(
-            hidden_states, use_rope=use_indexer_rope, packed_seq_params=packed_seq_params
+            hidden_states,
+            use_rope=use_indexer_rope,
+            packed_seq_params=packed_seq_params,
+            **forward_qk_kwargs,
         )
         _, topk_indices = _simplified_qk_topk_naive(
             q_index, k_index, self.indexer.index_topk, self.indexer.softmax_scale, routing_mask
@@ -733,9 +853,8 @@ class DSGQACoreAttention(MegatronModule):
         use_indexer_rope: bool = False,
         indexer_input_norm: Optional[_DSAIndexerInputNormSpec] = None,
     ) -> torch.Tensor:
-        """Run paged Triton prefill and Gluon/Triton decode."""
-        from .dsa_gqa_inference import dynamic_sparse_attention
-
+        """Run sparse attention over the paged caches through the kernels of
+        ``inference_context.dsa_backend`` (``dsa_inference_attention``)."""
         assert not self.training, "Dynamic DSA-GQA inference only supports eval mode."
         if self.config.dsa_fwd_use_dense_attn:
             raise NotImplementedError("Dynamic DSA-GQA requires sparse indexer routing.")
@@ -760,6 +879,7 @@ class DSGQACoreAttention(MegatronModule):
         inference_context.append_dsa_key_cache(provider_layer_number, current_index_key)
         index_key_cache, _ = inference_context.dsa_key_cache(provider_layer_number)
 
+        dynamic_sparse_attention = dsa_inference_attention(inference_context.dsa_backend)
         return dynamic_sparse_attention(
             query=query,
             key_cache=key_cache,
@@ -783,29 +903,178 @@ class DSGQACoreAttention(MegatronModule):
         attn_mask_type: AttnMaskType = None,
         attention_bias: torch.Tensor = None,
         packed_seq_params: PackedSeqParams = None,
+        sequence_parallel: bool = False,
     ) -> torch.Tensor:
-        """Minimum-activation DSA-GQA path for training and no-grad validation."""
+        """Minimum-activation DSA-GQA path for SBHD and packed THD (CP=1 and all-gather CP)."""
         dsa_kernel_backend = getattr(self.config, "dsa_kernel_backend", "reference")
+        use_triton = dsa_kernel_backend == "min-memory-triton"
         dense_warmup = getattr(self.config, "dsa_fwd_use_dense_attn", False)
         sparse_indexer_loss = getattr(self.config, "dsa_indexer_use_sparse_loss", False)
         sparse_fwd_dense_loss = not dense_warmup and not sparse_indexer_loss
         assert attention_bias is None, "attention_bias is not supported for DSA-GQA."
-        assert packed_seq_params is None, "Packed sequence is not supported for DSA-GQA."
-        if attn_mask_type != AttnMaskType.causal:
+        allowed_masks = (
+            (AttnMaskType.causal, AttnMaskType.padding_causal)
+            if packed_seq_params is not None
+            else (AttnMaskType.causal,)
+        )
+        if attn_mask_type not in allowed_masks:
             raise NotImplementedError(
                 f"dsa_kernel_backend='{dsa_kernel_backend}' only supports causal "
-                "fixed-length batches."
+                "fixed-length or packed batches."
             )
-        if query.size(0) != key.size(0) or key.size(0) != hidden_states.size(0):
+        pg_collection = getattr(self.indexer, "pg_collection", None)
+        tp_group = getattr(pg_collection, "tp", None)
+        tp_size = tp_group.size() if tp_group is not None else 1
+        expected_hidden_len = key.size(0) // tp_size if sequence_parallel else key.size(0)
+        if query.size(0) != key.size(0) or hidden_states.size(0) != expected_hidden_len:
             raise NotImplementedError(
                 f"dsa_kernel_backend='{dsa_kernel_backend}' requires full-sequence self "
                 "attention."
             )
-        if dense_warmup and getattr(self.config, "dsa_indexer_use_sparse_loss", False):
+        if dense_warmup and sparse_indexer_loss:
             raise NotImplementedError(
                 "dsa_fwd_use_dense_attn uses dense indexer loss; do not set "
                 "dsa_indexer_use_sparse_loss."
             )
+
+        pg_collection = getattr(self.indexer, "pg_collection", None)
+        cp_group = resolve_cp_group(getattr(pg_collection, "cp", None), packed_seq_params)
+        cp_size = get_pg_size(cp_group)
+        cp_rank = cp_group.rank() if cp_size > 1 else 0
+        if cp_size > 1:
+            assert (
+                getattr(self, "cp_comm_type", "p2p") == "allgather"
+            ), "DSA-GQA context parallelism currently supports cp_comm_type='allgather' only."
+            assert getattr(self.config, "attention_cp_layout", "zigzag") == "zigzag", (
+                "DSA-GQA context parallelism currently supports "
+                "attention_cp_layout='zigzag' only; "
+                f"got {self.config.attention_cp_layout!r}."
+            )
+
+        raw_query, raw_key, raw_value = query, key, value
+        squeezed = False
+        if packed_seq_params is not None:
+            if packed_seq_params.qkv_format != "thd":
+                raise NotImplementedError(
+                    "Packed DSA-GQA supports qkv_format='thd' only; got "
+                    f"{packed_seq_params.qkv_format!r}."
+                )
+            query, squeezed = ensure_sbhd(query, "query")
+            key, _ = ensure_sbhd(key, "key")
+            value, _ = ensure_sbhd(value, "value")
+            if hidden_states.ndim == 2:
+                hidden_states = hidden_states.unsqueeze(1)
+            if query.size(1) != 1 or hidden_states.size(1) != 1:
+                raise ValueError(
+                    "Packed THD DSA-GQA expects batch size 1, got "
+                    f"query={query.shape}, hidden_states={hidden_states.shape}."
+                )
+            if torch.cuda.is_current_stream_capturing():
+                raise RuntimeError(
+                    "Packed DSA-GQA does not support CUDA graph capture because document "
+                    "segmentation reads cu_seqlens on the host."
+                )
+            cu_seqlens_q, cu_seqlens_kv = get_packed_qk_cu_seqlens(packed_seq_params)
+            cu_list = cu_seqlens_q.tolist()
+            if cu_seqlens_kv is not cu_seqlens_q and cu_seqlens_kv.tolist() != cu_list:
+                raise NotImplementedError(
+                    "Packed DSA-GQA requires matching query and key/value cu_seqlens."
+                )
+            unpadded_cu_q = packed_seq_params.cu_seqlens_q
+            if unpadded_cu_q is not None and unpadded_cu_q is not cu_seqlens_q:
+                unpadded_list = unpadded_cu_q.tolist()
+                if len(unpadded_list) != len(cu_list):
+                    raise ValueError(
+                        "Packed DSA-GQA requires cu_seqlens_q and cu_seqlens_q_padded to have "
+                        f"the same length, got {len(unpadded_list)} and {len(cu_list)}."
+                    )
+            else:
+                unpadded_list = None
+            segments = []
+            for i in range(len(cu_list) - 1):
+                start, end = cu_list[i], cu_list[i + 1]
+                if end <= start:
+                    continue
+                padded_len = end - start
+                if unpadded_list is None:
+                    valid_len = padded_len
+                else:
+                    valid_len = unpadded_list[i + 1] - unpadded_list[i]
+                    if valid_len < 0 or valid_len > padded_len:
+                        raise ValueError(
+                            f"Packed DSA-GQA sequence {i} has valid length {valid_len} outside "
+                            f"[0, {padded_len}]."
+                        )
+                segments.append((start, end, valid_len))
+            if not segments:
+                raise ValueError("Packed DSA-GQA requires at least one non-empty sequence.")
+            if cp_size > 1 and any(
+                (end - start) % (2 * cp_size) != 0 for start, end, _ in segments
+            ):
+                raise ValueError(
+                    f"Packed DSA-GQA CP requires every sequence length divisible by {2 * cp_size}."
+                )
+            if cu_list[-1] > query.size(0) * cp_size:
+                raise ValueError(
+                    f"Packed cu_seqlens end {cu_list[-1]} exceeds total tokens "
+                    f"{query.size(0) * cp_size}."
+                )
+        else:
+            cu_seqlens_q = cu_seqlens_kv = None
+            global_seq_len = query.size(0) * cp_size
+            segments = [(0, global_seq_len, global_seq_len)]
+        total_valid_tokens = sum(valid_len for _, _, valid_len in segments)
+        calculate_per_token_loss = getattr(self.config, "calculate_per_token_loss", False)
+        mean_loss_denom = max(total_valid_tokens, 1) * query.size(1)
+        loss_denom = 1 if calculate_per_token_loss else mean_loss_denom
+        detached_hidden_states = hidden_states.detach()
+        seg_sequence_parallel = sequence_parallel
+        if packed_seq_params is not None and sequence_parallel:
+            with torch.no_grad():
+                detached_hidden_states = _gather_sequence_parallel_hidden_states(
+                    detached_hidden_states, self.indexer.pg_collection, True
+                )
+            seg_sequence_parallel = False
+
+        def _slice_hidden(local_start: int, local_end: int) -> torch.Tensor:
+            if seg_sequence_parallel:
+                return detached_hidden_states
+            return detached_hidden_states[local_start:local_end]
+
+        def _log_indexer_loss(loss: torch.Tensor, loss_coeff: float) -> None:
+            # Under calculate_per_token_loss, indexer_loss stays an unnormalized token sum for
+            # DSAIndexerLossAutoScaler (finalize_model_grads divides gradients by total_num_tokens),
+            # while tracker logging divides by global valid tokens so the logged metric is a
+            # per-token mean invariant to batch and sequence length.
+            logged_loss = loss.detach() / mean_loss_denom if calculate_per_token_loss else loss
+            DSAIndexerLossLoggingHelper.save_loss_to_tracker(
+                loss=logged_loss,
+                raw_loss=logged_loss / loss_coeff,
+                layer_number=self.layer_number,
+                num_layers=self.config.num_layers,
+                reduce_group=cp_group if cp_size > 1 else None,
+            )
+
+        def _gather_cp_kv(tensor: torch.Tensor, reorder_idx: torch.Tensor) -> torch.Tensor:
+            return gather_from_sequence_parallel_region(tensor, group=cp_group).index_select(
+                0, reorder_idx
+            )
+
+        def _kv_reorder_idx() -> Optional[torch.Tensor]:
+            if cp_size <= 1:
+                return None
+            if packed_seq_params is None:
+                return build_zigzag_allgather_cp_key_reorder(key.size(0), cp_size, query.device)
+            return build_packed_allgather_cp_query_positions_and_key_reorder(
+                cu_seqlens_q,
+                cu_seqlens_kv,
+                cp_size,
+                cp_rank,
+                query.device,
+                local_output_size=key.size(0),
+                global_output_size=key.size(0) * cp_size,
+            )[1]
+
         # No quantization check here. The min-memory kernels read indexer.linear_q and
         # linear_k as raw tensors, which is what an FP8 parameter would break; the indexer
         # builds and runs both under get_fp8_disabled_context, so they keep a high-precision
@@ -818,9 +1087,9 @@ class DSGQACoreAttention(MegatronModule):
                 )
             if not torch.is_grad_enabled():
                 return self.dense_core_attention(
-                    query,
-                    key,
-                    value,
+                    raw_query,
+                    raw_key,
+                    raw_value,
                     attention_mask,
                     attn_mask_type=attn_mask_type,
                     attention_bias=attention_bias,
@@ -841,47 +1110,80 @@ class DSGQACoreAttention(MegatronModule):
                 )
 
             output = self.dense_core_attention(
-                query,
-                key,
-                value,
+                raw_query,
+                raw_key,
+                raw_value,
                 attention_mask,
                 attn_mask_type=attn_mask_type,
                 attention_bias=attention_bias,
                 packed_seq_params=packed_seq_params,
             )
-            indexer_loss = dsa_dense_indexer_loss(
-                query=query.detach(),
-                key=key.detach(),
-                hidden_states=hidden_states.detach(),
-                indexer=self.indexer,
-                softmax_scale=self.softmax_scale,
-                loss_coeff=indexer_loss_coeff,
-                use_indexer_rope=use_indexer_rope,
-                simplified_input_norm=indexer_input_norm,
-                use_triton=dsa_kernel_backend == "min-memory-triton",
-            )
-            DSAIndexerLossLoggingHelper.save_loss_to_tracker(
-                loss=indexer_loss,
-                raw_loss=indexer_loss / indexer_loss_coeff,
-                layer_number=self.layer_number,
-                num_layers=self.config.num_layers,
-            )
+            indexer_key = key.detach()
+            if cp_size > 1:
+                with torch.no_grad():
+                    indexer_key = _gather_cp_kv(indexer_key, _kv_reorder_idx())
+            # Each rank contributes a CP-partial sum over its local queries divided by the
+            # global denominator; schedules.py applies the CP scale factor to
+            # DSAIndexerLossAutoScaler to cancel DDP's dp_cp average.
+            scaled_loss_coeff = indexer_loss_coeff if total_valid_tokens > 0 else 0.0
+            losses = [
+                dsa_dense_indexer_loss(
+                    query=query[start // cp_size : end // cp_size].detach(),
+                    key=indexer_key[start:end],
+                    hidden_states=_slice_hidden(start // cp_size, end // cp_size),
+                    indexer=self.indexer,
+                    softmax_scale=self.softmax_scale,
+                    loss_coeff=scaled_loss_coeff,
+                    use_indexer_rope=use_indexer_rope,
+                    simplified_input_norm=indexer_input_norm,
+                    use_triton=use_triton,
+                    sequence_parallel=seg_sequence_parallel,
+                    cp_group=cp_group,
+                    valid_query_len=valid_len,
+                    loss_denominator=loss_denom,
+                )
+                for start, end, valid_len in segments
+            ]
+            indexer_loss = losses[0] if len(losses) == 1 else torch.stack(losses).sum()
+            _log_indexer_loss(indexer_loss, indexer_loss_coeff)
             return DSAIndexerLossAutoScaler.apply(output, indexer_loss)
 
         del attention_mask
+        reorder_idx = _kv_reorder_idx()
+        if reorder_idx is not None:
+            key = _gather_cp_kv(key, reorder_idx)
+            value = _gather_cp_kv(value, reorder_idx)
+
+        def _finalize_outputs(outputs: list[torch.Tensor], last_local_end: int) -> torch.Tensor:
+            if last_local_end < query.size(0):
+                outputs.append(
+                    query.new_zeros(
+                        (query.size(0) - last_local_end, 1, query.size(2) * value.size(3))
+                    )
+                )
+            out = outputs[0] if len(outputs) == 1 else torch.cat(outputs, dim=0)
+            return out.squeeze(1) if squeezed else out
+
         if not torch.is_grad_enabled():
-            return dsa_min_memory_gqa_forward_only(
-                query=query,
-                key=key,
-                value=value,
-                hidden_states=hidden_states.detach(),
-                indexer=self.indexer,
-                softmax_scale=self.softmax_scale,
-                use_indexer_rope=use_indexer_rope,
-                simplified_input_norm=indexer_input_norm,
-                cache_indexer_k=_dsa_caches_indexer_k(self.config),
-                use_triton=dsa_kernel_backend == "min-memory-triton",
-            )
+            outputs = [
+                dsa_min_memory_gqa_forward_only(
+                    query=query[start // cp_size : end // cp_size],
+                    key=key[start:end],
+                    value=value[start:end],
+                    hidden_states=_slice_hidden(start // cp_size, end // cp_size),
+                    indexer=self.indexer,
+                    softmax_scale=self.softmax_scale,
+                    use_indexer_rope=use_indexer_rope,
+                    simplified_input_norm=indexer_input_norm,
+                    cache_indexer_k=_dsa_caches_indexer_k(self.config),
+                    use_triton=use_triton,
+                    sequence_parallel=seg_sequence_parallel,
+                    cp_group=cp_group,
+                )
+                for start, end, _ in segments
+            ]
+            return _finalize_outputs(outputs, segments[-1][1] // cp_size)
+
         if not self.training:
             raise NotImplementedError(
                 f"dsa_kernel_backend='{dsa_kernel_backend}' currently supports training " "only."
@@ -895,41 +1197,71 @@ class DSGQACoreAttention(MegatronModule):
                 "for indexer training."
             )
         indexer_loss_coeff = configured_indexer_loss_coeff
+        # Each rank contributes a CP-partial sum over its local queries divided by the
+        # global denominator; schedules.py applies the CP scale factor to
+        # DSAIndexerLossAutoScaler to cancel DDP's dp_cp average.
+        scaled_loss_coeff = indexer_loss_coeff if total_valid_tokens > 0 else 0.0
+        sparse_loss_coeff = scaled_loss_coeff if sparse_indexer_loss else 0.0
 
-        sparse_loss_coeff = indexer_loss_coeff if sparse_indexer_loss else 0.0
-        output, indexer_loss = dsa_min_memory_gqa(
-            query=query,
-            key=key,
-            value=value,
-            hidden_states=hidden_states.detach(),
-            indexer=self.indexer,
-            softmax_scale=self.softmax_scale,
-            loss_coeff=sparse_loss_coeff,
-            use_indexer_rope=use_indexer_rope,
-            simplified_input_norm=indexer_input_norm,
-            cache_routing=_dsa_caches_routing(self.config),
-            cache_indexer_k=_dsa_caches_indexer_k(self.config),
-            cache_selected_scores=_dsa_caches_selected_scores(self.config),
-            use_triton=dsa_kernel_backend == "min-memory-triton",
-        )
-        if sparse_fwd_dense_loss:
-            indexer_loss = dsa_dense_indexer_loss(
-                query=query.detach(),
-                key=key.detach(),
-                hidden_states=hidden_states.detach(),
+        outputs, losses = [], []
+        for start, end, valid_len in segments:
+            local_start, local_end = start // cp_size, end // cp_size
+            q_seg = query[local_start:local_end]
+            k_seg, v_seg = key[start:end], value[start:end]
+            h_seg = _slice_hidden(local_start, local_end)
+            gathered_kwargs = {}
+            if seg_sequence_parallel and sparse_fwd_dense_loss:
+                # Share one transient SP all-gather across sparse attention and dense indexer loss
+                # while each autograd Function still saves only the local SP shard for backward.
+                with torch.no_grad():
+                    gathered_kwargs["gathered_hidden_states"] = (
+                        _gather_sequence_parallel_hidden_states(
+                            h_seg, self.indexer.pg_collection, True
+                        )
+                    )
+            out_seg, loss_seg = dsa_min_memory_gqa(
+                query=q_seg,
+                key=k_seg,
+                value=v_seg,
+                hidden_states=h_seg,
                 indexer=self.indexer,
                 softmax_scale=self.softmax_scale,
-                loss_coeff=indexer_loss_coeff,
+                loss_coeff=sparse_loss_coeff,
                 use_indexer_rope=use_indexer_rope,
                 simplified_input_norm=indexer_input_norm,
-                use_triton=dsa_kernel_backend == "min-memory-triton",
+                cache_routing=_dsa_caches_routing(self.config),
+                cache_indexer_k=_dsa_caches_indexer_k(self.config),
+                cache_selected_scores=_dsa_caches_selected_scores(self.config),
+                use_triton=use_triton,
+                sequence_parallel=seg_sequence_parallel,
+                cp_group=cp_group,
+                valid_query_len=valid_len,
+                loss_denominator=loss_denom,
+                **gathered_kwargs,
             )
-        DSAIndexerLossLoggingHelper.save_loss_to_tracker(
-            loss=indexer_loss,
-            raw_loss=indexer_loss / indexer_loss_coeff,
-            layer_number=self.layer_number,
-            num_layers=self.config.num_layers,
-        )
+            if sparse_fwd_dense_loss:
+                loss_seg = dsa_dense_indexer_loss(
+                    query=q_seg.detach(),
+                    key=k_seg.detach(),
+                    hidden_states=h_seg,
+                    indexer=self.indexer,
+                    softmax_scale=self.softmax_scale,
+                    loss_coeff=scaled_loss_coeff,
+                    use_indexer_rope=use_indexer_rope,
+                    simplified_input_norm=indexer_input_norm,
+                    use_triton=use_triton,
+                    sequence_parallel=seg_sequence_parallel,
+                    cp_group=cp_group,
+                    valid_query_len=valid_len,
+                    loss_denominator=loss_denom,
+                    **gathered_kwargs,
+                )
+            gathered_kwargs.clear()
+            outputs.append(out_seg)
+            losses.append(loss_seg)
+        output = _finalize_outputs(outputs, segments[-1][1] // cp_size)
+        indexer_loss = losses[0] if len(losses) == 1 else torch.stack(losses).sum()
+        _log_indexer_loss(indexer_loss, indexer_loss_coeff)
         return DSAIndexerLossAutoScaler.apply(output, indexer_loss)
 
 

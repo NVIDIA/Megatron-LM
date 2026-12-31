@@ -100,7 +100,12 @@ def project(tmp_path):
     (project / "tests/test_app.py").write_text(
         "from app import active\n\ndef test_active():\n    assert active(1) == 2\n"
     )
-    (project / "tests/test_other.py").write_text("def test_other():\n    assert 1 + 1 == 2\n")
+    (project / "tests/test_other.py").write_text(
+        "import unittest\n\n"
+        "class TestOther(unittest.TestCase):\n"
+        "    def test_other(self):\n"
+        "        self.assertEqual(1 + 1, 2)\n"
+    )
     return project
 
 
@@ -294,11 +299,11 @@ def test_new_test_file_is_discovered_from_old_baseline(project, cache):
 
 
 def test_changed_function_selects_and_runs_only_affected_cases_in_same_file(project, tmp_path):
-    parameter_ids = ["space value", 'quote " and $value']
+    parameter_ids = ["space value", 'quote " and $value', "alpha value"]
     (project / "tests/test_app.py").write_text(
         "import pytest\nfrom app import active, unused\n\n"
         "class TestApp:\n"
-        f"    @pytest.mark.parametrize('value', [1, 2], ids={parameter_ids!r})\n"
+        f"    @pytest.mark.parametrize('value', [1, 2, 3], ids={parameter_ids!r})\n"
         "    def test_active(self, value):\n"
         "        assert active(value) == value + 1\n\n"
         "    def test_unused(self):\n"
@@ -314,18 +319,18 @@ def test_changed_function_selects_and_runs_only_affected_cases_in_same_file(proj
 
     result = _invoke(project, cache, "select")
     assert result.returncode == 0, result.stdout + result.stderr
-    expected = sorted(
+    expected = [
         f"tests/test_app.py::TestApp::test_active[{parameter_id}]" for parameter_id in parameter_ids
-    )
+    ]
     phase = cache / ".testmon-work/prod"
     rank_zero = phase / "rank-0/selected-tests"
     assert rank_zero.read_text().splitlines() == expected
     assert _snapshot(cache / "prod") == before
 
-    # Merge overlapping, differently ordered rank results without dropping node IDs.
-    rank_zero.write_text("\n".join(reversed(expected)) + "\n")
+    # Merge overlapping rank results: keep rank-0 order and append rank-1-only items in order.
+    rank_zero.write_text("\n".join(expected[:2]) + "\n")
     (phase / "rank-1").mkdir()
-    (phase / "rank-1/selected-tests").write_text(expected[0] + "\n")
+    (phase / "rank-1/selected-tests").write_text("\n".join(expected[1:]) + "\n")
     runner = _source("tests/unit_tests/run_ci_test.sh")
     result = subprocess.run(
         ["bash", "-e", "-u", "-o", "pipefail"],
@@ -364,9 +369,308 @@ def test_changed_function_selects_and_runs_only_affected_cases_in_same_file(proj
     )
     assert result.returncode == 0, result.stdout + result.stderr
     assert (phase / "selected-tests").read_text().splitlines() == expected
-    assert "collected 2 items" in result.stdout
-    assert "2 passed" in result.stdout
+    assert "collected 3 items" in result.stdout
+    assert "3 passed" in result.stdout
     assert _snapshot(cache / "prod") == before
+
+
+def test_selection_preserves_collection_order_across_functions_classes_and_ranks(project, tmp_path):
+    (project / "tests/test_app.py").write_text(textwrap.dedent("""\
+            import time
+            import pytest
+            from app import active
+
+
+            def test_z(request):
+                time.sleep(0.02)
+                assert active(1) == 2
+                print(f"\\nran {request.node.nodeid}")
+
+
+            class TestSecond:
+                @pytest.mark.parametrize("param", ["z_param", "a_param"])
+                def test_beta(self, request, param):
+                    assert active(1) == 2
+                    print(f"\\nran {request.node.nodeid}")
+
+                def test_alpha(self, request):
+                    assert active(1) == 2
+                    print(f"\\nran {request.node.nodeid}")
+
+
+            class TestFirst:
+                def test_m(self, request):
+                    assert active(1) == 2
+                    print(f"\\nran {request.node.nodeid}")
+
+
+            def test_a(request):
+                assert active(1) == 2
+                print(f"\\nran {request.node.nodeid}")
+            """))
+    cache = tmp_path / "cache"
+    baseline = _invoke(project, cache, "baseline")
+    assert baseline.returncode == 0, baseline.stdout + baseline.stderr
+    (project / "app.py").write_text(
+        "def active(value):\n    return 1 + value\n\n" "def unused(value):\n    return value - 1\n"
+    )
+
+    selection = _invoke(project, cache, "select")
+    assert selection.returncode == 0, selection.stdout + selection.stderr
+    expected = [
+        "tests/test_app.py::test_z",
+        "tests/test_app.py::TestSecond::test_beta[z_param]",
+        "tests/test_app.py::TestSecond::test_beta[a_param]",
+        "tests/test_app.py::TestSecond::test_alpha",
+        "tests/test_app.py::TestFirst::test_m",
+        "tests/test_app.py::test_a",
+    ]
+    phase = cache / ".testmon-work/prod"
+    assert (phase / "rank-0/selected-tests").read_text().splitlines() == expected
+
+    # Merge 11 ranks to verify numeric rank order (rank-2 before rank-10) and deduplication.
+    rank_contents = {
+        0: expected[:3],
+        1: [expected[1]],
+        2: expected[3:5],
+        10: [expected[0], expected[5]],
+    }
+    for rank in range(11):
+        rank_dir = phase / f"rank-{rank}"
+        rank_dir.mkdir(exist_ok=True)
+        lines = rank_contents.get(rank, [])
+        (rank_dir / "selected-tests").write_text("".join(f"{line}\n" for line in lines))
+
+    runner = _source("tests/unit_tests/run_ci_test.sh")
+    result = subprocess.run(
+        ["bash", "-e", "-u", "-o", "pipefail"],
+        input="\n".join(
+            (
+                "NUM_NODES=1",
+                "GPUS_PER_NODE=11",
+                "PLATFORM=h100",
+                "DISTRIBUTED_ARGS=()",
+                "IGNORE_ARGS=()",
+                "MARKER_ARG='not flaky'",
+                SELECTED_RUN_STATE,
+                "uv() {",
+                '    [[ "$1 $2 $3 $4 $5" == "run --no-sync python -m torch.distributed.run" ]]',
+                "    shift 5",
+                '    "$TEST_PYTHON" "$@"',
+                "}",
+                _functions(runner, "merge_rank_selections", "run_selected_phase"),
+                _functions(runner, *SELECTED_RUN_FUNCTIONS),
+                "merge_rank_selections prod",
+                "run_selected_phase prod",
+            )
+        ),
+        cwd=project,
+        env={
+            **os.environ,
+            "TEST_PYTHON": sys.executable,
+            "PYTHONPATH": str(project),
+            "PYTHONDONTWRITEBYTECODE": "1",
+            "UNIT_TESTMON_CACHE_DIR": str(cache),
+        },
+        text=True,
+        capture_output=True,
+        timeout=30,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert (phase / "selected-tests").read_text().splitlines() == expected
+    executed = [
+        line.removeprefix("ran ") for line in result.stdout.splitlines() if line.startswith("ran ")
+    ]
+    assert executed == expected
+
+    # Missing a rank file or zero expected ranks still fails closed.
+    (phase / "rank-9/selected-tests").unlink()
+    missing = subprocess.run(
+        ["bash", "-e", "-u", "-o", "pipefail"],
+        input="\n".join(
+            (
+                "NUM_NODES=1",
+                "GPUS_PER_NODE=11",
+                _functions(runner, "merge_rank_selections"),
+                "merge_rank_selections prod",
+            )
+        ),
+        cwd=project,
+        env={**os.environ, "UNIT_TESTMON_CACHE_DIR": str(cache)},
+        text=True,
+        capture_output=True,
+        timeout=30,
+    )
+    assert missing.returncode == 1
+    assert "Expected 11 Testmon selections for prod, found 10." in missing.stdout
+
+    zero_ranks = subprocess.run(
+        ["bash", "-e", "-u", "-o", "pipefail"],
+        input="\n".join(
+            (
+                "NUM_NODES=1",
+                "GPUS_PER_NODE=0",
+                _functions(runner, "merge_rank_selections"),
+                "merge_rank_selections prod",
+            )
+        ),
+        cwd=project,
+        env={**os.environ, "UNIT_TESTMON_CACHE_DIR": str(cache)},
+        text=True,
+        capture_output=True,
+        timeout=30,
+    )
+    assert zero_ranks.returncode == 1
+    assert "Expected 0 Testmon selections for prod, found 0." in zero_ranks.stdout
+
+
+def test_profiled_select_preserves_main_then_profile_order(tmp_path):
+    phase = tmp_path / ".testmon-work/prod"
+    for rank in range(3):
+        (phase / f"rank-{rank}").mkdir(parents=True)
+    (phase / "rank-0/selected-tests.main").write_text(
+        "tests/test_z.py::test_last\ntests/test_a.py::test_first\n"
+    )
+    (phase / "rank-1/selected-tests.main").write_text("tests/test_z.py::test_last\n")
+    (phase / "rank-2/selected-tests.main").write_text("")
+
+    runner = _source("tests/unit_tests/run_ci_test.sh")
+    stub_launch = (
+        "launch_profile() {",
+        '    local phase="$1" profile="$3"',
+        '    local base="$UNIT_TESTMON_CACHE_DIR/.testmon-work/$phase"',
+        '    case "$profile" in',
+        "    delayed)",
+        '        printf "%s\\n" "isolated/test_fp8.py::test_z" "isolated/test_fp8.py::test_a"'
+        ' > "$base/rank-0/selected-tests.delayed"',
+        "        ;;",
+        "    blockwise)",
+        '        printf "%s\\n" "isolated/test_fp8.py::test_a" "isolated/test_fp8.py::test_m"'
+        ' > "$base/rank-0/selected-tests.blockwise"',
+        "        ;;",
+        "    pairs)",
+        '        printf "%s\\n" "isolated/two_rank/test_p.py::test_2" "isolated/two_rank/test_p.py::test_1"'
+        ' > "$base/rank-0/selected-tests.pairs"',
+        '        printf "%s\\n" "isolated/two_rank/test_p.py::test_2" "isolated/two_rank/test_p.py::test_1"'
+        ' > "$base/rank-1/selected-tests.pairs"',
+        "        ;;",
+        "    esac",
+        "}",
+    )
+    result = _run_runner_functions(
+        runner,
+        tmp_path,
+        f'UNIT_TESTMON_CACHE_DIR="{tmp_path}"',
+        "UNIT_TEST_PACK=0 NUM_NODES=1 UNIT_LAUNCH=0",
+        "NODE_DEVICES=(0 1 2) NODE_GPUS=3",
+        "UNIT_PROFILES=(delayed blockwise pairs)",
+        *stub_launch,
+        _functions(runner, "profile_spec", "run_profiled_command"),
+        "run_profiled_command prod select false tests/unit_tests/testmon_selector.py",
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert (phase / "rank-0/selected-tests").read_text().splitlines() == [
+        "tests/test_z.py::test_last",
+        "tests/test_a.py::test_first",
+        "isolated/test_fp8.py::test_z",
+        "isolated/test_fp8.py::test_a",
+        "isolated/test_fp8.py::test_m",
+        "isolated/two_rank/test_p.py::test_2",
+        "isolated/two_rank/test_p.py::test_1",
+    ]
+    assert (phase / "rank-1/selected-tests").read_text().splitlines() == [
+        "tests/test_z.py::test_last",
+        "isolated/two_rank/test_p.py::test_2",
+        "isolated/two_rank/test_p.py::test_1",
+    ]
+    assert (phase / "rank-2/selected-tests").read_text() == ""
+
+    # A rank directory missing all selected-tests.* files must fail closed.
+    (phase / "rank-2/selected-tests.main").unlink()
+    (phase / "rank-2/selected-tests").unlink()
+    missing = _run_runner_functions(
+        runner,
+        tmp_path,
+        f'UNIT_TESTMON_CACHE_DIR="{tmp_path}"',
+        "UNIT_TEST_PACK=0 NUM_NODES=1 UNIT_LAUNCH=0",
+        "NODE_DEVICES=(0 1 2) NODE_GPUS=3",
+        "UNIT_PROFILES=(delayed blockwise pairs)",
+        *stub_launch,
+        _functions(runner, "profile_spec", "run_profiled_command"),
+        "run_profiled_command prod select false tests/unit_tests/testmon_selector.py",
+    )
+    assert missing.returncode == 1
+    assert "Missing Testmon selections" in missing.stderr
+
+
+@pytest.mark.parametrize("single_rank_selected", (True, False))
+def test_one_gpu_shards_get_only_the_selected_single_rank_tests(
+    project, cache, single_rank_selected
+):
+    # Each test prints its name and world size; test_wide[1] to [3] exist only at four ranks.
+    report = "    print(f'\\nran {request.node.name} at {os.environ[\"WORLD_SIZE\"]}')\n"
+    (project / "tests/test_one.py").write_text(
+        "import os\nimport pytest\n\n@pytest.mark.single_rank\ndef test_one(request):\n" + report
+    )
+    if not single_rank_selected:
+        # With test_one in the baseline, Testmon selects only the new test_wide.
+        baseline = _invoke(project, cache, "baseline")
+        assert baseline.returncode == 0, baseline.stdout + baseline.stderr
+    (project / "tests/test_wide.py").write_text(
+        "import os\nimport pytest\n\n"
+        "@pytest.mark.parametrize('rank', range(int(os.environ['WORLD_SIZE'])))\n"
+        "def test_wide(request, rank):\n" + report
+    )
+    selection = _invoke(project, cache, "select")
+    assert selection.returncode == 0, selection.stdout + selection.stderr
+    # Rank 0's selection, made at four ranks, stands in for the merge of all four.
+    phase = cache / ".testmon-work/prod"
+    (phase / "rank-0/selected-tests").rename(phase / "selected-tests")
+
+    runner = _source("tests/unit_tests/run_ci_test.sh")
+    result = subprocess.run(
+        ["bash", "-e", "-u", "-o", "pipefail"],
+        input="\n".join(
+            (
+                "PLATFORM=h100 IGNORE_ARGS=() MARKER_ARG='not flaky'",
+                "DISTRIBUTED_ARGS=(--nproc_per_node 4)",
+                SELECTED_RUN_STATE,
+                # A single one-GPU shard ahead of the full-width launch.
+                "declare -A UNIT_SINGLE_RANK=()",
+                "PACK_SINGLE_RANK=true NODE_DEVICES=(0) NODE_GPUS=1 LOG_DIR=logs",
+                # In place of uv and torchrun: the launch's coverage/pytest command, run once
+                # with the launch's world size.
+                "uv() {",
+                "    local world",
+                '    while [[ "$1 $2" != "-m coverage" ]]; do',
+                '        [[ "$1" != --nproc_per_node ]] || world="$2"',
+                "        shift",
+                "    done",
+                '    WORLD_SIZE="$world" "$TEST_PYTHON" "$@"',
+                "}",
+                _functions(runner, "run_selected_phase", "run_sharded", *SELECTED_RUN_FUNCTIONS),
+                "run_selected_phase prod",
+            )
+        ),
+        cwd=project,
+        env={
+            **os.environ,
+            "TEST_PYTHON": sys.executable,
+            "PYTHONPATH": str(project),
+            "PYTHONDONTWRITEBYTECODE": "1",
+            "UNIT_TESTMON_CACHE_DIR": str(cache),
+        },
+        text=True,
+        capture_output=True,
+        timeout=30,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    # The shard takes test_one alone (pytest fails on an id that one rank does not collect), and
+    # does not start for a selection without single_rank tests (it would collect the whole tree).
+    expected = [f"ran test_wide[{rank}] at 4" for rank in range(4)]
+    if single_rank_selected:
+        expected.insert(0, "ran test_one at 1")
+    assert [line for line in result.stdout.splitlines() if line.startswith("ran ")] == expected
 
 
 @pytest.mark.parametrize("problem", ("missing", "corrupt", "schema", "runtime"))
@@ -549,6 +853,7 @@ def test_selected_test_failure_does_not_run_full_bucket(tmp_path):
     [
         ({}, "true"),
         ({"UNIT_TESTMON_REQUESTED": "false"}, "false"),
+        ({"UNIT_TEST_DIR": "tests/unit_tests/bridge"}, "false"),
         ({"EVENT_NAME": "merge_group"}, "false"),
         ({"REF": "refs/heads/main"}, "false"),
         ({"LABELS_VALID": "false"}, "false"),
@@ -561,12 +866,14 @@ def test_selected_test_failure_does_not_run_full_bucket(tmp_path):
 def test_pr_label_gate(overrides, expected):
     workflow = _source(".github/workflows/cicd-main.yml")
     start = workflow.index("          UNIT_TESTMON_ELIGIBLE=false")
-    end = workflow.index('\n\n          echo "scope=', start)
+    end = workflow.index('\n\n          echo "merge_queue_jobs=', start)
     gate = textwrap.dedent(workflow[start:end])
     environment = {
         **os.environ,
         "LABELS_VALID": "true",
         "UNIT_TESTMON_REQUESTED": "true",
+        "MERGE_QUEUE_JOBS": "false",
+        "UNIT_TEST_DIR": "",
         "IS_CI_WORKLOAD": "false",
         "IS_MERGE_GROUP": "false",
         "EVENT_NAME": "push",

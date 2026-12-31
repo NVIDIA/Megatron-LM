@@ -4,7 +4,7 @@ import asyncio
 import functools
 import logging
 import time
-from typing import List, Optional, Union
+from typing import Iterable, List, Optional, Union
 
 import torch
 
@@ -12,7 +12,7 @@ from megatron.core.inference.async_stream import AsyncStream
 from megatron.core.inference.config import routes_on_prefix
 from megatron.core.inference.inference_request import (
     DynamicInferenceRequest,
-    compute_block_hashes_batched,
+    compute_routing_block_hashes,
     serialize_multimodal_data,
     split_multimodal_data,
 )
@@ -35,6 +35,8 @@ try:
 except:
     HAVE_MSGPACK = False
 
+logger = logging.getLogger(__name__)
+
 
 class InferenceRequestError(RuntimeError):
     """Terminal request failure reported by the inference coordinator."""
@@ -46,6 +48,23 @@ class InferenceRequestError(RuntimeError):
 
 class InferenceRequestAborted(InferenceRequestError):
     """The local consumer cancelled; remote source-safety still requires an ACK."""
+
+
+def abort_requests(client: "InferenceClient", request_ids: Iterable[int], reason: str) -> None:
+    """Tell the coordinator to stop generating the given requests.
+
+    Args:
+        client: The InferenceClient the requests were submitted through.
+        request_ids: Ids from add_request_with_id.
+        reason: Logged so the abort can be told apart from a normal completion.
+    """
+    for request_id in request_ids:
+        try:
+            client.abort_request(request_id)
+        except Exception:  # pylint: disable=broad-except
+            logger.warning("Failed to abort request %s (%s)", request_id, reason, exc_info=True)
+        else:
+            logger.debug("Aborted request %s (%s)", request_id, reason)
 
 
 class InferenceClient:
@@ -129,15 +148,14 @@ class InferenceClient:
         self.block_size_tokens = block_size_tokens
         self.prefix_caching_coordinator_policy = prefix_caching_coordinator_policy
 
-    def _block_hashes(self, prompt, media_meta):
+    def _block_hashes(self, prompt, expandable_token_ids=None):
         """Hash the prompt into per-block routing hashes for the coordinator.
 
         Hashed here rather than at the coordinator because clients are many
-        against its one serial loop, and because this is the only place holding
-        both inputs at once: the tokens, and -- for multimodal -- the media key
-        that must salt them, which serialize_multimodal_data has just derived.
-        Salting is what stops two requests whose media placeholders tokenize
-        identically from sharing KV computed for different images.
+        against its one serial loop. These compact-prompt hashes represent text
+        affinity only; media affinity is scored independently by the coordinator.
+        The engine computes authoritative KV hashes after media expansion and
+        salts them at each media item's first embedding position.
 
         Returns None to mean "this client did not hash", which tells the
         coordinator to hash the prompt itself. Deliberately distinct from an
@@ -159,11 +177,7 @@ class InferenceClient:
         if isinstance(prompt, str):
             # Hashing needs token ids and there is no tokenizer here.
             return None
-        tokens = prompt.tolist() if isinstance(prompt, torch.Tensor) else list(prompt)
-        cache_salt = media_meta.get("media_cache_key") if isinstance(media_meta, dict) else None
-        return compute_block_hashes_batched(
-            torch.tensor(tokens, dtype=torch.int64), self.block_size_tokens, cache_salt=cache_salt
-        )
+        return compute_routing_block_hashes(prompt, self.block_size_tokens, expandable_token_ids)
 
     def add_request(
         self,
@@ -257,7 +271,7 @@ class InferenceClient:
         0 metadata
             Decoded and repacked by the coordinator on every request, so
             everything in it must be bounded. Carries the sampling params and
-            the media descriptor, whose ``media_cache_key`` the coordinator
+            the media descriptor, whose ``media_hash_keychain`` the coordinator
             reads for media affinity and, when nobody hashed upstream, as the
             salt for hashing there.
         1 prompt
@@ -288,10 +302,14 @@ class InferenceClient:
         Returns:
             list: The frames to send, in wire order.
         """
-        media_meta, media_payload = split_multimodal_data(
-            # If multi_modal_data is already serialized, then this is an identity function.
-            serialize_multimodal_data(multi_modal_data)
+        # If multi_modal_data is already serialized, then this is an identity function.
+        serialized_multi_modal_data = serialize_multimodal_data(multi_modal_data)
+        expandable_token_ids = (
+            serialized_multi_modal_data.pop("expandable_token_ids", None)
+            if serialized_multi_modal_data
+            else None
         )
+        media_meta, media_payload = split_multimodal_data(serialized_multi_modal_data)
         return [
             msgpack.packb(
                 [Headers.SUBMIT_REQUEST.value, request_id, sampling_params.serialize(), media_meta],
@@ -302,7 +320,7 @@ class InferenceClient:
             # not, and the coordinator hashes the prompt itself -- deliberately
             # distinct from an empty list, which means the caller hashed and the
             # prompt was shorter than one block.
-            msgpack.packb(self._block_hashes(prompt, media_meta), use_bin_type=True),
+            msgpack.packb(self._block_hashes(prompt, expandable_token_ids), use_bin_type=True),
             msgpack.packb(media_payload, use_bin_type=True),
             msgpack.packb(offload_params, use_bin_type=True),
         ]
@@ -451,26 +469,22 @@ class InferenceClient:
 
     def _send_abort(self, request_id: int) -> None:
         request_id = int(request_id)
+        if (
+            request_id not in self._pending_source_requests
+            or request_id in self.aborted_request_ids
+        ):
+            return
         stream = self.streams.pop(request_id, None)
         future = self.completion_futures.pop(request_id, None)
-        abort_future = self.abort_futures.get(request_id)
-        if stream is None and future is None and abort_future is None:
-            # Already completed (or never submitted): _submit_request and
-            # _submit_stream register synchronously and _recv_task pops only
-            # immediately before delivering, so absence from both means the
-            # reply has been consumed. No further ENGINE_REPLY will arrive to
-            # prune aborted_request_ids, and the coordinator has already
-            # dropped its mapping, so recording the id would leak an entry
-            # nothing ever removes and the ABORT_REQUEST send would be wasted.
-            return
         if stream is not None:
             stream.finish(exception=InferenceRequestAborted("Inference request cancelled"))
         if future is not None and not future.done():
             future.cancel()
         self.request_submission_times.pop(request_id, None)
-        self.aborted_request_ids.add(request_id)
         payload = [Headers.ABORT_REQUEST.value, request_id]
         self.socket.send(msgpack.packb(payload, use_bin_type=True))
+        # Mark only a sent abort, so a failed send can be retried.
+        self.aborted_request_ids.add(request_id)
 
     def _new_abort_future(self, request_id: int) -> asyncio.Future:
         """Create a future for the request's source-safety acknowledgement."""
@@ -540,7 +554,11 @@ class InferenceClient:
     def _submit_request(self, frames: list, request_id: int) -> asyncio.Future:
         """Send a prepared request and register its completion future."""
         self._pending_source_requests.add(request_id)
-        self.socket.send_multipart(frames)
+        try:
+            self.socket.send_multipart(frames)
+        except Exception:  # pylint: disable=broad-except
+            self._pending_source_requests.discard(request_id)
+            raise
         assert request_id not in self.completion_futures
         future = asyncio.get_running_loop().create_future()
         self.completion_futures[request_id] = future
@@ -550,7 +568,11 @@ class InferenceClient:
     def _submit_stream(self, frames: list, request_id: int) -> AsyncStream[dict]:
         """Send a prepared streaming request and register its response stream."""
         self._pending_source_requests.add(request_id)
-        self.socket.send_multipart(frames)
+        try:
+            self.socket.send_multipart(frames)
+        except Exception:  # pylint: disable=broad-except
+            self._pending_source_requests.discard(request_id)
+            raise
         stream = AsyncStream(
             request_id, functools.partial(self.abort_request, request_id), loop=self._loop
         )
@@ -626,10 +648,12 @@ class InferenceClient:
                     stream = self.streams.pop(request_id, None)
                     if stream is not None:
                         stream.finish(exception=error)
-                        continue
-                    future = self.completion_futures.pop(request_id, None)
-                    if future is not None and not future.done():
-                        future.set_exception(error)
+                    else:
+                        future = self.completion_futures.pop(request_id, None)
+                        if future is not None and not future.done():
+                            future.set_exception(error)
+                    if not source_safe:
+                        self._send_abort(request_id)
                 elif header == Headers.REQUEST_ABORTED:
                     request_id, source_safe = int(data[1]), bool(data[2])
                     if source_safe:
@@ -739,16 +763,9 @@ class InferenceClient:
         """Sends STOP to all engines via coordinator. Requires PAUSED or SUSPENDED.
 
         Callers should await engine.stopped for confirmation.
-        Does not affect the coordinator.
+        The engine that spawned the coordinator reaps it during its shutdown.
         """
         self._send_signal_to_engines(Headers.STOP)
-
-    def shutdown_coordinator(self):
-        """Tells the coordinator process to exit its main loop.
-
-        Does not affect the engines.
-        """
-        self._send_signal_to_engines(Headers.SHUTDOWN)
 
     def stop(self):
         """

@@ -198,6 +198,7 @@ The following tables group common training arguments by category.
 | `--skip-sync-grad-norm-across-mp` | Skip synchronization of the reported gradient norm across model-parallel ranks; gradient clipping is unchanged. Disabled by default. |
 | `--spiky-loss-factor` | Loss-spike threshold as a multiple of the observed maximum for GPT/hybrid training when `--check-for-spiky-loss` is enabled. Default: `10.0`. |
 | `--external-gpu-device-mapping` | Select visible CUDA device 0 when the launcher exposes one GPU per process. Disabled by default; otherwise device selection follows the local rank. |
+| `--no-bind-to-gpu-numa-node` | Leave each rank's CPU affinity as the launcher set it. By default a rank is bound to the CPUs of its GPU's NUMA node, so that its host memory lands there; binding only removes CPUs, and a rank with too few of its CPUs on that node is left unchanged with a warning. |
 
 `TrainingConfig.check_optimizer_step_success` defaults to `True`: the training
 loop combines optimizer-step success across model-parallel ranks before deciding

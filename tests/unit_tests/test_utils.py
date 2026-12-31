@@ -1,10 +1,15 @@
 # Copyright (c) 2024, NVIDIA CORPORATION. All rights reserved.
 
+import contextlib
 import os
+import re
+import sys
 import time
 import urllib.request as req
-from types import SimpleNamespace
-from unittest.mock import patch
+from contextlib import contextmanager
+from importlib.metadata import PackageNotFoundError
+from types import ModuleType, SimpleNamespace
+from unittest.mock import call, patch
 
 import mock
 import numpy as np
@@ -13,9 +18,10 @@ import torch
 
 import megatron.core.utils as util
 import megatron.training.utils as training_util
-from megatron.core import config
+from megatron.core import config, parallel_state
 from megatron.core._rank_utils import safe_get_rank, safe_get_world_size
 from megatron.core.distributed import DistributedDataParallel, DistributedDataParallelConfig
+from megatron.core.hyper_comm_grid import HyperCommGrid
 from megatron.core.models.gpt.gpt_layer_specs import (
     get_gpt_layer_with_transformer_engine_submodules,
 )
@@ -68,6 +74,182 @@ def test_is_flashinfer_min_version(check_equality):
 
     with patch.object(util, "get_flashinfer_version", return_value=None):
         assert util.is_flashinfer_min_version("0.6.4", check_equality=check_equality) is False
+
+
+@contextmanager
+def _flash_attention_install(flash_attn=None, fa3_modules=(), distributions=None, owners=None):
+    """Stand in an environment's FlashAttention packages, with get_fa_version's cache empty.
+
+    flash_attn is the importable flash_attn module: None (not installed), "namespace" (an
+    FA4-only install's namespace, with no __version__) or its __version__. fa3_modules are the FA3
+    import packages present, distributions maps distribution names to versions, and owners maps
+    import packages to the distributions that ship them."""
+    if flash_attn is None:
+        flash_attn_module = None
+    else:
+        flash_attn_module = ModuleType("flash_attn")
+        if flash_attn != "namespace":
+            flash_attn_module.__version__ = flash_attn
+    installed = {
+        re.sub(r"[-_.]+", "-", name).lower(): value for name, value in (distributions or {}).items()
+    }
+
+    def fake_version(name):
+        normalized = re.sub(r"[-_.]+", "-", name).lower()
+        if normalized not in installed:
+            raise PackageNotFoundError(name)
+        return installed[normalized]
+
+    with (
+        patch.dict(util._fa_versions, clear=True),
+        patch.dict(sys.modules, {"flash_attn": flash_attn_module}),
+        patch.object(util, "find_spec", lambda name: object() if name in fa3_modules else None),
+        patch.object(util, "packages_distributions", lambda: dict(owners or {})),
+        patch.object(util, "version", fake_version),
+    ):
+        yield
+
+
+@pytest.mark.skipif(not util.HAVE_PACKAGING, reason="packaging is not installed")
+class TestFlashAttentionFamilyVersions:
+    """get_fa_version and is_fa_min_version read each FlashAttention family's own package."""
+
+    @pytest.mark.parametrize("family_kwargs", [{}, {"family": 2}])
+    def test_family_2_reads_flash_attn(self, family_kwargs):
+        with _flash_attention_install(
+            flash_attn="2.7.4", distributions={"flash-attn-4": "4.0.0b33"}
+        ):
+            assert util.get_fa_version(**family_kwargs) == util.PkgVersion("2.7.4")
+            assert util.is_fa_min_version("2.7.3", **family_kwargs) is True
+            assert util.is_fa_min_version("2.7.4", **family_kwargs) is True
+            assert util.is_fa_min_version("2.7.4", check_equality=False, **family_kwargs) is False
+            assert util.is_fa_min_version("2.8.0", **family_kwargs) is False
+
+    def test_family_2_falls_back_to_the_flash_attn_distribution(self):
+        with _flash_attention_install(
+            flash_attn="namespace", distributions={"flash-attn": "2.8.3"}
+        ):
+            assert util.get_fa_version() == util.PkgVersion("2.8.3")
+
+    def test_family_2_covers_flash_attn_1(self):
+        """FA1 and FA2 are the same flash-attn package, so family 2 accepts 1.x versions."""
+        with _flash_attention_install(flash_attn="2.8.3"):
+            assert util.is_fa_min_version("1.0.4") is True
+
+    def test_fa4_only_install(self):
+        """flash_attn imports as FA4's namespace, but no FA2 is installed."""
+        with _flash_attention_install(
+            flash_attn="namespace", distributions={"flash-attn-4": "4.0.0b33"}
+        ):
+            assert util.get_fa_version() is None
+            assert util.is_fa_min_version("2.7.3") is False
+            assert util.get_fa_version(family=4) == util.PkgVersion("4.0.0b33")
+            assert util.is_fa_min_version("4.0.0b20", family=4) is True
+            assert util.is_fa_min_version("4.0.0b33", check_equality=False, family=4) is False
+
+    def test_family_4_reads_flash_attn_4_not_flash_attn(self):
+        """With FA2 and FA4 both installed, flash_attn.__version__ is FA2's."""
+        with _flash_attention_install(
+            flash_attn="2.8.3", distributions={"flash-attn": "2.8.3", "flash-attn-4": "4.0.0b33"}
+        ):
+            assert util.get_fa_version(family=2) == util.PkgVersion("2.8.3")
+            assert util.get_fa_version(family=4) == util.PkgVersion("4.0.0b33")
+            assert util.is_fa_min_version("4.0.0b30", family=4) is True
+
+    @pytest.mark.parametrize(
+        "fa3_modules, owners, distributions, expected",
+        [
+            # The flash_attn_3 build, whose distribution ships the flash_attn_3 package.
+            (
+                ("flash_attn_3",),
+                {"flash_attn_3": ["flash_attn_3"]},
+                {"flash_attn_3": "3.0.0b1"},
+                "3.0.0b1",
+            ),
+            # The older flashattn_hopper build.
+            (
+                ("flashattn_hopper",),
+                {"flashattn_hopper": ["flashattn-hopper"]},
+                {"flashattn-hopper": "3.0.0b1"},
+                "3.0.0b1",
+            ),
+            # A flash_attn_3 package that no distribution owns, such as one copied in by hand
+            # next to a flashattn-hopper build: the known FA3 distribution names are tried.
+            (("flash_attn_3",), {}, {"flashattn_hopper": "3.0.0b1"}, "3.0.0b1"),
+            # Both builds: flash_attn_3 first, as Megatron imports it first.
+            (
+                ("flash_attn_3", "flashattn_hopper"),
+                {"flash_attn_3": ["fa3-build"], "flashattn_hopper": ["flashattn-hopper"]},
+                {"fa3-build": "3.0.2", "flashattn-hopper": "3.0.0b1"},
+                "3.0.2",
+            ),
+            # A distribution without either package Megatron imports.
+            ((), {}, {"flash-attn-3": "3.0.0"}, None),
+            # A package whose version cannot be read.
+            (("flash_attn_3",), {}, {}, None),
+        ],
+    )
+    def test_family_3_reads_the_build_megatron_imports(
+        self, fa3_modules, owners, distributions, expected
+    ):
+        with _flash_attention_install(
+            flash_attn="2.8.3", fa3_modules=fa3_modules, distributions=distributions, owners=owners
+        ):
+            assert util.get_fa_version(family=3) == (expected and util.PkgVersion(expected))
+            assert util.is_fa_min_version("3.0.0b1", family=3) is (expected is not None)
+
+    @pytest.mark.parametrize("family, min_version", [(2, "2.7.3"), (3, "3.0.0b1"), (4, "4.0.0b20")])
+    def test_missing_family_is_false(self, family, min_version):
+        with _flash_attention_install():
+            assert util.get_fa_version(family=family) is None
+            assert util.is_fa_min_version(min_version, family=family) is False
+
+    @pytest.mark.parametrize("flash_attn_version", ["4.0.0b33", "unknown"])
+    def test_unreadable_version_is_false(self, flash_attn_version):
+        """A version that does not parse, or is not one of the family's, is not read."""
+        with _flash_attention_install(flash_attn=flash_attn_version):
+            assert util.get_fa_version() is None
+            assert util.is_fa_min_version("2.7.3") is False
+
+    @pytest.mark.parametrize(
+        "min_version, family",
+        [("2.7.3", 4), ("2.7.3", 3), ("4.0.0b20", 2), ("3.0.0", 4), ("4.0.0b20", 3)],
+    )
+    def test_version_of_another_family_is_refused(self, min_version, family):
+        with _flash_attention_install(
+            flash_attn="2.8.3", distributions={"flash-attn-4": "4.0.0b33"}
+        ):
+            with pytest.raises(ValueError, match=f"not a FlashAttention {family} version"):
+                util.is_fa_min_version(min_version, family=family)
+
+    @pytest.mark.parametrize("family", [1, 5, 0, "4", None])
+    def test_unknown_family_is_refused(self, family):
+        with _flash_attention_install(flash_attn="2.8.3"):
+            with pytest.raises(ValueError, match="family must be 2, 3 or 4"):
+                util.get_fa_version(family=family)
+            with pytest.raises(ValueError, match="family must be 2, 3 or 4"):
+                util.is_fa_min_version("2.7.3", family=family)
+
+    def test_family_is_keyword_only(self):
+        with pytest.raises(TypeError):
+            util.get_fa_version(4)
+        with pytest.raises(TypeError):
+            util.is_fa_min_version("4.0.0b20", True, 4)
+
+    def test_each_family_is_read_once_and_cached_separately(self):
+        versions = {2: "2.8.3", 3: None, 4: "4.0.0b33"}
+        with (
+            _flash_attention_install(),
+            patch.object(util, "_read_fa_version_str", side_effect=versions.get) as read,
+        ):
+            for _ in range(2):
+                assert util.get_fa_version() == util.PkgVersion("2.8.3")
+                assert util.get_fa_version(family=3) is None
+                assert util.get_fa_version(family=4) == util.PkgVersion("4.0.0b33")
+                assert util.is_fa_min_version("2.7.3") is True
+                assert util.is_fa_min_version("3.0.0b1", family=3) is False
+                assert util.is_fa_min_version("4.0.0b20", family=4) is True
+            assert read.call_args_list == [call(2), call(3), call(4)]
 
 
 def test_experimental_cls_init():
@@ -349,6 +531,118 @@ def test_cross_check_param_hashes_across_dp_replicas():
 
     # Teardown.
     _deinit_distributed()
+
+
+@contextlib.contextmanager
+def _forbid_global_process_groups():
+    """Make every parallel_state group, rank and world-size accessor raise when called."""
+
+    def _raise(*args, **kwargs):
+        raise RuntimeError("read a process group of the global parallel state")
+
+    with contextlib.ExitStack() as stack:
+        for name in dir(parallel_state):
+            if name.startswith("get_") and name.endswith(
+                ("_group", "_groups", "_gloo", "_rank", "_ranks", "_world_size")
+            ):
+                stack.enter_context(patch.object(parallel_state, name, _raise))
+        yield
+
+
+def _dense_and_expert_model(dense_value, expert_value):
+    """Return a model chunk with one dense and one expert (``allreduce=False``) parameter."""
+    model = torch.nn.ModuleDict(
+        {
+            "dense": torch.nn.Linear(8, 8, bias=False, device="cuda"),
+            "expert": torch.nn.Linear(8, 8, bias=False, device="cuda"),
+        }
+    )
+    model.dense.weight.data.fill_(dense_value)
+    model.expert.weight.data.fill_(expert_value)
+    model.expert.weight.allreduce = False
+    return model
+
+
+@pytest.mark.skipif(
+    Utils.world_size < 4 or Utils.world_size % 2 != 0,
+    reason="needs an even number of ranks, at least 4",
+)
+class TestCheckParamHashesWithModelGroups:
+    """check_param_hashes_across_dp_replicas compares hashes across the groups it is given.
+
+    The global grid has one data-parallel group and one expert data-parallel group, each of
+    all ranks. The given groups are laid out differently: dense replicas are pairs of adjacent
+    ranks, and expert replicas are the ranks of equal parity. Parameters are equal within each
+    given group and differ across groups, so comparing across a global group fails.
+    """
+
+    def setup_method(self, method):
+        Utils.initialize_model_parallel()
+        self.grid = HyperCommGrid([2, torch.distributed.get_world_size() // 2], ["dp", "expt_dp"])
+        self.dp_group = self.grid.create_pg("dp")
+        self.expt_dp_group = self.grid.create_pg("expt_dp")
+        self.dp_ranks = torch.distributed.get_process_group_ranks(self.dp_group)
+        self.expt_dp_ranks = torch.distributed.get_process_group_ranks(self.expt_dp_group)
+
+    def teardown_method(self, method):
+        self.grid.destroy()
+        Utils.destroy_model_parallel()
+
+    def _model(self):
+        return _dense_and_expert_model(float(self.dp_ranks[0]), float(self.expt_dp_ranks[0]))
+
+    @pytest.mark.parametrize("cross_check", [False, True])
+    def test_compares_across_the_given_groups(self, cross_check):
+        model = self._model()
+
+        with _forbid_global_process_groups():
+            assert util.check_param_hashes_across_dp_replicas(
+                [model], cross_check, dp_group=self.dp_group, expt_dp_group=self.expt_dp_group
+            )
+        # Without groups, the check compares across the global groups, which span ranks whose
+        # parameters differ.
+        assert not util.check_param_hashes_across_dp_replicas([model], cross_check=True)
+
+    @pytest.mark.parametrize("cross_check", [False, True])
+    def test_detects_a_mismatch_within_the_given_groups(self, cross_check):
+        rank = torch.distributed.get_rank()
+        model = self._model()
+        # Rank 1 changes a dense parameter and rank 2 an expert parameter. Neither is the first
+        # rank of the group across which that parameter is compared.
+        if rank == 1:
+            model.dense.weight.data.add_(100.0)
+        if rank == 2:
+            model.expert.weight.data.add_(100.0)
+
+        with _forbid_global_process_groups():
+            hashes_match = util.check_param_hashes_across_dp_replicas(
+                [model], cross_check, dp_group=self.dp_group, expt_dp_group=self.expt_dp_group
+            )
+
+        if cross_check:
+            # Every rank of a group that contains a changed parameter sees the mismatch.
+            expected = 1 not in self.dp_ranks and 2 not in self.expt_dp_ranks
+        else:
+            # Each rank compares with the first rank of its group, whose parameters are unchanged.
+            expected = rank not in (1, 2)
+        assert hashes_match == expected
+
+    def test_requires_the_group_of_each_parameter_kind(self):
+        model = self._model()
+        dense_model = torch.nn.Linear(8, 8, bias=False, device="cuda")
+        dense_model.weight.data.fill_(float(self.dp_ranks[0]))
+
+        with _forbid_global_process_groups():
+            with pytest.raises(ValueError, match="has expert parameters"):
+                util.check_param_hashes_across_dp_replicas([model], dp_group=self.dp_group)
+            with pytest.raises(ValueError, match="has non-expert parameters"):
+                util.check_param_hashes_across_dp_replicas(
+                    [model], expt_dp_group=self.expt_dp_group
+                )
+            # A model without expert parameters needs no expert group.
+            assert util.check_param_hashes_across_dp_replicas(
+                [dense_model], True, dp_group=self.dp_group
+            )
 
 
 @pytest.mark.parametrize("use_distributed_optimizer", [False, True])

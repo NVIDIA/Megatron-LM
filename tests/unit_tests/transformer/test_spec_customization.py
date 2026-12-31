@@ -3,6 +3,7 @@
 import sys
 from dataclasses import fields
 
+import pytest
 import torch
 import transformer_engine as te
 
@@ -27,6 +28,8 @@ from megatron.core.transformer.transformer_config import TransformerConfig
 from megatron.core.transformer.transformer_layer import TransformerLayer, TransformerLayerSubmodules
 from megatron.core.utils import is_te_min_version
 from tests.unit_tests.test_utilities import Utils
+
+pytestmark = pytest.mark.single_rank
 
 
 class TestSpecCustomization:

@@ -22,13 +22,19 @@ from typing import Any, Callable, Iterator, Literal
 import torch
 from torch.optim.optimizer import ParamsT
 
-from megatron.core.optimizer.emerging_optimizers import TensorParallelMuon
+from megatron.core.optimizer.emerging_optimizers import (
+    _BATCHED_NS_MIN_EO_VERSION,
+    _BATCHED_SYRK_MIN_EO_VERSION,
+    TensorParallelMuon,
+)
 from megatron.core.optimizer.layer_sharded_a2a import (
     params_by_home,
     route_from_ns_home,
     route_to_ns_home,
 )
 from megatron.core.process_groups_config import ProcessGroupCollection
+from megatron.core.tensor_parallel.gtp_api import is_gtp_row_sharded
+from megatron.core.tensor_parallel.utils import tp_partition_dim
 from megatron.core.utils import (
     get_emerging_optimizers_version,
     get_pg_rank,
@@ -49,26 +55,13 @@ try:
 except ImportError:
     HAVE_EMERGING_OPTIMIZERS = False
 
-try:
-    from megatron.core.tensor_parallel.gtp_api import is_gtp_param
-except ImportError:  # GTP module unavailable (TransformerEngine too old): same one-line tag test
-
-    def is_gtp_param(param) -> bool:
-        """True if ``param`` carries the GTP weight-remat shard tag."""
-        return getattr(param, "is_gtp_weight_remat", False)
-
 
 __all__ = ["LayerShardedMuon", "ParamShardSpec", "ParamSharding", "tp_partition_dim"]
 
 logger = logging.getLogger(__name__)
 
-# newton_schulz() accepts a batched (3-D) input from this release on (PR #170); 0.2.0 fails
-# inside torch.addmm ("mat1 must be a matrix") on the first step. The per-matrix path
-# (ns_batch_size=1) uses the 2-D API every release ships.
-_BATCHED_NS_MIN_EO_VERSION = "0.3.0"
-# newton_schulz() dispatches 3-D inputs to the batched SYRK step (batched_tsyrk_ex, PR #276)
-# from this release on; older releases raise TypeError on a 3-D input with use_syrk.
-_BATCHED_SYRK_MIN_EO_VERSION = "0.5.0a0"
+# The per-matrix path (ns_batch_size=1) uses the 2-D newton_schulz() API every release ships;
+# batched NS needs _BATCHED_NS_MIN_EO_VERSION (and _BATCHED_SYRK_MIN_EO_VERSION with SYRK).
 # SM architectures emerging-optimizers validated the SYRK kernel on (its Muon.__init__).
 _SYRK_VALIDATED_SMS = ((8, 0), (9, 0), (10, 0), (10, 3))
 
@@ -159,22 +152,6 @@ class ParamSharding(enum.Enum):
     column, stage 2 assembles the full matrix on the ``(g_home, t_home)`` rank."""
 
 
-def tp_partition_dim(p: torch.Tensor) -> int | None:
-    """The dim TP splits ``p`` along, or None when ``p`` is replicated across TP.
-
-    ``tensor_model_parallel`` is the sharded/replicated flag and ``partition_dim`` is only
-    meaningful when it is set, the same convention ``param_is_not_tensor_parallel_duplicate``
-    uses. Megatron marks duplicated-mode TE weights ``tensor_model_parallel=False`` while TE
-    still stamps ``partition_dim=0`` on them, so ``partition_dim`` alone misclassifies them.
-    """
-    if not getattr(p, "tensor_model_parallel", False):
-        return None
-    pd = getattr(p, "partition_dim", None)
-    if pd is not None and pd >= 0:
-        return int(pd)
-    return None
-
-
 @dataclasses.dataclass(frozen=True)
 class ParamShardSpec:
     """How the model sharded one parameter over a (gtp_remat, tp) domain.
@@ -212,7 +189,7 @@ class ParamShardSpec:
                 silently corrupt the update.
         """
         tp_dim = tp_partition_dim(p) if tp_size > 1 else None
-        gtp_tagged = bool(is_gtp_param(p))
+        gtp_tagged = is_gtp_row_sharded(p)
         if gtp_remat_size > 1 and tp_dim is not None and not gtp_tagged:
             raise ValueError(
                 f"LayerShardedMuon: param of shape {tuple(p.shape)} is TP-sharded "

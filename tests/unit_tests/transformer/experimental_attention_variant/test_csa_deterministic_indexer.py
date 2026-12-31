@@ -15,6 +15,8 @@ from megatron.core.transformer.experimental_attention_variant.csa_utils import (
     fused_sparse_attention as dk,
 )
 
+pytestmark = pytest.mark.single_rank
+
 
 def _indexer_case(batch, dtype, device):
     generator = torch.Generator(device=device).manual_seed(193)

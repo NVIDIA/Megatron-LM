@@ -49,6 +49,13 @@ class TestMultimodalProjector:
 
         num_weights = sum([p.numel() for p in self.mlp.parameters()])
         assert num_weights == 280896
+        # The encoder projects 1024 -> 256 -> 64.
+        assert (
+            self.mlp.encoder.estimate_flops(
+                total_real_tokens_in_batch=1, seqlen_squared_sum_in_batch=1
+            )
+            == 557_056
+        )
 
         num_weights = sum([p.numel() for p in self.affine.parameters()])
         assert num_weights == 65600
@@ -166,14 +173,17 @@ class TestMultimodalProjector:
 
         projector = MultimodalProjector.__new__(MultimodalProjector)
         torch.nn.Module.__init__(projector)
-        projector.config = SimpleNamespace(fp8="e4m3", fp8_recipe="mxfp8", gtp_weight_remat_size=2)
+        projector.config = SimpleNamespace(
+            fp8="e4m3", fp8_recipe="mxfp8", custom_recipe=None, gtp_weight_remat_size=2
+        )
         projector.encoder = RecordingEncoder()
         monkeypatch.setattr(
-            "megatron.core.models.vision.multimodal_projector.get_fp8_context",
-            lambda config: nullcontext(),
+            "megatron.core.models.vision.multimodal_projector.get_quantization_context",
+            lambda config, layer_no=-1, is_init=False: nullcontext(),
         )
         monkeypatch.setattr(
-            "megatron.core.models.vision.multimodal_projector.get_fp8_align_size", lambda recipe: 32
+            "megatron.core.models.vision.multimodal_projector.get_quantization_alignment",
+            lambda config: 32,
         )
 
         output = projector(torch.empty(0, 16))

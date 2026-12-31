@@ -16,7 +16,7 @@
 
 import contextlib
 import logging
-from contextlib import nullcontext
+from contextlib import ExitStack, nullcontext
 from dataclasses import replace
 from typing import List, NamedTuple, Optional, Tuple, Type
 
@@ -31,11 +31,11 @@ from megatron.core.config_logger import has_config_logger_enabled, log_config_to
 from megatron.core.distributed.data_parallel_base import _BaseDataParallel
 from megatron.core.distributed.distributed_data_parallel_config import DistributedDataParallelConfig
 from megatron.core.distributed.fsdp.fsdp_unit_collector import FsdpUnitCollector
-from megatron.core.models.common.combined_1f1b_mfsdp_scheduler import register_combined_1f1b_hooks
 from megatron.core.process_groups_config import ProcessGroupCollection
+from megatron.core.transformer.enums import CudaGraphModule
 from megatron.core.transformer.moe.moe_layer import MoELayer
 from megatron.core.transformer.transformer_config import TransformerConfig
-from megatron.core.utils import log_single_rank
+from megatron.core.utils import is_te_min_version, log_single_rank, unwrap_model
 
 __all__ = ["FullyShardedDataParallelV2"]
 
@@ -54,13 +54,19 @@ try:
     from megatron.core.distributed.fsdp.src.megatron_fsdp.experimental.fully_shard import (
         current_fully_shard_context,
     )
+    from megatron.core.distributed.fsdp.src.megatron_fsdp.experimental.module import (
+        CudaGraphWeightSlot,
+        FsdpModule,
+    )
     from megatron.core.distributed.fsdp.src.megatron_fsdp.experimental.module_utils import (
         copy_parameter_attributes,
     )
     from megatron.core.distributed.fsdp.src.megatron_fsdp.experimental.parameter_group import (
+        get_containing_parameter_group,
         sync_model_weights_from_main_weights,
     )
     from megatron.core.distributed.fsdp.src.megatron_fsdp.utils import get_sharding_strategy
+    from megatron.core.models.common.combined_1f1b_mfsdp_scheduler import register_fsdp_module_hooks
 
     HAVE_MEGATRON_FSDP = True
 except ImportError as import_megatron_fsdp_error:
@@ -134,6 +140,7 @@ class FullyShardedDataParallelV2(_BaseDataParallel):
     """MFSDP v2 wrapper for the Megatron model.
 
     Supports MXFP8 compute with either high-precision or MXFP8 parameter gathers.
+    FP4 is not supported.
     For MXFP8 gathers, enable both ``config.fp8_param`` and ``ddp_config.fp8_param_gather``;
     MCore's model initialization preserves the high-precision values used for main weights.
     """
@@ -280,6 +287,7 @@ class FullyShardedDataParallelV2(_BaseDataParallel):
         # Join the caller's ambient context when one is active (VPP chunks); otherwise
         # open and finalize our own. MCore's finalize_model_grads() owns the wait
         # after the schedule completes, including delayed wgrad and custom 1F1B work.
+        # Execution also ends at that boundary, even for a single pipeline stage.
         active_context = current_fully_shard_context()
         if active_context is None:
             construction_context = fully_shard_context(
@@ -287,12 +295,19 @@ class FullyShardedDataParallelV2(_BaseDataParallel):
                     device=device,
                     gradient_finalization_mode=GradientFinalizationMode.REDUCE_OUTER,
                     runtime_policy=RuntimePolicy(
+                        autograd_completes_execution=False,
                         use_symmetric_memory=ddp_config.nccl_ub,
                         overlap_outer_communication=ddp_config.overlap_outer_communication,
                     ),
                 )
             )
         else:
+            if active_context.autograd_completes_execution:
+                raise ValueError(
+                    "The MCore adapter requires autograd_completes_execution=False because "
+                    "the caller completes execution through finalize_model_grads() after all "
+                    "microbatch backwards in the schedule."
+                )
             construction_context = nullcontext(active_context)
         with construction_context:
             collector = FsdpUnitCollector(fsdp_unit_modules)
@@ -313,9 +328,8 @@ class FullyShardedDataParallelV2(_BaseDataParallel):
                 )
 
         super().__init__(config=config, module=module)
-
         if config.overlap_moe_expert_parallel_comm:
-            register_combined_1f1b_hooks(self.module)
+            register_fsdp_module_hooks(self.module)
 
     def load_state_dict(self, state_dict, strict=True):
         """Load main weights and refresh the buffers used for forward compute."""
@@ -355,17 +369,48 @@ class FullyShardedDataParallelV2(_BaseDataParallel):
                 "replica-gradient accumulation before FSDP packs/reduce-scatters gradients "
                 "or releases their buffers."
             )
+        if config.moe_single_grouped_weight or config.moe_single_grouped_bias:
+            raise ValueError(
+                "MFSDP v2 grouped experts require per-expert weights and biases; set "
+                "moe_single_grouped_weight=False and moe_single_grouped_bias=False."
+            )
         if disable_bucketing:
             raise ValueError("MFSDP v2 does not support disabling bucketing.")
         if not hasattr(pg_collection, 'dp_cp'):
             raise ValueError("MFSDP v2 requires an explicit dp_cp process group.")
 
-        if "residual_stream" in (config.recompute_modules or []):
-            # Stack-managed replay can run before the owning layer gathers its weights.
+        if (
+            "residual_stream" in (config.recompute_modules or [])
+            and config.residual_stream_recompute_num_layers != 1
+        ):
+            # Larger blocks (including None) still replay outside the FSDP owner.
             raise ValueError(
-                "MFSDP v2 does not support residual_stream recomputation (#7777). "
-                "Remove it from recompute_modules and clear residual_stream_recompute_num_layers."
+                "MFSDP v2 residual_stream recomputation requires "
+                "residual_stream_recompute_num_layers=1."
             )
+
+        mtp_number_layers = 0 if config.mtp_num_layers is None else config.mtp_num_layers
+        model = unwrap_model(module)
+        if config.overlap_moe_expert_parallel_comm and getattr(
+            model, "share_embeddings_and_output_weights", False
+        ):
+            # Use the model-wide flag so every PP rank rejects before FSDP setup.
+            raise ValueError(
+                "MFSDP v2 with MoE EP overlap does not currently support tied embedding and "
+                "output weights. Set share_embeddings_and_output_weights=False."
+            )
+
+        if config.pipeline_model_parallel_size > 1 and mtp_number_layers > 0:
+            if getattr(model, "share_embeddings_and_output_weights", False):
+                # Check global topology, rather than rank-local mtp_process, so
+                # every PP rank rejects before constructing FSDP collective state.
+                # TODO: Remove after GPTModel/HybridModel stop allocating an unused
+                # tied MTP output weight (https://github.com/NVIDIA/Megatron-LM/pull/8330).
+                raise ValueError(
+                    "MFSDP v2 does not currently support PP > 1 with MTP and tied embeddings. "
+                    "The last MTP stage allocates an unused output weight that never receives "
+                    "a gradient. See https://github.com/NVIDIA/Megatron-LM/pull/8330."
+                )
 
         if config.mtp_detach_heads:
             # Detached MTP heads are tagged into a separate gradient-norm group, which
@@ -449,12 +494,32 @@ class FullyShardedDataParallelV2(_BaseDataParallel):
                 "MFSDP v2 per-token loss has not been tested with PP>1 "
                 "or multiple optimizer instances."
             )
+        if config.custom_recipe is not None:
+            raise ValueError("MFSDP v2 does not currently support custom quantization recipes.")
         if config.fp4 or ddp_config.fp4_param_gather:
             raise ValueError("MFSDP v2 does not currently support FP4.")
         if config.fp8 and config.fp8_recipe != "mxfp8":
             raise ValueError("MFSDP v2 only supports FP8 with the MXFP8 recipe.")
         if config.fp8_param != ddp_config.fp8_param_gather:
             raise ValueError("MFSDP v2 requires fp8_param and fp8_param_gather to match.")
+
+        if config.cuda_graph_impl == "transformer_engine" and (
+            not config.bf16
+            or not config.cuda_graph_modules
+            or CudaGraphModule.moe in config.cuda_graph_modules
+            or CudaGraphModule.mamba in config.cuda_graph_modules
+            or config.pipeline_model_parallel_size != 1
+            or config.fine_grained_activation_offloading
+            or config.cuda_graph_pair_hybrid_layers
+            or config.overlap_moe_expert_parallel_comm
+            or config.recompute_granularity == "full"
+            or ddp_config.nccl_ub
+            or not is_te_min_version("2.10.0")
+        ):
+            raise ValueError(
+                "MFSDP v2 requires TE >= 2.10, BF16 or MXFP8 partial graphs and PP=1, without "
+                "offload, layer pairing, expert overlap, full recompute or NCCL UB."
+            )
 
         if ddp_config.fsdp_db_use_persist_buf_on_alloc_fail:
             raise ValueError(
@@ -483,6 +548,39 @@ class FullyShardedDataParallelV2(_BaseDataParallel):
             raise ValueError("MFSDP v2 does not support megatron_fsdp_max_pool_double_buffer.")
 
     @contextlib.contextmanager
+    def capture_fsdp_layers(self, layers):
+        """Keep graph weights alive after capture, but restore the hooks for replay."""
+        context = self.module.context
+        layers = [layer for layer in layers if isinstance(layer, FsdpModule)]
+        with ExitStack() as buffers:
+            # Alternate slots so the next layer can gather while the current layer computes.
+            slots = [CudaGraphWeightSlot(layers[i::2], buffers) for i in range(2)]
+            context.allgather_stream.wait_stream(context.current_stream())
+            with ExitStack() as capture:
+                for index, layer in enumerate(layers):
+                    nested = tuple(
+                        dict.fromkeys(
+                            unit
+                            for root in layer._get_submodules_under_cudagraphs()
+                            for unit in root.modules()
+                            if unit is not layer and isinstance(unit, FsdpModule)
+                        )
+                    )
+                    for unit in nested:
+                        capture.enter_context(unit.fsdp_cuda_graph_capture(buffers))
+                    capture.enter_context(
+                        layer.fsdp_cuda_graph_capture(buffers, slots[index % 2], nested)
+                    )
+                yield
+            self._cuda_graph_buffers = buffers.pop_all()
+        context.reset_execution_order()
+
+    def release_cuda_graph_buffers(self) -> None:
+        """Return to eager weight allocation after all graphs have been reset."""
+        self._cuda_graph_buffers.close()
+        self.module.context.reset_execution_order()
+
+    @contextlib.contextmanager
     def no_sync(self):
         """Suppress gradient finalization for a non-final microbatch.
 
@@ -494,7 +592,9 @@ class FullyShardedDataParallelV2(_BaseDataParallel):
 
         MCore's schedules wrap every microbatch but the last in ``no_sync_func``.
         """
-        with self.module.context.finalize_gradients(mode=GradientFinalizationMode.SKIP_OUTER):
+        with self.module.context.finalize_gradients(
+            mode=GradientFinalizationMode.REDUCE_INNER_ONLY
+        ):
             yield
 
     @torch.no_grad()
@@ -508,8 +608,9 @@ class FullyShardedDataParallelV2(_BaseDataParallel):
         grads = []
         for parameter in self.parameters():
             if parameter.grad is not None:
-                assert not any(
-                    placement.is_partial() for placement in parameter.grad.placements
+                parameter_group = get_containing_parameter_group(parameter)
+                assert (
+                    parameter_group.has_finalized_gradients()
                 ), "MFSDP v2 gradient scaling requires finalized gradients."
                 grads.append(parameter.grad.to_local())
         if grads:

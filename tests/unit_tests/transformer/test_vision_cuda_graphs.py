@@ -50,6 +50,7 @@ if not _te_version_ok and __name__ != "__main__":
 # ---------------------------------------------------------------------------
 # Tests for _te_cuda_graph_layer_is_graphable
 # ---------------------------------------------------------------------------
+@pytest.mark.single_rank
 class TestVisionLayerIsGraphable:
     def test_non_transformer_layer_returns_false(self):
         config = SimpleNamespace(cuda_graph_impl="transformer_engine")
@@ -93,6 +94,7 @@ class TestVisionLayerIsGraphable:
 # ---------------------------------------------------------------------------
 # Tests for _wrap_te_cuda_graph_for_vision
 # ---------------------------------------------------------------------------
+@pytest.mark.single_rank
 class TestWrapGraphForVision:
     def test_filters_none_from_tuple(self):
         def fake_graph(*args, **kwargs):
@@ -154,6 +156,7 @@ class TestWrapGraphForVision:
 # ---------------------------------------------------------------------------
 # Tests for get_vision_te_cuda_graph_seq_length
 # ---------------------------------------------------------------------------
+@pytest.mark.single_rank
 class TestGetVisionCudaGraphSeqLength:
     def test_explicit_max_seq_length(self):
         config = SimpleNamespace(max_vision_cuda_graph_seq_length=2048)
@@ -196,6 +199,7 @@ class TestGetVisionCudaGraphSeqLength:
 # ---------------------------------------------------------------------------
 # Integration test for VisionTECudaGraphHelper with LLaVA model
 # ---------------------------------------------------------------------------
+@pytest.mark.single_rank
 @pytest.mark.skipif(
     not (HAVE_TE and is_te_min_version("1.5.0")),
     reason="use_te_rng_tracker requires TransformerEngine version >= 1.5",

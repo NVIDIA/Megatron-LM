@@ -25,7 +25,7 @@ from emerging_optimizers import utils as eo_utils
 from emerging_optimizers.orthogonalized_optimizers.muon import Muon
 
 from .dbuffer import DBuffer
-from .gather_scatter import gather, get_sorted_rank_ranges, scatter
+from .gather_scatter import gather, scatter
 from .owner_planning import assign_owner_work
 from .parameter_group import FsdpParameterGroup, get_containing_parameter_group
 from .range import intersect_ranges
@@ -44,7 +44,7 @@ class _FsdpGroupAssignment:
         """Whether any of the optimized tensors has shards on several ranks."""
         buffer = self.fsdp_group.main_weight
         layout = buffer.layout
-        rank_ranges = get_sorted_rank_ranges(layout, buffer.mesh, buffer.placements)
+        rank_ranges = layout.get_sorted_rank_ranges(buffer.mesh, buffer.placements)
         return any(
             sum(
                 intersect_ranges(layout.get_tensor_range(i), rank_range).numel > 0
@@ -362,9 +362,9 @@ class FsdpMuon(Muon):
                     state["momentum_buffer"] = torch.zeros_like(param)
                 momentum: torch.Tensor = state["momentum_buffer"].to_local()
                 momenta.append(momentum)
-                grads.append(param.grad.to_local().to(momentum.dtype).reshape(momentum.shape))
+                grads.append(param.grad.to_local().to(momentum.dtype))
                 weights.append(param.to_local())
-                local_inputs.append(momentum_inputs.get_tensor_view(i).view_as(momentum))
+                local_inputs.append(momentum_inputs.get_tensor_view(i))
             # Match EO's decay before momentum without calling its private helper.
             weight_decay: float = group["weight_decay"]
             if weight_decay != 0:
@@ -424,13 +424,15 @@ class FsdpMuon(Muon):
             if i in full_updates:
                 # Scatter writes only remote-owned shards; owners keep their full result.
                 offset: int = max(buffer.offset - buffer.layout.get_tensor_range(i).start, 0)
-                update: torch.Tensor = full_updates[i].view(-1).narrow(0, offset, weight.numel())
+                update: torch.Tensor = (
+                    full_updates[i].view(-1).narrow(0, offset, weight.numel()).view_as(weight)
+                )
             elif local_updates is not None:
                 update = local_updates.get_tensor_view(i)
             else:
                 # In a group without communication, only the owner holds the tensor.
                 continue
-            update = update.reshape(weight.shape).to(weight.dtype)
+            update = update.to(weight.dtype)
             # These hooks are inherited from EO's OrthogonalizedOptimizer, via Muon.
             self.pre_weight_update_fn_inplace(weight, update)
             weight.add_(update, alpha=-self.param_groups[group_index]["lr"])

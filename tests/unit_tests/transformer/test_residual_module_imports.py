@@ -8,6 +8,8 @@ from pathlib import Path
 
 import pytest
 
+pytestmark = pytest.mark.single_rank
+
 _IMPORT_CHECK = r"""
 import importlib
 import sys

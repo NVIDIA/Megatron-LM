@@ -5,10 +5,13 @@ import torch
 
 from megatron.core.extensions import transformer_engine as te_ext
 
-pytestmark = pytest.mark.skipif(
-    not te_ext.HAVE_TE or not te_ext.is_te_min_version("1.9.0.dev0"),
-    reason="TE GroupedLinear is only supported in TE 1.9.0.dev0 and later.",
-)
+pytestmark = [
+    pytest.mark.skipif(
+        not te_ext.HAVE_TE or not te_ext.is_te_min_version("1.9.0.dev0"),
+        reason="TE GroupedLinear is only supported in TE 1.9.0.dev0 and later.",
+    ),
+    pytest.mark.single_rank,
+]
 
 
 class _FakeGroupedCheckpointTensor:

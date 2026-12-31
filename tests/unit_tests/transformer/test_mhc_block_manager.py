@@ -17,6 +17,8 @@ from megatron.core.transformer.transformer_block import TransformerBlock, Transf
 from megatron.core.transformer.transformer_config import TransformerConfig
 from tests.unit_tests.test_utilities import Utils
 
+pytestmark = pytest.mark.single_rank
+
 
 class TestCheckpointWithoutOutputManagerAPI:
     """Test CheckpointWithoutOutput integration with CheckpointWithoutOutputManager."""

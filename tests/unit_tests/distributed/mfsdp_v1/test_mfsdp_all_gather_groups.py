@@ -221,6 +221,7 @@ def assert_training_matches_reference(
         use_cpu_initialization=True,
         gradient_accumulation_fusion=False,
         num_moe_experts=2 if expert else None,
+        moe_token_dispatcher_type="alltoall",
     )
     ddp = DistributedDataParallelConfig(
         data_parallel_sharding_strategy=strategy,

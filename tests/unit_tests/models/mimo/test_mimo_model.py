@@ -15,6 +15,7 @@ import torch.distributed as dist
 import torch.nn as nn
 from transformers import WhisperConfig, WhisperModel
 
+from examples.mimo.model_providers.mock import model_provider_mock_vlm_single_encoder
 from megatron.core import parallel_state
 from megatron.core.context_parallel import ContextParallelBatch
 from megatron.core.models.gpt.gpt_layer_specs import (
@@ -35,6 +36,7 @@ from megatron.core.models.mimo.submodules.vision import VisionModalitySubmodules
 from megatron.core.models.vision.clip_vit_model import CLIPViTModel
 from megatron.core.process_groups_config import ProcessGroupCollection
 from megatron.core.tensor_parallel.random import model_parallel_cuda_manual_seed
+from megatron.core.transformer.layer_interface import LayerAuxOutputs
 from megatron.core.transformer.spec_utils import ModuleSpec
 from megatron.core.transformer.transformer_config import TransformerConfig
 from tests.unit_tests.test_utilities import Utils
@@ -124,6 +126,7 @@ def get_language_model_spec(hidden_size, vocab_size, seq_len):
             "max_sequence_length": seq_len,
             "pre_process": True,
             "post_process": True,
+            "pg_collection": ProcessGroupCollection.use_mpu_process_groups(),
         },
     )
 
@@ -153,6 +156,29 @@ def get_vlm_mimo_model(
         special_token_ids=special_token_ids,
     )
     return MimoModel(mimo_config)
+
+
+@pytest.mark.skipif(Utils.world_size % 2 != 0, reason="requires pairs of TP ranks")
+def test_mock_projector_keeps_images_on_the_supplied_tp_group(request):
+    Utils.initialize_model_parallel(tensor_model_parallel_size=2)
+    request.addfinalizer(Utils.destroy_model_parallel)
+    model_parallel_cuda_manual_seed(123)
+    groups = ProcessGroupCollection.use_mpu_process_groups()
+    image_value = groups.tp.rank() + 1
+    # Each rank processes a different image on its own singleton TP group.
+    groups.tp = groups.tp_cp = groups.cp
+    model = model_provider_mock_vlm_single_encoder(pg_collection=groups).cuda()
+    tower = model.modality_submodules["images"]
+    projector = tower.input_projections[0]
+    with torch.no_grad():
+        projector.encoder.linear_fc1.weight.fill_(1)
+        projector.encoder.linear_fc2.weight.fill_(1)
+        features = torch.full((1, 1, 128), float(image_value), device="cuda")
+        result = projector(features)
+    # The bias-free MLP sums over both widths. GELU is the identity at 128 and 256.
+    expected = image_value * features.size(-1) * projector.config.ffn_hidden_size
+    torch.testing.assert_close(result, torch.full_like(result, expected))
+    assert tower.encoders["clip_encoder"].decoder.pg_collection is groups
 
 
 class TestMimoModel:
@@ -473,6 +499,7 @@ class TestMimoModel:
                 "max_sequence_length": self.seq_len,
                 "pre_process": True,
                 "post_process": True,
+                "pg_collection": ProcessGroupCollection.use_mpu_process_groups(),
             },
         )
         mimo_config = MimoModelConfig(
@@ -780,8 +807,8 @@ class TestMimoModel:
                     return hidden_states if hidden_states is not None else self.input_tensor
 
             class _IdentityMTPLayer(torch.nn.Module):
-                def forward(self, hidden_states, **kwargs):
-                    return hidden_states, None
+                def forward_interface(self, hidden_states, aux_inputs):
+                    return hidden_states, LayerAuxOutputs()
 
             model.language_model.decoder = _IdentityDecoder()
             for mtp_layer in model.language_model.mtp.layers:
@@ -900,8 +927,8 @@ class TestMimoModel:
                     return hidden_states if hidden_states is not None else self.input_tensor
 
             class _IdentityMTPLayer(torch.nn.Module):
-                def forward(self, hidden_states, **kwargs):
-                    return hidden_states, None
+                def forward_interface(self, hidden_states, aux_inputs):
+                    return hidden_states, LayerAuxOutputs()
 
             model.language_model.decoder = _IdentityDecoder()
             for mtp_layer in model.language_model.mtp.layers:

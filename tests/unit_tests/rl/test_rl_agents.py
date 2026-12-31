@@ -1,5 +1,6 @@
 # Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 
+import asyncio
 import sys
 from unittest.mock import MagicMock
 
@@ -20,8 +21,11 @@ sys.modules.setdefault("math_verify", _mock_math_verify())
 
 from examples.rl.environments.countdown.countdown import compute_score as countdown_compute_score
 from examples.rl.environments.math.math_agent import MathAgent
+from megatron.rl.agent.api import EvaluationRequest
 from megatron.rl.agent.pass_at_evaluation_agent import PassAtEvaluationResult
+from megatron.rl.agent.reward_only_agent import RewardOnlyAgent
 from megatron.rl.inference import LLMChatMessage
+from tests.unit_tests.rl.test_rollout_generation import MockInferenceInterface
 
 
 def _make_math_agent(
@@ -138,3 +142,31 @@ def test_pass_at_result_accepts_mixed_responses():
             greedy_response='y',
             greedy_reward=0.0,
         )
+
+
+class _ScriptedAgent(RewardOnlyAgent):
+    """Prompt i's episodes play goldens[i] in turn, greedy last: a reward or an exception."""
+
+    async def evaluation_prompts(self, num_prompts, validation=False):
+        return [(f"t{i}", golden) for i, golden in enumerate(self.goldens)]
+
+    async def get_reward(self, response, golden, finish_reason):
+        outcome = golden.pop(0)
+        if isinstance(outcome, Exception):
+            raise outcome
+        return outcome
+
+
+def test_pass_at_evaluation_drops_failed_episodes_and_caps_concurrency():
+    def evaluate(cap, goldens):
+        agent = _ScriptedAgent(env_id="e", max_k=2, max_concurrent_eval_episodes=cap)
+        agent.goldens = goldens
+        interface = MockInferenceInterface()
+        request = EvaluationRequest(inference_interface=interface, num_prompts=len(goldens))
+        return asyncio.run(agent.run_evaluation(request)).metrics(), interface.max_active_requests
+
+    # A sampled episode and the greedy episode of the second prompt fail.
+    got, _ = evaluate(None, [[1, 1, 1], [ValueError(), 0, ValueError()]])
+    assert got == dict(pass_at_1=[1, 0], pass_at_2=[1], greedy_reward=[1], failed_samples=[0, 1])
+    # One slot: the two prompts' episodes run one at a time.
+    assert evaluate(1, [[1, 1, 1], [1, 1, 1]])[1] == 1
