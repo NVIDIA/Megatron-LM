@@ -1551,8 +1551,14 @@ def get_updated_expert_bias_with_quantile(
     expert_bias: torch.Tensor,
     topk: int,
     logit_span: Optional[torch.Tensor] = None,
+    *,
+    window_groups: tuple[Optional[torch.distributed.ProcessGroup], ...] = (),
 ) -> Tuple[torch.Tensor, torch.Tensor]:
     """Recover QB biases from a pooled histogram, optionally with a pooled raw-logit range.
+
+    With window_groups, the histogram contains local counts in 1000 bins. Reduce
+    block counts across all groups before gathering the same 50-bin window on
+    every rank. The optional logit span is already global in both paths.
 
     For a token with logits z, its (k+1)-th biased logit is between min(z)+min(b)
     and max(z)+max(b). Thus all margins are within [min(b)-span, max(b)+span],
@@ -1580,21 +1586,37 @@ def get_updated_expert_bias_with_quantile(
         raise ValueError("QB logit_span must have the histogram's leading batch dimensions.")
 
     with torch.no_grad():
-        cumulative_counts = torch.cumsum(histogram, dim=-1, dtype=torch.int64)
+        if window_groups:
+            blocks = histogram.unflatten(-1, (20, 50))
+            # A block can exceed int32 even when every pooled bin fits.
+            counts = blocks.sum(dim=-1, dtype=torch.int64)
+            for group in window_groups:
+                torch.distributed.all_reduce(counts, group=group)
+        else:
+            counts = histogram
+        cumulative_counts = torch.cumsum(counts, dim=-1, dtype=torch.int64)
         tokens_per_expert = cumulative_counts[..., -1]
         # Every token contributes one margin sample to every expert, so all expert totals match.
         total_tokens = tokens_per_expert[..., 0]
         target_quantile = total_tokens.to(torch.float32) * (topk / num_experts)
         target_rank = torch.ceil(target_quantile).to(torch.int64).clamp_min_(1)
-        selected_bins = (
-            (cumulative_counts >= target_rank[..., None, None]).to(torch.int64).argmax(dim=-1)
-        )
-        selected_counts = torch.gather(histogram, -1, selected_bins.unsqueeze(-1)).squeeze(-1)
-        previous_bins = (selected_bins - 1).clamp_min(0)
-        counts_before = torch.gather(cumulative_counts, -1, previous_bins.unsqueeze(-1)).squeeze(-1)
-        counts_before = torch.where(
-            selected_bins == 0, torch.zeros_like(counts_before), counts_before
-        )
+        rank = target_rank[..., None, None]
+        if window_groups:
+            # An exact boundary belongs to the block on its left.
+            block = (cumulative_counts >= rank).long().argmax(dim=-1, keepdim=True)
+            prefix = cumulative_counts.gather(-1, block) - counts.gather(-1, block)
+            window = block.unsqueeze(-1).expand(*block.shape, 50)
+            histogram = blocks.gather(-2, window).squeeze(-2)
+            for group in window_groups:
+                torch.distributed.all_reduce(histogram, group=group)
+            cumulative_counts = histogram.cumsum(dim=-1, dtype=torch.int64).add_(prefix)
+
+        selected = (cumulative_counts >= rank).long().argmax(dim=-1, keepdim=True)
+        selected_counts = histogram.gather(-1, selected).squeeze(-1)
+        counts_before = cumulative_counts.gather(-1, selected).squeeze(-1) - selected_counts
+        selected_bins = selected.squeeze(-1)
+        if window_groups:
+            selected_bins = selected_bins + block.squeeze(-1) * 50
         interpolation = (
             (target_quantile[..., None] - counts_before.to(torch.float32))
             / selected_counts.clamp_min(1).to(torch.float32)

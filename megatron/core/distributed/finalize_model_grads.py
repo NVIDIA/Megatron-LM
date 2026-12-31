@@ -547,19 +547,24 @@ def _update_router_expert_bias_with_quantile(
             expert_bias_list
         ), "Cannot mix QB bias spaces in one model."
         stacked_logit_span = torch.stack(qb_logit_span_list)
-    for group in reduction_groups:
-        if get_pg_size(group) > 1:
+    groups = tuple(group for group in reduction_groups if get_pg_size(group) > 1)
+    # For large default K3 histograms, locate the quantile before exchanging
+    # individual bins. Smaller histograms keep a single collective per group.
+    compact = stacked_histogram.size(-1) == 1000 and stacked_histogram.size(-2) >= 512
+    for group in groups:
+        if not compact:
             torch.distributed.all_reduce(stacked_histogram, group=group)
-            if stacked_logit_span is not None:
-                torch.distributed.all_reduce(
-                    stacked_logit_span, op=torch.distributed.ReduceOp.MAX, group=group
-                )
+        if stacked_logit_span is not None:
+            torch.distributed.all_reduce(
+                stacked_logit_span, op=torch.distributed.ReduceOp.MAX, group=group
+            )
     updated_bias, updated_bin_bounds = get_updated_expert_bias_with_quantile(
         stacked_histogram,
         stacked_bin_bounds,
         stacked_bias,
         config.moe_router_topk,
         logit_span=stacked_logit_span,
+        window_groups=groups if compact else (),
     )
     for bias, bounds, next_bias, next_bounds in zip(
         expert_bias_list, qb_bin_bounds_list, updated_bias, updated_bin_bounds
