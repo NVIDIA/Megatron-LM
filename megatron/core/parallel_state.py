@@ -197,6 +197,8 @@ _INTRA_DISTRIBUTED_OPTIMIZER_INSTANCE_GROUP = None
 # Member groups recorded by create_group, in creation order, for timeout updates
 # and teardown. The first entry, None, represents the default process group.
 _global_process_group_list = None
+# Groups created with use_local_synchronization, by their ranks; see create_group.
+_member_created_process_groups: Dict[tuple, torch.distributed.ProcessGroup] = {}
 
 
 class TeardownStage(enum.IntEnum):
@@ -325,6 +327,18 @@ def create_group(
             # So need to unset timeout here if caller doesn't set value. Otherwise there is
             # type error.
             kwargs.pop("timeout")
+    if use_local_synchronization:
+        # torch names a group that only its members create by its ranks, and keeps the
+        # group's rendezvous record under that name after the group is destroyed. Creating
+        # it again under the same default group would connect to the dead communicator, so
+        # such a group is created once, reused by later initializations, and left to be
+        # destroyed with the default group.
+        key = tuple(ranks)
+        group = _member_created_process_groups.get(key)
+        if group is None or group not in torch.distributed.distributed_c10d._world.pg_map:
+            group = torch.distributed.new_group(**kwargs)
+            _member_created_process_groups[key] = group
+        return group
     group = torch.distributed.new_group(**kwargs)
     global _global_process_group_list
     if _global_process_group_list is None:
@@ -526,8 +540,10 @@ def create_dynamic_dp_cp_groups(
 ) -> Dict[int, torch.distributed.ProcessGroup]:
     """
     Creates runtime CP groups within the full DP x GTP x CP data domain.
-    Creates a new group for every valid power of 2 from min_cp_size up to the
-    full domain. The full group reuses the existing data communicator.
+    For every valid power of 2 from min_cp_size up to the full domain, creates
+    the one group of that size that ``rank`` belongs to. Only the members of a
+    group create it, so the number of groups a rank creates does not grow with
+    the size of the domain. The full group reuses the existing data communicator.
     Returns a dictionary indexed by group size.
     """
     dynamic_dp_cp_groups = {}
@@ -540,19 +556,18 @@ def create_dynamic_dp_cp_groups(
     group_sizes = [
         group_size for group_size in valid_group_sizes if min_cp_size <= group_size < len(ranks)
     ]
+    if rank not in ranks:
+        return dynamic_dp_cp_groups
+    index = list(ranks).index(rank)
     for group_size in group_sizes:
-        for i in range(0, len(ranks), group_size):
-            group = create_group(
-                ranks[i : i + group_size],
-                timeout=timeout,
-                pg_options=pg_options,
-                group_desc=f"DYNAMIC_DP_CP_GROUP_{group_size}",
-            )
-            if rank in ranks[i : i + group_size]:
-                assert (
-                    group_size not in dynamic_dp_cp_groups
-                ), f"Rank {rank} appears in multiple Dynamic DP CP groups of size {group_size}"
-                dynamic_dp_cp_groups[group_size] = group
+        start = index - index % group_size
+        dynamic_dp_cp_groups[group_size] = create_group(
+            ranks[start : start + group_size],
+            timeout=timeout,
+            pg_options=pg_options,
+            use_local_synchronization=True,
+            group_desc=f"DYNAMIC_DP_CP_GROUP_{group_size}",
+        )
     return dynamic_dp_cp_groups
 
 

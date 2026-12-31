@@ -162,3 +162,25 @@ def test_explicit_runtime_maps_preserve_group_handles_and_cp_size_keys():
 def test_invalid_runtime_cp_domain_is_rejected(total_size):
     with pytest.raises(ValueError, match='must be positive'):
         get_valid_dynamic_context_parallel_group_sizes(total_size)
+
+
+@pytest.mark.parametrize('rank', [0, 5, 15])
+def test_rank_creates_only_the_runtime_cp_groups_it_belongs_to(monkeypatch, rank):
+    created = []
+
+    def create_group(ranks, **kwargs):
+        created.append((list(ranks), kwargs['use_local_synchronization']))
+        return _Group(ranks, rank)
+
+    monkeypatch.setattr(parallel_state, 'create_group', create_group)
+    groups = parallel_state.create_dynamic_dp_cp_groups(rank, list(range(16)), None)
+
+    # One group per size below the full domain, whatever the size of the domain.
+    assert sorted(groups) == [1, 2, 4, 8]
+    assert len(created) == 4
+    for ranks, member_created in created:
+        start = rank - rank % len(ranks)
+        assert ranks == list(range(start, start + len(ranks)))
+        assert member_created
+    assert parallel_state.create_dynamic_dp_cp_groups(16, list(range(16)), None) == {}
+    assert len(created) == 4
