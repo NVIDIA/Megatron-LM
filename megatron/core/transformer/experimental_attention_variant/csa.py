@@ -30,6 +30,7 @@ from megatron.core.transformer.experimental_attention_variant.csa_utils.aligned_
     aligned_hca_cp_rank,
 )
 from megatron.core.transformer.experimental_attention_variant.csa_utils.fused_compressor import (
+    maybe_compress_sbhd_fused,
     maybe_compress_thd_fused,
 )
 from megatron.core.transformer.experimental_attention_variant.csa_utils.fused_sparse_attention import (  # pylint: disable=line-too-long
@@ -1255,21 +1256,35 @@ class Compressor(MegatronModule):
             kv, _ = self.linear_wkv(x)  # (sq, b, coff * head_dim)
             score, _ = self.linear_wgate(x)  # (sq, b, coff * head_dim)
 
-        cutoff = (sq // ratio) * ratio
-        if cutoff < sq:
-            kv = kv[:cutoff]
-            score = score[:cutoff]
-        n_compressed = cutoff // ratio
+        n_compressed = sq // ratio
+        # Same fused fast path as ``_forward_thd`` (one cudnn-frontend kernel per direction
+        # for APE + overlap window + softmax + weighted sum), with each batch element as one
+        # THD segment. Returns None (-> keep the eager region below, the semantic
+        # reference) for any unsupported configuration; see csa_utils/fused_compressor.py.
+        pooled = maybe_compress_sbhd_fused(
+            kv,
+            score,
+            self.ape,
+            ratio=ratio,
+            head_dim=self.head_dim,
+            coff=self.coff,
+            enabled=self.use_fused_compressor,
+        )
+        if pooled is None:
+            cutoff = n_compressed * ratio
+            if cutoff < sq:
+                kv = kv[:cutoff]
+                score = score[:cutoff]
 
-        _, b_dim, _ = kv.shape
-        kv = kv.view(n_compressed, ratio, b_dim, -1)
-        score = score.view(n_compressed, ratio, b_dim, -1)
-        score = score + self.ape.view(1, ratio, 1, -1)
-        if self.overlap:
-            kv = self._overlap_transform(kv, fill_value=0)
-            score = self._overlap_transform(score, fill_value=float("-inf"))
-        kv = _pool_compressor_values(kv, score, x.dtype)
-        kv = self.norm(kv.to(x.dtype))
+            _, b_dim, _ = kv.shape
+            kv = kv.view(n_compressed, ratio, b_dim, -1)
+            score = score.view(n_compressed, ratio, b_dim, -1)
+            score = score + self.ape.view(1, ratio, 1, -1)
+            if self.overlap:
+                kv = self._overlap_transform(kv, fill_value=0)
+                score = self._overlap_transform(score, fill_value=float("-inf"))
+            pooled = _pool_compressor_values(kv, score, x.dtype)
+        kv = self.norm(pooled.to(x.dtype))
         kv = _apply_rope(
             kv,
             self.head_dim - self.qk_pos_emb_head_dim,
