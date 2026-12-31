@@ -176,6 +176,35 @@ def _assert_bitwise_equal(actual, expected):
         assert torch.equal(a.view(torch.int16), e.view(torch.int16))
 
 
+def _param_grads(ddp, buffers):
+    """Each parameter's slice of grad buffers returned by `_iteration`, by parameter name."""
+    names = {param: name for name, param in ddp.module.named_parameters()}
+    grads = {}
+    for buffer, data in zip(_grad_buffers(ddp), buffers, strict=True):
+        for param, (start, end, _) in buffer.param_index_map.items():
+            grads[names[param]] = data[start:end]
+    return grads
+
+
+def _assert_within_reference_spread(ddp, actual, reference, repeat):
+    """Gradients the reference reproduces bit for bit must match it bit for bit. The others
+    (downstream of a nondeterministic kernel) must be finite and differ from the reference by at
+    most twice its own run-to-run difference, which a stale or NaN main_grad would exceed.
+    Returns the names of the parameters compared bit for bit."""
+    actual, reference, repeat = (_param_grads(ddp, b) for b in (actual, reference, repeat))
+    exact = []
+    for name, e in reference.items():
+        a = actual[name]
+        assert torch.isfinite(a).all(), name
+        if torch.equal(e, repeat[name]):
+            assert torch.equal(a.view(torch.int16), e.view(torch.int16)), name
+            exact.append(name)
+        else:
+            spread = (repeat[name].float() - e.float()).abs().max()
+            assert (a.float() - e.float()).abs().max() <= 2 * spread, name
+    return exact
+
+
 @pytest.mark.skipif(
     not is_te_min_version(SKIP_GRAD_ZERO_MIN_TE_VERSION),
     reason=f"needs Transformer Engine >= {SKIP_GRAD_ZERO_MIN_TE_VERSION}",
@@ -210,9 +239,14 @@ class TestSkipGradZeroSingleMicrobatch:
     def test_overwrite_matches_zero_fill(
         self, fused_grouped_mlp, use_distributed_optimizer, overlap_grad_reduce, monkeypatch
     ):
-        """NaN-poisoned grad buffers end bitwise equal to the zero-filled ones."""
+        """NaN-poisoned grad buffers end bitwise equal to the zero-filled ones. The CuTe-DSL
+        fused grouped MLP accumulates the routing-probability gradient with atomics and refuses
+        deterministic mode, so there only the gradients the zero-filled reference reproduces bit
+        for bit (the last layer's experts included) are compared bit for bit, and the others
+        within the reference's run-to-run spread."""
         if fused_grouped_mlp:
             monkeypatch.setenv("NVTE_CUTEDSL_FUSED_GROUPED_MLP", "1")
+            monkeypatch.setenv("NVTE_ALLOW_NONDETERMINISTIC_ALGO", "1")
         _init_microbatches(1)
         config, model = _gpt_model(fused_grouped_mlp)
         ddp_config = DistributedDataParallelConfig(
@@ -225,14 +259,25 @@ class TestSkipGradZeroSingleMicrobatch:
         batch = _batch()
 
         reference = _iteration(ddp, batch)
-        assert torch.equal(torch.cat(reference), torch.cat(_iteration(ddp, batch)))
+        repeat = _iteration(ddp, batch)
+        if not fused_grouped_mlp:
+            assert torch.equal(torch.cat(reference), torch.cat(repeat))
         assert _uses_cutedsl_grouped_mlp(model) == fused_grouped_mlp
 
         ddp.ddp_config.skip_grad_zero_single_microbatch = True
         # The first iteration with the flag still zero-fills (padding starts at zero).
-        _assert_bitwise_equal(_iteration(ddp, batch), reference)
-        for _ in range(2):
-            _assert_bitwise_equal(_iteration(ddp, batch, poison=True), reference)
+        for poison in (False, True, True):
+            actual = _iteration(ddp, batch, poison=poison)
+            if not fused_grouped_mlp:
+                _assert_bitwise_equal(actual, reference)
+                continue
+            exact = _assert_within_reference_spread(ddp, actual, reference, repeat)
+            last_experts = [
+                name
+                for name, _ in model.named_parameters()
+                if name.startswith(f"decoder.layers.{config.num_layers - 1}.mlp.experts.")
+            ]
+            assert last_experts and set(last_experts) <= set(exact)
         assert all(getattr(p, "overwrite_main_grad", False) for p in ddp.params_with_grad)
 
         # Expert EMPTY_EXPERT received no tokens, so its gradients are exactly zero.
@@ -463,7 +508,6 @@ class TestSkipGradZeroSingleMicrobatch:
             "megatron.core.full_cuda_graph.get_rerun_state_machine",
             return_value=RerunStateMachine(mode=RerunMode.DISABLED),
         )
-        mocker.patch("torch.autograd.graph.set_override_stale_capture_stream", create=True)
         _init_microbatches(1)
         # The norm's gradient reaches main_grad through the DDP hook, the linear's through
         # Transformer Engine's fused weight-gradient GEMM.
@@ -514,6 +558,9 @@ class TestSkipGradZeroSingleMicrobatch:
                 ddp.zero_grad_buffer()
         finally:
             wrapper.reset_cuda_graph()
+            # The wrapper turns this process-wide override on at capture.
+            if hasattr(torch.autograd.graph, "set_override_stale_capture_stream"):
+                torch.autograd.graph.set_override_stale_capture_stream(False)
         # Without a captured graph the change is allowed and the zero fill returns.
         model[1].weight.main_grad.fill_(float("nan"))
         ddp.zero_grad_buffer()
