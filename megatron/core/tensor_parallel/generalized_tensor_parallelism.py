@@ -542,6 +542,18 @@ def _collect_inflight_wgrad_reduce_scatters() -> None:
         _drain_wgrad_reduce_scatters(queue)
 
 
+def drain_inflight_gtp_wgrad_reduce_scatters() -> None:
+    """Drain queued async GTP wgrad reduce-scatters into ``main_grad`` on the current stream.
+
+    Called at pipeline schedule ``no_sync`` transitions and before explicit ``grad_sync_func``
+    dispatch so deferred async reduce-scatters (including under full-iteration CUDA graph capture,
+    where backward-end autograd callbacks are skipped) never cross a ``no_sync`` boundary or lag
+    behind explicit DP grad sync. Unlike :func:`wait_for_gtp_grad_reduction_on_current_stream`,
+    this does not end GTP's gather iteration.
+    """
+    _collect_inflight_wgrad_reduce_scatters()
+
+
 def _finalize_wgrad_accumulation() -> None:
     """Flush outstanding contributions and forget this accumulation window's counts."""
     for param in list(_GTP_PENDING_WGRAD_ACCUM):

@@ -118,6 +118,14 @@ def combined_1f1b_schedule_for_no_pipelining(
                 current_microbatch=(i + 1),
                 fsdp_wrapper=fsdp_wrapper,
             )
+        if num_microbatches > 1 and (
+            getattr(config, "gtp_weight_remat_size", 1) > 1
+            or getattr(config, "expert_gtp_weight_remat_size", 1) > 1
+        ):
+            from megatron.core.tensor_parallel import gtp_api
+
+            if gtp_api.HAVE_GTP:
+                gtp_api.drain_inflight_gtp_wgrad_reduce_scatters()
     total_num_tokens += num_tokens
     # The backward step for the last microbatch is executed alone, no a2a overlapping
     # Run computation for last microbatch out of context handler (want to synchronize gradients).

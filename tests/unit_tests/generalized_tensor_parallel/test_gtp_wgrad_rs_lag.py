@@ -1,16 +1,20 @@
 # Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 
-"""Configurable wgrad reduce-scatter depth, async chain-head RS, and DDP drain hardening."""
+"""Configurable wgrad reduce-scatter depth, async chain-head RS, and schedule-boundary drain."""
 
+import contextlib
 from types import SimpleNamespace
 
 import pytest
 import torch
 
+from megatron.core.enums import ModelType
 from megatron.core.full_cuda_graph import FullCudaGraphWrapper
 from megatron.core.model_parallel_config import ModelParallelConfig
+from megatron.core.pipeline_parallel import schedules
+from megatron.core.process_groups_config import ProcessGroupCollection
 from megatron.core.tensor_parallel import generalized_tensor_parallelism as gtp
-from megatron.core.tensor_parallel import gtp_placements
+from megatron.core.tensor_parallel import gtp_api, gtp_placements
 from megatron.core.tensor_parallel.gtp_symmetric_memory import (
     deregister_and_clear_gtp_symm_pools,
     register_gtp_symm_pool,
@@ -259,3 +263,281 @@ def test_chain_head_wgrad_rs_follows_async_reduction_config(
         assert gtp._INFLIGHT_WGRAD_RS["chain_head_test"] == [stub]
     else:
         assert not any(gtp._INFLIGHT_WGRAD_RS.values())
+
+
+class _ChainHeadWgradRSOp(torch.autograd.Function):
+    """Minimal autograd op whose backward issues an async GTP wgrad reduce-scatter."""
+
+    @staticmethod
+    def forward(ctx, dummy_in, weight, source):
+        ctx.weight = weight
+        ctx.source = source
+        return dummy_in.clone()
+
+    @staticmethod
+    def backward(ctx, grad_out):
+        buf = ctx.weight.get_wgrad_tensor()
+        buf.copy_(ctx.source)
+        ctx.weight.wgrad_reduce_scatter(buf)
+        return grad_out, None, None
+
+
+def test_full_iteration_schedule_drains_gtp_rs_once_at_no_sync_exit(monkeypatch):
+    """Schedule drains deferred chain-head RS once before no_sync exits, not per microbatch."""
+    group = torch.distributed.group.WORLD
+    world_size, rank = group.size(), group.rank()
+    monkeypatch.setattr("megatron.core.full_cuda_graph.get_all_rng_states", lambda: {})
+    monkeypatch.setattr(gtp, "_wgrad_buf_pool", {})
+    monkeypatch.setattr(gtp, "_FULL_ITERATION", True)
+    monkeypatch.setattr(gtp.GTP_CONFIG, "async_reduction", True)
+    monkeypatch.setattr(gtp.GTP_CONFIG, "wgrad_finalize_depth", 4)
+    monkeypatch.setattr(gtp.GTP_CONFIG, "calculate_per_token_loss", True)
+    monkeypatch.setattr(gtp.GTP_CONFIG, "check_param_states", False)
+
+    sync_enabled = True
+    grad_ready_states = []
+    capture_mb1_inflight = []
+    mb_counter = 0
+
+    @contextlib.contextmanager
+    def fake_no_sync():
+        nonlocal sync_enabled
+        sync_enabled = False
+        try:
+            yield
+        finally:
+            sync_enabled = True
+
+    module = torch.nn.Module()
+    module.register_parameter(
+        "weight",
+        torch.nn.Parameter(torch.zeros((64 * world_size, 64), dtype=torch.bfloat16, device="cuda")),
+    )
+    gtp.wrap_module_params_gtp(module, ["weight"], group)
+    gtp.classify_gtp_chains(module)
+    weight = module.weight
+    weight.prev_w = None
+    weight.main_grad = torch.zeros(weight.shape, dtype=torch.float32, device="cuda")
+    weight.register_grad_accum_hook(None, lambda: grad_ready_states.append(sync_enabled))
+
+    def finalize_grads(*_args, **_kwargs):
+        gtp.wait_for_gtp_grad_reduction_on_current_stream()
+
+    config = ModelParallelConfig(
+        gtp_weight_remat_size=max(2, world_size),
+        no_sync_func=fake_no_sync,
+        finalize_model_grads_func=finalize_grads,
+        calculate_per_token_loss=True,
+    )
+    module.config = config
+    module.model_type = ModelType.encoder_or_decoder
+    module.set_input_tensor = lambda _x: None
+
+    sources = [torch.empty(weight._unsharded_shape, device="cuda") for _ in range(3)]
+    dummy_in = torch.ones(1, device="cuda", requires_grad=True)
+    one_token = torch.ones([], dtype=torch.int, device="cuda")
+    pg_collection = ProcessGroupCollection()
+    pg_collection.tp = group
+    pg_collection.cp = SimpleNamespace(size=lambda: 1)
+
+    def forward_step_func(_data_iterator, model):
+        nonlocal mb_counter
+        mb_idx = mb_counter % 3
+        mb_counter += 1
+        if torch.cuda.is_current_stream_capturing() and mb_idx == 1:
+            capture_mb1_inflight.append(len(gtp._INFLIGHT_WGRAD_RS[weight.chain_id]))
+        out = _ChainHeadWgradRSOp.apply(dummy_in, model.weight, sources[mb_idx])
+
+        def loss_func(output_tensor):
+            return output_tensor.sum(), one_token, {"loss": weight.main_grad}
+
+        return out, loss_func
+
+    def forward_backward_func(**kwargs):
+        weight.main_grad.zero_()
+        return schedules.forward_backward_no_pipelining(
+            forward_step_func=forward_step_func, pg_collection=pg_collection, **kwargs
+        )
+
+    wrapper = FullCudaGraphWrapper(forward_backward_func, cuda_graph_warmup_steps=1)
+    wrapper.reset_cuda_graph()
+    kwargs = dict(
+        model=[module],
+        data_iterator=[None],
+        num_microbatches=3,
+        seq_length=1,
+        micro_batch_size=1,
+        forward_only=False,
+    )
+    try:
+        for step in range(5):
+            for mb_idx, source in enumerate(sources):
+                source.fill_((rank + 1 + step) * (mb_idx + 1))
+            wrapper(**kwargs)
+            torch.cuda.synchronize()
+            ranks_sum = world_size * (world_size + 1) / 2 + world_size * step
+            torch.testing.assert_close(
+                weight.main_grad, torch.full_like(weight.main_grad, 6 * ranks_sum), atol=0, rtol=0
+            )
+        # During capture, MB0's tail RS remains in flight across MB1's forward (no per-MB stall).
+        assert capture_mb1_inflight == [1]
+        # Both eager warmup (step 0) and CG capture (step 1) drain MB0/MB1 strictly inside no_sync
+        # and MB2 outside no_sync.
+        assert grad_ready_states == [False, False, True, False, False, True]
+    finally:
+        torch.cuda.synchronize()
+        wrapper.reset_cuda_graph()
+
+    # Single-microbatch no_pipelining skips the no_sync drain completely.
+    drain_calls = 0
+    orig_drain = gtp_api.drain_inflight_gtp_wgrad_reduce_scatters
+
+    def counting_drain():
+        nonlocal drain_calls
+        drain_calls += 1
+        orig_drain()
+
+    monkeypatch.setattr(gtp_api, "drain_inflight_gtp_wgrad_reduce_scatters", counting_drain)
+    weight.main_grad.zero_()
+    schedules.forward_backward_no_pipelining(
+        forward_step_func=forward_step_func,
+        data_iterator=[None],
+        model=[module],
+        num_microbatches=1,
+        seq_length=1,
+        micro_batch_size=1,
+        forward_only=False,
+        pg_collection=pg_collection,
+    )
+    torch.cuda.synchronize()
+    assert drain_calls == 0
+
+
+def test_pipeline_schedule_drains_gtp_rs_before_explicit_grad_sync(monkeypatch):
+    """Pipeline schedule drains queued async chain-head RS before explicit grad_sync_func."""
+    group = torch.distributed.group.WORLD
+    world_size, rank = group.size(), group.rank()
+    monkeypatch.setattr("megatron.core.full_cuda_graph.get_all_rng_states", lambda: {})
+    monkeypatch.setattr(gtp, "_wgrad_buf_pool", {})
+    monkeypatch.setattr(gtp, "_FULL_ITERATION", True)
+    monkeypatch.setattr(gtp.GTP_CONFIG, "async_reduction", True)
+    monkeypatch.setattr(gtp.GTP_CONFIG, "wgrad_finalize_depth", 4)
+    monkeypatch.setattr(gtp.GTP_CONFIG, "calculate_per_token_loss", True)
+    monkeypatch.setattr(gtp.GTP_CONFIG, "check_param_states", False)
+
+    module = torch.nn.Module()
+    module.register_parameter(
+        "weight",
+        torch.nn.Parameter(torch.zeros((64 * world_size, 64), dtype=torch.bfloat16, device="cuda")),
+    )
+    gtp.wrap_module_params_gtp(module, ["weight"], group)
+    gtp.classify_gtp_chains(module)
+    weight = module.weight
+    weight.prev_w = None
+    weight.main_grad = torch.zeros(weight.shape, dtype=torch.float32, device="cuda")
+
+    synced_grad = torch.zeros_like(weight.main_grad)
+    inflight_at_grad_sync = []
+
+    def explicit_grad_sync(_params):
+        inflight_at_grad_sync.append(len(gtp._INFLIGHT_WGRAD_RS[weight.chain_id]))
+        synced_grad.copy_(weight.main_grad)
+
+    @contextlib.contextmanager
+    def fake_no_sync():
+        yield
+
+    config = ModelParallelConfig(
+        pipeline_model_parallel_size=2,
+        pipeline_dtype=torch.bfloat16,
+        gtp_weight_remat_size=max(2, world_size),
+        no_sync_func=fake_no_sync,
+        grad_sync_func=explicit_grad_sync,
+        finalize_model_grads_func=lambda *_a, **_kw: gtp.wait_for_gtp_grad_reduction_on_current_stream(),
+        calculate_per_token_loss=True,
+        variable_seq_lengths=True,
+    )
+    module.config = config
+    module.model_type = ModelType.encoder_or_decoder
+    module.set_input_tensor = lambda _x: None
+
+    communicator = SimpleNamespace(
+        config=config,
+        total_stages=2,
+        current_stage=1,
+        is_pp_first_stage=False,
+        is_pp_last_stage=True,
+        recv_forward=lambda *_args: None,
+        send_forward=lambda *_args: None,
+        send_forward_recv_backward=lambda *_args: None,
+        send_backward_recv_forward=lambda *_args: None,
+        recv_backward=lambda *_args: None,
+        send_backward=lambda *_args: None,
+    )
+    pg_collection = ProcessGroupCollection()
+    pg_collection.tp = group
+    pg_collection.cp = SimpleNamespace(size=lambda: 1)
+
+    sources = [torch.empty(weight._unsharded_shape, device="cuda") for _ in range(2)]
+    dummy_in = torch.ones(1, device="cuda", requires_grad=True)
+    one_token = torch.ones([], dtype=torch.int, device="cuda")
+    mb_counter = 0
+
+    def forward_step_func(_data_iterator, model):
+        nonlocal mb_counter
+        mb_idx = mb_counter % 2
+        mb_counter += 1
+        out = _ChainHeadWgradRSOp.apply(dummy_in, model.weight, sources[mb_idx])
+
+        def loss_func(output_tensor):
+            return output_tensor.sum(), one_token, {"loss": synced_grad}
+
+        return out, loss_func
+
+    def forward_backward_func(**kwargs):
+        weight.main_grad.zero_()
+        synced_grad.zero_()
+        return schedules.forward_backward_pipelining_without_interleaving(
+            forward_step_func=forward_step_func,
+            p2p_communicator=communicator,
+            pg_collection=pg_collection,
+            **kwargs,
+        )
+
+    wrapper = FullCudaGraphWrapper(forward_backward_func, cuda_graph_warmup_steps=1)
+    wrapper.reset_cuda_graph()
+    kwargs = dict(
+        model=[module],
+        data_iterator=[None],
+        num_microbatches=2,
+        seq_length=1,
+        micro_batch_size=1,
+        forward_only=False,
+    )
+    try:
+        for step in range(5):
+            for mb_idx, source in enumerate(sources):
+                source.fill_((rank + 1 + step) * (mb_idx + 1))
+            wrapper(**kwargs)
+            torch.cuda.synchronize()
+            ranks_sum = world_size * (world_size + 1) / 2 + world_size * step
+            torch.testing.assert_close(
+                synced_grad, torch.full_like(synced_grad, 3 * ranks_sum), atol=0, rtol=0
+            )
+        assert inflight_at_grad_sync == [0, 0]
+    finally:
+        torch.cuda.synchronize()
+        wrapper.reset_cuda_graph()
+
+    # Non-GTP configs are a no-op; expert-GTP-only configs also trigger the drain.
+    drain_calls = 0
+
+    def _count():
+        nonlocal drain_calls
+        drain_calls += 1
+
+    monkeypatch.setattr(gtp_api, "drain_inflight_gtp_wgrad_reduce_scatters", _count)
+    schedules._drain_gtp_wgrad_reduce_scatters(ModelParallelConfig())
+    assert drain_calls == 0
+    schedules._drain_gtp_wgrad_reduce_scatters(ModelParallelConfig(expert_gtp_weight_remat_size=2))
+    assert drain_calls == 1
