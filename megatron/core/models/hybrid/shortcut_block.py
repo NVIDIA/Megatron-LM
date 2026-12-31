@@ -20,7 +20,7 @@ from __future__ import annotations
 from collections.abc import Callable
 from contextlib import AbstractContextManager
 from dataclasses import replace
-from typing import Sequence
+from typing import Iterator, Sequence
 
 import torch
 
@@ -72,6 +72,20 @@ def _get_offloading_interface():
     return FineGrainedActivationOffloadingInterface
 
 
+def shortcut_layer_groups(
+    layer_config_list: Sequence[TransformerConfig],
+) -> Iterator[tuple[int, bool]]:
+    """Yield each logical layer's physical start and whether it includes a following MoE."""
+    physical_index = 0
+    while physical_index < len(layer_config_list):
+        next_is_moe = (
+            physical_index + 1 < len(layer_config_list)
+            and type(layer_config_list[physical_index + 1]) is MoELayerConfig
+        )
+        yield physical_index, next_is_moe
+        physical_index += 2 if next_is_moe else 1
+
+
 def group_layers_into_shortcut_blocks(
     layers: torch.nn.ModuleList,
     layer_config_list: Sequence[TransformerConfig],
@@ -105,15 +119,9 @@ def group_layers_into_shortcut_blocks(
         )
 
     grouped_layers = torch.nn.ModuleList()
-    physical_index = 0
-    while physical_index < len(layers):
-        next_is_moe = (
-            physical_index + 1 < len(layers)
-            and type(layer_config_list[physical_index + 1]) is MoELayerConfig
-        )
-        if not next_is_moe:
+    for physical_index, paired in shortcut_layer_groups(layer_config_list):
+        if not paired:
             grouped_layers.append(layers[physical_index])
-            physical_index += 1
             continue
 
         compute_layer = layers[physical_index]
@@ -141,7 +149,6 @@ def group_layers_into_shortcut_blocks(
                 moe_local_idx=physical_index + 1,
             )
         )
-        physical_index += 2
 
     return grouped_layers
 
