@@ -11,11 +11,12 @@ import torch
 import torch.nn.functional as F
 
 from megatron.core import tensor_parallel
-from megatron.core.fp8_utils import get_fp8_disabled_context
 from megatron.core.inference.contexts import BaseInferenceContext
 from megatron.core.jit import jit_fuser
 from megatron.core.packed_seq_params import PackedSeqParams, resolve_cp_group
 from megatron.core.process_groups_config import ProcessGroupCollection
+from megatron.core.quantization.context import get_quantization_disabled_context
+from megatron.core.quantization.utils import is_quantization_enabled
 from megatron.core.ssm.gated_delta_net.common import (
     HAVE_FLA,
     GatedDeltaNetSubmodules,
@@ -32,7 +33,7 @@ from megatron.core.ssm.kda_layer_config import KDALayerConfig
 from megatron.core.transformer.identity_op import IdentityOp
 from megatron.core.transformer.module import mark_keep_in_fp32
 from megatron.core.transformer.spec_utils import ModuleSpec
-from megatron.core.utils import deprecate_inference_params, nvtx_range_pop, nvtx_range_push
+from megatron.core.utils import nvtx_range_pop, nvtx_range_push
 
 try:
     from fla.modules.fused_norm_gate import rms_norm_gated
@@ -289,7 +290,7 @@ class KimiDeltaAttention(_GDNBase):
         BF16 with no FP8 scales), so the actor must match to keep actor<->rollout
         pearson sharp under FP8 hybrid training."""
         if self.config.kda_disable_fp8:
-            with get_fp8_disabled_context(self.config):
+            with get_quantization_disabled_context(self.config):
                 return proj(x)
         return proj(x)
 
@@ -300,19 +301,12 @@ class KimiDeltaAttention(_GDNBase):
     def forward(
         self,
         hidden_states: torch.Tensor,
-        attention_mask: torch.Tensor,
+        *,
         inference_context: Optional[BaseInferenceContext] = None,
         packed_seq_params: Optional[PackedSeqParams] = None,
-        sequence_len_offset: Optional[int] = None,
-        *,
         pg_collection: Optional[ProcessGroupCollection] = None,
-        inference_params: Optional[BaseInferenceContext] = None,
-        **kwargs,
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
         """Run KDA on the compute-branch view selected by the shared CP adapter."""
-
-        del attention_mask, sequence_len_offset, kwargs
-        inference_context = deprecate_inference_params(inference_context, inference_params)
 
         active_pg_collection = pg_collection if pg_collection is not None else self.pg_collection
         base_cp_group = active_pg_collection.cp
@@ -430,7 +424,7 @@ class KimiDeltaAttention(_GDNBase):
                     chunkwise_cp_context,
                 )
 
-            if self.config.fp8 or self.config.fp4:
+            if is_quantization_enabled(self.config):
                 from megatron.core.extensions.transformer_engine import te_checkpoint
 
                 out, out_bias = te_checkpoint(

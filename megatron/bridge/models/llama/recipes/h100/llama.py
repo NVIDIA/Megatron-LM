@@ -4,7 +4,7 @@
 # https://github.com/NVIDIA-NeMo/Megatron-Bridge/blob/7ba8133b3ea091f6a528d9b5c5d84b7315a7fa9d/src/megatron/bridge/recipes/llama/h100/llama3.py
 # (pretraining) and
 # https://github.com/NVIDIA-NeMo/Megatron-Bridge/blob/c935cf1354b6b5e953b5fddc2d031e6237374be6/src/megatron/bridge/recipes/llama/h100/llama3.py
-# (SFT).
+# (SFT and PEFT).
 # Copyright (c) 2026, NVIDIA CORPORATION.  All rights reserved.
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
@@ -19,7 +19,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Llama 3 pretraining and SFT using MLM config types and MLM's training loop.
+"""Llama 3 pretraining, SFT and LoRA fine-tuning using MLM config types and MLM's training loop.
 
 The settings follow Bridge's llama3_8b_pretrain_2gpu_h100_bf16_config at
 d08b4895d3ddf091b1dd05a52a910c62b8283eb2, adapted to native MLM config ownership.
@@ -46,6 +46,12 @@ Hugging Face Hub (or their caches). Set cfg.checkpoint.pretrained_checkpoint to 
 checkpoint of the same model to fine-tune it; without one, training starts from random
 weights.
 
+The ``*_peft_*`` recipes follow Bridge's H100 Llama PEFT recipes of the same name at the
+same commit: LoRA adapters (cfg.model.peft) on a frozen base, trained on the same packed
+SQuAD data as the SFT recipes. LoRA requires the base: set cfg.checkpoint.pretrained_checkpoint
+to a torch_dist Megatron checkpoint of the same model. Adapter checkpoints hold the adapters
+and training state only, so keep the base available to resume.
+
 Run a recipe with MLM's examples/bridge/recipes/run_recipe.py, launched with
 torch.distributed.run on the recipe's GPU count:
 
@@ -66,6 +72,7 @@ from megatron.bridge import AutoBridge
 from megatron.bridge.models.common.recipes.common import _pretrain_common, _sft_common
 from megatron.training.config import PretrainConfigContainer
 from megatron.training.config.mixed_precision import bf16_mixed
+from megatron.training.peft import LoRAConfig
 
 
 def llama3_8b_pretrain_config() -> PretrainConfigContainer:
@@ -930,6 +937,235 @@ def llama31_405b_sft_128gpu_h100_bf16_config() -> PretrainConfigContainer:
     cfg.optimizer.weight_decay = 0.033  # Bridge's effective constant scheduler weight decay.
     cfg.checkpoint.save_interval = 50
     cfg.ddp.average_in_collective = True
+    cfg.tokenizer.tokenizer_model = "meta-llama/Meta-Llama-3.1-405B"
+    cfg.forward_step = "megatron.training.forward_steps.llm_step:forward_step"
+    return cfg
+
+
+def llama32_1b_peft_1gpu_h100_bf16_config() -> PretrainConfigContainer:
+    """Return a LoRA fine-tuning config for Llama 3.2 1B.
+
+    Rank-32 adapters on every attention and MLP projection of the frozen base.
+
+    Recommended parallelism: TP=1, PP=1.
+    """
+    cfg = _sft_common()
+    cfg.model = AutoBridge.from_hf_pretrained("meta-llama/Llama-3.2-1B").get_model_config()
+    transformer = cfg.model.transformer
+    transformer.attention_backend = None
+    transformer.cross_entropy_loss_fusion = False
+    transformer.offload_modules = None
+    cfg.model.seq_length = 4096
+    cfg.model.peft = LoRAConfig()
+    cfg.mixed_precision = "bf16_mixed"
+    cfg.train.global_batch_size = 8
+    cfg.train.manual_gc = True
+    cfg.train.manual_gc_interval = 100
+    cfg.validation.eval_interval = 30
+    cfg.optimizer.lr = 1e-4
+    cfg.optimizer.weight_decay = 0.033  # Bridge's effective constant scheduler weight decay.
+    cfg.optimizer.use_distributed_optimizer = False
+    cfg.checkpoint.save_interval = 50
+    cfg.data.dataset.seq_length = 4096
+    cfg.data.dataset.offline_packing_specs.packed_sequence_size = 4096
+    cfg.tokenizer.tokenizer_model = "meta-llama/Llama-3.2-1B"
+    cfg.forward_step = "megatron.training.forward_steps.llm_step:forward_step"
+    return cfg
+
+
+def llama32_3b_peft_1gpu_h100_bf16_config() -> PretrainConfigContainer:
+    """Return a LoRA fine-tuning config for Llama 3.2 3B.
+
+    Rank-32 adapters on every attention and MLP projection of the frozen base.
+
+    Recommended parallelism: TP=1, PP=1.
+    """
+    cfg = _sft_common()
+    cfg.model = AutoBridge.from_hf_pretrained("meta-llama/Llama-3.2-3B").get_model_config()
+    transformer = cfg.model.transformer
+    transformer.attention_backend = None
+    transformer.cross_entropy_loss_fusion = False
+    transformer.offload_modules = None
+    cfg.model.seq_length = 4096
+    cfg.model.peft = LoRAConfig()
+    cfg.mixed_precision = "bf16_mixed"
+    cfg.train.global_batch_size = 8
+    cfg.train.manual_gc = True
+    cfg.train.manual_gc_interval = 100
+    cfg.validation.eval_interval = 30
+    cfg.optimizer.lr = 1e-4
+    cfg.optimizer.weight_decay = 0.033  # Bridge's effective constant scheduler weight decay.
+    cfg.optimizer.use_distributed_optimizer = False
+    cfg.checkpoint.save_interval = 50
+    cfg.data.dataset.seq_length = 4096
+    cfg.data.dataset.offline_packing_specs.packed_sequence_size = 4096
+    cfg.tokenizer.tokenizer_model = "meta-llama/Llama-3.2-3B"
+    cfg.forward_step = "megatron.training.forward_steps.llm_step:forward_step"
+    return cfg
+
+
+def llama3_8b_peft_1gpu_h100_bf16_config() -> PretrainConfigContainer:
+    """Return a LoRA fine-tuning config for Llama 3 8B.
+
+    Rank-8 adapters on every attention and MLP projection of the frozen base.
+
+    Recommended parallelism: TP=1, PP=1.
+    """
+    cfg = _sft_common()
+    cfg.model = AutoBridge.from_hf_pretrained("meta-llama/Meta-Llama-3-8B").get_model_config()
+    transformer = cfg.model.transformer
+    transformer.attention_backend = None
+    transformer.cross_entropy_loss_fusion = False
+    transformer.offload_modules = None
+    cfg.model.seq_length = 4096
+    cfg.model.peft = LoRAConfig(dim=8, alpha=16)
+    cfg.mixed_precision = "bf16_mixed"
+    cfg.train.global_batch_size = 8
+    cfg.train.manual_gc = True
+    cfg.train.manual_gc_interval = 100
+    cfg.validation.eval_interval = 30
+    cfg.optimizer.lr = 1e-4
+    cfg.optimizer.weight_decay = 0.033  # Bridge's effective constant scheduler weight decay.
+    cfg.optimizer.use_distributed_optimizer = False
+    cfg.checkpoint.save_interval = 50
+    cfg.data.dataset.seq_length = 4096
+    cfg.data.dataset.offline_packing_specs.packed_sequence_size = 4096
+    cfg.tokenizer.tokenizer_model = "meta-llama/Meta-Llama-3-8B"
+    cfg.forward_step = "megatron.training.forward_steps.llm_step:forward_step"
+    return cfg
+
+
+def llama31_8b_peft_1gpu_h100_bf16_config() -> PretrainConfigContainer:
+    """Return a LoRA fine-tuning config for Llama 3.1 8B.
+
+    Rank-8 adapters on every attention and MLP projection of the frozen base.
+
+    Recommended parallelism: TP=1, PP=1.
+    """
+    cfg = _sft_common()
+    cfg.model = AutoBridge.from_hf_pretrained("meta-llama/Meta-Llama-3.1-8B").get_model_config()
+    transformer = cfg.model.transformer
+    transformer.attention_backend = None
+    transformer.cross_entropy_loss_fusion = False
+    transformer.offload_modules = None
+    cfg.model.seq_length = 4096
+    cfg.model.peft = LoRAConfig(dim=8, alpha=16)
+    cfg.mixed_precision = "bf16_mixed"
+    cfg.train.global_batch_size = 8
+    cfg.train.manual_gc = True
+    cfg.train.manual_gc_interval = 100
+    cfg.validation.eval_interval = 30
+    cfg.optimizer.lr = 1e-4
+    cfg.optimizer.weight_decay = 0.033  # Bridge's effective constant scheduler weight decay.
+    cfg.optimizer.use_distributed_optimizer = False
+    cfg.checkpoint.save_interval = 50
+    cfg.data.dataset.seq_length = 4096
+    cfg.data.dataset.offline_packing_specs.packed_sequence_size = 4096
+    cfg.tokenizer.tokenizer_model = "meta-llama/Meta-Llama-3.1-8B"
+    cfg.forward_step = "megatron.training.forward_steps.llm_step:forward_step"
+    return cfg
+
+
+def llama3_70b_peft_8gpu_h100_bf16_config() -> PretrainConfigContainer:
+    """Return a LoRA fine-tuning config for Llama 3 70B.
+
+    Rank-16 adapters on every attention and MLP projection of the frozen base.
+
+    Recommended parallelism: TP=8, PP=1.
+    """
+    cfg = _sft_common()
+    cfg.model = AutoBridge.from_hf_pretrained("meta-llama/Meta-Llama-3-70B").get_model_config()
+    transformer = cfg.model.transformer
+    transformer.tensor_model_parallel_size = 8
+    transformer.attention_backend = None
+    transformer.cross_entropy_loss_fusion = False
+    transformer.offload_modules = None
+    cfg.model.seq_length = 4096
+    cfg.model.peft = LoRAConfig(dim=16, alpha=32)
+    cfg.mixed_precision = "bf16_mixed"
+    cfg.train.global_batch_size = 8
+    cfg.train.manual_gc = True
+    cfg.train.manual_gc_interval = 100
+    cfg.validation.eval_interval = 30
+    cfg.optimizer.lr = 1e-4
+    cfg.optimizer.weight_decay = 0.033  # Bridge's effective constant scheduler weight decay.
+    cfg.optimizer.use_distributed_optimizer = False
+    cfg.checkpoint.save_interval = 50
+    cfg.data.dataset.seq_length = 4096
+    cfg.data.dataset.offline_packing_specs.packed_sequence_size = 4096
+    cfg.tokenizer.tokenizer_model = "meta-llama/Meta-Llama-3-70B"
+    cfg.forward_step = "megatron.training.forward_steps.llm_step:forward_step"
+    return cfg
+
+
+def llama31_70b_peft_8gpu_h100_bf16_config() -> PretrainConfigContainer:
+    """Return a LoRA fine-tuning config for Llama 3.1 70B.
+
+    Rank-16 adapters on every attention and MLP projection of the frozen base.
+
+    Recommended parallelism: TP=8, PP=1.
+    """
+    cfg = _sft_common()
+    cfg.model = AutoBridge.from_hf_pretrained("meta-llama/Meta-Llama-3.1-70B").get_model_config()
+    transformer = cfg.model.transformer
+    transformer.tensor_model_parallel_size = 8
+    transformer.attention_backend = None
+    transformer.cross_entropy_loss_fusion = False
+    transformer.offload_modules = None
+    cfg.model.seq_length = 4096
+    cfg.model.peft = LoRAConfig(dim=16, alpha=32)
+    cfg.mixed_precision = "bf16_mixed"
+    cfg.train.global_batch_size = 8
+    cfg.train.manual_gc = True
+    cfg.train.manual_gc_interval = 100
+    cfg.validation.eval_interval = 30
+    cfg.optimizer.lr = 1e-4
+    cfg.optimizer.weight_decay = 0.033  # Bridge's effective constant scheduler weight decay.
+    cfg.optimizer.use_distributed_optimizer = False
+    cfg.checkpoint.save_interval = 50
+    cfg.data.dataset.seq_length = 4096
+    cfg.data.dataset.offline_packing_specs.packed_sequence_size = 4096
+    cfg.tokenizer.tokenizer_model = "meta-llama/Meta-Llama-3.1-70B"
+    cfg.forward_step = "megatron.training.forward_steps.llm_step:forward_step"
+    return cfg
+
+
+def llama31_405b_peft_32gpu_h100_bf16_config() -> PretrainConfigContainer:
+    """Return a LoRA fine-tuning config for Llama 3.1 405B.
+
+    Rank-16 adapters on the attention QKV projections of the frozen base.
+
+    Recommended parallelism: TP=4, PP=8, VPP=8, SP=True.
+    """
+    cfg = _sft_common()
+    cfg.model = AutoBridge.from_hf_pretrained("meta-llama/Meta-Llama-3.1-405B").get_model_config()
+    transformer = cfg.model.transformer
+    transformer.tensor_model_parallel_size = 4
+    transformer.pipeline_model_parallel_size = 8
+    transformer.virtual_pipeline_model_parallel_size = 8
+    transformer.sequence_parallel = True
+    transformer.account_for_embedding_in_pipeline_split = True
+    transformer.account_for_loss_in_pipeline_split = True
+    # Bridge's communication-overlap settings at this layout: no tensor-parallel overlap, and
+    # pipeline sends and receives overlapped with compute across the interleaved stages.
+    transformer.overlap_p2p_comm = True
+    transformer.batch_p2p_comm = False
+    transformer.attention_backend = None
+    transformer.cross_entropy_loss_fusion = False
+    transformer.offload_modules = None
+    cfg.model.seq_length = 2048
+    cfg.model.peft = LoRAConfig(target_modules=["linear_qkv"], dim=16, alpha=32)
+    # The preset applies at finalize and owns the DDP gradient-reduction dtype.
+    cfg.mixed_precision = bf16_mixed()
+    cfg.mixed_precision.grad_reduce_in_fp32 = False
+    cfg.train.global_batch_size = 32
+    cfg.train.manual_gc = True
+    cfg.train.manual_gc_interval = 100
+    cfg.validation.eval_interval = 30
+    cfg.optimizer.lr = 1e-4
+    cfg.optimizer.weight_decay = 0.033  # Bridge's effective constant scheduler weight decay.
+    cfg.optimizer.use_distributed_optimizer = False
+    cfg.checkpoint.save_interval = 50
     cfg.tokenizer.tokenizer_model = "meta-llama/Meta-Llama-3.1-405B"
     cfg.forward_step = "megatron.training.forward_steps.llm_step:forward_step"
     return cfg

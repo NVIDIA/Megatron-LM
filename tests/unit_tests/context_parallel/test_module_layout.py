@@ -18,6 +18,7 @@ from megatron.core.models.common.embeddings.rotary_pos_embedding import RotaryEm
 from megatron.core.models.hybrid.hybrid_block import HybridStack
 from megatron.core.packed_seq_params import PackedSeqParams
 from megatron.core.ssm.gated_delta_product import GatedDeltaProductMixer
+from megatron.core.transformer.layer_interface import AuxInputs
 from megatron.core.transformer.module import TwoStageAttentionLayer
 from megatron.core.transformer.multi_token_prediction import MultiTokenPredictionBlock
 from megatron.core.transformer.transformer_config import TransformerConfig
@@ -105,6 +106,9 @@ class _Attention(torch.nn.Module, TwoStageAttentionLayer):
     def __init__(self):
         super().__init__()
         self.seen = []
+
+    def _call_with_aux_inputs(self, forward, hidden_states, aux_inputs):
+        return forward(hidden_states, packed_seq_params=aux_inputs.packed_seq_params)
 
     def forward(self, x, **kwargs):
         self.seen.append((x.detach().clone(), kwargs["packed_seq_params"]))
@@ -292,25 +296,26 @@ def test_metadata_only_mtp_checks_the_actual_source_layout(
     )
     hidden_states = torch.arange(8.0).reshape(4, 1, 2)
     params = None if tag is None else PackedSeqParams(qkv_format="thd", cp_partition_mode=tag)
+    ids = torch.arange(4).reshape(1, 4)
+    layer_inputs = AuxInputs(packed_seq_params=params)
     kwargs = dict(
-        input_ids=torch.arange(4).reshape(1, 4),
-        position_ids=torch.arange(4).reshape(1, 4),
         hidden_states=hidden_states,
-        decoder_input=None,
-        mhc_multistream=None,
+        input_ids=ids,
+        position_ids=ids,
+        layer_inputs=layer_inputs,
         labels=None,
         loss_mask=None,
-        mtp_input_mask=None,
-        packed_seq_params=params,
         cp_batch=None,
     )
     if needs_batch:
         with pytest.raises(ValueError, match="cp_batch is required"):
-            MultiTokenPredictionBlock.prepare_cp_layout(block, **kwargs)
+            MultiTokenPredictionBlock.prepare_inputs(block, **kwargs)
     else:
-        result = MultiTokenPredictionBlock.prepare_cp_layout(block, **kwargs)
-        assert result.hidden_states is hidden_states
-        assert result.packed_seq_params is params
+        output, inputs, mtp_kwargs, _ = MultiTokenPredictionBlock.prepare_inputs(block, **kwargs)
+        assert output is hidden_states
+        assert inputs is layer_inputs
+        assert mtp_kwargs["input_ids"] is ids
+        assert mtp_kwargs["position_ids"] is ids
 
 
 @pytest.mark.parametrize("graph", ["local", "transformer_engine", "full_iteration"])

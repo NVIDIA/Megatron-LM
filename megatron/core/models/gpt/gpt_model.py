@@ -15,7 +15,7 @@ from megatron.core.config_logger import has_config_logger_enabled, log_config_to
 from megatron.core.context_parallel import ContextParallelBatch
 from megatron.core.dist_checkpointing.mapping import ShardedStateDict
 from megatron.core.extensions.transformer_engine import TELMHeadColumnParallelLinear
-from megatron.core.fp8_utils import get_fp8_recipe, is_mxfp8_output_proj_active
+from megatron.core.fp8_utils import get_fp8_recipe, is_mxfp8_output_proj_active  # noqa: TID251
 from megatron.core.inference.contexts import BaseInferenceContext
 from megatron.core.inference.utils import InferenceMode
 from megatron.core.models.common.embeddings import YarnRotaryEmbedding
@@ -34,6 +34,7 @@ from megatron.core.quantization.utils import get_quant_config_or_none
 from megatron.core.tensor_observation import observe_tensor
 from megatron.core.tensor_parallel import gather_from_sequence_parallel_region
 from megatron.core.transformer.enums import InferenceCudaGraphScope, ModelType
+from megatron.core.transformer.layer_interface import AuxInputs, RotaryInputs
 from megatron.core.transformer.module import GraphableMegatronModule
 from megatron.core.transformer.moe.paged_stash import paged_stash_init_chunk_handler
 from megatron.core.transformer.multi_token_prediction import (
@@ -327,7 +328,7 @@ class GPTModel(LanguageModule, GraphableMegatronModule):
             post_process=self.post_process,
             pg_collection=self.pg_collection,
             vp_stage=vp_stage,
-            name="decoder" if self.config.quant_recipe is not None else None,
+            name="decoder",
         )
         if hasattr(self, 'cudagraph_manager') and hasattr(self.decoder, 'cudagraph_manager'):
             del self.decoder.cudagraph_manager
@@ -413,9 +414,13 @@ class GPTModel(LanguageModule, GraphableMegatronModule):
             log_config_to_disk(
                 self.config, self.state_dict(), prefix=f'{type(self).__name__}_init_ckpt'
             )
-        for name, module in self.named_modules():
+        for module_path, module in self.named_modules():
             if hasattr(module, 'finish_init'):
-                quant_config = get_quant_config_or_none(name, self.config.quant_recipe)
+                # Prefer the global name the module was built with: on later pipeline stages
+                # named_modules() restarts layer numbering, which would replace the recipe
+                # chosen when the weights were allocated.
+                quant_name = getattr(module, 'quant_module_name', None) or module_path
+                quant_config = get_quant_config_or_none(quant_name, self.config.quant_recipe)
                 module.finish_init(quant_config)
 
     def set_input_tensor(self, input_tensor: Tensor) -> None:
@@ -852,21 +857,25 @@ class GPTModel(LanguageModule, GraphableMegatronModule):
         if self.share_embeddings_and_output_weights:
             output_weight = self.shared_embedding_or_output_weight()
         if mtp_in_postprocess and not (in_inference_mode or is_spec_decode):
-            hidden_states = self.mtp(
-                input_ids=input_ids,
-                position_ids=position_ids,
-                hidden_states=hidden_states,
+            # Transitional glue for GPTModel's flat decoder inputs. HybridModel already
+            # has a bundle to pass to MTP, but GPTModel must build one here.
+            # MTP predicts from shifted tokens without the decoder's KV cache,
+            # so we can omit the decoder's inference parameters.
+            layer_inputs = AuxInputs(
                 attention_mask=attention_mask,
-                inference_params=None,  # MTP layers don't use KV cache
-                rotary_pos_emb=rotary_pos_emb,
-                rotary_pos_cos=rotary_pos_cos,
-                rotary_pos_sin=rotary_pos_sin,
+                rotary=RotaryInputs(pos_emb=rotary_pos_emb, cos=rotary_pos_cos, sin=rotary_pos_sin),
                 packed_seq_params=packed_seq_params,
                 sequence_len_offset=sequence_len_offset,
                 padding_mask=padding_mask,
+                **(extra_block_kwargs or {}),
+            )
+            hidden_states = self.mtp(
+                hidden_states,
+                layer_inputs,
+                input_ids=input_ids,
+                position_ids=position_ids,
                 embedding=self.embedding,
                 mtp_input_mask=mtp_input_mask,
-                **(extra_block_kwargs or {}),
             )
 
         if not self.post_process:

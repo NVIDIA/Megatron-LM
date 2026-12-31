@@ -15,6 +15,7 @@ from megatron.core.enums import Fp8Recipe
 from megatron.core.models.hybrid.hybrid_layer_allocation import Symbols
 from megatron.core.packed_seq_params import PackedSeqParams
 from megatron.core.ssm.mamba_mixer import MambaMixer
+from megatron.core.transformer.layer_interface import AuxInputs
 from megatron.core.transformer.moe.moe_layer import MoELayer
 from megatron.core.transformer.transformer_config import TransformerConfig
 from megatron.core.transformer.transformer_layer import TransformerLayer
@@ -76,11 +77,7 @@ def _moe_layer(config, *, shared=False):
 
 def _chunk_state():
     return SimpleNamespace(
-        model=SimpleNamespace(decoder=SimpleNamespace(final_norm=None)),
-        padding_mask=None,
-        attention_mask=None,
-        rotary_pos_emb=None,
-        packed_seq_params=None,
+        model=SimpleNamespace(decoder=SimpleNamespace(final_norm=None)), aux_inputs=AuxInputs()
     )
 
 
@@ -200,8 +197,7 @@ def test_group_uses_physical_quantization_and_delayed_wgrad_configs(monkeypatch)
         visits.append((config, layer_index))
         yield
 
-    monkeypatch.setattr(hybrid_callables, "get_fp8_context", record_context)
-    monkeypatch.setattr(hybrid_callables, "get_fp4_context", record_context)
+    monkeypatch.setattr(hybrid_callables, "get_quantization_context", record_context)
     attention = SimpleNamespace(
         config=_config(
             Symbols.ATTENTION, fp8="e4m3", fp8_recipe=Fp8Recipe.tensorwise, delay_wgrad_compute=True
@@ -228,6 +224,34 @@ def test_group_uses_physical_quantization_and_delayed_wgrad_configs(monkeypatch)
     torch.testing.assert_close(group.forward[2](node, hidden), (x + 1) * 3)
     assert visits == [(attention.config, 3), (mlp.config, 4)]
     assert group.backward_dw == {"pre_dispatch_computation": [attention.backward_dw_wrapper]}
+
+
+@pytest.mark.parametrize(
+    "quant_kwargs,entered",
+    [
+        pytest.param(dict(fp8="e4m3", fp8_recipe=Fp8Recipe.tensorwise), True, id="fp8"),
+        pytest.param(dict(fp4="e2m1"), True, id="fp4"),
+        pytest.param(dict(custom_recipe="package.module.factory"), True, id="custom"),
+        # Delayed FP8 is entered once around the whole schedule, not per layer.
+        pytest.param(dict(fp8="e4m3", fp8_recipe=Fp8Recipe.delayed), False, id="fp8-delayed"),
+        pytest.param({}, False, id="bf16"),
+    ],
+)
+def test_inner_quant_context_enters_every_per_layer_recipe(monkeypatch, quant_kwargs, entered):
+    """Custom recipes enter each physical layer's context, like FP8, FP4 and TransformerLayer."""
+    calls = []
+
+    def record_context(config, layer_index):
+        calls.append((config, layer_index))
+        return nullcontext()
+
+    monkeypatch.setattr(hybrid_callables, "get_quantization_context", record_context)
+    layer = SimpleNamespace(config=_config(**quant_kwargs), layer_number=3)
+
+    with hybrid_callables._get_inner_quant_context(layer):
+        pass
+
+    assert calls == ([(layer.config, 2)] if entered else [])
 
 
 @pytest.mark.parametrize("delay_wgrad_compute", [False, True])
@@ -334,16 +358,16 @@ def test_moe_routing_receives_the_batch_first_padding_mask():
         chunk_state=_chunk_state(),
         detach=lambda tensor: tensor.detach(),
     )
-    node.chunk_state.padding_mask = padding_mask
     # Unpacked batch: no tokens_per_sample, so nothing is unflattened.
-    node.chunk_state.packed_seq_params = PackedSeqParams()
+    packed = PackedSeqParams()
+    node.chunk_state.aux_inputs = AuxInputs(padding_mask=padding_mask, packed_seq_params=packed)
 
     hybrid_callables._run_moe_preprocess(layer, node, torch.ones(3, 2, 1))
 
     assert received["route"] is padding_mask
-    assert received["packed_seq_params"] is node.chunk_state.packed_seq_params
+    assert received["packed_seq_params"] is packed
     assert received["preprocess"] is padding_mask
-    assert received["preprocess_packed_seq_params"] is node.chunk_state.packed_seq_params
+    assert received["preprocess_packed_seq_params"] is packed
 
 
 def test_moe_slots_unflatten_packed_microbatches_like_the_eager_path(cpu_streams):
@@ -386,8 +410,10 @@ def test_moe_slots_unflatten_packed_microbatches_like_the_eager_path(cpu_streams
         is_mtp=False,
         is_last_layer=False,
     )
-    node.chunk_state.packed_seq_params = PackedSeqParams(tokens_per_sample=seq_len)
-    node.chunk_state.padding_mask = torch.tensor([[False, False, False, False, True, True]])
+    node.chunk_state.aux_inputs = AuxInputs(
+        packed_seq_params=PackedSeqParams(tokens_per_sample=seq_len),
+        padding_mask=torch.tensor([[False, False, False, False, True, True]]),
+    )
     # Sample 0's tokens, then sample 1's, as inter-document masking flattens them.
     hidden_states = torch.arange(mbs * seq_len * hidden, dtype=torch.float32).view(
         mbs * seq_len, 1, hidden

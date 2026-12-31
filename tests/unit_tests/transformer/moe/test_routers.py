@@ -21,6 +21,7 @@ from megatron.core.models.hybrid.shortcut_block import ShortcutMoEBlock
 from megatron.core.packed_seq_params import PackedSeqParams
 from megatron.core.process_groups_config import ProcessGroupCollection
 from megatron.core.tensor_observation import capture_tensor_observations
+from megatron.core.transformer.layer_interface import AuxInputs
 from megatron.core.transformer.module import Float16Module
 from megatron.core.transformer.moe.moe_layer import MoELayer, MoESubmodules
 from megatron.core.transformer.moe.moe_logging import MoEMetricsTracker, get_moe_metrics_tracker
@@ -328,7 +329,9 @@ def test_shortcut_router_receives_runtime_cp():
             mlp=mlp, _maybe_unflatten_for_moe=Mock(return_value=(hidden, padding_mask, None, None))
         ),
     )
-    ShortcutMoEBlock._moe_router_preprocess(block, hidden, padding_mask, packed)
+    ShortcutMoEBlock._moe_router_preprocess(
+        block, hidden, AuxInputs(padding_mask=padding_mask, packed_seq_params=packed)
+    )
     mlp.route.assert_called_once_with(hidden, padding_mask, packed_seq_params=packed)
 
 
@@ -2227,6 +2230,38 @@ class TestHashRouting:
     def teardown_method(self, method):
         Utils.destroy_model_parallel()
         RouterReplay.clear_global_router_replay_instances()
+
+    @pytest.mark.internal
+    @pytest.mark.skipif(
+        not torch.cuda.is_available() or not HAVE_DENSE_ROUTER_FUSION,
+        reason="TE dense fused router output is not available",
+    )
+    @pytest.mark.parametrize("num_hash_layers", [0, 1], ids=["learned", "hash"])
+    def test_te_megakernel_compact_routes(self, num_hash_layers):
+        """TE consumes the same routes and gradients as all-to-all, including aux loss."""
+        config = _hash_routing_config(
+            moe_num_hash_layers=num_hash_layers,
+            moe_router_fusion=True,
+            moe_aux_loss_coeff=0.01,
+            moe_flex_dispatcher_backend="hybridep",
+        )
+        router = _make_hash_router(config, layer_number=1).cuda()
+        logits = torch.randn(4, 2, config.num_moe_experts, device="cuda", requires_grad=True)
+        input_ids = torch.arange(8, device="cuda").reshape(2, 4)
+        full_probs, mask = router.routing(logits, input_ids=input_ids)
+
+        config.moe_megakernel_backend = "te"
+        probs, indices = router.routing(logits, input_ids=input_ids)
+        assert indices.dtype == torch.int64
+        assert indices.shape == probs.shape == (8, config.moe_router_topk)
+        assert torch.equal(torch.zeros_like(mask).scatter_(1, indices, True), mask)
+        expected = full_probs.gather(1, indices)
+        torch.testing.assert_close(probs, expected)
+        grad = torch.randn_like(probs)
+        torch.testing.assert_close(
+            torch.autograd.grad(probs, logits, grad)[0],
+            torch.autograd.grad(expected, logits, grad)[0],
+        )
 
     @pytest.mark.internal
     @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA not available")
