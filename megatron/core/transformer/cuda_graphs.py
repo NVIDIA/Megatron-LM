@@ -77,11 +77,11 @@ except ImportError:
 
 if HAVE_GTP:
     from megatron.core.tensor_parallel.gtp_api import (
-        GTP_CONFIG,
         get_rs_stream,
+        inflight_wgrad_reduce_scatter_weights,
         initialize_graph_wgrad_rings,
         is_graphed_chain,
-        preserve_gtp_prefetch_state,
+        preserve_graphed_gather_state,
         set_cuda_graph_mempool,
         track_gtp_capture_comms,
         wait_async_comms,
@@ -91,10 +91,10 @@ else:
     # possibly-used-before-assignment; every use site is guarded by HAVE_GTP /
     # gtp_remat at runtime.
     is_graphed_chain = None
-    GTP_CONFIG = None
+    preserve_graphed_gather_state = None
     get_rs_stream = None
+    inflight_wgrad_reduce_scatter_weights = None
     initialize_graph_wgrad_rings = None
-    preserve_gtp_prefetch_state = None
     set_cuda_graph_mempool = None
     track_gtp_capture_comms = None
     wait_async_comms = None
@@ -586,16 +586,12 @@ def _backup_grads_before_capture(runner, parameters=None):
             backup[id(p)] = (p, mg.clone())
 
     if runner.gtp_remat:
-        # GTP only: also protect the cross-graph next_w the cascade accumulates into.
-        for p in parameters:
-            nw = getattr(p, "next_w", None) if getattr(p, "is_gtp_weight_remat", False) else None
-            if nw is None:
-                continue
-            shards = nw.weight_list if getattr(nw, "is_routed_expert", False) else [nw]
-            for w in shards or []:
-                mg = getattr(w, "main_grad", None)
-                if mg is not None and id(w) not in backup:
-                    backup[id(w)] = (w, mg.clone())
+        # GTP only: also protect the weights whose reduce-scatter is still in flight. The eager
+        # warmup backward drains them (lag-1 cascade), adding the stale result into their main_grad.
+        for w in inflight_wgrad_reduce_scatter_weights():
+            mg = getattr(w, "main_grad", None)
+            if mg is not None and id(w) not in backup:
+                backup[id(w)] = (w, mg.clone())
     return backup
 
 
@@ -785,8 +781,6 @@ class _CudagraphGlobalRecord:
 
         gtp_active = any(r[0].gtp_remat for r in cls.cudagraph_record)
         if gtp_active:
-            # GTP buffer reuse during capture trips the param-state debug asserts; disable them.
-            GTP_CONFIG.check_param_states = False
             initialize_graph_wgrad_rings()
 
         # Recording/warmup can keep AccumulateGrad nodes alive on the default stream.
@@ -1555,13 +1549,16 @@ class _CudaGraphRunner(torch.nn.Module):
             # CheckpointWithoutOutput, making parameters hidden by its nested backward reachable
             # from that output's autograd graph. Force this pass even when configured warmup is 0.
             num_warmup_steps = max(self.num_warmup_steps, int(self.needs_recompute_param_discovery))
-            for _ in range(num_warmup_steps):
-                preserve_prefetch_context = (
-                    preserve_gtp_prefetch_state(self.base_module.parameters())
-                    if self.gtp_remat
-                    else nullcontext()
-                )
-                with preserve_prefetch_context:
+            # Warmup runs eagerly between captures and can change what the graphed chains' gather
+            # buffers hold (e.g. a BF16 weight's warmup backward replaces the forward prefetch an
+            # earlier capture issued). Restore it, so this capture reads the prefetches replay
+            # provides. Captures need nothing restored: a graphed chain always issues its
+            # prefetches and never marks one read.
+            preserve_gather_state = (
+                preserve_graphed_gather_state() if self.gtp_remat else nullcontext()
+            )
+            with preserve_gather_state:
+                for _ in range(num_warmup_steps):
                     with self.get_quantization_context():
 
                         def clone_ten(ten):
@@ -1597,14 +1594,7 @@ class _CudaGraphRunner(torch.nn.Module):
                         self._wait_side_streams(warmup_rs_streams)
             _set_warmup_end()
 
-        # Validation's actual capture must also preserve GTP handoff flags; the context
-        # above only protects warmup. Inference leaves preserve_model_state disabled.
-        preserve_prefetch_context = (
-            preserve_gtp_prefetch_state(self.base_module.parameters())
-            if preserve_model_state and self.gtp_remat and not self.grad_enabled
-            else nullcontext()
-        )
-        with grad_context, preserve_prefetch_context:
+        with grad_context:
             with self.get_quantization_context():
                 torch.cuda.synchronize()
                 # Register default CUDA generators ourselves (fixed in-place to have normal tensors)
@@ -1643,11 +1633,10 @@ class _CudaGraphRunner(torch.nn.Module):
                         self.fwd_completion_event.record()
 
                     if self.gtp_remat:
-                        # Forward only issues AG prefetches. Drain the operations directly.
-                        captured_params, captured_ag_streams, _ = (
-                            capture_comms.get_comms_for_chains(is_graphed_chain)
+                        # Forward only issues AG prefetches: join their streams.
+                        _, captured_ag_streams, _ = capture_comms.get_comms_for_chains(
+                            is_graphed_chain
                         )
-                        wait_async_comms(graphed_only=True, skip_rs=True, params=captured_params)
                         self._wait_side_streams(captured_ag_streams)
 
                 if self.gtp_remat:
@@ -1811,8 +1800,7 @@ class _CudaGraphRunner(torch.nn.Module):
                 captured_params, captured_ag_streams, captured_rs_streams = (
                     capture_comms.get_comms_for_chains(is_graphed_chain)
                 )
-                # Phase 1: drain AG
-                wait_async_comms(graphed_only=True, skip_rs=True, params=captured_params)
+                # Phase 1: join the AG streams
                 self._wait_side_streams(captured_ag_streams)
 
                 # Release the next runner after AG drain but before RS drain.

@@ -29,7 +29,10 @@ from megatron.core.tensor_parallel.gtp_api import HAVE_GTP
 if not HAVE_GTP:
     pytest.skip("GTP requires TransformerEngine >= 2.19", allow_module_level=True)
 
-from megatron.core.tensor_parallel.generalized_tensor_parallelism import GTPShardedParam
+from megatron.core.tensor_parallel.generalized_tensor_parallelism import (
+    GTPShardedParam,
+    reset_gtp_state,
+)
 from tests.unit_tests.generalized_tensor_parallel.gtp_test_utils import (  # noqa: F401
     _run_distributed,
     _torchrun_dist_init,
@@ -251,8 +254,10 @@ def _worker_shared_weight_grads(
     prefetch plans, so the third runs planned. Holding the sharding identical on both sides also
     keeps every DP/GTP grad-scaling subtlety out of the comparison.
 
-    The planned iteration must also leave no on-demand all-gather but the embedding's, whose
-    shard is only final right before the iteration.
+    The planned iteration must also leave no on-demand all-gather but the embedding's. Its first
+    use is gathered by the iteration-start prefetch, but in the MoE model its gather buffer is
+    shared with an attention projection of the same shape, read right before MTP re-reads the
+    embedding.
     """
     from megatron.core import parallel_state as ps
     from megatron.core.tensor_parallel.generalized_tensor_parallelism import GTP_CONFIG
@@ -260,13 +265,13 @@ def _worker_shared_weight_grads(
     from megatron.core.tensor_parallel.random import model_parallel_cuda_manual_seed
 
     P = GTPShardedParam
-    o_ondemand = P._all_gather_weight_on_demand
+    o_gather = P._gather_into
     on_demand = set()
 
-    def ondemand(self, fwd, recompute=False, recompute_prev=None):
-        if not recompute:
-            on_demand.add(f"{self._debug_name}.{'fwd' if fwd else 'bwd'}")
-        return o_ondemand(self, fwd, recompute, recompute_prev)
+    def gather(self, buffer, kind, *, prefetch, nvtx_label=None):
+        if not prefetch and kind != "recompute":
+            on_demand.add(f"{self._debug_name}.{kind}")
+        return o_gather(self, buffer, kind, prefetch=prefetch, nvtx_label=nvtx_label)
 
     saved = (GTP_CONFIG.pad_for_alignment, GTP_CONFIG.weight_prefetch, GTP_CONFIG.async_reduction)
     grads, losses = {}, {}
@@ -274,7 +279,7 @@ def _worker_shared_weight_grads(
         # pad_for_alignment=0 keeps each shard exactly 1/gtp of the full weight, so the
         # all-gather in _gathered_main_grads reconstructs the unsharded gradient directly.
         GTP_CONFIG.pad_for_alignment = 0
-        P._all_gather_weight_on_demand = ondemand
+        P._gather_into = gather
         for phase, overlap in (("sync_ref", False), ("overlap", True)):
             GTP_CONFIG.weight_prefetch = GTP_CONFIG.async_reduction = overlap
             ps.destroy_model_parallel()
@@ -311,11 +316,9 @@ def _worker_shared_weight_grads(
 
             del model
             ps.destroy_model_parallel()
-            GTPShardedParam._chain_state.clear()
-            GTPShardedParam._recompute_chain_state.clear()
-            GTPShardedParam._link_tables_flushed = False
+            reset_gtp_state()
     finally:
-        P._all_gather_weight_on_demand = o_ondemand
+        P._gather_into = o_gather
         GTP_CONFIG.pad_for_alignment, GTP_CONFIG.weight_prefetch, GTP_CONFIG.async_reduction = saved
 
     ref, test = grads["sync_ref"], grads["overlap"]
@@ -327,12 +330,12 @@ def _worker_shared_weight_grads(
         f"more than once per forward had a gather read stale, or one of its wgrad "
         f"reduce-scatters dropped or overwritten."
     )
-    # The cold start fires once per iteration: a later microbatch's first expert gather per list
-    # finds its buffer busy until the previous use on that list, so it is gathered on demand.
+    # The iteration start fires once per iteration: a later microbatch's first expert gather per
+    # chain finds its buffer busy until the previous use on that chain, so it is gathered on demand.
     later_microbatch = {
         n for n in on_demand if microbatches > 1 and "decoder.layers.0.mlp.experts" in n
     }
-    assert on_demand - later_microbatch == {"embedding.word_embeddings.weight.fwd"}, sorted(
+    assert on_demand - later_microbatch <= {"embedding.word_embeddings.weight.fwd"}, sorted(
         on_demand
     )
 
@@ -438,9 +441,7 @@ def _worker_wgrad_accum_matches_per_backward_rs(
             if symm:
                 # The pool outlives the process group; the next phase reuses the name.
                 deregister_and_clear_gtp_symm_pools()
-            GTPShardedParam._chain_state = {}
-            GTPShardedParam._recompute_chain_state = {}
-            GTPShardedParam._link_tables_flushed = False
+            reset_gtp_state()
     finally:
         GTPShardedParam._reduce_scatter = orig_rs
         GTP_CONFIG.pad_for_alignment = saved_pad
@@ -543,9 +544,7 @@ def _worker_runs_end_to_end(rank, world_size, port, repeated_layer=False, moe=Fa
 
         del model
         ps.destroy_model_parallel()
-        GTPShardedParam._chain_state.clear()
-        GTPShardedParam._recompute_chain_state.clear()
-        GTPShardedParam._link_tables_flushed = False
+        reset_gtp_state()
     finally:
         GTP_CONFIG.pad_for_alignment = saved_pad
 
@@ -557,12 +556,11 @@ def _worker_repeated_consume_reads_current_weight(
 
     MTP consumes the shared weights once per prediction head and replays the MTP block once per
     depth, while the chain neighbours run once. A consume that read whatever the shared buffer
-    last held would keep the loss finite and merely wrong -- silently. So every consume served
-    without a gather of its own (a prefetch, or a gather still resident in its buffer) is
-    compared with a fresh all-gather of the weight's current shard, over the default-plan, the
-    recording and the first planned iteration, with the shards changed in between like a step.
-
-    Does not cover the recompute chain (separate ``_recompute_*`` slots).
+    last held would keep the loss finite and merely wrong -- silently. So every consume is
+    compared with a fresh all-gather of the weight's current shard, over the first-use-order,
+    the recording and the first planned iteration, with the shards changed in between like a
+    step; the ones served without a gather of their own (a prefetch, or a gather still resident
+    in the buffer) are counted.
     """
     from collections import defaultdict
 
@@ -572,24 +570,31 @@ def _worker_repeated_consume_reads_current_weight(
     from megatron.core.tensor_parallel.random import model_parallel_cuda_manual_seed
 
     P = GTPShardedParam
-    o_get = P._get_prefetched_weight
-    served, violations = defaultdict(int), []
+    o_consume, o_gather = P._consume, P._gather_into
+    served, violations, gathered = defaultdict(int), [], []
 
-    def get_prefetched(self, fwd):
-        out = o_get(self, fwd)
+    def gather(self, buffer, kind, *, prefetch, nvtx_label=None):
+        if not prefetch:
+            gathered.append(self)
+        return o_gather(self, buffer, kind, prefetch=prefetch, nvtx_label=nvtx_label)
+
+    def consume(self, kind, nvtx_label=None):
+        gathered.clear()
+        out = o_consume(self, kind, nvtx_label)
         for w, got in zip(self._weights, out if self.is_routed_expert else [out]):
             shard = w.get_padded_shard().detach().contiguous()
             full = shard.new_empty((shard.shape[0] * w.group.size(), *shard.shape[1:]))
             dist.all_gather_into_tensor(full, shard, group=w.group)
             if not torch.equal(got, full[: got.shape[0]]):
-                violations.append(f"{w._debug_name} ({'fwd' if fwd else 'bwd'})")
-        served[(self._debug_name, bool(fwd))] += 1
+                violations.append(f"{w._debug_name} ({kind})")
+        if self not in gathered:
+            served[(self._debug_name, kind)] += 1
         return out
 
     saved_pad = GTP_CONFIG.pad_for_alignment
     try:
         GTP_CONFIG.pad_for_alignment = 0
-        P._get_prefetched_weight = get_prefetched
+        P._consume, P._gather_into = consume, gather
 
         ps.destroy_model_parallel()
         ps.initialize_model_parallel(
@@ -611,12 +616,10 @@ def _worker_repeated_consume_reads_current_weight(
         del model
     finally:
         # _run_distributed shares ONE process across tests: undo everything even on failure.
-        P._get_prefetched_weight = o_get
+        P._consume, P._gather_into = o_consume, o_gather
         GTP_CONFIG.pad_for_alignment = saved_pad
         ps.destroy_model_parallel()
-        GTPShardedParam._chain_state.clear()
-        GTPShardedParam._recompute_chain_state.clear()
-        GTPShardedParam._link_tables_flushed = False
+        reset_gtp_state()
 
     # Every rank asserts: the checks are rank-local, so rank 0 alone could miss a violation.
     assert any(n > 1 for n in served.values()), (
@@ -714,9 +717,7 @@ def _worker_ddp_grad_ready_counts(rank, world_size, port, repeated_layer=False, 
 
         del model, ddp
         ps.destroy_model_parallel()
-        GTPShardedParam._chain_state.clear()
-        GTPShardedParam._recompute_chain_state.clear()
-        GTPShardedParam._link_tables_flushed = False
+        reset_gtp_state()
     finally:
         pgb._ParamAndGradBucketGroup.register_grad_ready = orig_register
         GTP_CONFIG.pad_for_alignment = saved_pad

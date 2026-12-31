@@ -23,7 +23,10 @@ if not HAVE_GTP:
 
 from transformer_engine.pytorch import fp8_autocast
 
-from megatron.core.tensor_parallel.generalized_tensor_parallelism import GTPShardedParam
+from megatron.core.tensor_parallel.generalized_tensor_parallelism import (
+    GTPShardedParam,
+    reset_gtp_state,
+)
 from tests.unit_tests.generalized_tensor_parallel.gtp_test_utils import (  # noqa: F401  (autouse, module-scoped: initializes the dist PG); noqa: F401  (autouse)
     _assert_loss_trajectories_match,
     _restore_gtp_shards_and_init_main_grad,
@@ -119,7 +122,7 @@ def _worker_gtp_loss_correctness(rank, world_size, port):
                     p.grad.zero_()
 
     ps.destroy_model_parallel()
-    GTPShardedParam._chain_state.clear()
+    reset_gtp_state()
     FP8GlobalStateManager.reset()
 
     # ---- Phase 2: GTP_remat=4 (world = TP1 * GTP4 * CP1 * DP1) ----
@@ -169,7 +172,7 @@ def _worker_gtp_loss_correctness(rank, world_size, port):
 
     ps.destroy_model_parallel()
     ps.initialize_model_parallel()
-    GTPShardedParam._chain_state.clear()
+    reset_gtp_state()
 
     if rank == 0:
         _assert_loss_trajectories_match(baseline_losses, gtp_losses, STEPS)
