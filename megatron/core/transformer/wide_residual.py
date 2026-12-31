@@ -28,6 +28,7 @@ from megatron.core.fusions.wide_residual_shortcut.residual_replay import (
 )
 from megatron.core.inference.utils import InferenceMode
 from megatron.core.process_groups_config import ProcessGroupCollection
+from megatron.core.transformer.module import mark_keep_in_fp32
 from megatron.core.transformer.residual_connection import (
     ResidualBranchInput,
     ResidualBranchOutput,
@@ -72,8 +73,9 @@ def _active_vector(param: Tensor, length: int) -> Tensor:
 
 
 def _mark_residual_map_parameter(param: nn.Parameter, config: TransformerConfig) -> None:
-    """Attach optimizer and TP-gradient metadata to a replicated residual map."""
+    """Keep map logits in FP32 and attach optimizer and TP-gradient metadata."""
 
+    mark_keep_in_fp32(param)
     setattr(param, "is_residual_map_parameter", True)
     setattr(param, "use_muon", False)
     setattr(param, "sequence_parallel", config.sequence_parallel)
@@ -88,8 +90,9 @@ def _mark_replicated_tp_parameter(param: nn.Parameter, config: TransformerConfig
 
 
 def _mark_retention_parameter(param: nn.Parameter, config: TransformerConfig) -> None:
-    """Attach optimizer and TP-gradient metadata to a replicated retention parameter."""
+    """Keep retention logits in FP32 and attach optimizer and TP-gradient metadata."""
 
+    mark_keep_in_fp32(param)
     setattr(param, "is_wide_residual_retention_parameter", True)
     setattr(param, "sequence_parallel", config.sequence_parallel)
     _mark_replicated_tp_parameter(param, config)
