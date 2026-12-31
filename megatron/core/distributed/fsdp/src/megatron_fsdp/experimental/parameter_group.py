@@ -812,14 +812,14 @@ class FsdpParameterGroup:
         ``zero_grad(set_to_none=True)``; in-place zeroing only clears the attached views.
         """
         assert self.main_grad is not None
-        if not self.requires_inner_reduction:
+        partial_grad = self.partial_grad
+        # At finalization only the accumulator remains. Fused local accumulation
+        # aliases partial_grad to main_grad instead of allocating a separate input.
+        if partial_grad is None or partial_grad is self.main_grad:
             target = self._inner_reduced_grad
             if target is not self.main_grad:
                 self.main_grad.redistribute(target.placements, out=target)
             return
-
-        partial_grad = self.partial_grad
-        assert partial_grad is not None
 
         stale = self._main_grad_is_stale()
         if stale and partial_grad.dtype == self.main_grad.dtype:

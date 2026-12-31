@@ -575,9 +575,8 @@ class FsdpModule:
         """Finish deferred reductions after accumulating the last microbatch."""
         inner = self.context.inner_reduction_stream
         outer = self.context.outer_reduction_stream
-        if group.mesh.ndim > 1 and not group.requires_inner_reduction:
-            with torch.cuda.stream(inner):
-                group.reduce_inner_gradients()
+        with torch.cuda.stream(inner):
+            group.reduce_inner_gradients()
 
         if outer is not inner:
             outer.wait_stream(inner)
