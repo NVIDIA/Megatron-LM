@@ -1,5 +1,6 @@
 # Copyright (c) 2024, NVIDIA CORPORATION. All rights reserved.
 
+import importlib.util
 import logging
 import math
 import weakref
@@ -14,7 +15,13 @@ from ..optimizer.param_layout import FullParamLayout
 from ..process_groups_config import ProcessGroupCollection
 from ..transformer.cuda_graphs import is_graph_capturing
 from ..transformer.transformer_config import TransformerConfig
-from ..utils import PARAM_READY_CALLBACK_ATTR, is_torch_min_version, log_single_rank
+from ..utils import (
+    PARAM_READY_CALLBACK_ATTR,
+    get_te_version,
+    is_te_min_version,
+    is_torch_min_version,
+    log_single_rank,
+)
 
 try:
     from nemo.lens.helpers import trace_fn as _otel_trace_fn
@@ -28,6 +35,11 @@ from .param_and_grad_buffer import _ParamAndGradBuffer, group_params_for_buffers
 logger = logging.getLogger(__name__)
 
 _UNSET = object()
+
+# The first Transformer Engine version whose Linear, GroupedLinear, grouped GEMM and fused
+# grouped-MLP weight-gradient paths were verified to overwrite main_grad under
+# `overwrite_main_grad`, writing zeros for an expert group without tokens (main e50b4f74).
+SKIP_GRAD_ZERO_MIN_TE_VERSION = "3.1.0.dev0"
 
 
 class _BucketParamReadyCallback:
@@ -915,6 +927,15 @@ class DistributedDataParallel(_BaseDataParallel):
 
     def _overwrite_main_grad_config_unsupported(self) -> Optional[str]:
         """Why this model's configuration rules out `skip_grad_zero_single_microbatch`."""
+        if importlib.util.find_spec("transformer_engine") is not None and not is_te_min_version(
+            SKIP_GRAD_ZERO_MIN_TE_VERSION
+        ):
+            # Older grouped weight-gradient paths may accumulate into main_grad or leave an
+            # empty expert group's main_grad unwritten.
+            return (
+                f"Transformer Engine {get_te_version()} is older than "
+                f"{SKIP_GRAD_ZERO_MIN_TE_VERSION}"
+            )
         if self.ddp_config.reuse_grad_buf_for_mxfp8_param_ag:
             return "the grad buffer is reused for the MXFP8 parameter all-gather"
         if (

@@ -282,10 +282,12 @@ class DistributedDataParallelConfig:
        all-gather, delayed or deferred weight-gradient compute, weights shared through
        `zero_out_wgrad` or owned by several modules, GTP, MoonEP, the MoE megakernel, the MTP
        heads' early backward pass, the sequence packing scheduler, dynamic (hybrid) context
-       parallelism, pipeline parallelism and CUDA-graph implementations other than
-       `full_iteration`. A `full_iteration` graph replays the writes it captured, so switching
-       between overwriting and the zero fill (a new micro-batch count, or toggling this option)
-       after the capture raises until the graph is reset."""
+       parallelism, pipeline parallelism, CUDA-graph implementations other than
+       `full_iteration`, and Transformer Engine older than 3.1.0.dev0 (main e50b4f74 is the
+       first version whose grouped weight-gradient paths were verified to overwrite, empty
+       expert groups included). A `full_iteration` graph replays the writes it captured, so
+       switching between overwriting and the zero fill (a new micro-batch count, or toggling
+       this option) after the capture raises until the graph is reset."""
 
     megatron_fsdp_main_params_dtype: Optional[torch.dtype] = torch.float32
     """Data type for the main weight buffer utilized for distributed optimization

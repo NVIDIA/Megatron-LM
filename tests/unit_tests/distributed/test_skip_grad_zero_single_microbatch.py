@@ -14,6 +14,8 @@ import pytest
 import torch
 
 from megatron.core.distributed import DistributedDataParallel, DistributedDataParallelConfig
+from megatron.core.distributed import distributed_data_parallel as ddp_module
+from megatron.core.distributed.distributed_data_parallel import SKIP_GRAD_ZERO_MIN_TE_VERSION
 from megatron.core.models.gpt.gpt_layer_specs import get_gpt_layer_with_transformer_engine_spec
 from megatron.core.models.gpt.gpt_model import GPTModel
 from megatron.core.num_microbatches_calculator import (
@@ -174,7 +176,10 @@ def _assert_bitwise_equal(actual, expected):
         assert torch.equal(a.view(torch.int16), e.view(torch.int16))
 
 
-@pytest.mark.skipif(not is_te_min_version("2.14.0"), reason="needs Transformer Engine >= 2.14")
+@pytest.mark.skipif(
+    not is_te_min_version(SKIP_GRAD_ZERO_MIN_TE_VERSION),
+    reason=f"needs Transformer Engine >= {SKIP_GRAD_ZERO_MIN_TE_VERSION}",
+)
 class TestSkipGradZeroSingleMicrobatch:
 
     def setup_method(self, method):
@@ -408,6 +413,22 @@ class TestSkipGradZeroSingleMicrobatch:
             ddp.zero_grad_buffer()
             assert not ddp._overwrite_main_grad
             assert torch.count_nonzero(model.weight.main_grad) == 0
+
+    def test_old_transformer_engine_keeps_zero_fill(self, monkeypatch):
+        """An older Transformer Engine's grouped weight-gradient paths may accumulate into
+        main_grad: the zero fill stays."""
+        monkeypatch.setattr(ddp_module, "is_te_min_version", lambda version: False)
+        _init_microbatches(1)
+        model = torch.nn.Linear(64, 64, bias=False, dtype=torch.bfloat16, device="cuda")
+        config = TransformerConfig(num_attention_heads=1, num_layers=1)
+        ddp_config = DistributedDataParallelConfig(skip_grad_zero_single_microbatch=True)
+        ddp = DistributedDataParallel(config, ddp_config, model)
+        for _ in range(2):
+            model.weight.main_grad.fill_(float("nan"))
+            ddp.zero_grad_buffer()
+            assert not ddp._overwrite_main_grad
+            assert torch.count_nonzero(model.weight.main_grad) == 0
+        assert ddp._overwrite_main_grad_config_reason.startswith("Transformer Engine ")
 
     def test_backward_inside_no_sync_raises(self):
         """A backward pass inside no_sync() means several micro-batches although the calculator
