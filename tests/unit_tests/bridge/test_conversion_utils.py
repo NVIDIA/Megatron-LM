@@ -18,11 +18,13 @@
 from collections import namedtuple
 
 import pytest
+import torch
 
 from megatron.bridge.conversion.utils import (
     carry_rope_into_rope_parameters,
     conform_config_to_reference,
     mcore_to_hf_window_size,
+    persistent_buffers,
     remove_non_pickleables,
 )
 
@@ -364,3 +366,18 @@ def test_remove_non_pickleables_preserves_namedtuple_fields(max_depth):
     assert restored.values.head_dim == 8
     assert restored.values.callback is None
     assert original.values.callback is hook
+
+
+@pytest.mark.parametrize("cache_first", [True, False])
+def test_persistent_buffers_filters_aliases_before_deduplication(cache_first):
+    model = torch.nn.Module()
+    model.layer = torch.nn.Module()
+    scale = torch.ones(2)
+    names = ["cache", "scale"] if cache_first else ["scale", "cache"]
+    for name in names:
+        model.layer.register_buffer(name, scale, persistent=name != "cache")
+    model.layer.register_buffer("scale_alias", scale)
+
+    buffers = dict(persistent_buffers(model))
+    assert list(buffers) == ["layer.scale"]
+    assert buffers["layer.scale"] is scale

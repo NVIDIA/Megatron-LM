@@ -530,11 +530,14 @@ def persistent_buffers(model: torch.nn.Module) -> Iterable[Tuple[str, torch.Tens
     """Return an iterator over persistent module buffers, yielding both the name of the buffer as well as the buffer itself."""
 
     for mod_prefix, mod in model.named_modules():
-        # only local buffers; we'll add the prefix ourselves
-        for local_name, buffer in mod.named_buffers(recurse=False):
-            if local_name not in getattr(mod, "_non_persistent_buffers_set", set()):
-                full_name = f"{mod_prefix + '.' if mod_prefix else ''}{local_name}"
-                yield full_name, buffer
+        # A non-persistent alias must not hide a later persistent name for the same tensor.
+        seen = set()
+        for local_name, buffer in mod.named_buffers(recurse=False, remove_duplicate=False):
+            if local_name in mod._non_persistent_buffers_set or buffer in seen:
+                continue
+            seen.add(buffer)
+            full_name = f"{mod_prefix + '.' if mod_prefix else ''}{local_name}"
+            yield full_name, buffer
 
 
 def is_modelopt_dynamic_module(module):
