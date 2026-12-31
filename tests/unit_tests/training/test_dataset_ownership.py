@@ -506,6 +506,34 @@ def test_the_run_execution_length_matches_fixed_dataset_rows(container_factory, 
     cfg.validate()
 
 
+@pytest.mark.parametrize("gtp,shards", [(1, 1), (2, 1), (4, 1), (4, 2)])
+def test_dataset_finalization_includes_gtp_sample_owners(
+    container_factory, monkeypatch, gtp, shards
+):
+    """Dataset alignment counts independent samples while model DP counts replicas."""
+    _, cfg = container_factory(["--seq-length", "64", "--mock-data"], data=True)
+    world, tp, cp = 32, 2, 2
+    expected = world // (tp * cp * shards)
+    cfg.model = _layout(
+        tensor_model_parallel_size=tp,
+        sequence_parallel=True,
+        context_parallel_size=cp * shards,
+        gtp_weight_remat_size=gtp,
+        tensor_parallel_num_sequence_shards=tp * shards,
+    )
+    monkeypatch.setattr(container_module, "safe_get_world_size", lambda: world)
+    replica_dp = world // (tp * cp * gtp)
+    assert cfg.get_data_parallel_size() == replica_dp
+    if replica_dp != expected:
+        cfg.data.dataset.data_parallel_size = replica_dp
+        with pytest.raises(ValueError, match="data.dataset.data_parallel_size=.*disagrees"):
+            cfg.finalize()
+    cfg.data.dataset.data_parallel_size = expected
+    cfg.finalize()
+    assert cfg.data.dataset.data_parallel_size == expected
+    assert cfg.data.dataset.context_parallel_size == cp * shards
+
+
 @pytest.mark.parametrize(
     "world,tp,cp,gtp,sp,dynamic,expected_divisor",
     [
