@@ -125,23 +125,15 @@ def test_mtp_pre_dispatch_applies_hybrid_empty_decoder_final_norm(monkeypatch, m
 
     class FakeMTPConfig:
         sequence_parallel = False
+        attention_cp_layout = "zigzag"
+        mtp_detach_heads = False
 
     class FakeMTPLayer:
         config = FakeMTPConfig()
         eh_proj = object()
         mtp_model_layer = object()
-
-        def _get_embeddings(
-            self,
-            input_ids,
-            position_ids,
-            embedding,
-            hidden_states,
-            packed_seq_params,
-            padding_mask,
-            mtp_input_mask=None,
-        ):
-            return input_ids, position_ids, padding_mask, mtp_input_mask, None, hidden_states
+        cp_group = None
+        _shift_and_embed = common_callables.MultiTokenPredictionLayer._shift_and_embed
 
         def _concat_embeddings(self, hidden_states, decoder_input):
             return hidden_states
@@ -164,7 +156,7 @@ def test_mtp_pre_dispatch_applies_hybrid_empty_decoder_final_norm(monkeypatch, m
     model.decoder.final_norm = torch.nn.LayerNorm(3)
     reference_norm = torch.nn.LayerNorm(3)
     reference_norm.load_state_dict(model.decoder.final_norm.state_dict())
-    model.embedding = object()
+    model.embedding = lambda input_ids, position_ids: input_ids.T.unsqueeze(-1).float()
     model.vp_stage = None
     model.pg_collection = DummyState()
     model.pg_collection.pp = DummyState()
@@ -176,6 +168,10 @@ def test_mtp_pre_dispatch_applies_hybrid_empty_decoder_final_norm(monkeypatch, m
     node.default_backward_func = torch.autograd.backward
     node.chunk_state = DummyState()
     node.chunk_state.model = model
+    node.chunk_state.input_ids = torch.tensor([[1, 2, 3]])
+    node.chunk_state.position_ids = torch.tensor([[0, 1, 2]])
+    node.chunk_state.padding_mask = torch.tensor([[False, False, True]])
+    node.chunk_state.mtp_input_mask = torch.tensor([[True, False, True]])
     node.chunk_state.context = None
     node.chunk_state.packed_seq_params = None
     node.is_first_layer = True
@@ -190,6 +186,13 @@ def test_mtp_pre_dispatch_applies_hybrid_empty_decoder_final_norm(monkeypatch, m
     for actual, expected in zip(node.chunk_state.mtp_hidden_states, reference_chunks):
         torch.testing.assert_close(actual, expected)
         assert actual.is_leaf
+
+    torch.testing.assert_close(node.chunk_state.input_ids, torch.tensor([[2, 3, 0]]))
+    torch.testing.assert_close(node.chunk_state.position_ids, torch.tensor([[1, 2, 0]]))
+    torch.testing.assert_close(node.chunk_state.padding_mask, torch.tensor([[False, True, True]]))
+    torch.testing.assert_close(
+        node.chunk_state.mtp_input_mask, torch.tensor([[False, True, False]])
+    )
 
     # MTP post-process runs its backward before pre-dispatch. Its copy of the
     # pre-dispatch output is detached by ScheduleNode at the slot boundary.

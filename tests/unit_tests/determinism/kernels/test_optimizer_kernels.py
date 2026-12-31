@@ -11,22 +11,32 @@ from unittest.mock import Mock
 
 import pytest
 import torch
-from torch.distributed.device_mesh import DeviceMesh
-from torch.distributed.tensor import DTensor, Shard
 
+from megatron.core.distributed import DistributedDataParallelConfig, FullyShardedDataParallel
 from megatron.core.optimizer import (
     Adam,
     OptimizerConfig,
     _get_param_groups,
     fully_sharded_optimizer,
+    get_megatron_optimizer,
     get_standard_config_overrides,
 )
 from megatron.core.optimizer.clip_grads import clip_grad_by_total_norm_fp32, get_grad_norm_fp32
 from megatron.core.optimizer.cpu_offloading import HybridDeviceOptimizer
 from megatron.core.optimizer.distrib_optimizer import DistributedOptimizer
-from megatron.core.optimizer.fully_sharded_optimizer import FullyShardedOptimizer
-from megatron.core.optimizer.param_norm_constraints import EmbeddingMinNormRecipe, ParamNormPlan
+from megatron.core.optimizer.emerging_optimizers import (
+    HAVE_EMERGING_OPTIMIZERS,
+    TensorParallelMuonH,
+    TensorParallelMuonHT,
+)
+from megatron.core.optimizer.param_norm_constraints import (
+    EmbeddingMinNorm,
+    ParamNormConstraint,
+    ParamNormPlan,
+)
 from megatron.core.optimizer_param_scheduler import OptimizerParamScheduler
+from megatron.core.process_groups_config import ProcessGroupCollection
+from megatron.core.transformer import TransformerConfig
 from megatron.training.tensor_metrics.definitions import L2NormMetric, _fused_l2_norm_impl
 from megatron.training.utils.common_utils import _get_param_data
 from tests.unit_tests.determinism.kernels.harness import (
@@ -55,9 +65,10 @@ class TestGradNormAndClip:
 
     @pytest.mark.parametrize("bf16", [False, True])
     @pytest.mark.parametrize("expert", [False, True])
+    @pytest.mark.parametrize("duplicate", [False, True])
     @pytest.mark.single_rank
-    def test_param_norm_uses_model_precision(self, run_config, bf16, expert):
-        """Config-owned precision selects the same weights as the legacy norm path."""
+    def test_param_norm_uses_model_precision(self, run_config, bf16, expert, duplicate):
+        """Precision selects the weights; replicas contribute only on their owning rank."""
         from megatron.training.utils import common_utils
 
         run_config.model.transformer.bf16 = bf16
@@ -65,7 +76,8 @@ class TestGradNormAndClip:
         model.weight.data.fill_(3)
         model.weight.main_param = torch.full_like(model.weight, 4, dtype=torch.float32)
         model.weight.allreduce = not expert
-        expected = (2 * (4 if bf16 else 3) ** 2) ** 0.5
+        model.weight.shared = duplicate
+        expected = 0 if duplicate else (2 * (4 if bf16 else 3) ** 2) ** 0.5
         norms = [common_utils.calc_params_l2_norm(model) for _ in range(3)]
         assert norms == [norms[0]] * 3
         assert norms[0] == pytest.approx(expected)
@@ -84,24 +96,33 @@ class TestGradNormAndClip:
             fn, tuple(grads), replays=8, backward=False, contention=True, what="get_grad_norm_fp32"
         )
 
-    def test_fully_sharded_grad_norm_replays(self):
-        """Replay fused FP32, BF16, and FP16 gradient norms under side-stream contention."""
+    @pytest.mark.parametrize(
+        "main_grads_dtype", [torch.float32, torch.bfloat16], ids=["fp32", "bf16"]
+    )
+    def test_fully_sharded_grad_norm_replays(self, main_grads_dtype):
+        """Replay the fused Megatron-FSDP v2 gradient norm under side-stream contention."""
         if fully_sharded_optimizer._te_l2_norm is None:
             pytest.skip("Requires Transformer Engine multi-tensor L2")
         seeded()
-        group = torch.distributed.group.WORLD
-        mesh = DeviceMesh.from_group(group, "cuda")
-        dtypes = (torch.float32, torch.bfloat16, torch.float16)
-        params = []
-        for index, local_grad in enumerate(_grads(num=16)):
-            local_grad = local_grad.to(dtypes[index % len(dtypes)])
-            grad = DTensor.from_local(local_grad, mesh, [Shard(0)])
-            param = torch.nn.Parameter(torch.zeros_like(grad))
-            param.grad = grad
-            params.append(param)
-        optimizer = FullyShardedOptimizer.__new__(FullyShardedOptimizer)
-        optimizer.optimizer = SimpleNamespace(param_groups=[{"params": params}])
-        optimizer.grad_stats_parallel_group = group
+        config = TransformerConfig(num_layers=1, hidden_size=1024, num_attention_heads=1)
+        ddp_config = DistributedDataParallelConfig(
+            use_megatron_fsdp=True,
+            megatron_fsdp_version=2,
+            data_parallel_sharding_strategy="optim_grads_params",
+            megatron_fsdp_main_grads_dtype=main_grads_dtype,
+        )
+        pg_collection = ProcessGroupCollection.use_mpu_process_groups()
+        model = FullyShardedDataParallel(
+            config=config,
+            ddp_config=ddp_config,
+            module=torch.nn.Sequential(*(torch.nn.Linear(1024, 1024) for _ in range(4))).cuda(),
+            pg_collection=pg_collection,
+        )
+        optimizer = get_megatron_optimizer(
+            OptimizerConfig(optimizer="sgd", lr=0.1), [model], pg_collection=pg_collection
+        )
+        model(torch.randn(8, 1024, device="cuda")).sum().backward()
+        model.finish_grad_sync()
 
         assert_replays_bit_exact(
             optimizer.get_grad_norm,
@@ -236,6 +257,55 @@ def test_fused_adam_step_replays(monkeypatch, rmsnorm_weight_decay_mult):
             assert bytes_equal(a, b), f"Adam tensor {j} differs on replay {i}"
 
 
+@pytest.mark.skipif(
+    not HAVE_EMERGING_OPTIMIZERS, reason="emerging_optimizers package is not installed"
+)
+@pytest.mark.parametrize("optimizer_cls", [TensorParallelMuonH, TensorParallelMuonHT])
+@pytest.mark.parametrize("configured_radius", [None, 2.5])
+def test_hyperball_muon_update_replays(optimizer_cls, configured_radius):
+    """MuonH/HT projection, normalization, update, and retraction are bit-exact."""
+    seeded()
+    radius = 2.5
+    parameter = torch.randn(2048, 1024, device="cuda", dtype=torch.float32)
+    parameter.mul_(radius / parameter.norm())
+    update = torch.randn_like(parameter)
+    pg_collection = ProcessGroupCollection(
+        tp=None, expt_tp=None, gtp_remat=None, expt_gtp_remat=None
+    )
+    optimizer = optimizer_cls(
+        params=[torch.nn.Parameter(parameter.clone())],
+        lr=0.1,
+        momentum=0.0,
+        nesterov=False,
+        weight_decay=0.0,
+        hyperball_radius=configured_radius,
+        pg_collection=pg_collection,
+        tp_mode="duplicated",
+    )
+
+    def hyperball_update(weight, raw_update):
+        # Replay starts with fresh weights; exercise lazy radius discovery each time.
+        optimizer.reset_parameter_cache()
+        if optimizer_cls is TensorParallelMuonHT:
+            raw_update = optimizer._project_gradient_to_tangent(weight, raw_update)
+        optimizer.pre_weight_update_fn_inplace(weight, raw_update)
+        weight.add_(raw_update, alpha=-optimizer.param_groups[0]["lr"])
+        optimizer.post_weight_update_fn_inplace(weight)
+        return weight, raw_update
+
+    outputs, _ = assert_replays_bit_exact(
+        hyperball_update,
+        (parameter, update),
+        replays=4,
+        backward=False,
+        contention=True,
+        what=optimizer_cls.__name__,
+    )
+    torch.testing.assert_close(
+        outputs["out[0]"].norm(), torch.tensor(radius, device="cuda"), rtol=1e-6, atol=1e-6
+    )
+
+
 @pytest.mark.parametrize("gradient_dtype", [torch.float32, torch.bfloat16])
 @pytest.mark.parametrize("rounding_mode", ["nearest", "stochastic"])
 @pytest.mark.single_rank
@@ -365,11 +435,12 @@ def test_embedding_min_norm_projection_replays(monkeypatch, end_in_padding):
     chunk = torch.nn.ParameterList([embedding])
     chunk.config = SimpleNamespace(tensor_model_parallel_size=1, gtp_weight_remat_size=2)
     plan = ParamNormPlan.build(
-        EmbeddingMinNormRecipe(min_norm),
+        [ParamNormConstraint.rows(embedding, EmbeddingMinNorm(min_norm))],
         [chunk],
-        [embedding],
         local_range=lambda _: (start, end),
-        data_parallel_group=Mock(spec=torch.distributed.ProcessGroup, rank=lambda: 0),
+        data_parallel_group=Mock(
+            spec=torch.distributed.ProcessGroup, rank=lambda: 0, size=lambda: 2
+        ),
         report_metrics=True,
     )
     optimizer = SimpleNamespace(_param_norm_plan=plan)

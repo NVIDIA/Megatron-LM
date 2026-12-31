@@ -169,7 +169,7 @@ def test_kda_forward_backward(two_stage_gates):
             dtype=torch.bfloat16,
             requires_grad=True,
         )
-        output, bias = kda(hidden_states, None)
+        output, bias = kda(hidden_states)
         assert bias is None
         assert output.shape == hidden_states.shape
         assert output.dtype == hidden_states.dtype
@@ -217,8 +217,8 @@ def test_kda_packed_matches_unpacked_cp1(two_stage_gates):
         packed = unpacked.transpose(0, 1).contiguous().reshape(-1, 1, kda.config.hidden_size)
         packed_seq_params = make_test_packed_seq_params(cu_seqlens=[0, 16, 32])
 
-        unpacked_output, _ = kda(unpacked, None)
-        packed_output, _ = kda(packed, None, packed_seq_params=packed_seq_params)
+        unpacked_output, _ = kda(unpacked)
+        packed_output, _ = kda(packed, packed_seq_params=packed_seq_params)
         torch.testing.assert_close(
             packed_output[:, 0],
             unpacked_output.transpose(0, 1).reshape(-1, kda.config.hidden_size),
@@ -249,8 +249,8 @@ def test_kda_rejects_packed_convolution_fallback(monkeypatch, deterministic_mode
         )
         packed_seq_params = make_test_packed_seq_params(cu_seqlens=[0, 16, 32])
         with pytest.raises(ValueError, match="deterministic_mode=False"):
-            kda(hidden_states, None, packed_seq_params=packed_seq_params)
-        output, _ = kda(hidden_states, None)
+            kda(hidden_states, packed_seq_params=packed_seq_params)
+        output, _ = kda(hidden_states)
         assert torch.isfinite(output).all()
     finally:
         Utils.destroy_model_parallel()
@@ -301,7 +301,7 @@ def test_kda_selective_recompute(recompute_module, two_stage_gates):
     try:
 
         def run(module, hidden_states):
-            output, _ = module(hidden_states, None)
+            output, _ = module(hidden_states)
             output.float().sum().backward()
             grads = {
                 name: parameter.grad.detach().clone()
@@ -368,6 +368,88 @@ def test_kda_selective_recompute(recompute_module, two_stage_gates):
         Utils.destroy_model_parallel()
 
 
+# Under a custom recipe, GDN recompute reproduces the non-recompute results bit for bit on
+# B200; replaying the projections without the recipe shifts gradients by several percent.
+_KDA_RECOMPUTE_REL_L2_TOL = 1e-3
+
+
+@pytest.mark.internal
+@pytest.mark.skipif(not HAVE_FLA_KDA, reason="FLA with KDA support is not installed.")
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is required")
+def test_kda_gdn_recompute_replays_custom_recipe():
+    """Selective GDN recompute must replay the projections under the forward's custom recipe.
+
+    With only ``custom_recipe`` set, ``config.fp8`` and ``config.fp4`` are unset. If the
+    recompute path selected ``tensor_parallel.checkpoint`` from those flags, backward would
+    replay the projections without the recipe and differ from the non-recompute gradients.
+    """
+    from megatron.core.quantization.context import get_quantization_context
+    from tests.unit_tests.test_custom_recipe import TEST_FACTORY_PATH, _skip_unless_fp8_available
+
+    _skip_unless_fp8_available()
+    Utils.initialize_model_parallel(1, 1)
+    try:
+        # FP8 GEMMs need dimensions divisible by 16; beta_proj's width is the key-head count.
+        quantizable = dict(
+            custom_recipe=TEST_FACTORY_PATH,
+            num_attention_heads=16,
+            num_query_groups=16,
+            linear_num_key_heads=16,
+            linear_num_value_heads=16,
+        )
+        base_config = _make_config(**quantizable)
+        recompute_config = _make_config(
+            **quantizable, recompute_granularity="selective", recompute_modules=["gdn"]
+        )
+
+        def run(module, config, hidden_states):
+            # KDA's enclosing layer supplies the forward quantization context.
+            with get_quantization_context(config):
+                output, _ = module(hidden_states)
+            output.float().sum().backward()
+            grads = {
+                name: parameter.grad.detach().clone()
+                for name, parameter in module.named_parameters()
+                if parameter.grad is not None
+            }
+            return output.detach(), hidden_states.grad.detach().clone(), grads
+
+        model_parallel_cuda_manual_seed(42)
+        base_kda = _build_kda(base_config)
+        model_parallel_cuda_manual_seed(42)
+        recompute_kda = _build_kda(recompute_config)
+        recompute_kda.load_state_dict(base_kda.state_dict())
+        assert recompute_kda.recompute_gdn is True
+
+        torch.manual_seed(42)
+        hidden_states = torch.randn(
+            (64, 2, base_config.hidden_size),
+            device=torch.cuda.current_device(),
+            dtype=torch.bfloat16,
+        )
+        base_output, base_input_grad, base_grads = run(
+            base_kda, base_config, hidden_states.detach().clone().requires_grad_(True)
+        )
+        recompute_output, recompute_input_grad, recompute_grads = run(
+            recompute_kda, recompute_config, hidden_states.detach().clone().requires_grad_(True)
+        )
+
+        # Recompute may only change kernel and reduction order. Replaying without the recipe
+        # changes the projections, and with them every gradient that flows through them.
+        def rel_l2(actual, expected):
+            return ((actual.float() - expected.float()).norm() / expected.float().norm()).item()
+
+        errors = {"output": rel_l2(recompute_output, base_output)}
+        errors["input_grad"] = rel_l2(recompute_input_grad, base_input_grad)
+        assert recompute_grads.keys() == base_grads.keys()
+        for name in base_grads:
+            errors[name] = rel_l2(recompute_grads[name], base_grads[name])
+        mismatched = {name: err for name, err in errors.items() if err > _KDA_RECOMPUTE_REL_L2_TOL}
+        assert not mismatched, f"GDN recompute changed results under a custom recipe: {mismatched}"
+    finally:
+        Utils.destroy_model_parallel()
+
+
 @pytest.mark.internal
 @pytest.mark.skipif(not HAVE_FLA_KDA, reason="FLA with KDA support is not installed.")
 @pytest.mark.parametrize("two_stage_gates", [False, True])
@@ -402,7 +484,7 @@ def test_kda_cp2_packed_with_physical_padding_matches_cp1(two_stage_gates):
             .requires_grad_(True)
         )
         reference_output, reference_bias = reference_kda(
-            reference_input, None, packed_seq_params=packed_seq_params
+            reference_input, packed_seq_params=packed_seq_params
         )
         assert reference_bias is None
         reference_output.float().sum().backward()
@@ -437,7 +519,7 @@ def test_kda_cp2_packed_with_physical_padding_matches_cp1(two_stage_gates):
         parallel_input = get_packed_tensor_on_this_cp_rank(hidden_states_sbhd)
         parallel_input = parallel_input.detach().requires_grad_(True)
         parallel_output, parallel_bias = parallel_kda(
-            parallel_input, None, packed_seq_params=packed_seq_params
+            parallel_input, packed_seq_params=packed_seq_params
         )
         assert parallel_bias is None
         parallel_output.float().sum().backward()

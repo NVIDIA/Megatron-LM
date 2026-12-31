@@ -341,6 +341,21 @@ class Qwen3VLVisionModel(VisionModule):
         assert self.input_tensor is None
         assert inference_params is None
 
+        is_empty = grid_thw.shape[0] == 0
+        if is_empty:
+            # Run a minimal 1-merged-token dummy image through the real forward path so DDP
+            # overlap_param_gather / overlap_grad_reduce hooks and CUDA graphs stay in sync
+            # with non-empty DP peers without duplicating submodule execution order.
+            merge = self.spatial_merge_size
+            ref_weight = self.pos_embed.weight
+            device = ref_weight.device
+            dtype = hidden_states.dtype if hidden_states is not None else ref_weight.dtype
+            patch_dim = (
+                self.config.in_channels * self.config.temporal_patch_size * self.patch_size**2
+            )
+            grid_thw = grid_thw.new_tensor([[1, merge, merge]], device=device)
+            hidden_states = torch.zeros((merge * merge, patch_dim), device=device, dtype=dtype)
+
         hidden_states = self.patch_embed(hidden_states)
 
         pos_embeds = self.fast_pos_embed_interpolate(grid_thw)
@@ -404,6 +419,11 @@ class Qwen3VLVisionModel(VisionModule):
         split_sizes = (grid_thw.prod(-1) // self.spatial_merge_size**2).tolist()
         hidden_states = torch.split(hidden_states, split_sizes)
         hidden_states = torch.cat(hidden_states, dim=0)
+        if is_empty:
+            hidden_states = hidden_states[:0] + (hidden_states * 0).sum()
+            deepstack_feature_lists = [
+                feat[:0] + (feat * 0).sum() for feat in deepstack_feature_lists
+            ]
         return hidden_states, deepstack_feature_lists
 
     def build_packed_seq_params(self, grid_thw: Optional[torch.Tensor]) -> PackedSeqParams:

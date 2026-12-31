@@ -65,6 +65,7 @@ def test_data_loader_workers(monkeypatch, start_method, split, collate_path, exi
         # The loader reads the data section: its loader settings and the collate predicate (the
         # varlen family without SBHD validation yields unpacked samples).
         data=SimpleNamespace(
+            dataset=None,
             dataloader=DataloaderConfig(dataloader_type='single', num_workers=1),
             yields_unpacked_samples=lambda: collate_path == 'varlen',
         ),

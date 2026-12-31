@@ -156,7 +156,7 @@ def test_gdn_offload_group_order(monkeypatch, enabled):
     layer.out_proj = lambda x: (2 * x, None)
 
     x = torch.ones(4, 1, 1, requires_grad=True)
-    norm = layer.forward_pre_attn_and_core_attn(x, None)
+    norm = layer.forward_pre_attn_and_core_attn(x)
     out, _ = layer.forward_post_core_attn(norm)
     out.sum().backward()
     torch.testing.assert_close(x.grad, torch.full_like(x, 2))
@@ -164,5 +164,5 @@ def test_gdn_offload_group_order(monkeypatch, enabled):
     assert events == (expected if enabled else [])
     events.clear()
     with torch.no_grad():
-        layer.forward_post_core_attn(layer.forward_pre_attn_and_core_attn(x, None))
+        layer.forward_post_core_attn(layer.forward_pre_attn_and_core_attn(x))
     assert not events

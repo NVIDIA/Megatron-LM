@@ -14,6 +14,9 @@ The final image also contains `/opt/NeMo` and `/opt/Run`. Their revisions and
 the complete MCore SHA are recorded by
 `/opt/NeMo-FW/print_sha.sh`. The existing repository-status JSON remains a list;
 a sibling `*.bridge_source.json` report records observed package provenance.
+The repository-status report is written before source verification. If verification
+fails, the repository rows remain available and the script returns the verifier
+error. Those rows do not establish the imported Bridge source.
 
 After any environment or source modification, run the verifier in the same
 interpreter and environment as the conversion process:

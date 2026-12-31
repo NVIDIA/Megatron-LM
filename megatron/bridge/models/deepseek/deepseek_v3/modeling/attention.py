@@ -94,9 +94,10 @@ def get_deepseek_decoder_block_spec(
 
     The signature mirrors ``get_gpt_decoder_block_spec`` exactly, including ``vp_stage``
     and ``pp_rank``. The GPT model builder inspects the callable's parameters and only
-    forwards ``vp_stage`` when it is declared, so dropping it here would leave interleaved
-    pipeline parallelism calling MCore's layer-offset helper without a virtual stage,
-    which asserts.
+    forwards ``vp_stage`` and ``pp_rank`` when they are declared. Without ``vp_stage``,
+    interleaved pipeline parallelism would call MCore's layer-offset helper without a
+    virtual stage, which asserts. Without ``pp_rank``, the block would keep the layers of
+    the global pipeline rank instead of the model's own stage.
 
     Args:
         config: A transformer config, or a builder model config whose nested transformer

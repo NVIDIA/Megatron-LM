@@ -478,6 +478,7 @@ def initialize_real_model(
     if is_moe:
         default_config_kwargs["moe_ffn_hidden_size"] = 128
         default_config_kwargs["num_moe_experts"] = 4
+        default_config_kwargs["moe_token_dispatcher_type"] = "alltoall"
         default_config_kwargs["add_bias_linear"] = False
         # Pop unused fields
         config_kwargs.pop("use_sp")

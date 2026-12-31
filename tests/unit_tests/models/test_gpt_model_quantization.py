@@ -268,6 +268,7 @@ class TestGPTModelKitchenQuantizationConfig:
         transformer_config = TransformerConfig(
             moe_layer_freq=1,
             num_moe_experts=2,
+            moe_token_dispatcher_type="alltoall",
             moe_router_load_balancing_type="sinkhorn",
             moe_router_topk=1,
             moe_grouped_gemm=True,
@@ -643,6 +644,7 @@ class TestGPTModelTEQuantizationConfig:
             ffn_hidden_size=128,
             moe_ffn_hidden_size=128,
             num_moe_experts=2,
+            moe_token_dispatcher_type="alltoall",
             mtp_num_layers=1,
             use_cpu_initialization=False,
             add_bias_linear=False,
@@ -794,6 +796,7 @@ class TestGPTModelTEQuantizationConfig:
             ffn_hidden_size=256,
             normalization="RMSNorm",
             num_moe_experts=2,
+            moe_token_dispatcher_type="alltoall",
             moe_grouped_gemm=True,
             gated_linear_unit=True,
             activation_func=torch.nn.functional.silu,

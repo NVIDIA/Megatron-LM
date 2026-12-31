@@ -38,6 +38,24 @@ def _unpack_sequence(x: torch.Tensor, cu_seqlens: torch.Tensor, dim=1) -> list[t
 class GatedDeltaNetTestBase:
     """Shared model-parallel setup for parametrized GDN tests."""
 
+    @pytest.fixture(scope="class", autouse=True)
+    def _isolate_dynamo_cache(self):
+        import torch._dynamo
+
+        torch._dynamo.reset()
+        patch_kwargs = (
+            {"recompile_limit": 64}
+            if hasattr(torch._dynamo.config, "recompile_limit")
+            else {"cache_size_limit": 64}
+        )
+        if hasattr(torch._dynamo.config, "accumulated_recompile_limit"):
+            patch_kwargs["accumulated_recompile_limit"] = max(
+                torch._dynamo.config.accumulated_recompile_limit, 256
+            )
+        with torch._dynamo.config.patch(**patch_kwargs):
+            yield
+        torch._dynamo.reset()
+
     @pytest.fixture(scope="function", autouse=True)
     def setup_method(self, tp_size, sp, cp_size, use_gdn2):
         if use_gdn2 and not HAVE_FLA_GDN2:

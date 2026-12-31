@@ -51,11 +51,47 @@ from megatron.bridge.models.nemotron.nemotron_omni.nemotron_omni_config import (
 )
 
 
+def load_omni_config(path: str | Path, **kwargs: Any) -> PretrainedConfig | None:
+    """Translate released Omni metadata to the native Transformers config."""
+    data, unused = PretrainedConfig.get_config_dict(path, **kwargs)
+    model_type = data.get("model_type")
+    architectures = data.get("architectures")
+    if architectures == ["NemotronH_Nano_VL_V2"]:
+        if model_type not in ("NemotronH_Nano_VL_V2", "nemotron_vl"):
+            return None
+        # Native Nemotron-H defaults to eight experts even if the release is dense.
+        if not data.get("llm_config", {}).get("n_routed_experts"):
+            raise ValueError("Dense Nemotron Nano v2 VL checkpoints are not supported.")
+    elif model_type not in (
+        "NemotronH_Nano_Omni_Reasoning_V3",
+        "NemotronH_Super_Omni_Reasoning_V3",
+    ) or architectures != [model_type]:
+        return None
+
+    from transformers.models.nemotron_h_omni.configuration_nemotron_h_omni import (
+        NemotronH_Omni_Reasoning_V3_Config,
+    )
+
+    # Native Omni translates the legacy field names. Let it select Nemotron-H,
+    # RADIO and ParakeetEncoder since 5.25.1 cannot resolve the label "parakeet".
+    vision = data.setdefault("vision_config", {})
+    vision.setdefault("video_temporal_patch_size", 2)
+    for section in (data, data.get("llm_config"), vision, data.get("sound_config")):
+        if isinstance(section, dict):
+            section.pop("model_type", None)
+            section.pop("auto_map", None)
+            # The checkpoint cannot grant trust or redirect config attributes.
+            for key in ("trust_remote_code", "attribute_map", "__dict__", "_auto_class"):
+                section.pop(key, None)
+    unused["name_or_path"] = str(path)
+    return NemotronH_Omni_Reasoning_V3_Config.from_dict(data, **unused)
+
+
 def _is_legacy_v2_omni_config(hf_config) -> bool:
     """Identify Nano Omni checkpoints serialized with the historical V2 label."""
 
     architectures = getattr(hf_config, "architectures", None) or []
-    llm_config = getattr(hf_config, "llm_config", None)
+    llm_config = NemotronOmniBridge._hf_language_config(hf_config)
     return (
         "NemotronH_Nano_VL_V2" in architectures
         and llm_config is not None
@@ -82,6 +118,11 @@ class NemotronOmniBridge(_SuperVLMappingBase):
         *_SuperVLMappingBase._HF_PASSTHROUGH_KEYS,
     )
 
+    @property
+    def ADDITIONAL_FILE_PATTERNS(self) -> list[str]:
+        """Only include checkpoint Python in explicitly trusted exports."""
+        return super().ADDITIONAL_FILE_PATTERNS if self.trust_remote_code else []
+
     def postprocess_hf_export_artifacts(self, path: Path) -> None:
         """Make transitive Omni configuration modules discoverable on local reload.
 
@@ -89,6 +130,9 @@ class NemotronOmniBridge(_SuperVLMappingBase):
         as their ``auto_map`` entrypoint. Fail explicitly if that required export
         artifact is absent so an incomplete checkpoint is never reported as saved.
         """
+        if not self.trust_remote_code:
+            return
+
         modeling_path = path / "modeling.py"
         if not modeling_path.is_file():
             raise FileNotFoundError(
@@ -101,16 +145,50 @@ class NemotronOmniBridge(_SuperVLMappingBase):
                 modeling_source.rstrip() + self._HF_DYNAMIC_MODULE_IMPORTS + "\n"
             )
 
+        # A standalone HF reload cannot rely on Bridge's process-local compatibility
+        # handling. Update only the deprecated import in the exported Nano module.
+        language_path = path / "modeling_nemotron_h.py"
+        if self.MODEL_TYPE == "NemotronH_Nano_Omni_Reasoning_V3" and language_path.is_file():
+            source = language_path.read_text()
+            updated = source.replace(
+                "\n    use_kernel_func_from_hub,\n",
+                "\n    use_kernel_forward_from_hub as use_kernel_func_from_hub,\n",
+            )
+            if updated != source:
+                language_path.write_text(updated)
+
     # ------------------------------------------------------------------
     # Model config translation
     # ------------------------------------------------------------------
+
+    @staticmethod
+    def _hf_language_config(hf_config):
+        return getattr(hf_config, "text_config", None) or getattr(hf_config, "llm_config", None)
+
+    @staticmethod
+    def _native_video_patch_size(config) -> int | None:
+        """Use native Omni video metadata only when the legacy flag is absent."""
+        if getattr(config, "model_type", None) != "nemotron_h_omni":
+            return None
+        vision = getattr(config, "vision_config", None)
+        if hasattr(vision, "separate_video_embedder") or (
+            isinstance(vision, dict) and "separate_video_embedder" in vision
+        ):
+            return None
+        return getattr(config, "video_temporal_patch_size", None)
+
+    @classmethod
+    def _hf_requires_video_embedder(cls, config) -> bool:
+        size = cls._native_video_patch_size(config)
+        if size is not None:
+            return size > 1
+        return super()._hf_requires_video_embedder(config)
 
     def hf_config_to_model_config_kwargs(self, hf_config: PretrainedConfig) -> dict[str, Any]:
         """Convert a Hugging Face Omni config to builder config kwargs.
 
         The language and vision fields are mapped as for Nemotron 3.5 Super VL. The
-        presence of ``sound_config`` is the Hugging Face checkpoint's sound
-        capability.
+        native config calls the optional sound encoder ``audio_config``.
         """
         # The shared Super VL mapping rejects audio, so map everything else from a
         # sound-free view of the config, then add the sound encoder settings.
@@ -118,14 +196,26 @@ class NemotronOmniBridge(_SuperVLMappingBase):
         media_config.sound_config = None
         config_kwargs = super().hf_config_to_model_config_kwargs(media_config)
 
-        sc = getattr(hf_config, "sound_config", None)
+        size = self._native_video_patch_size(hf_config)
+        if size is not None and size > 1:
+            # Native RADIO has a trained video projection. Never initialize it from image weights.
+            config_kwargs["separate_video_embedder"] = True
+            config_kwargs["temporal_patch_dim"] = size
+            config_kwargs["temporal_ckpt_compat"] = False
+
+        if getattr(hf_config, "image_token_id", None) is not None:
+            config_kwargs["image_token_index"] = hf_config.image_token_id
+        sc = getattr(hf_config, "audio_config", None) or getattr(hf_config, "sound_config", None)
         config_kwargs["has_sound"] = sc is not None
         if sc is not None:
-            config_kwargs["sound_model_type"] = getattr(sc, "model_type", "parakeet")
+            config_kwargs["sound_model_type"] = "parakeet"
             config_kwargs["sound_hidden_size"] = sc.hidden_size
             config_kwargs["sound_projection_hidden_size"] = sc.projection_hidden_size
-            config_kwargs["sound_context_token_id"] = hf_config.sound_context_token_id
+            config_kwargs["sound_context_token_id"] = getattr(
+                hf_config, "audio_token_id", getattr(hf_config, "sound_context_token_id", None)
+            )
             config_kwargs["sound_config"] = sc.to_dict() if hasattr(sc, "to_dict") else dict(sc)
+            config_kwargs["sound_config"]["model_type"] = "parakeet"
         return config_kwargs
 
     @classmethod
@@ -135,6 +225,13 @@ class NemotronOmniBridge(_SuperVLMappingBase):
         if model_config.has_sound:
             hf_config["sound_config"] = model_config.sound_config
             hf_config["sound_context_token_id"] = model_config.sound_context_token_id
+        # Config synthesis retains only the keys in the reference schema.
+        hf_config["audio_config"] = (
+            {**model_config.sound_config, "model_type": "parakeet_encoder"}
+            if model_config.has_sound
+            else None
+        )
+        hf_config["audio_token_id"] = hf_config["sound_context_token_id"]
         return hf_config
 
     # ------------------------------------------------------------------

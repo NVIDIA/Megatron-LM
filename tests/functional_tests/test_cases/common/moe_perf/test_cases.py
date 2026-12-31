@@ -34,7 +34,7 @@ class MoEPerformanceCase:
 
     # Token dispatcher related
     token_dispatcher: str
-    moe_flex_dispatcher_backend: str = "deepep"
+    moe_flex_dispatcher_backend: Optional[str] = None
 
     # FP8 related
     fp8: Optional[str] = None
@@ -107,16 +107,6 @@ PERFORMANCE_CASES: Iterable[MoEPerformanceCase] = (
         fp8_recipe="blockwise",
     ),
     MoEPerformanceCase(
-        name="mixtral_deepep_tp1ep8_fp8",
-        token_dispatcher="flex",
-        moe_flex_dispatcher_backend="deepep",
-        model=MIXTRAL_PROXY,
-        tensor_model_parallel_size=1,
-        expert_model_parallel_size=8,
-        fp8="e4m3",
-        fp8_recipe="blockwise",
-    ),
-    MoEPerformanceCase(
         name="mixtral_hybridep_tp1ep8_fp8",
         token_dispatcher="flex",
         moe_flex_dispatcher_backend="hybridep",
@@ -146,26 +136,8 @@ PERFORMANCE_CASES: Iterable[MoEPerformanceCase] = (
         fp8_recipe="blockwise",
     ),
     MoEPerformanceCase(
-        name="deepseek_deepep_tp1ep8_fp8",
-        token_dispatcher="flex",
-        moe_flex_dispatcher_backend="deepep",
-        model=DEEPSEEK_PROXY,
-        tensor_model_parallel_size=1,
-        expert_model_parallel_size=8,
-        fp8="e4m3",
-        fp8_recipe="blockwise",
-    ),
-    MoEPerformanceCase(
         name="mixtral_a2a_tp1ep8_bf16",
         token_dispatcher="alltoall",
-        model=MIXTRAL_PROXY,
-        tensor_model_parallel_size=1,
-        expert_model_parallel_size=8,
-    ),
-    MoEPerformanceCase(
-        name="mixtral_deepep_tp1ep8_bf16",
-        token_dispatcher="flex",
-        moe_flex_dispatcher_backend="deepep",
         model=MIXTRAL_PROXY,
         tensor_model_parallel_size=1,
         expert_model_parallel_size=8,
@@ -181,14 +153,6 @@ PERFORMANCE_CASES: Iterable[MoEPerformanceCase] = (
     MoEPerformanceCase(
         name="deepseek_a2a_tp1ep8_bf16",
         token_dispatcher="alltoall",
-        model=DEEPSEEK_PROXY,
-        tensor_model_parallel_size=1,
-        expert_model_parallel_size=8,
-    ),
-    MoEPerformanceCase(
-        name="deepseek_deepep_tp1ep8_bf16",
-        token_dispatcher="flex",
-        moe_flex_dispatcher_backend="deepep",
         model=DEEPSEEK_PROXY,
         tensor_model_parallel_size=1,
         expert_model_parallel_size=8,

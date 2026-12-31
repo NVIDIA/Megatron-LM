@@ -69,8 +69,8 @@ class CapturingTransformerConfig:
         self.__dict__.update(kwargs)
 
 
-def _minimal_training_args(monkeypatch):
-    monkeypatch.setattr(sys, 'argv', ['test_argument_utils.py', '--freeze-base-model-for-mtp'])
+def _minimal_training_args(monkeypatch, flags=("--freeze-base-model-for-mtp",)):
+    monkeypatch.setattr(sys, 'argv', ['test_argument_utils.py', *flags])
     args = parse_args()
     args.num_layers = 2
     args.hidden_size = 128
@@ -140,6 +140,25 @@ def test_megatron_fsdp_user_buffer_registration_matches_version(monkeypatch, ver
     assert not args.fsdp_double_buffer
 
 
+@pytest.mark.parametrize("arch_version, expected", [(9, False), (10, True)])
+def test_torch_fsdp2_high_priority_streams_follow_arch_guard(monkeypatch, arch_version, expected):
+    monkeypatch.setenv("CUDA_DEVICE_MAX_CONNECTIONS", "4")
+    monkeypatch.setattr("megatron.training.arguments.get_device_arch_version", lambda: arch_version)
+    args = _minimal_training_args(
+        monkeypatch,
+        flags=(
+            "--use-torch-fsdp2",
+            "--untie-embeddings-and-output-weights",
+            "--no-gradient-accumulation-fusion",
+        ),
+    )
+    args.high_priority_stream_groups = []
+
+    args = validate_args(args)
+
+    assert ("dp_cp" in args.high_priority_stream_groups) is expected
+
+
 def test_moe_norm_flag_reaches_transformer_config():
     """The generated LatentMoE norm flag should populate the model config."""
     parser = ArgumentParser()
@@ -175,10 +194,39 @@ def test_moe_backend_arguments():
     parser = ArgumentParser()
     add_megatron_arguments(parser)
     args = parser.parse_args([])
-    assert args.moe_token_dispatcher_type == "alltoall"
+    # TransformerConfig picks the dispatcher based on expert parallelism.
+    assert args.moe_token_dispatcher_type is None
     assert args.moe_grouped_gemm is True
     assert parser.parse_args(["--moe-grouped-gemm"]).moe_grouped_gemm is True
     assert parser.parse_args(["--no-moe-grouped-gemm"]).moe_grouped_gemm is False
+
+
+@pytest.mark.parametrize("optimizer", ["muon_h", "muon_ht"])
+def test_hyperball_cli_overrides_only_configure_optimizer(monkeypatch, optimizer):
+    args = _minimal_training_args(
+        monkeypatch,
+        flags=(
+            "--optimizer",
+            optimizer,
+            "--weight-decay",
+            "0",
+            "--muon-h-radius",
+            "2.5",
+            "--muon-h-eps",
+            "1e-12",
+        ),
+    )
+    validate_args(args)
+    cfg = pretrain_cfg_container_from_args(args)
+    assert cfg.optimizer.optimizer == optimizer
+    assert cfg.optimizer.muon_h_radius == 2.5
+    assert cfg.optimizer.muon_h_eps == 1e-12
+    assert not any(name.startswith("muon_h_") for name in vars(cfg.model.transformer))
+
+
+def test_fake_process_group_accepts_single_rank_moe(monkeypatch):
+    args = _minimal_training_args(monkeypatch, flags=("--num-experts", "2", "--fake-process-group"))
+    validate_args(args)
 
 
 def test_no_megatron_fsdp_padded_shards_flag_reaches_ddp_config():
@@ -418,6 +466,20 @@ def test_shortcut_connection_rejects_fsdp(monkeypatch, fsdp_flag):
     setattr(args, fsdp_flag, True)
 
     with pytest.raises(AssertionError, match="FSDP is not supported"):
+        validate_args(args)
+
+
+@pytest.mark.parametrize(
+    "metric", ["layer-residual-accumulator-l2:10", "layer-residual-contribution-l2:5"]
+)
+def test_shortcut_fusion_rejects_residual_tensor_metrics(monkeypatch, metric):
+    """A fused layer returns its unwritten input residual, so its residual metrics are rejected."""
+    args = _minimal_training_args(
+        monkeypatch, ("--moe-shortcut-connection", "--moe-shortcut-wide-residual-norm-fusion")
+    )
+    args.tensor_metrics = ["global-param-l2:10", metric]
+
+    with pytest.raises(ValueError, match="does not support the tensor metrics"):
         validate_args(args)
 
 
@@ -1247,6 +1309,22 @@ class TestMegatronNetworkArgumentGeneration:
     def test_mhc_fused_backend_rejects_unknown_choice(self):
         with pytest.raises(ArgumentError, match="invalid choice"):
             self._parser().parse_args(["--mhc-fused-backend", "cuda"])
+
+    def test_custom_recipe_arguments_are_generated_from_transformer_config(self):
+        default_args = self._parser().parse_args([])
+        assert default_args.custom_recipe is None
+
+        args = self._parser().parse_args(
+            [
+                "--custom-recipe",
+                "package.module.factory",
+                "--fp8-dot-product-attention",
+                "--fp8-multi-head-attention",
+            ]
+        )
+        assert args.custom_recipe == "package.module.factory"
+        assert args.fp8_dot_product_attention is True
+        assert args.fp8_multi_head_attention is True
 
     def test_keep_mtp_in_bf16_flag(self):
         assert self._parser().parse_args([]).keep_mtp_in_bf16 is False

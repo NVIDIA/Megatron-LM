@@ -1,0 +1,15 @@
+# When every changed path of a PR or merge group is under one mapping's
+# `source_dirs`, CI runs only that mapping's `unit_test_dir`. CI reads this file
+# from the base commit, so an edit applies once it has landed.
+#
+# `extra_unit_test_dirs` lists tests elsewhere that depend on those sources, such
+# as the ones tests/unit_tests/testmon_mandatory_tests.yaml maps to them. Their
+# buckets also run, on the platforms that have one.
+mappings:
+  - source_dirs:
+      - megatron/bridge
+      - examples/bridge
+      - tests/unit_tests/bridge
+    unit_test_dir: tests/unit_tests/bridge
+    extra_unit_test_dirs:
+      - tests/unit_tests/training

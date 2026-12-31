@@ -1713,7 +1713,7 @@ class DynamicEngineTestConfig:
     use_moe_layer_spec: bool = False
     num_moe_experts: Optional[int] = None
     moe_grouped_gemm: Optional[bool] = None
-    moe_token_dispatcher_type: str = TransformerConfig.moe_token_dispatcher_type
+    moe_token_dispatcher_type: str = "alltoall"
     sequence_parallel: bool = False
 
     use_fixed_output_lengths: bool = False

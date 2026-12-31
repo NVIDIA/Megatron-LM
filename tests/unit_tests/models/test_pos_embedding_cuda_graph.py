@@ -28,6 +28,7 @@ from megatron.core.transformer.cuda_graphs import (
     release_capture_constants,
 )
 from megatron.core.transformer.enums import InferenceCudaGraphScope
+from megatron.core.transformer.layer_interface import LayerAuxOutputs
 from megatron.core.transformer.module import MegatronModule
 from megatron.core.transformer.transformer_config import TransformerConfig
 from tests.unit_tests.test_utilities import Utils
@@ -38,8 +39,8 @@ class _RotaryConsumer(torch.nn.Module):
 
     input_tensor = None
 
-    def forward(self, rotary_pos_emb, **kwargs):
-        return rotary_pos_emb
+    def forward_interface(self, hidden_states, aux_inputs):
+        return aux_inputs.rotary.pos_emb, LayerAuxOutputs()
 
 
 @pytest.mark.parametrize("model_type", ["gpt", "hybrid"])

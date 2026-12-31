@@ -3,7 +3,7 @@ import copy
 import logging
 import warnings
 from collections import defaultdict
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from dataclasses import astuple
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -66,6 +66,9 @@ from .distrib_optimizer import DistributedOptimizer
 from .emerging_optimizers import (
     _EMERGING_OPTIMIZERS,
     HAVE_EMERGING_OPTIMIZERS,
+    MuonHFloat16Optimizer,
+    MuonHFP32Optimizer,
+    TensorParallelMuonH,
     _create_emerging_optimizer,
     _create_fsdp_emerging_optimizer,
 )
@@ -91,7 +94,7 @@ from .optimizer_config import (
     muon_modes_are_hybrid,
     resolve_layer_wise_distributed_optimizer,
 )
-from .param_norm_constraints import ParamNormCheck
+from .param_norm_constraints import ParamNormCheck, ParamNormConstraint
 
 logger = logging.getLogger(__name__)
 
@@ -370,7 +373,8 @@ def _get_param_groups(
 
     for model_chunk in model_chunks:
         for name, param in model_chunk.named_parameters():
-            if not param.requires_grad:
+            # Empty local shards (e.g. GTP whole_matrix) carry no optimizer state.
+            if not param.requires_grad or param.numel() == 0:
                 continue
 
             uses_default_config = False
@@ -916,7 +920,7 @@ def _get_default_param_overrides(config: OptimizerConfig, eopt_name: str) -> Dic
     deep-copy the registry defaults before rewriting so we never mutate shared state.
     """
     default_param_overrides = copy.deepcopy(_EMERGING_OPTIMIZERS[eopt_name].default_param_overrides)
-    if eopt_name in ('muon', 'adaptive_muon'):
+    if eopt_name in ('muon', 'muon_h', 'muon_ht', 'adaptive_muon'):
         for override in default_param_overrides.values():
             if override.get('optimizer') in ('adam', 'lion'):
                 override['optimizer'] = config.muon_scalar_optimizer
@@ -1170,12 +1174,15 @@ def _get_megatron_emerging_optimizer(
             if use_layer_wise:
                 layer_wise_base_results.append((optimizer, init_state_fn))
                 continue
+            hyperball = isinstance(optimizer, TensorParallelMuonH)
             if config.bf16:
-                optimizer = Float16OptimizerWithFloat16Params(
-                    optimizer, config, None, init_state_fn
+                wrapper_cls = (
+                    MuonHFloat16Optimizer if hyperball else Float16OptimizerWithFloat16Params
                 )
+                optimizer = wrapper_cls(optimizer, config, None, init_state_fn)
             else:
-                optimizer = FP32Optimizer(optimizer, config, init_state_fn)
+                fp32_wrapper_cls = MuonHFP32Optimizer if hyperball else FP32Optimizer
+                optimizer = fp32_wrapper_cls(optimizer, config, init_state_fn)
             setattr(optimizer, 'grad_stats_parallel_group', model_parallel_group)
             tp_group = pg_collection.tp
             expert_tp_group = getattr(pg_collection, 'expt_tp', tp_group)
@@ -1248,6 +1255,10 @@ def _get_megatron_emerging_optimizer(
                 results.append(result)
 
     if use_layer_wise:
+        # Group keys are aligned across peers, even on ranks without local matrices.
+        # If only fallback groups exist (e.g. native LoRA), there is no LayerWise owner.
+        if results and not layer_wise_base_results:
+            return ChainedOptimizer(results)
         log_single_rank(
             logger, logging.INFO, f'Using LayerWiseDistributedOptimizer for {eopt_name}'
         )
@@ -1369,6 +1380,8 @@ def get_megatron_optimizer(
     pg_collection: Optional[ProcessGroupCollection] = None,
     dump_param_to_param_group_map: Optional[str] = None,
     param_group_process_group: Optional[torch.distributed.ProcessGroup] = None,
+    *,
+    param_norm_recipe: Optional[Callable[[torch.nn.Module], Iterable[ParamNormConstraint]]] = None,
 ) -> MegatronOptimizer:
     """Retrieve the Megatron optimizer for model chunks.
 
@@ -1390,14 +1403,40 @@ def get_megatron_optimizer(
         param_group_process_group (Optional[torch.distributed.ProcessGroup]): group whose ranks
             must construct aligned optimizer parameter groups. ``None`` preserves WORLD alignment.
             With a parameter norm recipe, it must contain every group that reduces, copies or
-            ties constrained rows, including tied embedding copies; vocabulary partitions may
-            extend outside it.
+            ties constrained vectors, including tied embedding copies; partitions may
+            extend outside it. For MIMO, this group must span all module grids.
+        param_norm_recipe: Any callable that takes a model chunk and returns an iterable of
+            ``ParamNormConstraint`` declarations. Supply the same policy on every construction peer
+            or omit it everywhere. The factory evaluates it once per local chunk. Selected weights
+            must belong to a DistributedOptimizer. Unsupported modes reject an explicit recipe
+            even when it selects nothing. In MIMO, if any rank supplies a recipe, all ranks
+            in the group reject it before building module optimizers.
+            The plan owns the counters for built-in rules.
+            Setup compares each rule's module, qualified class name and ``validation_key()``.
+            Custom rule classes must be defined at module scope and have the same implementation
+            on every rank. Recipe functions may be local.
+            Recipes support pipeline parallelism. For example, each stage can constrain an MLP
+            weight in a layer it owns. The ``pipeline_parallel`` and ``flextron_router_pp_sync``
+            flags mark individual parameters for gradient synchronization across stages. Selecting
+            a weight with either flag set, such as a Flextron router weight, raises
+            ``NotImplementedError`` even at pipeline size one because setup does not compare
+            norm rules across copies of these weights.
+            All trainable tied embedding copies on one rank must share one rule or all be left
+            unselected. For other weights that pipeline stages keep equal, such as position
+            embeddings when ``pg_collection.pos_embd`` spans stages, callers must give each copy
+            the same rule because setup does not check them.
+            This keyword and ``config.embedding_min_norm`` are mutually exclusive.
 
     Returns:
         Instance of MegatronOptimizer.
     """
 
-    config.validate()
+    validated = config
+    if config.embedding_min_norm is not None:
+        # The floor can vary by stage. ParamNormCheck shares its errors at the first exchange.
+        validated = copy.copy(config)
+        validated.embedding_min_norm = None
+    validated.validate()
 
     # A MimoModel routes to the heterogeneous per-module optimizer builder.
     from megatron.core.models.mimo.model.base import MimoModel
@@ -1405,6 +1444,13 @@ def get_megatron_optimizer(
     if isinstance(model_chunks[0], MimoModel):
         from megatron.core.models.mimo.optimizer import get_mimo_optimizer
 
+        ParamNormCheck(
+            model_chunks,
+            config,
+            pg_collection,
+            param_group_process_group,
+            param_norm_recipe=param_norm_recipe,
+        ).validate_mimo()
         assert (
             len(model_chunks) == 1
         ), "MimoModel does not support virtual pipeline parallelism (multiple model chunks)"
@@ -1421,22 +1467,29 @@ def get_megatron_optimizer(
     # construction, so the global-state fallback lives here and nowhere deeper: every helper below
     # receives an explicit collection. See docs/developer/parallel-state-deprecation.md.
     if pg_collection is None:
+        if config.optimizer in ('muon_h', 'muon_ht'):
+            raise ValueError(
+                f"optimizer='{config.optimizer}' requires an explicit ProcessGroupCollection"
+            )
         pg_collection = ProcessGroupCollection.use_mpu_process_groups()
 
     # During setup, construction peers share compatibility errors and check that their norm
     # plans agree. Each DistributedOptimizer applies its plan after each successful update.
     param_norm_check = ParamNormCheck(
-        model_chunks, config, pg_collection, param_group_process_group
+        model_chunks,
+        config,
+        pg_collection,
+        param_group_process_group,
+        param_norm_recipe=param_norm_recipe,
     )
     is_mfsdp_v2 = isinstance(model_chunks[0], FullyShardedDataParallelV2)
     ddp_config = getattr(model_chunks[0], "ddp_config", None)  # None without a DDP wrapper.
-    # FSDP wrapping can drop the word-embedding marker, so check the configured recipe here.
+    # FSDP wrapping can replace parameters, so reject the recipe before selection.
     if param_norm_check.recipe is not None and (
         is_mfsdp_v2 or (ddp_config is not None and ddp_config.use_megatron_fsdp)
     ):
-        param_norm_check.record_error(
-            ValueError("embedding_min_norm is not supported with Megatron FSDP")
-        )
+        selector = "param_norm_recipe" if param_norm_recipe is not None else "embedding_min_norm"
+        param_norm_check.record_error(ValueError(f"{selector} is not supported with Megatron FSDP"))
     # TODO: the standard and emerging optimizer paths handle pg_collection differently;
     # unify them so both use a single pg_collection-based flow.
     if config.optimizer not in ('adam', 'sgd'):

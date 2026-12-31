@@ -6,14 +6,16 @@ import os
 import warnings
 from dataclasses import dataclass, field, fields
 from functools import partial
-from typing import Dict, List, Optional, Set, Union
+from typing import Dict, List, Optional, Set, Tuple, Union
 
 import torch
 
 from megatron.core import parallel_state
 
 # The fallbacks first warn in Megatron Core 0.21, so the N+2 policy in
-# docs/api-backwards-compatibility-check.md removes them in 0.23.
+# docs/api-backwards-compatibility-check.md removes them in 0.23. These are the defaults; a
+# fallback that starts to warn in a later release passes its own versions to
+# warn_global_process_group_fallback.
 _FALLBACK_DEPRECATED_IN = "0.21"
 _FALLBACK_REMOVED_IN = "0.23"
 
@@ -26,7 +28,20 @@ _FALLBACK_WARNING_SKIP_PREFIXES = (
     os.path.dirname(torch.__file__) + os.sep,
 )
 
-_warned_global_process_group_fallbacks: Set[str] = set()
+# (owner, argument) pairs that have already warned in this process.
+_warned_global_process_group_fallbacks: Set[Tuple[str, str]] = set()
+
+
+class ProcessGroupFallbackWarning(FutureWarning):
+    """A Megatron Core component fell back to the global process groups in ``parallel_state``.
+
+    It is a ``FutureWarning``, so filters and tests that match ``FutureWarning`` also match it.
+    To turn every fallback into an error, for example in CI, call
+    ``warnings.simplefilter("error", ProcessGroupFallbackWarning)``, or run pytest with
+    ``-W error::megatron.core.process_groups_config.ProcessGroupFallbackWarning``. The same option
+    passed to ``python`` itself, or set in ``PYTHONWARNINGS``, has no effect: Python resolves it
+    before site-packages, and so torch, can be imported, and ignores it with a note on stderr.
+    """
 
 
 def warn_process_group_deprecation(message: str) -> None:
@@ -48,27 +63,55 @@ def warn_process_group_deprecation(message: str) -> None:
     warnings.warn(message, FutureWarning, skip_file_prefixes=_FALLBACK_WARNING_SKIP_PREFIXES)
 
 
-def warn_global_process_group_fallback(owner: str, argument: str = "pg_collection") -> None:
-    """Warn, once per ``owner``, that a missing process-group argument uses the global grid.
+def warn_global_process_group_fallback(
+    owner: str,
+    argument: str = "pg_collection",
+    *,
+    deprecated_in: str = _FALLBACK_DEPRECATED_IN,
+    removed_in: str = _FALLBACK_REMOVED_IN,
+) -> None:
+    """Warn, once per ``owner`` and ``argument``, that a missing argument uses the global grid.
 
     Callers that omit ``argument`` keep the previous behavior during the deprecation period: the
     caller resolves the groups from ``megatron.core.parallel_state``. That global grid belongs to
     a single model, so the fallback is deprecated and ``argument`` becomes required once the
-    fallback is removed (see the N+2 policy in docs/api-backwards-compatibility-check.md).
+    fallback is removed (see the N+2 policy in docs/api-backwards-compatibility-check.md and
+    docs/developer/parallel-state-deprecation.md).
+
+    The warning is a ``ProcessGroupFallbackWarning``, which is a ``FutureWarning`` because Python
+    hides ``DeprecationWarning`` unless it is attributed to ``__main__``, and the callers to reach
+    are libraries and training scripts built on Megatron Core.
+
+    Each (``owner``, ``argument``) pair warns once per process, so a caller that omits two
+    arguments of one owner hears about both. A warning that a filter turns into an error is not
+    recorded, so under an ``error`` filter every fallback raises.
 
     Args:
         owner: Name of the class or function whose caller omitted ``argument``.
         argument: Name of the omitted process-group argument.
+        deprecated_in: Megatron Core release in which this fallback started to warn.
+        removed_in: Megatron Core release that removes this fallback. Under the N+2 policy, a
+            fallback that starts to warn after 0.21 passes both versions.
     """
-    if owner in _warned_global_process_group_fallbacks:
+    key = (owner, argument)
+    if key in _warned_global_process_group_fallbacks:
         return
-    _warned_global_process_group_fallbacks.add(owner)
-    warn_process_group_deprecation(
-        f"{owner} was called without `{argument}` and falls back to the global process groups "
-        "in megatron.core.parallel_state. This fallback is deprecated since Megatron Core "
-        f"{_FALLBACK_DEPRECATED_IN} and will be removed in {_FALLBACK_REMOVED_IN}; pass the "
-        "owning model's process groups explicitly."
-    )
+    # Record the pair before warning: a warning hook that reaches the same fallback while the
+    # warning is shown then returns here instead of warning again without end.
+    _warned_global_process_group_fallbacks.add(key)
+    try:
+        warnings.warn(
+            f"{owner} was called without `{argument}` and falls back to the global process "
+            "groups in megatron.core.parallel_state. This fallback is deprecated since Megatron "
+            f"Core {deprecated_in} and will be removed in {removed_in}; pass the "
+            "owning model's process groups explicitly.",
+            ProcessGroupFallbackWarning,
+            skip_file_prefixes=_FALLBACK_WARNING_SKIP_PREFIXES,
+        )
+    except BaseException:
+        # A warning that a filter turned into an error stays unrecorded, so the next one raises.
+        _warned_global_process_group_fallbacks.discard(key)
+        raise
 
 
 class ProcessGroupHelperMeta(type):
@@ -801,15 +844,17 @@ class ProcessGroupCollection:
             if hasattr(pg_collection, 'expt_dp') and pg_collection.expt_dp is not None:
                 result['expt_dp_group'] = pg_collection.expt_dp
             else:
-                # Create a new group with just the current rank for DDP
+                # Without an expert data-parallel group, that axis runs at size 1. Creating
+                # groups is collective, so every rank creates the same single-rank groups in the
+                # same order and keeps the one that holds it.
                 log_single_rank(
                     logger,
                     logging.WARNING,
                     "No expert data parallel group provided in pg_collection, "
                     "creating a new one with just the current rank",
                 )
-                result['expt_dp_group'] = torch.distributed.new_group(
-                    ranks=[torch.distributed.get_rank()]
+                result['expt_dp_group'], _ = torch.distributed.new_subgroups_by_enumeration(
+                    [[rank] for rank in range(torch.distributed.get_world_size())]
                 )
 
             # 4. Handle intra groups based on optimizer instances
@@ -919,6 +964,42 @@ def resolve_gtp_remat_group(
         required_pgs=['gtp_remat', 'expt_gtp_remat']
     )
     return getattr(mpu_pgs, attr)
+
+
+def amax_reduction_group(
+    pg_collection: ProcessGroupCollection, tp_only_amax_red: bool
+) -> Optional[torch.distributed.ProcessGroup]:
+    """Return the FP8/FP4 amax reduction group from a model's process-group collection.
+
+    This is the collection counterpart of
+    ``parallel_state.get_amax_reduction_group(with_context_parallel=True, ...)``: amaxes are
+    reduced over ``tp_cp`` (TP x CP) when ``tp_only_amax_red`` is set, and over ``tp_dp_cp``
+    (TP x DP x CP, which also spans the gtp_remat axis like the data-parallel group) otherwise.
+
+    Args:
+        pg_collection: Process groups of the model that owns the quantized modules.
+        tp_only_amax_red: Reduce amaxes only across the tensor- and context-parallel ranks.
+
+    Returns:
+        The group to pass to Transformer Engine as the amax reduction group. None if the
+        selected group is not set or is None and ``torch.distributed`` is not initialized: a
+        single process has no ranks to reduce over, as in offline model construction.
+
+    Raises:
+        ValueError: If ``torch.distributed`` is initialized and the selected group is not set
+            in ``pg_collection`` or is None.
+    """
+    group = pg_collection.tp_cp if tp_only_amax_red else pg_collection.tp_dp_cp
+    if group is None:
+        if not torch.distributed.is_initialized():
+            # No process group exists, so Transformer Engine reduces over nothing.
+            return None
+        field_name = "tp_cp" if tp_only_amax_red else "tp_dp_cp"
+        raise ValueError(
+            f"FP8/FP4 amax reduction with tp_only_amax_red={tp_only_amax_red} needs "
+            f"pg_collection.{field_name}, but it is not set or is None."
+        )
+    return group
 
 
 @dataclass

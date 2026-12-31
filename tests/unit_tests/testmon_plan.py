@@ -69,45 +69,51 @@ def _bucket_files(
 
 
 def _select_phase(root: Path, database: Path, test_files: set[str]) -> set[str]:
+    from testmon.db import DEPS_ARRAY_TYPE, blob_ints
     from testmon.process_code import blob_to_checksums
     from testmon.testmon_core import SourceTree
 
     with closing(
         sqlite3.connect(database.resolve().as_uri() + "?mode=ro&immutable=1", uri=True)
     ) as connection:
-        # Keep placeholders in the known-file inventory, but use only executed
-        # tests for dependency selection.
         fingerprints = connection.execute(
-            "SELECT te.test_name, te.duration, te.failed, f.filename, f.fsha, f.method_checksums "
-            "FROM test_execution te "
-            "LEFT JOIN test_execution_file_fp tf ON tf.test_execution_id = te.id "
-            "LEFT JOIN file_fp f ON f.id = tf.fingerprint_id "
+            "SELECT fp.id, f.path, f.fsha, fp.checksums, fp.stale "
+            "FROM fp JOIN file f ON f.id = fp.file_id"
+        ).fetchall()
+        tests = connection.execute(
+            "SELECT f.path, f.fsha, t.duration, t.failed, t.deps "
+            "FROM test t JOIN file f ON f.id = t.file_id"
         ).fetchall()
 
-    known_files = {row[0].split("::", 1)[0] for row in fingerprints}
-    selected = test_files - known_files
-    # Match Testmon's Git-aware baseline hashes, including Unicode source files.
+    # Schema 17 stores each fingerprint once. Its stale flag applies only to the recorded SHA.
     source_tree = SourceTree(str(root))
-    sources = {}
-    for nodeid, duration, failed, filename, recorded_sha, fingerprint in fingerprints:
+    valid_fingerprints = set()
+    checksums = {}
+    for fp_id, filename, recorded_sha, fingerprint, stale in fingerprints:
+        module = source_tree.get_file(filename)
+        if module is None:
+            continue
+        if recorded_sha != module.fs_fsha:
+            if filename not in checksums:
+                checksums[filename] = set(module.method_checksums)
+            stale = not checksums[filename] or not checksums[filename].issuperset(
+                blob_to_checksums(fingerprint)
+            )
+        if not stale:
+            valid_fingerprints.add(fp_id)
+
+    # Placeholders make a file known, but only executed tests have dependencies to check.
+    selected = test_files - {row[0] for row in tests}
+    for test_file, recorded_sha, duration, failed, deps in tests:
         if duration is None:
             continue
-        test_file = nodeid.split("::", 1)[0]
-        if failed != 0 or filename is None:
-            selected.add(test_file)
-            continue
-        if filename not in sources:
-            module = source_tree.get_file(filename)
-            source_sha = module.fs_fsha if module is not None else None
-            checksums = set(module.method_checksums) if module is not None else set()
-            sources[filename] = (source_sha, checksums)
-        source_sha, checksums = sources[filename]
-        if filename == test_file and recorded_sha != source_sha:
-            # Recollect changed test files to discover new tests and parameter IDs.
-            selected.add(test_file)
-        elif source_sha is None or (
-            recorded_sha != source_sha
-            and (not checksums or not set(blob_to_checksums(fingerprint)) <= checksums)
+        module = source_tree.get_file(test_file)
+        if (
+            failed
+            or not deps
+            or module is None
+            or recorded_sha != module.fs_fsha
+            or not valid_fingerprints.issuperset(blob_ints(deps, DEPS_ARRAY_TYPE))
         ):
             selected.add(test_file)
     return selected & test_files

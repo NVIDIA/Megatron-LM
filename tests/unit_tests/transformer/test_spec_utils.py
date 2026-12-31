@@ -1,6 +1,7 @@
 # Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 import dataclasses
 from functools import partial
+from types import SimpleNamespace
 from typing import Protocol
 
 import pytest
@@ -71,6 +72,20 @@ class TestBuildModule:
         assert isinstance(mixed, ExampleA)
         assert mixed.x == 3
         assert mixed.y == 'ghi'
+
+    def test_build_hook_wraps_resolved_constructor(self):
+        def hook(constructor, *args, **kwargs):
+            assert constructor is dict
+            return constructor(*args, **kwargs) | {"hook_called": True}
+
+        spec = ModuleSpec(("builtins", "dict"), params={"x": 1}, submodules=(), build_hook=hook)
+        assert spec({"y": 2}, z=3) == {
+            "x": 1,
+            "y": 2,
+            "z": 3,
+            "submodules": (),
+            "hook_called": True,
+        }
 
     def test_build_module_by_call(self):
         """Test building module by calling a ModuleSpec instance."""
@@ -154,3 +169,32 @@ class TestGetSubmodules:
         """Test getting submodules from a use of partial."""
         submodules = BSubmodules(x=OtherChild, y=partial(ExampleA, y='test'))
         assert get_submodules(partial(ExampleB, submodules=submodules, z=123)) == submodules
+
+
+def test_residual_fusion_links_adjacent_branches():
+    """Each boundary gets its own handoff, including branches within a layer."""
+    from megatron.core.transformer.residual_connection import apply_residual_fusion_specs
+
+    @dataclasses.dataclass
+    class Branches:
+        read: type = object
+        write: type = object
+        mlp_read: type = object
+        mlp_write: type = object
+
+        def with_residual_fusion(self, layer_number, *, has_incoming, has_outgoing):
+            return self, [
+                (("read", SimpleNamespace), ("write", SimpleNamespace)),
+                (("mlp_read", SimpleNamespace), ("mlp_write", SimpleNamespace)),
+            ]
+
+    layer = ModuleSpec(ExampleA, submodules=Branches())
+    stack = ModuleSpec(ExampleB, submodules=BSubmodules(layer, ExampleA))
+    spec = apply_residual_fusion_specs(stack, 2, layer_offset=4)
+    resolve = spec.submodules.x.params["residual_fusion"]
+    first, last = resolve(5), resolve(6)
+    assert first.read is last.mlp_write is object
+    assert first.mlp_write().handoff is last.read().handoff
+    for branch in (first, last):
+        assert branch.write().handoff is branch.mlp_read().handoff
+    assert len({first.write().handoff, first.mlp_write().handoff, last.write().handoff}) == 3

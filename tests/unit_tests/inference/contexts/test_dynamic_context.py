@@ -362,6 +362,7 @@ class TestDynamicContext:
                 expert_model_parallel_size=expert_model_parallel_size,
                 expert_tensor_parallel_size=expert_tensor_parallel_size,
                 num_moe_experts=2 if expert_model_parallel_size > 1 else None,
+                moe_token_dispatcher_type="alltoall",
             ),
             inference_config=InferenceConfig(
                 max_sequence_length=max_sequence_length,
@@ -421,6 +422,7 @@ class TestDynamicContext:
             moe_router_topk=1,
             moe_router_pre_softmax=True,
             moe_router_dtype="fp32",
+            moe_token_dispatcher_type="alltoall",
             activation_func=squared_relu,
             transformer_impl="inference_optimized",
             inference_grouped_gemm_backend="torch",
@@ -3490,6 +3492,7 @@ class TestDynamicContext:
                 num_attention_heads=8,
                 tensor_model_parallel_size=tp_size,
                 num_moe_experts=num_moe_experts,
+                moe_token_dispatcher_type="alltoall",
                 # Expert TP defaults to TP, which MoE supports only without linear biases.
                 add_bias_linear=False,
             )

@@ -151,8 +151,9 @@ def test_native_logits_gradients_and_checkpoint_round_trip(
     tiny_config(core_end, passes).save_pretrained(source)
     weights = export(bridge, model)
     save_file(weights, source / "model.safetensors")
+    # Compare against the native HF implementation, independent of Hub CUDA binaries.
     native, info = Inkling2LoopForConditionalGeneration.from_pretrained(
-        source, dtype=torch.float32, output_loading_info=True
+        source, dtype=torch.float32, output_loading_info=True, use_kernels=False
     )
     assert not info["missing_keys"] and not info["unexpected_keys"] and not info["mismatched_keys"]
     native = native.cuda().train()
@@ -359,12 +360,16 @@ def test_bf16_builder_and_plain_export_keep_loop_fp32_parameters(tmp_path, tmp_p
         torch.testing.assert_close(actual[name], weights[name], rtol=0, atol=0, msg=name)
     ids = input_ids()
     native = (
-        Inkling2LoopForConditionalGeneration.from_pretrained(source, dtype=torch.bfloat16)
+        Inkling2LoopForConditionalGeneration.from_pretrained(
+            source, dtype=torch.bfloat16, use_kernels=False
+        )
         .cuda()
         .train()
     )
     reference = (
-        Inkling2LoopForConditionalGeneration.from_pretrained(source, dtype=torch.float32)
+        Inkling2LoopForConditionalGeneration.from_pretrained(
+            source, dtype=torch.float32, use_kernels=False
+        )
         .cuda()
         .train()
     )
