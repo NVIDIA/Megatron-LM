@@ -53,6 +53,8 @@ class FsdpModule:
     _schedule_policy: SchedulePolicy
     # Called once per backward, after every owned trainable gradient completes.
     _post_accumulate_grad_hooks: list[Callable[[FsdpModule], None]]
+    # Recorded after compute finishes reading the gathered weights.
+    _unsharded_weights_consumed: torch.cuda.Event
     # Recorded after preallocating and zeroing fused partial_grad buffers.
     _partial_grad_preallocated: torch.cuda.Event
     # ``phase`` is FORWARD between pre_forward() and post_forward(), BACKWARD
@@ -81,7 +83,7 @@ class FsdpModule:
                 See ``fully_shard``.
         """
         self._context = context
-        self._compute_done = torch.cuda.Event()
+        self._unsharded_weights_consumed = torch.cuda.Event()
         self._partial_grad_preallocated = torch.cuda.Event()
         self._phase = Phase.RESTING
         self._schedule_policy = schedule_policy
@@ -311,7 +313,7 @@ class FsdpModule:
 
         self.unshard(Phase.FORWARD, wait=True)
         if prefetch:
-            self._prefetch_parameter_groups(order, Phase.FORWARD)
+            self._prefetch_parameter_groups(order, self._schedule_policy.forward_prefetch_size)
 
     def unshard(self, phase: Phase | None = None, *, wait: bool = True) -> None:
         """Enqueue this module's all-gather and optionally make compute wait for it.
@@ -345,37 +347,52 @@ class FsdpModule:
                     group.wait_for_unshard(phase)
 
     def _prefetch_parameter_groups(
-        self, order: ExecutionOrder, phase: Phase, *, advance: bool = False
+        self, order: ExecutionOrder, prefetch_size: int | None, *, advance: bool = False
     ) -> None:
         """Prefetch this hook's window, or the next hook's window before releasing weights."""
 
-        def budget_for(policy: SchedulePolicy) -> int | None:
-            if phase is Phase.FORWARD:
-                return policy.forward_prefetch_size
-            return policy.backward_prefetch_size
+        def weight_successors() -> Iterator[tuple[FsdpModule, Phase]]:
+            for event in order.remaining():
+                phase = _weight_prefetch_phase(event.kind)
+                if phase is not None:
+                    if advance and (phase is not self.phase or event.module is self):
+                        return
+                    yield cast(FsdpModule, event.module), phase
 
-        budget = budget_for(self._schedule_policy)
-        skip_next = advance
-        for event in order.remaining():
-            if budget is not None and budget <= 0:
-                break
-            target = _weight_prefetch_phase(event.kind)
-            if target is None:
-                continue
-            module = cast(FsdpModule, event.module)
-            # Never advance across a phase boundary or a reuse of the weights being released.
-            if advance and (target is not phase or module is self):
-                break
-            if skip_next:
-                # Already prefetched. Look ahead using that hook's own budget.
-                budget = budget_for(module._schedule_policy)
-                skip_next = False
-                continue
-            module.unshard(target, wait=False)
-            if budget is None:
-                break
-            # Gather whole modules even if the last one overshoots the budget.
-            budget -= module.num_parameter_elements
+        successors = weight_successors()
+        if advance:
+            if prefetch_size is not None and prefetch_size <= 0:
+                return
+            # The current hook already prefetched this successor. Use its window next.
+            successor = next(successors, None)
+            if successor is None:
+                return
+            module, phase = successor
+            policy = module._schedule_policy
+            prefetch_size = (
+                policy.forward_prefetch_size
+                if phase is Phase.FORWARD
+                else policy.backward_prefetch_size
+            )
+
+        if prefetch_size is None:
+            # An unspecified budget prefetches just one successor.
+            successor = next(successors, None)
+            if successor is not None:
+                module, phase = successor
+                module.unshard(phase, wait=False)
+            return
+
+        while prefetch_size > 0:
+            successor = next(successors, None)
+            if successor is None:
+                return
+            module, phase = successor
+            # If we're below the target, gather the entire next module.
+            # That gather can put us over the target. Keep this behavior from
+            # MFSDP v1 for now to avoid changing which gathers are issued.
+            module.unshard(phase, wait=False)
+            prefetch_size -= module.num_parameter_elements
 
     def _preallocate_partial_gradients(self) -> None:
         """Prepare the destination for fused weight gradients before backward."""
@@ -439,14 +456,20 @@ class FsdpModule:
             return
         context = self.context
         allgather_stream = context.allgather_stream
-        context.current_stream().record_event(self._compute_done)
+        context.current_stream().record_event(self._unsharded_weights_consumed)
         if (
             self.phase in (Phase.FORWARD, Phase.BACKWARD)
             and cast(nn.Module, self).training
             and not context.is_recording_execution_order
         ):
-            self._prefetch_parameter_groups(context.execution_order, self.phase, advance=True)
-        allgather_stream.wait_event(self._compute_done)
+            policy = self._schedule_policy
+            prefetch_size = (
+                policy.forward_prefetch_size
+                if self.phase is Phase.FORWARD
+                else policy.backward_prefetch_size
+            )
+            self._prefetch_parameter_groups(context.execution_order, prefetch_size, advance=True)
+        allgather_stream.wait_event(self._unsharded_weights_consumed)
         # Release on the all-gather stream where unsharded storage was allocated,
         # so no record_stream() call is required for the storage.
         with torch.cuda.stream(allgather_stream):
@@ -492,7 +515,7 @@ class FsdpModule:
 
         self.unshard(Phase.BACKWARD, wait=True)
         if not recording:
-            self._prefetch_parameter_groups(order, Phase.BACKWARD)
+            self._prefetch_parameter_groups(order, self._schedule_policy.backward_prefetch_size)
 
         # The previous module in backward order allocated this module's fused partial_grads;
         # the first module allocates its own. Wait even when the previous module is this one's
