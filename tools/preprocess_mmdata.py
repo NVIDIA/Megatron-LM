@@ -76,7 +76,8 @@ def get_args():
     group.add_argument('--input', type=str, required=True,
                        help='Path to input JSON')
     group.add_argument('--input-image', type=str, required=True,
-                       help='Path to input image folder')
+                       help='Path to input image folder. Images are matched to the lines of '
+                            '--input in sorted file name order.')
 
     group.add_argument('--pad-length', type=int, required=True,
                        help='Pad length of preprocessed text')
@@ -145,7 +146,8 @@ def main():
     pool = multiprocessing.Pool(args.workers, initializer=encoder.initializer)
 
     fin = open(args.input, 'r', encoding='utf-8')
-    img_paths = [os.path.join(args.input_image, basename) for basename in os.listdir(args.input_image)]
+    # Line i of the JSON file goes with image i. os.listdir returns names in arbitrary order.
+    img_paths = [os.path.join(args.input_image, basename) for basename in sorted(os.listdir(args.input_image))]
 
     encoded_docs = pool.imap(encoder.encode, zip(fin, img_paths), 25)
 
