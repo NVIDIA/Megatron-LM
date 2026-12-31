@@ -375,6 +375,14 @@ class FullyShardedDataParallelV2(_BaseDataParallel):
             raise ValueError("MFSDP v2 requires an explicit dp_cp process group.")
 
         if (
+            config.recompute_granularity == "selective"
+            and "routed_experts" in (config.recompute_modules or [])
+        ) or any(getattr(m, "routed_experts_recompute", False) for m in module.modules()):
+            raise ValueError(
+                "MFSDP v2 does not yet support selective 'routed_experts' recomputation."
+            )
+
+        if (
             "residual_stream" in (config.recompute_modules or [])
             and config.residual_stream_recompute_num_layers != 1
         ):

@@ -140,6 +140,13 @@ class FullyShardedDataParallelV1(_BaseDataParallel):
             raise IMPORT_MEGATRON_FSDP_ERROR
 
         ddp_config.finalize()
+        if (
+            config.recompute_granularity == "selective"
+            and "routed_experts" in (config.recompute_modules or [])
+        ) or any(getattr(m, "routed_experts_recompute", False) for m in module.modules()):
+            raise ValueError(
+                "Megatron-FSDP v1 does not yet support selective 'routed_experts' recomputation."
+            )
         if config.moe_virtual_expert_load_balance:
             raise ValueError(
                 "MoonEP is not yet integrated with Megatron-FSDP v1. Supporting it requires "
