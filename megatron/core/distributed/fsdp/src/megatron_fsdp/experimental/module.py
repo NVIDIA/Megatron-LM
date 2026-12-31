@@ -375,30 +375,33 @@ class FsdpModule:
             module.unshard(phase, wait=False)
             prefetch_size -= module.num_parameter_elements
 
-    def _prefetch_next_parameter_groups(self, order: ExecutionOrder) -> None:
+    def _prefetch_next_parameter_groups(self) -> None:
         """Issue the next hook's prefetch before waiting to release this module's weights."""
+        if not cast(nn.Module, self).training or self.context.is_recording_execution_order:
+            return
+
         forward = self.phase is Phase.FORWARD
         policy = self._schedule_policy
         prefetch_size = policy.forward_prefetch_size if forward else policy.backward_prefetch_size
-        skip_next = True
-        for event in order.remaining():
+        successors = (
+            event
+            for event in self.context.execution_order.remaining()
+            if event.kind is not ExecutionEvent.Kind.POST_ACCUMULATE_GRAD
+        )
+        for index, event in enumerate(successors):
             if prefetch_size is not None and prefetch_size <= 0:
                 return
-            phase = _weight_prefetch_phase(event.kind)
-            if phase is None:
-                continue
-            if phase is not self.phase or event.module is self:
+            if event.module is self or _weight_prefetch_phase(event.kind) is not self.phase:
                 return
             module = cast(FsdpModule, event.module)
-            if skip_next:
-                # The current hook already prefetched this module. Use its budget next.
+            if index == 0:
+                # Already prefetched. Use this hook's budget for the remaining window.
                 policy = module._schedule_policy
                 prefetch_size = (
                     policy.forward_prefetch_size if forward else policy.backward_prefetch_size
                 )
-                skip_next = False
                 continue
-            module.unshard(phase, wait=False)
+            module.unshard(self.phase, wait=False)
             if prefetch_size is None:
                 return
             prefetch_size -= module.num_parameter_elements
@@ -428,6 +431,7 @@ class FsdpModule:
 
     def post_forward(self) -> None:
         """Return parameters to their sharded resting state after forward compute."""
+        self._prefetch_next_parameter_groups()
         is_recomputing = self.phase is Phase.BACKWARD or is_in_backward()
         if is_recomputing:
             self._release_unsharded_storage(rowwise_only=True)
@@ -466,12 +470,6 @@ class FsdpModule:
         context = self.context
         allgather_stream = context.allgather_stream
         context.current_stream().record_event(self._unsharded_weights_consumed)
-        if (
-            self.phase in (Phase.FORWARD, Phase.BACKWARD)
-            and cast(nn.Module, self).training
-            and not context.is_recording_execution_order
-        ):
-            self._prefetch_next_parameter_groups(context.execution_order)
         allgather_stream.wait_event(self._unsharded_weights_consumed)
         # Release on the all-gather stream where unsharded storage was allocated,
         # so no record_stream() call is required for the storage.
@@ -547,6 +545,7 @@ class FsdpModule:
         """Finish this module's backward and release weights when safe."""
         if self.phase is not Phase.BACKWARD:
             return
+        self._prefetch_next_parameter_groups()
         if self._has_delayed_weight_gradients:
             # Transformer Engine's backward_dw() still needs the full parameter binding.
             self.release_unsharded_storage()
