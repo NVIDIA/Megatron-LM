@@ -1706,6 +1706,22 @@ def _gathered_tensors(tensor) -> list:
     return [tensor]
 
 
+def _new_gtp_buffer(param, dtype, shape, fwd: bool) -> torch.Tensor:
+    """A new, uninitialized buffer of ``shape`` for ``param``'s collectives: a plain tensor for a
+    torch dtype, else an empty quantized tensor in the gather quantizer's layout (rowwise for
+    ``fwd``, else columnwise)."""
+    if isinstance(dtype, torch.dtype):
+        return torch.empty(
+            shape, dtype=dtype, device=param.device, memory_format=torch.contiguous_format
+        )
+    # Use the gather quantizer copy: mutating the param's own quantizer usage
+    # would corrupt the optimizer's quantize_ update direction (frozen weights).
+    quantizer = getattr(param, "_gtp_gather_quantizer", None) or param._quantizer
+    assert quantizer is not None
+    quantizer.set_usage(rowwise=fwd, columnwise=not fwd)
+    return quantizer.make_empty(shape, dtype=torch.bfloat16, device=torch.cuda.current_device())
+
+
 def _layer_id(param) -> str:
     """The first number in the weight's debug name (its layer), for the schedule table."""
     match = re.search(r"\d+", getattr(param, "_debug_name", ""))
@@ -2093,7 +2109,13 @@ class GTPShardedParam(torch.nn.Parameter):
         """
         if torch.cuda.is_current_stream_capturing():
             return
-        fresh_all = self.gtp_placement.all_gather(self._weights, None, fwd=kind != "bwd").outputs
+        fwd = kind != "bwd"
+        # Fresh outputs outside the gather pools; placements such as whole_matrix need them.
+        outputs = [
+            _new_gtp_buffer(weight, dtype, weight._unsharded_shape_padded, fwd)
+            for weight, dtype in zip(self._weights, self._gather_dtypes())
+        ]
+        fresh_all = self.gtp_placement.all_gather(self._weights, outputs, fwd=fwd).outputs
         for expert, (buf, fresh) in enumerate(zip(buffer.tensors, fresh_all)):
             pairs = zip(_gathered_tensors(buf), _gathered_tensors(fresh))
             # A component present on one side only (a missing layout) is a mismatch too.
@@ -2866,23 +2888,7 @@ class GTPWeightCache:
         else:
             alloc_ctx = cuda_graph_pool_allocation(_chain_is_graphed(chain_id))
         with alloc_ctx:
-            if not isinstance(dtype, torch.dtype):
-                # Use the gather quantizer copy: mutating the param's own quantizer usage
-                # would corrupt the optimizer's quantize_ update direction (frozen weights).
-                quantizer = getattr(param, "_gtp_gather_quantizer", None) or param._quantizer
-                assert quantizer is not None
-                quantizer.set_usage(rowwise=fwd, columnwise=not fwd)
-
-                buf = quantizer.make_empty(
-                    out_shape, dtype=torch.bfloat16, device=torch.cuda.current_device()
-                )
-            else:
-                buf = torch.empty(
-                    out_shape,
-                    dtype=dtype,
-                    device=param.device,
-                    memory_format=torch.contiguous_format,
-                )
+            buf = _new_gtp_buffer(param, dtype, out_shape, fwd)
 
         buf_bytes = self._buf_bytes(out_shape, dtype)
         self._total_bytes += buf_bytes
