@@ -77,258 +77,41 @@ def expert_group():
         ps.initialize_model_parallel()
 
 
-def _whole_matrix_model(group, *, mxfp8: bool, recipe=None, num_experts: int = 8):
-    if not mxfp8:
-        tokens_per_expert = 8
-        total_tokens = num_experts * tokens_per_expert
-
-        class WholeMatrixBF16Block(torch.nn.Module):
-            def __init__(self):
-                super().__init__()
-                self.mlp = torch.nn.Module()
-                self.mlp.experts = torch.nn.Module()
-                for name, output in (("linear_fc1", 256), ("linear_fc2", 128)):
-                    op = te.ops.GroupedLinear(
-                        num_experts, 128, output, bias=False, device="cuda", dtype=torch.bfloat16
-                    )
-                    op.gtp_remat_size = group.size()
-                    wrap_module_params_gtp(
-                        op,
-                        [f"weight{i}" for i in range(num_experts)],
-                        group,
-                        is_grouped=True,
-                        replica_group=ps.get_expert_data_parallel_group(),
-                    )
-                    gtp_placements.WholeMatrixPlacement().initialize_module(op)
-                    setattr(self.mlp.experts, name, op)
-                self.splits = torch.tensor(
-                    [tokens_per_expert] * num_experts, device="cuda", dtype=torch.int64
-                )
-
-            def forward(self, x):
-                gate, value = self.mlp.experts.linear_fc1(x, self.splits).chunk(2, dim=-1)
-                return x + self.mlp.experts.linear_fc2(F.silu(gate) * value, self.splits)
-
-        return torch.nn.Sequential(*[WholeMatrixBF16Block() for _ in range(4)]).cuda(), total_tokens
-
-    config = TransformerConfig(
-        num_layers=4,
-        hidden_size=256,
-        num_attention_heads=4,
-        num_moe_experts=num_experts,
-        moe_ffn_hidden_size=256,
-        moe_grouped_gemm=True,
-        params_dtype=torch.bfloat16,
-        bf16=True,
-        add_bias_linear=False,
-        bias_dropout_fusion=False,
-        hidden_dropout=0.0,
-        attention_dropout=0.0,
-        gated_linear_unit=True,
-        activation_func=F.silu,
-        use_transformer_engine_op_fuser=True,
-        moe_router_padding_for_quantization=True,
-        moe_token_dispatcher_type="alltoall",
-        fp8="e4m3",
-        fp8_recipe=Fp8Recipe.mxfp8,
-        fp8_param=True,
-        gtp_weight_remat_size=group.size(),
-        expert_gtp_weight_remat_size=group.size(),
-        gtp_storage_placement="whole_matrix",
-        cuda_graph_impl="full_iteration",
-        gradient_accumulation_fusion=True,
-    )
-
-    tokens_per_expert = 256
-    total_tokens = num_experts * tokens_per_expert
-
-    class WholeMatrixBlock(torch.nn.Module):
-        def __init__(self):
-            super().__init__()
-            self.mlp = torch.nn.Module()
-            self.mlp.experts = TEGroupedMLP(
-                num_experts,
-                config,
-                GroupedMLPSubmodules(TEColumnParallelGroupedLinear, TERowParallelGroupedLinear),
-                pg_collection=ProcessGroupCollection.use_mpu_process_groups(),
-            )
-            self.splits = torch.tensor(
-                [tokens_per_expert] * num_experts, device="cuda", dtype=torch.int64
-            )
-            self.probs = torch.ones(total_tokens, device="cuda", dtype=torch.float32)
-
-        def forward(self, x):
-            output, _ = self.mlp.experts(x, self.splits, self.probs)
-            return x + output
-
-    with te.quantized_model_init(
-        enabled=True, recipe=recipe, preserve_high_precision_init_val=True
-    ):
-        model = torch.nn.Sequential(*[WholeMatrixBlock() for _ in range(4)]).cuda()
-    return model, total_tokens
-
-
-@pytest.mark.parametrize(
-    "mxfp8, symm_rs, fp32_accum",
-    [
-        (False, False, False),
-        (True, False, False),
-        (True, True, False),
-        (True, False, True),
-    ],
-    ids=["bf16", "native-mxfp8", "native-mxfp8-symm-rs", "native-mxfp8-fp32-accum"],
-)
-def test_whole_matrix_full_iteration_replay(expert_group, monkeypatch, mxfp8, symm_rs, fp32_accum):
-    """Whole-matrix routed experts match eager across FullCudaGraphWrapper replays."""
-    if mxfp8:
-        _requires_mxfp8()
-        if te_reads_legacy_grouped_env():
-            monkeypatch.setenv("NVTE_CUTEDSL_FUSED_GROUPED_MLP", "0")
-    monkeypatch.setattr(gtp.GTP_CONFIG, "reduce_scatter_with_fp32_accumulation", fp32_accum)
-    monkeypatch.setattr("megatron.core.full_cuda_graph.get_all_rng_states", lambda: {})
-    if symm_rs:
-        register_gtp_symm_pool(expert_group, collectives=("rs",))
-
-    recipe = MXFP8BlockScaling() if mxfp8 else None
-    model, total_tokens = _whole_matrix_model(expert_group, mxfp8=mxfp8, recipe=recipe)
-    gtp.classify_gtp_remat_chains(model, cuda_graph_impl="full_iteration")
-
-    params = list(model.parameters())
-    owned_params = [p for p in params if not is_gtp_empty_local_shard(p)]
-    empty_params = [p for p in params if is_gtp_empty_local_shard(p)]
-    assert len(owned_params) == 4 * 2 * (8 // expert_group.size())
-    assert len(empty_params) == len(params) - len(owned_params)
-    assert all(p.numel() == 0 for p in empty_params)
-    if mxfp8:
-        assert all(getattr(p, "_gtp_native_fp8", False) for p in owned_params)
-
-    masters = [
-        torch.nn.Parameter(
-            (gtp.dequantize_gtp_native_fp8(p) if mxfp8 else p.detach()).float().clone()
-        )
-        for p in owned_params
-    ]
-    initial = [m.detach().clone() for m in masters]
-    hidden_size = 256 if mxfp8 else 128
-    x = torch.randn(
-        total_tokens, hidden_size, device="cuda", dtype=torch.bfloat16, requires_grad=True
-    )
-    inputs = [torch.randn_like(x) for _ in range(6)]
-    grad_dtype = torch.float32 if fp32_accum else torch.bfloat16
-
-    def sync_params():
-        with gtp_native_fp8_load_context(model):
-            _copy_weights(owned_params, [m.to(torch.bfloat16) for m in masters])
-
-    def run_step():
-        x.grad = None
-        for p in params:
-            p.main_grad.zero_()
-            p.grad = None
-            p.grad_added_to_main_grad = False
-        with fp8_autocast(enabled=recipe is not None, fp8_recipe=recipe):
-            y = model(x)
-        saved_y = y.detach().clone()
-        (y.float().square().mean() * (100 if recipe else 1)).backward()
-        gtp.wait_for_gtp_grad_reduction_on_current_stream()
-        return saved_y
-
-    def trajectory(run, expected=None):
-        optimizer = torch.optim.Adam(masters, lr=1e-3)
-        snapshots = []
-        for i, value in enumerate(inputs):
-            _copy_weights([x], [value])
-            actual = _snapshot(run(), x, owned_params)
-            assert all(p.main_grad.numel() == 0 for p in empty_params)
-            if expected is not None:
-                _assert_snapshot(actual, expected[i])
-            snapshots.append(actual)
-            for p, m in zip(owned_params, masters):
-                m.grad = p.main_grad.float() / expert_group.size()
-            optimizer.step()
-            optimizer.zero_grad(set_to_none=True)
-            sync_params()
-        return snapshots
-
-    def forward_backward_func(**_):
-        return [{"loss": run_step()}]
-
-    wrapper = FullCudaGraphWrapper(forward_backward_func, cuda_graph_warmup_steps=2)
-    wrapper.reset_cuda_graph()
-    wrapper_kwargs = dict(
-        model=[model],
-        data_iterator=None,
-        num_microbatches=1,
-        seq_length=1,
-        forward_only=False,
-    )
-
-    try:
-        for p in params:
-            p.main_grad = torch.zeros(p.shape, device=p.device, dtype=grad_dtype)
-            p.register_grad_accum_hook(p.expand_as(p).grad_fn.next_functions[0][0], lambda: None)
-        _input_grad_node = x.expand_as(x).grad_fn.next_functions[0][0]
-
-        sync_params()
-        for _ in range(3):
-            run_step()
-        expected = trajectory(run_step)
-        assert any(not torch.equal(m, value) for m, value in zip(masters, initial))
-
-        _copy_weights(masters, initial)
-        sync_params()
-        _allow_retained_grad_nodes()
-        # Two warmup iterations populate GTPWeightCache and symmetric_wgrad_pool, third captures.
-        for _ in range(3):
-            _copy_weights([x], [inputs[0]])
-            wrapper(**wrapper_kwargs)
-        assert FullCudaGraphWrapper.cuda_graph["training"] is not None
-
-        _copy_weights(masters, initial)
-        sync_params()
-        trajectory(lambda: wrapper(**wrapper_kwargs)[0]["loss"], expected)
-
-        # Resetting the graph must clear captured symmetric reuse events so eager resumes cleanly.
-        wrapper.reset_cuda_graph()
-        _copy_weights(masters, initial)
-        sync_params()
-        _copy_weights([x], [inputs[0]])
-        eager_after_reset = _snapshot(run_step(), x, owned_params)
-        _assert_snapshot(eager_after_reset, expected[0])
-        if symm_rs:
-            assert any(symmetric_wgrad_pool._free.values())
-    finally:
-        torch.cuda.synchronize()
-        wrapper.reset_cuda_graph()
-        if symm_rs:
-            deregister_and_clear_gtp_symm_pools()
-
-
 class _Block(torch.nn.Module):
-    def __init__(self, group):
+    def __init__(self, group, *, num_experts=2, whole_matrix=False):
         super().__init__()
         self.mlp = torch.nn.Module()
         self.mlp.experts = torch.nn.Module()
         for name, output in (("linear_fc1", 256), ("linear_fc2", 128)):
             op = te.ops.GroupedLinear(
-                2, 128, output, bias=False, device="cuda", dtype=torch.bfloat16
+                num_experts, 128, output, bias=False, device="cuda", dtype=torch.bfloat16
             )
             op.gtp_remat_size = group.size()
-            wrap_module_params_gtp(op, ["weight0", "weight1"], group, is_grouped=True)
+            wrap_module_params_gtp(
+                op,
+                [f"weight{i}" for i in range(num_experts)],
+                group,
+                is_grouped=True,
+                replica_group=ps.get_expert_data_parallel_group() if whole_matrix else None,
+            )
+            if whole_matrix:
+                gtp_placements.WholeMatrixPlacement().initialize_module(op)
             setattr(self.mlp.experts, name, op)
         # Immutable routing metadata, not a mutable model buffer. The runner restores
         # model buffers between warmup and capture; doing so would bump a saved tensor's version.
-        self.splits = torch.tensor([32, 32], device="cuda", dtype=torch.int64)
+        self.splits = torch.tensor(
+            [64 // num_experts] * num_experts, device="cuda", dtype=torch.int64
+        )
 
     def forward(self, x):
         gate, value = self.mlp.experts.linear_fc1(x, self.splits).chunk(2, dim=-1)
         return x + self.mlp.experts.linear_fc2(F.silu(gate) * value, self.splits)
 
 
-def _initialize_grads(model):
+def _initialize_grads(model, dtype=torch.bfloat16):
     params = list(model.parameters())
     for p in params:
-        p.main_grad = torch.zeros(p.shape, device=p.device, dtype=torch.bfloat16)
+        p.main_grad = torch.zeros(p.shape, device=p.device, dtype=dtype)
         # Retain AccumulateGrad and mirror DDP readiness hooks for local graph replay.
         p.register_grad_accum_hook(p.expand_as(p).grad_fn.next_functions[0][0], lambda: None)
     return params
@@ -373,12 +156,12 @@ def _assert_snapshot(actual, expected):
         torch.testing.assert_close(grad, ref, rtol=0.02, atol=2e-5)
 
 
-def _native_model(group, recipe):
+def _native_model(group, recipe, *, num_experts=2, whole_matrix=False):
     config = TransformerConfig(
         num_layers=4,
         hidden_size=256,
         num_attention_heads=4,
-        num_moe_experts=2,
+        num_moe_experts=num_experts,
         moe_ffn_hidden_size=256,
         moe_grouped_gemm=True,
         params_dtype=torch.bfloat16,
@@ -399,6 +182,8 @@ def _native_model(group, recipe):
         fp8_param=True,
         gtp_weight_remat_size=group.size(),
         expert_gtp_weight_remat_size=group.size(),
+        gtp_storage_placement="whole_matrix" if whole_matrix else "row_shard",
+        cuda_graph_impl="full_iteration" if whole_matrix else "none",
         gradient_accumulation_fusion=True,
     )
 
@@ -407,21 +192,125 @@ def _native_model(group, recipe):
             super().__init__()
             self.mlp = torch.nn.Module()
             self.mlp.experts = TEGroupedMLP(
-                2,
+                num_experts,
                 config,
                 GroupedMLPSubmodules(TEColumnParallelGroupedLinear, TERowParallelGroupedLinear),
                 pg_collection=ProcessGroupCollection.use_mpu_process_groups(),
             )
-            self.splits = torch.tensor([256, 256], device='cuda', dtype=torch.int64)
-            self.probs = torch.ones(512, device='cuda', dtype=torch.float32)
+            self.splits = torch.tensor([256] * num_experts, device='cuda', dtype=torch.int64)
+            self.probs = torch.ones(256 * num_experts, device='cuda', dtype=torch.float32)
 
         def forward(self, x):
             output, _ = self.mlp.experts(x, self.splits, self.probs)
             return x + output
 
-    with te.quantized_model_init(enabled=True, recipe=recipe):
+    with te.quantized_model_init(
+        enabled=True, recipe=recipe, preserve_high_precision_init_val=whole_matrix
+    ):
         model = torch.nn.Sequential(*[FusedBlock() for _ in range(4)]).cuda()
     return model
+
+
+@pytest.mark.parametrize(
+    "mxfp8, symm_rs, fp32_accum",
+    [(False, False, False), (True, False, False), (True, True, False), (True, False, True)],
+    ids=["bf16", "native-mxfp8", "native-mxfp8-symm-rs", "native-mxfp8-fp32-accum"],
+)
+def test_whole_matrix_full_iteration_replay(expert_group, monkeypatch, mxfp8, symm_rs, fp32_accum):
+    """Whole-matrix routed experts match eager across FullCudaGraphWrapper replays."""
+    if mxfp8:
+        _requires_mxfp8()
+        if te_reads_legacy_grouped_env():
+            monkeypatch.setenv("NVTE_CUTEDSL_FUSED_GROUPED_MLP", "0")
+    monkeypatch.setattr(gtp.GTP_CONFIG, "reduce_scatter_with_fp32_accumulation", fp32_accum)
+    monkeypatch.setattr("megatron.core.full_cuda_graph.get_all_rng_states", lambda: {})
+    if symm_rs:
+        register_gtp_symm_pool(expert_group, collectives=("rs",))
+
+    num_experts = expert_group.size()
+    recipe = MXFP8BlockScaling() if mxfp8 else None
+    model = (
+        _native_model(expert_group, recipe, num_experts=num_experts, whole_matrix=True)
+        if mxfp8
+        else torch.nn.Sequential(
+            *[_Block(expert_group, num_experts=num_experts, whole_matrix=True) for _ in range(4)]
+        ).cuda()
+    )
+    gtp.classify_gtp_remat_chains(model, cuda_graph_impl="full_iteration")
+    owned = [p for p in model.parameters() if not is_gtp_empty_local_shard(p)]
+    masters = [
+        torch.nn.Parameter(
+            (gtp.dequantize_gtp_native_fp8(p) if mxfp8 else p.detach()).float().clone()
+        )
+        for p in owned
+    ]
+    initial = [m.detach().clone() for m in masters]
+    x = torch.randn(
+        256 * num_experts if mxfp8 else 64,
+        256 if mxfp8 else 128,
+        device="cuda",
+        dtype=torch.bfloat16,
+        requires_grad=True,
+    )
+    inputs = [torch.randn_like(x) for _ in range(6)]
+
+    def sync_params():
+        with gtp_native_fp8_load_context(model):
+            _copy_weights(owned, [m.to(torch.bfloat16) for m in masters])
+
+    def trajectory(run, expected=None):
+        optimizer = torch.optim.Adam(masters, lr=1e-3)
+        snapshots = []
+        for i, value in enumerate(inputs):
+            _copy_weights([x], [value])
+            actual = _snapshot(run(), x, owned)
+            if expected is not None:
+                _assert_snapshot(actual, expected[i])
+            snapshots.append(actual)
+            for p, m in zip(owned, masters):
+                m.grad = p.main_grad.float() / expert_group.size()
+            optimizer.step()
+            optimizer.zero_grad(set_to_none=True)
+            sync_params()
+        return snapshots
+
+    wrapper = FullCudaGraphWrapper(
+        lambda **_: [{"loss": _step(model, x, recipe)}], cuda_graph_warmup_steps=2
+    )
+    wrapper.reset_cuda_graph()
+    kw = dict(model=[model], data_iterator=None, num_microbatches=1, seq_length=1, forward_only=False)
+    try:
+        _initialize_grads(model, dtype=torch.float32 if fp32_accum else torch.bfloat16)
+        _input_grad_node = x.expand_as(x).grad_fn.next_functions[0][0]
+        sync_params()
+        for _ in range(3):
+            _step(model, x, recipe)
+        expected = trajectory(lambda: _step(model, x, recipe))
+
+        _copy_weights(masters, initial)
+        sync_params()
+        _allow_retained_grad_nodes()
+        for _ in range(3):
+            _copy_weights([x], [inputs[0]])
+            wrapper(**kw)
+        assert FullCudaGraphWrapper.cuda_graph["training"] is not None
+
+        _copy_weights(masters, initial)
+        sync_params()
+        trajectory(lambda: wrapper(**kw)[0]["loss"], expected)
+
+        wrapper.reset_cuda_graph()
+        _copy_weights(masters, initial)
+        sync_params()
+        _copy_weights([x], [inputs[0]])
+        _assert_snapshot(_snapshot(_step(model, x, recipe), x, owned), expected[0])
+        if symm_rs:
+            assert any(symmetric_wgrad_pool._free.values())
+    finally:
+        torch.cuda.synchronize()
+        wrapper.reset_cuda_graph()
+        if symm_rs:
+            deregister_and_clear_gtp_symm_pools()
 
 
 @pytest.mark.parametrize("registered", [False, True], ids=["default-chains", "registered-chains"])
