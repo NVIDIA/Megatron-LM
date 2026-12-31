@@ -383,7 +383,7 @@ class FsdpModule:
             # The previous module may have already prepared this buffer during backward prefetch.
             if group.partial_grad is not None:
                 continue
-            if not group.requires_inner_reduction:
+            if not group.reduce_per_microbatch:
                 group.partial_grad = group.main_grad
                 continue
             with torch.cuda.stream(inner_reduction_stream):
@@ -553,7 +553,7 @@ class FsdpModule:
         """Accumulate this microbatch, reducing first when main_grad is sharded."""
         compute = self.context.current_stream()
         inner = self.context.inner_reduction_stream
-        if not group.requires_inner_reduction:
+        if not group.reduce_per_microbatch:
             group.accumulate_local_gradients()
             # Compute consumed the gradients, so release them without waiting for reductions.
             for fsdp_parameter in group.fsdp_parameters:
@@ -575,8 +575,9 @@ class FsdpModule:
         """Finish deferred reductions after accumulating the last microbatch."""
         inner = self.context.inner_reduction_stream
         outer = self.context.outer_reduction_stream
-        with torch.cuda.stream(inner):
-            group.reduce_inner_gradients()
+        if not group.reduce_per_microbatch:
+            with torch.cuda.stream(inner):
+                group.reduce_inner_gradients()
 
         if outer is not inner:
             outer.wait_stream(inner)

@@ -657,8 +657,8 @@ class FsdpParameterGroup:
                 weight.update_usage(rowwise_usage=False)
 
     @property
-    def requires_inner_reduction(self) -> bool:
-        """Whether unreduced gradients need communication to reach main_grad's placements."""
+    def reduce_per_microbatch(self) -> bool:
+        """Whether each microbatch needs a reduction to accumulate into main_grad."""
         assert self.main_grad is not None
         return any(
             self.mesh.size(axis) > 1 and placement != Partial("avg")
@@ -812,15 +812,14 @@ class FsdpParameterGroup:
         ``zero_grad(set_to_none=True)``; in-place zeroing only clears the attached views.
         """
         assert self.main_grad is not None
-        partial_grad = self.partial_grad
-        # At finalization only the accumulator remains. Fused local accumulation
-        # aliases partial_grad to main_grad instead of allocating a separate input.
-        if partial_grad is None or partial_grad is self.main_grad:
+        if not self.reduce_per_microbatch:
             target = self._inner_reduced_grad
             if target is not self.main_grad:
                 self.main_grad.redistribute(target.placements, out=target)
             return
 
+        partial_grad = self.partial_grad
+        assert partial_grad is not None
         stale = self._main_grad_is_stale()
         if stale and partial_grad.dtype == self.main_grad.dtype:
             partial_grad.redistribute(self.main_grad.placements, out=self.main_grad)
