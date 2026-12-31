@@ -17,8 +17,9 @@
 # Postpone annotations so FsdpModule can refer to itself in method signatures.
 from __future__ import annotations
 
-from collections.abc import Callable, Iterator
-from contextlib import contextmanager
+from collections import defaultdict
+from collections.abc import Callable, Iterator, Sequence
+from contextlib import ExitStack, contextmanager
 from functools import cached_property
 from typing import cast
 from weakref import ref
@@ -32,6 +33,7 @@ from torch.distributed.tensor.placement_types import Placement
 from ..mixed_precision import MixedPrecisionPolicy
 from .context import FsdpContext, GradientFinalizationMode
 from .countdown import Countdown
+from .dbuffer import DBuffer
 from .execution_order import ExecutionEvent, ExecutionOrder
 from .module_utils import get_parameter_owner, is_in_backward
 from .parameter_group import (
@@ -43,6 +45,51 @@ from .parameter_group import (
 from .phase import Phase
 from .placement import BlockAtomic, RowAtomic, ShardLayout
 from .schedule_policy import SchedulePolicy
+
+
+class _WeightSlot:
+    """At most one module can use a shared set of gathered weights."""
+
+    owner: FsdpModule | None = None
+
+
+@contextmanager
+def share_weight_buffer(modules: Sequence[FsdpModule]) -> Iterator[None]:
+    """Keep gather addresses fixed across training steps for sequential FSDP units.
+
+    Enter and exit with the units resharded. Use separate scopes for units that
+    need to overlap, e.g. alternating layers for one-step prefetch.
+    """
+    slot = _WeightSlot()
+    planes: dict[tuple[torch.dtype, bool, int], list[DBuffer]] = defaultdict(list)
+    for module in modules:
+        for group in module.parameter_groups:
+            for index, plane in enumerate(group.gathered_weight_planes()):
+                planes[group.dtype, group.requires_grad, index].append(plane)
+
+    with ExitStack() as buffers:
+        for views in planes.values():
+            largest = max(views, key=lambda plane: plane.local_buffer.numel())
+            with torch.cuda.stream(modules[0].context.allgather_stream):
+                shared = torch.empty_like(largest.local_buffer)
+            for plane in views:
+                buffers.callback(setattr, plane, "local_buffer", plane.local_buffer)
+                plane.local_buffer = shared[: plane.local_buffer.numel()]
+
+        try:
+            for module in modules:
+                for group in module.parameter_groups:
+                    group.retain_unsharded_storage = True
+                    if group.gathered_weight_planes():
+                        module._weight_slot = slot
+            yield
+        finally:
+            # Release Parameter aliases before restoring the original gather buffers.
+            for module in modules:
+                module._weight_slot = None
+                for group in module.parameter_groups:
+                    group.retain_unsharded_storage = False
+                module.reshard()
 
 
 class FsdpModule:
@@ -85,6 +132,7 @@ class FsdpModule:
         self._phase = Phase.RESTING
         self._schedule_policy = schedule_policy
         self._post_accumulate_grad_hooks = []
+        self._weight_slot: _WeightSlot | None = None
         owned_parameters = _collect_owned_parameters(self)
         if grad_scale <= 0:
             raise ValueError(f"grad_scale must be positive, got {grad_scale}.")
@@ -327,6 +375,15 @@ class FsdpModule:
                 raise ValueError(
                     f"Unsharding requires a FORWARD, BACKWARD, or None phase, got {phase!r}."
                 )
+            slot = self._weight_slot
+            if slot is not None:
+                if slot.owner is not None and slot.owner is not self:
+                    if not wait:
+                        return  # Skip this prefetch; the hook gathers on demand.
+                    raise RuntimeError(
+                        f"{self.name} needs the slot still used by {slot.owner.name}."
+                    )
+                slot.owner = self
             # Recomputation that does not re-enter this module's pre_forward reads MXFP8 rowwise
             # planes in backward, so gather them together with columnwise ones. Other dtype
             # weights serve both phases already.
@@ -439,6 +496,10 @@ class FsdpModule:
         with torch.cuda.stream(allgather_stream):
             for group in groups_to_release:
                 group.release_unsharded_storage(rowwise_only=rowwise_only)
+        # The stream wait above orders the next occupant's gather after this compute.
+        slot = self._weight_slot
+        if not rowwise_only and slot is not None and slot.owner is self:
+            slot.owner = None
 
     def pre_backward(self) -> None:
         """Prepare full parameters and prefetch the next FsdpModule in backward order."""

@@ -148,6 +148,7 @@ class FsdpParameterGroup:
     # Replicated compute-weight view: shares persistent model_weight storage when local,
     # otherwise owns temporary storage populated by all-gather.
     _unsharded_model_weight: DBuffer | QuantizedDBuffer
+    retain_unsharded_storage: bool = False
     # BF16 shares one event across phases; sharded MXFP8 has independent rowwise
     # (forward) and columnwise (backward) events. Releasing storage clears its event.
     _unshard_events: dict[Phase, torch.cuda.Event]
@@ -583,8 +584,19 @@ class FsdpParameterGroup:
                 fsdp_parameter.unsharded.data = tensor_view
             else:
                 update_mxfp8_tensor(
-                    tensor_view, fsdp_parameter.unsharded, rowwise=rowwise, columnwise=columnwise
+                    tensor_view,
+                    fsdp_parameter.unsharded,
+                    rowwise=rowwise,
+                    columnwise=columnwise,
+                    keep_scale_addresses=self.retain_unsharded_storage,
                 )
+
+    def gathered_weight_planes(self) -> tuple[DBuffer, ...]:
+        """Temporary gather buffers only; replicated weights already have stable addresses."""
+        weight = self._unsharded_model_weight
+        if weight.is_alias_of(self.model_weight):
+            return ()
+        return (weight,) if isinstance(weight, DBuffer) else weight.planes
 
     def _allgather_model_weight(self, *, rowwise: bool = True, columnwise: bool = True) -> None:
         """Allocate the gather buffer and fill it from sharded compute weights.
@@ -600,7 +612,8 @@ class FsdpParameterGroup:
             buffers = unsharded_model_weight.planes_for(rowwise=rowwise, columnwise=columnwise)
         with self._symmetric_memory_context():
             for buffer in buffers:
-                buffer.reallocate_storage()
+                if not self.retain_unsharded_storage:
+                    buffer.reallocate_storage()
 
         # This buffer backs unsharded Parameters whose views may be saved by autograd.
         # Autograd records a tensor's version counter when saving it for backward, and
@@ -640,7 +653,7 @@ class FsdpParameterGroup:
 
         # Clear readiness so the next unshard refreshes Parameter data/scales,
         # but never free persistent compute weights or their padded scale copies.
-        if unsharded_model_weight.is_alias_of(self.model_weight):
+        if self.retain_unsharded_storage or unsharded_model_weight.is_alias_of(self.model_weight):
             return
         if isinstance(unsharded_model_weight, DBuffer):
             assert not rowwise_only

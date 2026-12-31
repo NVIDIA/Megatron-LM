@@ -109,7 +109,12 @@ def _pad_columnwise_scale(scale: torch.Tensor) -> torch.Tensor:
 
 
 def update_mxfp8_tensor(
-    src: MXFP8Tensor, dst: MXFP8Tensor, *, rowwise: bool = True, columnwise: bool = True
+    src: MXFP8Tensor,
+    dst: MXFP8Tensor,
+    *,
+    rowwise: bool = True,
+    columnwise: bool = True,
+    keep_scale_addresses: bool = False,
 ) -> None:
     """Update ``dst`` in place from ``src``, a compact view of the allocated planes.
 
@@ -118,6 +123,7 @@ def update_mxfp8_tensor(
     as installed on ``dst``, and planes absent from ``src`` are cleared. ``src`` is
     not modified.
     """
+
     # Work around TE rejecting compact MXFP8 scales in GEMM:
     # https://github.com/NVIDIA/TransformerEngine/issues/3518
     # Pad only newly installed planes. Repadding the other phase's scales
@@ -125,6 +131,18 @@ def update_mxfp8_tensor(
     # TODO: Remove update_mxfp8_tensor once TE accepts compact scales.
     # Callers can assign dst.data = src directly; there will be
     # no padded copies to preserve across phases.
+    def refresh_scale(compact, installed, pad):
+        # Unpadded scales already alias the gather. Refresh only the padded copies.
+        if (
+            keep_scale_addresses
+            and installed is not None
+            and installed.shape != compact.shape
+            and installed.untyped_storage().nbytes()
+        ):
+            installed[: compact.shape[0], : compact.shape[1]].copy_(compact)
+            return installed
+        return pad(compact)
+
     # Planes installed earlier for the other phase; dst.data = src replaces them.
     rowwise_planes = (dst._rowwise_data, dst._rowwise_scale_inv)
     columnwise_planes = (dst._columnwise_data, dst._columnwise_scale_inv)
@@ -136,14 +154,18 @@ def update_mxfp8_tensor(
     dst.data = src
     if src._rowwise_data is not None:
         if rowwise:
-            dst._rowwise_scale_inv = _pad_rowwise_scale(src._rowwise_scale_inv)
+            dst._rowwise_scale_inv = refresh_scale(
+                src._rowwise_scale_inv, rowwise_planes[1], _pad_rowwise_scale
+            )
         else:
             # Allocated but not newly gathered: the other phase installed these planes.
             assert rowwise_planes[0] is not None, "Expected previously installed rowwise planes."
             dst._rowwise_data, dst._rowwise_scale_inv = rowwise_planes
     if src._columnwise_data is not None:
         if columnwise:
-            dst._columnwise_scale_inv = _pad_columnwise_scale(src._columnwise_scale_inv)
+            dst._columnwise_scale_inv = refresh_scale(
+                src._columnwise_scale_inv, columnwise_planes[1], _pad_columnwise_scale
+            )
         else:
             # Allocated but not newly gathered: the other phase installed these planes.
             assert (
