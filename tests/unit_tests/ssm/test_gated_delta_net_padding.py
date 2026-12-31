@@ -41,7 +41,7 @@ class TestGatedDeltaNet(GatedDeltaNetTestBase):
             device=torch.cuda.current_device(),
             dtype=torch.bfloat16,
         )
-        output_sbhd, _ = self.gdn(hidden_states_sbhd, None)
+        output_sbhd, _ = self.gdn(hidden_states_sbhd)
 
         # thd input shape: [sequence length * batch size, 1, hidden size]
         hidden_states_thd = hidden_states_sbhd.transpose(0, 1).contiguous()
@@ -54,7 +54,7 @@ class TestGatedDeltaNet(GatedDeltaNetTestBase):
         padded_params = make_test_packed_seq_params_with_padding(
             cu_seqlens=[0, 30, 60, 90, 120], cu_seqlens_padded=[0, 32, 64, 96, 128]
         )
-        output_thd_padded, _ = self.gdn(hidden_states_thd, None, packed_seq_params=padded_params)
+        output_thd_padded, _ = self.gdn(hidden_states_thd, packed_seq_params=padded_params)
         output_thd2bshd = output_thd_padded.view(*output_bshd.shape)
         torch.testing.assert_close(
             output_bshd[:, :30, :],
@@ -66,9 +66,7 @@ class TestGatedDeltaNet(GatedDeltaNetTestBase):
 
         # B) no-padded branch: use actual cu_seqlens when it matches total_sequence_length.
         no_padding_params = make_test_packed_seq_params(cu_seqlens=[0, 32, 64, 96, 128])
-        output_thd_no_padding, _ = self.gdn(
-            hidden_states_thd, None, packed_seq_params=no_padding_params
-        )
+        output_thd_no_padding, _ = self.gdn(hidden_states_thd, packed_seq_params=no_padding_params)
         assert output_thd_no_padding.shape == output_thd_padded.shape
 
         # C) padded mismatch branch: if *_padded[-1] mismatches total_sequence_length, should raise.
@@ -76,9 +74,9 @@ class TestGatedDeltaNet(GatedDeltaNetTestBase):
             cu_seqlens=[0, 30, 60, 90, 120], cu_seqlens_padded=[0, 32, 64, 96, 126]
         )
         with pytest.raises(ValueError, match="does not match"):
-            self.gdn(hidden_states_thd, None, packed_seq_params=padded_mismatch_params)
+            self.gdn(hidden_states_thd, packed_seq_params=padded_mismatch_params)
 
         # D) actual mismatch branch without *_padded: should raise.
         actual_mismatch_params = make_test_packed_seq_params(cu_seqlens=[0, 32, 64, 96, 129])
         with pytest.raises(ValueError, match="does not match"):
-            self.gdn(hidden_states_thd, None, packed_seq_params=actual_mismatch_params)
+            self.gdn(hidden_states_thd, packed_seq_params=actual_mismatch_params)

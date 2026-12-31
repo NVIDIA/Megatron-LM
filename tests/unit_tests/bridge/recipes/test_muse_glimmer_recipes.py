@@ -1,13 +1,14 @@
 # Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 
-"""The Muse Glimmer 30B image-text recipes build, serialize and finalize as native MLM configs,
-offline."""
+"""The Muse Glimmer 30B image-text recipes, LoRA included, build, serialize and finalize as native
+MLM configs, offline."""
 
 from copy import deepcopy
 from types import SimpleNamespace
 
 import pytest
 import torch
+from torch import nn
 
 from megatron.bridge.data.builders.direct_hf_sft import DirectHFSFTDatasetConfig
 from megatron.bridge.models.muse.muse_glimmer import (
@@ -16,9 +17,15 @@ from megatron.bridge.models.muse.muse_glimmer import (
     MuseGlimmerTextConfig,
     MuseGlimmerVisionConfig,
 )
+from megatron.bridge.models.muse.muse_glimmer.modeling.model import (
+    MuseGlimmerVisionAdapter,
+    MuseGlimmerVisionModel,
+)
 from megatron.bridge.models.muse.muse_glimmer.recipes.h100 import muse_glimmer
 from megatron.core.transformer.enums import AttnBackend
 from megatron.training.config import PretrainConfigContainer, container
+from megatron.training.peft import LoRAConfig
+from megatron.training.peft.transform import apply_lora
 
 pytestmark = pytest.mark.unit
 
@@ -30,6 +37,10 @@ SFT = "muse_glimmer_30b_sft_32gpu_h100_bf16_config"
 # Recipe -> decoder layers per pipeline stage.
 RECIPES = {PRETRAIN: (9, 15, 15, 13), SFT: (20, 32)}
 GPUS = 32
+PEFT = "muse_glimmer_30b_peft_8gpu_h100_bf16_config"
+PEFT_GPUS = 8
+# The LoRA recipe leaves the frozen base to the launch command; native PEFT validates that it is set.
+BASE_CHECKPOINT = "/checkpoints/muse-glimmer-30b"
 VLM_FORWARD_STEP = "megatron.training.forward_steps.vlm_step:forward_step"
 NUM_LAYERS = 52
 VISION_LAYERS = 50
@@ -113,6 +124,13 @@ def recipe(request, monkeypatch):
     monkeypatch.setattr(container, "safe_get_world_size", lambda: GPUS)
     build = getattr(muse_glimmer, request.param)
     return SimpleNamespace(name=request.param, build=build, stages=RECIPES[request.param])
+
+
+@pytest.fixture
+def peft_recipe(monkeypatch):
+    """The LoRA recipe, finalized against the 8 GPUs it is written for."""
+    monkeypatch.setattr(container, "safe_get_world_size", lambda: PEFT_GPUS)
+    return SimpleNamespace(name=PEFT, build=getattr(muse_glimmer, PEFT))
 
 
 def test_recipe_validates_serializes_and_finalizes(recipe, tmp_path, monkeypatch):
@@ -300,4 +318,86 @@ def test_runner_trains_with_the_vlm_step(recipe):
 
     cfg = recipe.build()
     # As in Bridge: every rank reads its own image-text batch.
+    assert run_recipe._resolve_forward_step(cfg.forward_step) is vlm_step.forward_step
+
+
+def test_peft_recipe_needs_its_frozen_base(peft_recipe):
+    cfg = peft_recipe.build()
+    with pytest.raises(ValueError, match="pretrained_checkpoint"):
+        cfg.validate()
+    cfg.checkpoint.pretrained_checkpoint = BASE_CHECKPOINT
+    cfg.validate()
+
+
+def test_peft_recipe_validates_serializes_and_finalizes(peft_recipe, tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    cfg = peft_recipe.build()
+    assert type(cfg.model) is MuseGlimmerModelConfig
+    assert cfg.forward_step == VLM_FORWARD_STEP
+    cfg.checkpoint.pretrained_checkpoint = BASE_CHECKPOINT
+    before = deepcopy(cfg.to_dict())
+    cfg.validate()
+    assert cfg.to_dict() == before
+
+    restored = PretrainConfigContainer.from_dict(before)
+    # The adapter settings serialize with the model config.
+    assert isinstance(restored.model.peft, LoRAConfig)
+    assert restored.model.peft == cfg.model.peft
+    restored.finalize()
+    assert isinstance(restored.data.dataset, DirectHFSFTDatasetConfig)
+    # One node holds every decoder layer of the frozen base.
+    assert restored.model.transformer.pipeline_model_parallel_size == 1
+    assert restored.model.transformer.num_layers == NUM_LAYERS
+    assert restored.get_data_parallel_size() == 1
+    assert restored.model.seq_length == restored.data.dataset.seq_length == 8192
+    assert not (tmp_path / "megatron_experiments").exists()
+
+
+def test_peft_recipe_reads_the_pinned_hub_config(peft_recipe, hf_config_reads):
+    cfg = peft_recipe.build()
+    # Like Bridge, the recipe reads the pinned revision, without remote code, for the model and
+    # for the processor.
+    assert hf_config_reads == [(HF_ID, False, REVISION)]
+    assert cfg.data.dataset.hf_processor_kwargs["revision"] == REVISION
+
+
+def test_peft_adapts_no_vision_module(peft_recipe):
+    """The vision tower and projector name their projections differently from the decoder, so the
+    recipe's targets match none of them and LoRA leaves them frozen."""
+    cfg = peft_recipe.build()
+    cfg.checkpoint.pretrained_checkpoint = BASE_CHECKPOINT
+    cfg.finalize()
+    cfg.model.transformer.init_model_with_meta_device = True
+    towers = nn.Module()
+    with torch.device("meta"):
+        towers.vision_tower = MuseGlimmerVisionModel(cfg.model.vision, cfg.model.transformer)
+        towers.vision_adapter = MuseGlimmerVisionAdapter(cfg.model)
+        towers.vision_projection = nn.Linear(
+            cfg.model.projector_hidden_size, cfg.model.transformer.hidden_size, bias=False
+        )
+    with pytest.raises(ValueError, match="No modules matched LoRA targets"):
+        apply_lora(towers, cfg.model.peft, pg_collection=None)
+    assert not any(parameter.requires_grad for parameter in towers.parameters())
+
+
+def test_shorter_peft_run_keeps_the_decay_horizon(peft_recipe):
+    cfg = peft_recipe.build()
+    cfg.checkpoint.pretrained_checkpoint = BASE_CHECKPOINT
+    cfg.train.train_iters = 50
+    cfg.finalize()
+    assert cfg.scheduler.lr_decay_iters == 100
+
+
+def test_runner_applies_the_base_override_before_validating(peft_recipe, monkeypatch, capsys):
+    from examples.bridge.recipes import run_recipe
+    from megatron.training.forward_steps import vlm_step
+
+    monkeypatch.setattr("megatron.core._rank_utils.safe_get_rank", lambda: 0)
+    recipe = f"{muse_glimmer.__name__}:{peft_recipe.name}"
+    with pytest.raises(ValueError, match="pretrained_checkpoint"):
+        run_recipe.main(["--recipe", recipe, "--dry-run"])
+    base = f"checkpoint.pretrained_checkpoint={BASE_CHECKPOINT}"
+    run_recipe.main(["--recipe", recipe, "--dry-run", base])
+    assert "Recipe config (not finalized)" in capsys.readouterr().out
+    cfg = peft_recipe.build()
     assert run_recipe._resolve_forward_step(cfg.forward_step) is vlm_step.forward_step

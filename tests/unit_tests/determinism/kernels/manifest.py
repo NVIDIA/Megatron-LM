@@ -345,6 +345,13 @@ KERNELS: Tuple[KernelEntry, ...] = (
         kind="triton",
     ),
     KernelEntry(
+        name="fused_tokens_per_expert",
+        sources=("megatron/core/fusions/fused_tokens_per_expert.py",),
+        tests=(K + "test_fused_triton_kernels.py",),
+        kind="triton",
+        notes="Integer atomics only; exact and order independent, equal to routing_map.sum(0).",
+    ),
+    KernelEntry(
         name="fused_mtp_acceptance_counts",
         sources=("megatron/core/fusions/fused_mtp_acceptance_counts.py",),
         tests=(K + "test_fused_triton_kernels.py",),
@@ -380,6 +387,14 @@ KERNELS: Tuple[KernelEntry, ...] = (
         tests=(K + "test_fused_triton_kernels.py",),
         kind="triton",
         notes="Elementwise with unique stores; bit-identical to the two unfused adds it replaces.",
+    ),
+    KernelEntry(
+        name="fused_multi_read_rmsnorm",
+        sources=("megatron/core/fusions/fused_multi_read_rmsnorm.py",),
+        tests=(K + "test_fused_triton_kernels.py",),
+        kind="triton",
+        notes="Per-row tl.sum reductions with unique stores; the weight gradient is summed from "
+        "per-program partials in a fixed order (moe_fuse_input_grad).",
     ),
     KernelEntry(
         name="fused_qkv_qknorm_rope",
@@ -656,6 +671,7 @@ KERNELS: Tuple[KernelEntry, ...] = (
         tests=(
             "tests/unit_tests/transformer/moe/test_moe_ep_invariant_combine.py",
             K + "test_moe_kernels.py",
+            K + "test_te_fused_moe_op.py",
         ),
         kind="torch-op",
         notes="MoELayer replay through the allgather / alltoall dispatchers (EP=1, EP=2) and flex+DeepEP when available; "
@@ -664,12 +680,14 @@ KERNELS: Tuple[KernelEntry, ...] = (
         "backward, and its MXFP8 training-stack quantization. The megakernel branch passes the "
         "padding mask to a stand-in backend that runs MOK route compaction: replayed under stream "
         "contention against the reference semantics, and in a CUDA graph whose static mask "
-        "changes between replays.",
+        "changes between replays. Native TE backend routing and its prepared-input boundary "
+        "are exercised by the TE MoE operation replay test.",
     ),
     KernelEntry(
         name="moe_experts",
         sources=("megatron/core/transformer/moe/experts.py",),
         tests=(
+            "tests/unit_tests/test_custom_recipe_numerics.py",
             "tests/unit_tests/inference/test_moe_dispatching_and_routing.py",
             K + "test_moe_kernels.py",
             K + "test_inference_kernels.py",
@@ -951,7 +969,7 @@ KERNELS: Tuple[KernelEntry, ...] = (
         tests=(
             K + "test_optimizer_kernels.py",
             "tests/unit_tests/optimizer/test_grad_norm_gtp_invariance.py",
-            "tests/unit_tests/distributed/mfsdp_v2/test_mcore_muon.py",
+            "tests/unit_tests/distributed/mfsdp_v2/test_mcore_optimizer.py",
         ),
         kind="external-lib",
         notes="multi_tensor l2norm / scale (TE, apex or local fallback) and fused Adam; "
@@ -967,8 +985,8 @@ KERNELS: Tuple[KernelEntry, ...] = (
         tests=(K + "test_optimizer_kernels.py",),
         kind="dispatch",
         notes="FullyShardedOptimizer.get_grad_norm dispatches TE multi-tensor L2 for contiguous "
-        "unreplicated FP32, BF16, and FP16 shards, one batch per dtype. The global norm is "
-        "replayed under side-stream contention.",
+        "unreplicated FP32, BF16, and FP16 shards, one batch per dtype. The global norm of a "
+        "ZeRO-3 model with FP32 or BF16 main gradients is replayed under side-stream contention.",
     ),
     KernelEntry(
         name="param_norm_constraints",
@@ -1295,6 +1313,7 @@ KERNELS: Tuple[KernelEntry, ...] = (
             K + "test_optimizer_kernels.py",
             K + "test_ordered_reduce_kernels.py",
             K + "test_te_wrappers.py",
+            "tests/unit_tests/test_custom_recipe_numerics.py",
         ),
         kind="dispatch",
         notes="TE cast_master_weights_to_fp8 / cast_to_fp8 (covered at model level by "
@@ -1705,6 +1724,18 @@ KERNELS: Tuple[KernelEntry, ...] = (
         kind="torch-op",
         exempt_reason="bincount counts integer owner ids; table rows move through all_to_all, "
         "index_select and index_copy_ without arithmetic: exact regardless of order.",
+    ),
+    # ---------------------------------------------------------------- Ergo bridge blocks
+    KernelEntry(
+        name="ergo_blocks",
+        sources=("megatron/bridge/models/ergo/modeling/blocks.py",),
+        tests=(K + "test_ergo_blocks.py",),
+        kind="torch-op",
+        notes="FP32 TE and Torch RMSNorm behind ergo_norm (BF16 and FP32 inputs and outputs); "
+        "ErgoExpertNorm's per-row expert scale gathered in row chunks, whose weight gradient "
+        "accumulates each chunk's rows into experts with index_put_ (replayed with and without "
+        "deterministic algorithms); ErgoResidualGate's gate gradient reduced over every row with its "
+        "FP32 post-norm.",
     ),
     # ------------------------------------------------------------ DeepSeek-V4.1 (megatron.bridge)
     KernelEntry(
