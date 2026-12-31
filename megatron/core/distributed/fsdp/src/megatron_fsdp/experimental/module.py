@@ -467,9 +467,8 @@ class FsdpModule:
             groups_to_release = self._parameter_groups
         if not groups_to_release:
             return
-        context = self.context
-        allgather_stream = context.allgather_stream
-        context.current_stream().record_event(self._unsharded_weights_consumed)
+        allgather_stream = self.context.allgather_stream
+        self.context.current_stream().record_event(self._unsharded_weights_consumed)
         allgather_stream.wait_event(self._unsharded_weights_consumed)
         # Release on the all-gather stream where unsharded storage was allocated,
         # so no record_stream() call is required for the storage.
