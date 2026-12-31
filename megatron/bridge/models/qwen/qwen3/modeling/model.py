@@ -40,6 +40,7 @@ from megatron.bridge.models.qwen.qwen3.modeling.utils import (
     reorganize_inputs,
     split_data_cp_rank,
     split_deepstack_embs,
+    unpack_dist_train_vision_module_output,
 )
 from megatron.bridge.models.qwen.qwen3.modeling.vision_model import Qwen3VLVisionModel
 from megatron.bridge.utils.packed_seq import (
@@ -526,15 +527,16 @@ class Qwen3VLModel(MegatronModule):
             assert (
                 vision_module_output_tensor.dim() == 3
             ), f"vision_module must be 3D [b, s, h], got shape {tuple(vision_module_output_tensor.shape)}"
-            # bridge communicator send and receive tensors in 3D shape, [batch, seq, hidden].
-            # Qwen3VL model needs vision embeds in 2D [batch*seq, hidden].
-            # So we merge leading dims, e.g. [b, s, h] -> [b*s, h].
-            d0, d1, d2 = vision_module_output_tensor.shape
-            vision_module_output_tensor = vision_module_output_tensor.reshape(d0 * d1, d2)
-            num_chunks = len(self.vision_transformer_config.deepstack_visual_indexes) + 1
-            chunks = torch.chunk(vision_module_output_tensor, chunks=num_chunks, dim=0)
-            self.vision_embeds = chunks[-1]
-            self.deepstack_feature_lists = chunks[:-1]
+            # The bridge communicator exchanges 3D tensors, [batch, seq, hidden * num_features];
+            # the model needs each feature in 2D, [batch * seq, hidden].
+            self.vision_embeds, self.deepstack_feature_lists = (
+                unpack_dist_train_vision_module_output(
+                    vision_module_output_tensor,
+                    num_deepstack_features=len(
+                        self.vision_transformer_config.deepstack_visual_indexes
+                    ),
+                )
+            )
         if "language_module" in input_dict:
             self.language_model.set_input_tensor(input_dict["language_module"])
 

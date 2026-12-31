@@ -604,11 +604,39 @@ def get_dist_train_vision_dp_data(
 def pack_dist_train_vision_module_output(
     vision_embeds: torch.Tensor, deepstack_feature_lists: Sequence[torch.Tensor]
 ) -> dict[str, torch.Tensor]:
-    """Concat deepstack features and final vision embeddings; shape as 3D for bridge communicator."""
-    vision_module_output_tensor = torch.cat([vision_embeds, *deepstack_feature_lists], dim=0)
-    # 2D [batch*seq, hidden] -> 3D [1, batch*seq, hidden]
-    vision_module_output_tensor = vision_module_output_tensor.unsqueeze(0)
-    return {"vision_module": vision_module_output_tensor}
+    """Pack the final vision embeddings and deepstack features for the bridge communicator.
+
+    Features are concatenated along the hidden dimension, final embeddings first, so that fan-in of
+    several vision ranks along the batch dimension keeps each feature separable.
+
+    Args:
+        vision_embeds: Final vision embeddings, shape [seq, hidden].
+        deepstack_feature_lists: Deepstack features, each of shape [seq, hidden].
+
+    Returns:
+        Dict with key ``vision_module`` and a tensor of shape [1, seq, hidden * num_features].
+    """
+    vision_module_output_tensor = torch.cat([vision_embeds, *deepstack_feature_lists], dim=-1)
+    return {"vision_module": vision_module_output_tensor.unsqueeze(0)}
+
+
+def unpack_dist_train_vision_module_output(
+    vision_module_output_tensor: torch.Tensor, num_deepstack_features: int
+) -> tuple[torch.Tensor, list[torch.Tensor]]:
+    """Inverse of ``pack_dist_train_vision_module_output``.
+
+    Args:
+        vision_module_output_tensor: Received tensor, shape [batch, seq, hidden * num_features].
+        num_deepstack_features: Number of deepstack features packed after the final embeddings.
+
+    Returns:
+        The final vision embeddings and the list of deepstack features, each of shape
+        [batch * seq, hidden].
+    """
+    vision_embeds, *deepstack_feature_lists = torch.chunk(
+        vision_module_output_tensor.flatten(0, 1), chunks=num_deepstack_features + 1, dim=-1
+    )
+    return vision_embeds, deepstack_feature_lists
 
 
 class AllGatherVisionEmbeddings(torch.autograd.Function):
