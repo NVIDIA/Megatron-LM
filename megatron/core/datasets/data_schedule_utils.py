@@ -711,6 +711,7 @@ def next_dynamic_cp_group_packing_aware(
     min_cp_size: int = 1,
     cp_group_sizes: Optional[Sequence[int]] = None,
     pad_sequences: bool = False,
+    fill_limit_per_rank: Optional[int] = None,
 ) -> Tuple[List[List[int]], List[Tuple[int, int]], List[float], List[List[int]]]:
     """Form one DCP microbatch with packing-aware CP group selection.
 
@@ -720,6 +721,10 @@ def next_dynamic_cp_group_packing_aware(
     2. Candidate placements are bounded by ``tall * max_seq_len_per_rank``,
        the per-rank workload upper bound for packing sequences no longer than
        the local tallest sequence in the microbatch.
+
+    ``fill_limit_per_rank``, at most ``max_seq_len_per_rank``, is how full a CP group
+    may get from samples added after its first: a lower limit leaves more samples
+    for the following microbatches without changing which CP size a sample needs.
 
     The scheduler keeps the legacy invariant that each returned microbatch has
     no empty DPxCP rank after the fill step. For non-power-of-two DPxCP layouts,
@@ -743,6 +748,9 @@ def next_dynamic_cp_group_packing_aware(
             f"sizes are {list(cp_group_sizes)}"
         )
     enabled_cp_sizes = tuple(size for size in cp_group_sizes if size >= min_cp_size)
+    fill_limit = max_seq_len_per_rank
+    if fill_limit_per_rank is not None:
+        fill_limit = min(fill_limit_per_rank, max_seq_len_per_rank)
 
     if not sample_seqlens:
         return (
@@ -815,7 +823,7 @@ def next_dynamic_cp_group_packing_aware(
                     continue
                 if (
                     packing_sequence_len.get(group_id, 0) + per_rank_length(seq_len, cp_size)
-                    > max_seq_len_per_rank
+                    > fill_limit
                 ):
                     continue
                 members = group_members[group_id]
