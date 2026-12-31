@@ -1128,14 +1128,26 @@ def _make_whole_matrix_config(**overrides):
     "num_experts, ep_size, weight_shards", [(4, 1, 2), (8, 2, 2), (4, 1, None)]
 )
 @pytest.mark.parametrize("storage", ["bf16", "mxfp8"])
-def test_whole_matrix_accepts_supported_config(num_experts, ep_size, weight_shards, storage):
+@pytest.mark.parametrize("cuda_graph_impl", ["none", "full_iteration"])
+def test_whole_matrix_accepts_supported_config(
+    num_experts, ep_size, weight_shards, storage, cuda_graph_impl
+):
     _make_whole_matrix_config(
         num_moe_experts=num_experts,
         expert_model_parallel_size=ep_size,
         expert_tensor_parallel_num_weight_shards=weight_shards,
         fp8=None if storage == "bf16" else "e4m3",
         fp8_param=storage == "mxfp8",
+        cuda_graph_impl=cuda_graph_impl,
     )
+
+
+def test_whole_matrix_accepts_deprecated_full_iteration_scope():
+    with pytest.warns(DeprecationWarning):
+        cfg = _make_whole_matrix_config(
+            cuda_graph_impl="local", cuda_graph_scope="full_iteration"
+        )
+    assert cfg.cuda_graph_impl == "full_iteration"
 
 
 @pytest.mark.parametrize("num_experts, ep_size", [(3, 1), (6, 2), (4, 4)])
@@ -1177,7 +1189,13 @@ def test_whole_matrix_rejects_unaligned_expert_dimensions(overrides, field, gate
         (dict(fp8=None, fp8_param=False, params_dtype=torch.float32), "BF16 parameters"),
         (dict(first_last_layers_bf16=True), "native MXFP8"),
         (dict(use_kitchen=True), "native MXFP8"),
-        (dict(cuda_graph_impl="transformer_engine"), "eager execution"),
+        (dict(cuda_graph_impl="local"), "eager or full_iteration CUDA graph execution"),
+        (
+            dict(cuda_graph_impl="transformer_engine"),
+            "eager or full_iteration CUDA graph execution",
+        ),
+        (dict(enable_cuda_graph=True), "eager or full_iteration CUDA graph execution"),
+        (dict(external_cuda_graph=True), "eager or full_iteration CUDA graph execution"),
         (dict(use_cpu_initialization=True), "CUDA initialization"),
         (dict(init_model_with_meta_device=True), "CUDA initialization"),
     ],

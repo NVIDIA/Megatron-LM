@@ -2416,8 +2416,6 @@ class TransformerConfig(ModelParallelConfig):
                 raise ValueError(prefix + "native MXFP8 parameters when FP8 is enabled.")
         elif self.fp8_param or self.params_dtype != torch.bfloat16:
             raise ValueError(prefix + "BF16 parameters when FP8 is disabled.")
-        if self.cuda_graph_impl != "none" or self.enable_cuda_graph or self.external_cuda_graph:
-            raise ValueError(prefix + "eager execution.")
         if self.cpu_offloading:
             raise ValueError(prefix + "no CPU offload.")
         if self.use_cpu_initialization or self.init_model_with_meta_device:
@@ -5063,6 +5061,15 @@ class TransformerConfig(ModelParallelConfig):
             )
             setattr(self, migration_attr, migration_value)
         self.cuda_graph_modules = normalized_scopes
+
+        if self.gtp_storage_placement == "whole_matrix" and self.cuda_graph_impl not in (
+            "none",
+            "full_iteration",
+        ):
+            raise ValueError(
+                "gtp_storage_placement='whole_matrix' requires "
+                "eager or full_iteration CUDA graph execution."
+            )
 
         uses_mhc_recompute = self.recompute_granularity == "selective" and "mhc" in (
             self.recompute_modules or []
