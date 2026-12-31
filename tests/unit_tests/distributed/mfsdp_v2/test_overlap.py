@@ -2,7 +2,6 @@
 
 """Communication-overlap tests for the minimal Megatron-FSDP path."""
 
-import time
 from itertools import chain
 
 import pytest
@@ -344,36 +343,44 @@ def test_prefetch_size_zero_disables_allgather_overlap(distributed_setup):
     ), "All-gathers overlapped GEMM compute despite zero prefetch budgets."
 
 
-def test_release_does_not_hold_later_gathers_behind_compute(distributed_setup):
-    """A gather issued after another unit's release runs while that unit's compute is in flight.
-
-    Deferring the release's event wait and deallocation on allgather_stream until after the
-    next gather lets subsequent gathers overlap the releasing unit's compute without
-    record_stream().
-    """
+def test_third_gather_overlaps_first_forward(distributed_setup):
+    """The third gather need not wait for the first layer to release its weights."""
     if distributed_setup.world_size < 2:
         pytest.skip("Requires sharded parameters on at least 2 ranks.")
+
+    class LongLinear(nn.Linear):
+        def forward(self, x):
+            # Keep the first layer busy long enough to hide two gathers.
+            with torch.profiler.record_function("first_layer_compute"):
+                for _ in range(8):
+                    x = super().forward(x)
+                return x
+
     device = distributed_setup.device
     mesh = init_device_mesh(device.type, (distributed_setup.world_size,))
-    model = MultiChildModel(dim=64, num_children=2).to(device)
-    with fully_shard_context(FsdpContext(device=device)) as context:
-        for layer in model.layers:
+    dim = 4096
+    model = nn.Sequential(
+        LongLinear(dim, dim, bias=False),
+        nn.Linear(dim, dim, bias=False),
+        nn.Linear(dim, dim, bias=False),
+    ).to(device)
+    with fully_shard_context(FsdpContext(device=device)):
+        for layer in model:
             fully_shard(layer, mesh=mesh, placements=_default_placements())
-    first, second = model.layers
-    first.unshard()
-    torch.cuda.synchronize(device)
 
-    # About a second of compute that still reads first's gathered weights.
-    torch.cuda._sleep(2_000_000_000)
-    compute_done = torch.cuda.current_stream(device).record_event()
-    first.reshard()
-    second.unshard()
-    gathered = context.allgather_stream.record_event()
-    deadline = time.monotonic() + 0.5
-    while not gathered.query() and time.monotonic() < deadline:
-        time.sleep(0.001)
-    assert gathered.query(), "The gather waited for compute that preceded another unit's release."
-    assert not compute_done.query(), "Compute finished too early to show the gather did not wait."
+    x = torch.randn(16384, dim, device=device)
+    model(x).sum().backward()
     torch.cuda.synchronize(device)
-    second.reshard()
-    context.finish_grad_sync()
+    with torch.profiler.profile() as prof:
+        dist.barrier(device_ids=[device.index])
+        output = model(x)
+        torch.cuda.synchronize(device)
+    output.sum().backward()
+
+    gathers = collect_linked_event_groups(prof, _ALL_GATHER_OP_NAME_SUBSTRING)
+    compute = collect_linked_event_groups(prof, "first_layer_compute")
+    assert len(gathers) == 3
+    # The gather may run between GEMMs. It must not be ordered after the last one.
+    gather_start = min(event.time_range.start for event in gathers[2])
+    forward_end = max(event.time_range.end for event in compute[0])
+    assert gather_start < forward_end, (gather_start, forward_end)

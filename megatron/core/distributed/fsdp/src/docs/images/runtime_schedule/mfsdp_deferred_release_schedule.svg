@@ -1,34 +1,32 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="1420" height="145" viewBox="0 0 1420 145" font-family="Helvetica, Arial, sans-serif" font-size="18">
+<svg xmlns:xlink="http://www.w3.org/1999/xlink" xmlns="http://www.w3.org/2000/svg" width="960" height="222" viewBox="0 0 960 222" font-family="Helvetica, Arial, sans-serif" font-size="17" fill="#202833">
+<title>Prefetch AO3 and AG3 before waiting for Fwd1 to release its weights</title>
+<rect width="960" height="222" fill="white"/>
+<path d="M16 111H944" stroke="#cbd5e1"/>
 <defs>
-<marker id="head" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#1e1e1e"/></marker>
-<marker id="head-purple" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#7048e8"/></marker>
+  <marker id="arrow" viewBox="0 0 8 8" refX="8" refY="4" markerWidth="6" markerHeight="6" orient="auto"><path d="M0 0L8 4L0 8Z"/></marker>
+  <g id="streams">
+    <text x="96" y="38">AllGather</text><text x="96" y="86">Compute</text>
+    <path d="M190 32H944M190 80H944" stroke="#d7dee6"/>
+    <path d="M190 32h296M340 80h371" stroke="#e5ecf4" stroke-width="32"/>
+    <rect x="715" y="16" width="71" height="32" fill="#ffdfac"/>
+    <g text-anchor="middle">
+      <text x="225" y="38">AO1</text><text x="300" y="38">AG1</text>
+      <text x="375" y="38">AO2</text><text x="450" y="38">AG2</text>
+      <text x="750" y="38">DO1</text><text x="525" y="86">Fwd1</text>
+    </g>
+    <g stroke="#202833" stroke-width="1.5" marker-end="url(#arrow)">
+      <path d="M326 48L340 64"/><path d="M711 64L725 48"/>
+    </g>
+  </g>
+  <g id="prefetch" text-anchor="middle">
+    <rect y="16" width="146" height="32" fill="#bce5da"/>
+    <text x="35" y="38">AO3</text><text x="110" y="38">AG3</text>
+  </g>
 </defs>
-<rect width="1420" height="145" fill="#ffffff"/>
-<line x1="10" y1="70" x2="1410" y2="70" stroke="#1e1e1e" stroke-width="1.5" stroke-dasharray="10,8"/>
-<text x="24" y="34" fill="#1e1e1e">allgather stream</text>
-<text x="24" y="112" fill="#1e1e1e">default stream</text>
-<text x="235" y="34" fill="#1e1e1e" text-anchor="middle">AO_0</text>
-<text x="305" y="34" fill="#e03131" text-anchor="middle">AG_0</text>
-<text x="385" y="34" fill="#1e1e1e" text-anchor="middle">AO_1</text>
-<text x="455" y="34" fill="#e03131" text-anchor="middle">AG_1</text>
-<text x="545" y="34" fill="#1e1e1e" text-anchor="middle">AO_2</text>
-<text x="615" y="34" fill="#e03131" text-anchor="middle">AG_2</text>
-<text x="720" y="34" fill="#7048e8" text-anchor="middle">DO_0</text>
-<text x="815" y="34" fill="#1e1e1e" text-anchor="middle">AO_3</text>
-<text x="885" y="34" fill="#e03131" text-anchor="middle">AG_3</text>
-<text x="990" y="34" fill="#7048e8" text-anchor="middle">DO_1</text>
-<text x="1220" y="34" fill="#7048e8" text-anchor="middle">DO_2</text>
-<text x="1345" y="34" fill="#7048e8" text-anchor="middle">DO_3</text>
-<text x="415" y="112" fill="#2f9e44" text-anchor="middle">Fwd_0</text>
-<text x="720" y="112" fill="#2f9e44" text-anchor="middle">Fwd_1</text>
-<text x="990" y="112" fill="#2f9e44" text-anchor="middle">Fwd_2</text>
-<text x="1230" y="112" fill="#2f9e44" text-anchor="middle">Fwd_3</text>
-<line x1="323" y1="42" x2="395" y2="92" stroke="#1e1e1e" stroke-width="1.6" marker-end="url(#head)"/>
-<line x1="478" y1="40" x2="690" y2="95" stroke="#1e1e1e" stroke-width="1.6" marker-end="url(#head)"/>
-<line x1="445" y1="98" x2="694" y2="41" stroke="#7048e8" stroke-width="1.6" marker-end="url(#head-purple)"/>
-<line x1="638" y1="39" x2="960" y2="95" stroke="#1e1e1e" stroke-width="1.6" marker-end="url(#head)"/>
-<line x1="750" y1="98" x2="964" y2="41" stroke="#7048e8" stroke-width="1.6" marker-end="url(#head-purple)"/>
-<line x1="908" y1="39" x2="1200" y2="95" stroke="#1e1e1e" stroke-width="1.6" marker-end="url(#head)"/>
-<line x1="1020" y1="98" x2="1194" y2="41" stroke="#7048e8" stroke-width="1.6" marker-end="url(#head-purple)"/>
-<line x1="1256" y1="95" x2="1325" y2="43" stroke="#7048e8" stroke-width="1.6" marker-end="url(#head-purple)"/>
+<text x="16" y="60" font-weight="bold">Before</text>
+<use xlink:href="#streams"/><use xlink:href="#prefetch" x="790"/>
+<text x="600" y="28" text-anchor="middle">wait</text>
+<text x="16" y="170" font-weight="bold">After</text>
+<use xlink:href="#streams" y="110"/><use xlink:href="#prefetch" x="490" y="110"/>
+<text x="675" y="138" text-anchor="middle">wait</text>
 </svg>

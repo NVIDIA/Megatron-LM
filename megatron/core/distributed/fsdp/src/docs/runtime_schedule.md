@@ -60,23 +60,18 @@ with a record-and-replay mechanism.
 3. Different input sizes may require different runtime orders for efficiency. We could
    capture or compute multiple orders for the runtime to choose from.
 
-## Deferred Weight Release
+## Prefetch Before Weight Release
 
-![MFSDP forward runtime schedule with deferred weight release][mfsdp-deferred-release-schedule]
+![All-gather before and after moving the next prefetch ahead of the release wait][mfsdp-deferred-release-schedule]
 
-When a layer releases its gathered weights immediately in `post_forward` or `post_backward`,
-`DO_i` waits for `Fwd_i` (or `Bwd_i`) on `allgather_stream`. Any gather enqueued right after
-that release, such as the next layer's prefetched `AO_{i+2}` / `AG_{i+2}`, then stalls behind
-`Fwd_i` even when `allgather_stream` is otherwise idle.
+`DO_1` must wait for `Fwd_1` to finish reading its weights. `AG_3` does not need those
+weights, but queuing it after `DO_1` on the same stream makes it wait too.
 
-MFSDP avoids `record_stream` by keeping both `AO_i` and `DO_i` on `allgather_stream`, and
-instead defers `DO_i` until after the next hook's unshard and prefetch. At release, the
-default stream records a completion event and queues `DO_i`; after the next hook issues its
-prefetch (`AO_{i+2}`, `AG_{i+2}`), `allgather_stream` waits on that event and runs `DO_i`.
-Re-unsharding the same module flushes its own pending release first, and root `post_forward`,
-`post_backward`, `post_microbatch`, and `finish_grad_sync` drain any remaining releases so
-resting memory and peak buffer counts stay bounded. When both prefetch budgets are zero,
-`DO_i` runs immediately to keep at most one unit gathered.
+On replay, `post_forward` and `post_backward` record compute completion, issue the next
+hook's prefetch window, then wait on that event before releasing storage on `allgather_stream`.
+With one successor per hook, `AO_3` now follows `AG_2` directly. This can keep three layers'
+weights live instead of two. The lookahead stops at phase changes or reuse of the releasing
+module. The normal pre-hook still gathers any missing weights.
 
 ## Fused Weight Gradients
 

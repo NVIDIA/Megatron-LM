@@ -17,7 +17,6 @@
 import enum
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
-from typing import Any
 from weakref import WeakKeyDictionary
 
 import torch
@@ -113,9 +112,6 @@ class FsdpContext:
         self._delayed_post_backward_callbacks: list[
             tuple[nn.Module, Callable[[nn.Module], None]]
         ] = []
-        # Deferred weight releases drained on allgather_stream after the next prefetch so
-        # waiting for the releasing unit's compute does not stall gathers queued right after.
-        self._pending_releases: list[tuple[Any, tuple[Any, ...], bool, torch.cuda.Event]] = []
         # Construction-only; empty after finalization.
         self._registered_modules: list[nn.Module] = []
         self._roots = WeakKeyDictionary()
@@ -256,46 +252,6 @@ class FsdpContext:
             "delayed weight-gradient computation, before consuming gradients."
         )
 
-    def defer_release(
-        self,
-        module: Any,
-        groups: tuple[Any, ...],
-        *,
-        rowwise_only: bool,
-        compute_done: torch.cuda.Event,
-    ) -> None:
-        """Queue a weight release to run on ``allgather_stream`` after ``compute_done``."""
-        self._pending_releases.append((module, groups, rowwise_only, compute_done))
-
-    def flush_pending_releases(self, *, module: Any | None = None) -> None:
-        """Drain deferred weight releases on ``allgather_stream``.
-
-        When ``module`` is given, drains FIFO through ``module``'s last pending release so
-        re-unsharding ``module`` waits for its own prior compute without stalling unrelated
-        gathers. Otherwise drains every pending release.
-        """
-        if not self._pending_releases:
-            return
-        if module is None:
-            to_flush = self._pending_releases
-            self._pending_releases = []
-        else:
-            last_index = -1
-            for index, (pending_module, _, _, _) in enumerate(self._pending_releases):
-                if pending_module is module:
-                    last_index = index
-            if last_index < 0:
-                return
-            to_flush = self._pending_releases[: last_index + 1]
-            del self._pending_releases[: last_index + 1]
-
-        allgather_stream = self.allgather_stream
-        with torch.cuda.stream(allgather_stream):
-            for _, groups, rowwise_only, compute_done in to_flush:
-                allgather_stream.wait_event(compute_done)
-                for group in groups:
-                    group.release_unsharded_storage(rowwise_only=rowwise_only)
-
     def finish_grad_sync(self) -> None:
         """Reshard remaining weights and wait on submitted gradient reductions.
 
@@ -310,10 +266,8 @@ class FsdpContext:
         # Restore bindings and clear its gather state so the next iteration
         # materializes fresh weights. All backward work, including delayed wgrad,
         # must be complete here.
-        self.flush_pending_releases()
         for module in self._module_names:
             module.reshard()
-        self.flush_pending_releases()
         self.current_stream().wait_stream(self.inner_reduction_stream)
         if self.outer_reduction_stream is not self.inner_reduction_stream:
             self.current_stream().wait_stream(self.outer_reduction_stream)
@@ -358,7 +312,6 @@ class FsdpContext:
         while self._delayed_post_backward_callbacks:
             module, callback = self._delayed_post_backward_callbacks.pop()
             callback(module)
-        self.flush_pending_releases()
 
     def _post_autograd(self) -> None:
         """Run deferred cleanup and the configured automatic completion and gradient wait."""
