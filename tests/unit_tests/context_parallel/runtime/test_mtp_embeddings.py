@@ -20,6 +20,7 @@ from megatron.core.parallel_state import (
     get_tensor_model_parallel_group,
 )
 from megatron.core.transformer import multi_token_prediction as mtp_module
+from megatron.core.transformer.layer_interface import AuxInputs
 from megatron.core.transformer.multi_token_prediction import (
     MTPLossLoggingHelper,
     MultiTokenPredictionBlock,
@@ -55,11 +56,12 @@ def test_block_rolls_precomputed_embeddings_with_runtime_cp(with_mask):
     seen = []
 
     class _CaptureLayer:
-        def __call__(
-            self, hidden_states, input_ids, position_ids, padding_mask, decoder_input, **kwargs
-        ):
-            seen.append((decoder_input.clone(), padding_mask))
-            return hidden_states, input_ids, position_ids, padding_mask, None
+        def _get_precomputed_embeddings(self, decoder_input):
+            return decoder_input
+
+        def __call__(self, hidden_states, decoder_input, layer_inputs):
+            seen.append((decoder_input.clone(), layer_inputs.padding_mask))
+            return hidden_states
 
     block = types.SimpleNamespace(
         config=config,
@@ -109,13 +111,9 @@ def test_block_rolls_precomputed_embeddings_with_runtime_cp(with_mask):
         seen.clear()
         MultiTokenPredictionBlock.forward(
             block,
-            input_ids=None,
-            position_ids=None,
-            hidden_states=torch.ones_like(embeddings),
+            torch.ones_like(embeddings),
+            AuxInputs(padding_mask=padding_mask, packed_seq_params=packed),
             decoder_input=embeddings,
-            attention_mask=None,
-            padding_mask=padding_mask,
-            packed_seq_params=packed,
         )
         assert len(seen) == config.mtp_num_layers
         for depth, (actual_embeddings, actual_mask) in enumerate(seen, start=1):
@@ -207,17 +205,16 @@ def test_runtime_cp_packed_preprocess_forward_backward_parity():
         )
 
     def run(layer, packed_seq_params, hidden_states):
-        rolled_ids, _, _, rolled_mask, decoder_input, rolled_hidden = layer._get_embeddings(
-            input_ids=input_ids,
-            position_ids=position_ids,
-            embedding=embedding,
-            hidden_states=hidden_states,
-            packed_seq_params=packed_seq_params,
+        decoder_input, shifted_ids, _, shifted_mask, _ = layer._shift_and_embed(
+            input_ids,
+            position_ids,
+            embedding,
             mtp_input_mask=mtp_input_mask,
+            packed_seq_params=packed_seq_params,
         )
-        output = layer._concat_embeddings(rolled_hidden, decoder_input)
+        output = layer._concat_embeddings(hidden_states, decoder_input)
         output.square().sum().backward()
-        return rolled_ids, rolled_mask, output.detach(), hidden_states.grad.detach()
+        return (shifted_ids, shifted_mask, output.detach(), hidden_states.grad.detach())
 
     reference_hidden = hidden.detach().clone().requires_grad_(True)
     dynamic_hidden = hidden.detach().clone().requires_grad_(True)

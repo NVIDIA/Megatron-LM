@@ -526,13 +526,14 @@ class MoEModelTestContainer:
             bf16=kwargs.get("bf16", False),
             fp8_param=kwargs.get("fp8_param", False),
             moe_megakernel_backend=kwargs.get("moe_megakernel_backend", None),
+            moe_router_fusion=kwargs.get("moe_megakernel_backend") == "te",
             moe_single_grouped_weight=kwargs.get("moe_single_grouped_weight", False),
             tensor_model_parallel_size=tp_size,
             expert_model_parallel_size=ep_size,
             pipeline_model_parallel_size=pp_size,
             context_parallel_size=cp_size,
             expert_tensor_parallel_size=moe_tp_size,
-            fp8='e4m3',
+            fp8=kwargs.get('fp8', 'e4m3'),
             fp8_recipe='mxfp8',
             fp8_wgrad=True,
             fp8_amax_compute_algo='most_recent',
@@ -572,6 +573,12 @@ class MoEModelTestContainer:
             activation_func=kwargs.get("activation_func", F.gelu),
             bias_activation_fusion=kwargs.get("bias_activation_fusion", False),
             activation_func_fp8_input_store=kwargs.get("activation_func_fp8_input_store", False),
+            cuda_graph_impl=kwargs.get("cuda_graph_impl", "none"),
+            cuda_graph_warmup_steps=kwargs.get("cuda_graph_warmup_steps", 3),
+            use_te_rng_tracker=kwargs.get("use_te_rng_tracker", False),
+            hidden_dropout=kwargs.get("hidden_dropout", 0.1),
+            recompute_method=kwargs.get("recompute_method"),
+            recompute_num_layers=kwargs.get("recompute_num_layers"),
             recompute_granularity=kwargs.get("recompute_granularity", None),
             recompute_modules=kwargs.get("recompute_modules", None),
             moe_router_force_biased=kwargs.get("moe_router_force_biased", None),
@@ -1259,7 +1266,9 @@ class TestNcclEpPagedStashing:
     @pytest.mark.parametrize("zero_copy", [False, True])
     @pytest.mark.parametrize("wire_dtype", ["bf16", "mxfp8"])
     @pytest.mark.parametrize("megakernel_backend", [None, "te"])
-    def test_forward_backward_4_layers(self, zero_copy, wire_dtype, megakernel_backend):
+    def test_forward_backward_4_layers(
+        self, zero_copy, wire_dtype, megakernel_backend, monkeypatch
+    ):
         """Test paged stashing with 4 MoE layers on ncclep static shape: two passes match.
 
         zero_copy=True additionally exercises the ncclEP symm-mem zero-copy IO under paged stash.
@@ -1270,6 +1279,15 @@ class TestNcclEpPagedStashing:
             pytest.skip("NCCL EP is not available")
         if zero_copy and not is_nccl_ep_zero_copy_available():
             pytest.skip("NCCL EP zero-copy TE API is not available")
+        expect_stash = True
+        if megakernel_backend == "te":
+            monkeypatch.setenv("NVTE_MOE_OVERLAP", "1")
+            if wire_dtype == "bf16":
+                from transformer_engine.pytorch.ops import fused
+
+                # Standalone BF16 GroupedMLP does not mark activations for stashing.
+                # Still check both passes and all gradients on TE without FusedMoE.
+                expect_stash = hasattr(fused, "FusedMoE") and fused.FusedMoE.is_supported()
         if zero_copy and megakernel_backend == "te":
             pytest.skip("The TE fused MoE op backend does not support zero-copy")
         if (
@@ -1295,9 +1313,12 @@ class TestNcclEpPagedStashing:
             moe_flex_dispatcher_backend="ncclep",
             test_dtype=torch.bfloat16,
             bf16=megakernel_backend == "te",
+            fp8=None if megakernel_backend == "te" and wire_dtype == "bf16" else "e4m3",
             fp8_param=megakernel_backend == "te" and wire_dtype == "mxfp8",
             moe_megakernel_backend=megakernel_backend,
             moe_single_grouped_weight=megakernel_backend == "te",
+            # Older TE versions leave grouped weight storage on CPU after Module.cuda().
+            use_cpu_initialization=megakernel_backend != "te",
             moe_grouped_gemm=True,
             moe_use_legacy_grouped_gemm=False,
             moe_paged_stash=True,
@@ -1326,7 +1347,7 @@ class TestNcclEpPagedStashing:
             _forward_backward_all_layers(self.container, hidden_states)
         )
         stash_manager = PagedStashManager.get_instance()
-        assert stash_manager.max_tokens_across_vp_stages
+        assert bool(stash_manager.max_tokens_across_vp_stages) == expect_stash
         parameter_grads_ref = [
             parameter.grad.clone()
             for layer in self.container.moe_layers
@@ -1345,7 +1366,7 @@ class TestNcclEpPagedStashing:
 
         overflow = check_paged_stash_overflow()
         assert overflow.any().item() == 0
-        assert stash_manager.host_spill.any().item() == 1
+        assert bool(stash_manager.host_spill.any().item()) == expect_stash
         parameter_grads = [
             parameter.grad
             for layer in self.container.moe_layers

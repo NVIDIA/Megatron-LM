@@ -1,8 +1,9 @@
 # Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 
-"""GLM-5 and GLM-5.2 pretraining and SFT recipes build, serialize and finalize as native MLM
-configs, offline."""
+"""GLM-5 and GLM-5.2 pretraining, SFT and LoRA recipes build, serialize and finalize as native
+MLM configs, offline."""
 
+import dataclasses
 import functools
 import json
 from copy import deepcopy
@@ -15,6 +16,7 @@ from transformers import GlmMoeDsaConfig
 from megatron.bridge.data.builders.gpt_sft import GPTSFTDatasetConfig
 from megatron.bridge.data.sources.hf import resolve_hf_dataset_source
 from megatron.bridge.models.glm.glm5.glm5_config import GLM5ModelConfig
+from megatron.bridge.models.glm.glm5.modeling.hybrid_stack import glm_hybrid_stack_spec
 from megatron.bridge.models.glm.glm5.recipes.gb200 import glm5 as gb200_recipes
 from megatron.bridge.models.glm.glm5.recipes.h100 import glm5 as h100_recipes
 from megatron.core.datasets.gpt_dataset import MockGPTDataset
@@ -25,6 +27,8 @@ from megatron.core.transformer.experimental_attention_variant.dsa import is_dsa_
 from megatron.training.argument_utils import resolve_tokenizer_vocab_size
 from megatron.training.config import PretrainConfigContainer, container
 from megatron.training.datasets.utils import get_training_data_sequence_length
+from megatron.training.peft import LoRAConfig
+from megatron.training.peft.utils import selected_components
 
 GLM52_ID = "zai-org/GLM-5.2"
 GLM5_ID = "zai-org/GLM-5"
@@ -57,11 +61,20 @@ SFT_RECIPES = [
 ]
 SFT_PARAMS = [pytest.param(name, size, hf_id, id=name) for name, size, hf_id, *_ in SFT_RECIPES]
 SFT_WIDTHS = {name: width for name, _, _, width, _ in SFT_RECIPES}
+# (LoRA recipe name, GPUs it is written for, Hugging Face model it reads). Each trains on 2,048-token
+# Tulu 3 packs for 100 iterations.
+PEFT_RECIPES = [
+    ("glm52_peft_208gpu_h100_bf16_config", 208, GLM52_ID),
+    ("glm52_peft_192gpu_gb200_bf16_config", 192, GLM52_ID),
+    ("glm5_peft_192gpu_gb200_bf16_config", 192, GLM5_ID),
+]
+PEFT_PARAMS = [pytest.param(name, size, hf_id, id=name) for name, size, hf_id in PEFT_RECIPES]
 # The SFT recipes that fine-tune on the Tulu 3 SFT mixture; the long-context ones read local JSONL.
 TULU3_PARAMS = [param for param in SFT_PARAMS if SFT_WIDTHS[param.values[0]] <= 8192]
 DECAY_HORIZONS = {
     **{name: 100 for name, _, _ in RECIPES},
     **{name: horizon for name, _, _, _, horizon in SFT_RECIPES},
+    **{name: 100 for name, _, _ in PEFT_RECIPES},
 }
 # One recipe module per GPU, as in Bridge's recipes/glm/<gpu>/glm5.py.
 RECIPE_MODULES = {"h100": h100_recipes, "gb200": gb200_recipes}
@@ -77,6 +90,9 @@ STAGES = {
     "glm5_sft_192gpu_gb200_bf16_config": [14, 12, 12, 12, 12, 16],
     "glm52_sft_192gpu_gb200_bf16_128k_config": [14, 16, 12, 12, 12, 12],
     "glm5_sft_192gpu_gb200_bf16_128k_config": [14, 16, 12, 12, 12, 12],
+    "glm52_peft_208gpu_h100_bf16_config": [6, 4] + [8] * 6 + [4] * 5,
+    "glm52_peft_192gpu_gb200_bf16_config": [14, 12, 12, 12, 12, 16],
+    "glm5_peft_192gpu_gb200_bf16_config": [14, 12, 12, 12, 12, 16],
 }
 
 
@@ -84,6 +100,15 @@ def _recipe(name):
     """Return recipe ``name`` from the module of the GPU it is written for (``<n>gpu_<gpu>``)."""
     gpu = name.split("gpu_")[1].split("_")[0]
     return getattr(RECIPE_MODULES[gpu], name)
+
+
+def _build(name):
+    """Build recipe ``name``. A LoRA recipe also gets the frozen base checkpoint that native PEFT
+    requires before it validates; the recipes leave it to the user, as Bridge's do."""
+    cfg = _recipe(name)()
+    if cfg.model.peft is not None:
+        cfg.checkpoint.pretrained_checkpoint = "glm-base"
+    return cfg
 
 
 @pytest.fixture(autouse=True)
@@ -287,7 +312,7 @@ def test_recipe_keeps_bridge_settings(name, world_size, hf_id, launch_size):
     assert {key: _get(cfg, key) for key in expected} == expected
 
 
-@pytest.mark.parametrize("name,world_size,hf_id", RECIPE_PARAMS + SFT_PARAMS)
+@pytest.mark.parametrize("name,world_size,hf_id", RECIPE_PARAMS + SFT_PARAMS + PEFT_PARAMS)
 def test_architecture_comes_from_the_pinned_hf_config(name, world_size, hf_id, hf_config_reads):
     cfg = _recipe(name)()
     assert hf_config_reads == [hf_id]
@@ -314,11 +339,11 @@ def test_architecture_comes_from_the_pinned_hf_config(name, world_size, hf_id, h
         assert model.rotary_base == 1_000_000
 
 
-@pytest.mark.parametrize("name,world_size,hf_id", RECIPE_PARAMS + SFT_PARAMS)
+@pytest.mark.parametrize("name,world_size,hf_id", RECIPE_PARAMS + SFT_PARAMS + PEFT_PARAMS)
 def test_pipeline_stages_start_on_dsa_topk_layers(name, world_size, hf_id, launch_size):
     """Each stage keeps whole attention/MLP pairs and starts on a layer that computes its top-k."""
     launch_size(world_size)
-    cfg = _recipe(name)()
+    cfg = _build(name)
     cfg.finalize()
     model = cfg.model.transformer
     main_pattern, _, mtp_pattern = cfg.model.hybrid_layer_pattern.partition(Symbols.MTP_SEPARATOR)
@@ -356,19 +381,19 @@ def test_proxy_keeps_the_first_eight_layers(launch_size):
     assert computing_layers == [0, 1, 2, 6]
 
 
-@pytest.mark.parametrize("name,world_size,hf_id", RECIPE_PARAMS + SFT_PARAMS)
+@pytest.mark.parametrize("name,world_size,hf_id", RECIPE_PARAMS + SFT_PARAMS + PEFT_PARAMS)
 def test_vocabulary_matches_the_checkpoint(name, world_size, hf_id, launch_size):
     """As in Bridge, the GLM tokenizer is read at startup. The full-model pretraining recipes size
-    the vocabulary from it; the proxy and the SFT recipes keep the checkpoint's, whose weights they
+    the vocabulary from it; the proxy, SFT and LoRA recipes keep the checkpoint's, whose weights they
     start from: 154,880 rows either way.
     """
     launch_size(world_size)
-    cfg = _recipe(name)()
+    cfg = _build(name)
     assert (cfg.tokenizer.tokenizer_type, cfg.tokenizer.tokenizer_model) == (
         "HuggingFaceTokenizer",
         hf_id,
     )
-    keeps_checkpoint_vocabulary = "proxy" in name or "_sft_" in name
+    keeps_checkpoint_vocabulary = "proxy" in name or "_sft_" in name or "_peft_" in name
     assert cfg.model.vocab_size == (154880 if keeps_checkpoint_vocabulary else None)
     cfg.finalize()
     # What MLM's startup does once it has built the tokenizer: pad its size and bind it to a model
@@ -383,11 +408,11 @@ def test_vocabulary_matches_the_checkpoint(name, world_size, hf_id, launch_size)
     assert cfg.model.vocab_size == 154880
 
 
-@pytest.mark.parametrize("name,world_size,hf_id", RECIPE_PARAMS + SFT_PARAMS)
+@pytest.mark.parametrize("name,world_size,hf_id", RECIPE_PARAMS + SFT_PARAMS + PEFT_PARAMS)
 def test_shorter_runs_keep_the_decay_horizon(name, world_size, hf_id, launch_size):
     """As in Bridge, the learning-rate decay horizon is fixed when the recipe is built."""
     launch_size(world_size)
-    cfg = _recipe(name)()
+    cfg = _build(name)
     cfg.train.train_iters = 10
     cfg.finalize()
     assert cfg.scheduler.lr_decay_iters == DECAY_HORIZONS[name]
@@ -425,14 +450,14 @@ def test_sft_recipe_validates_serializes_and_finalizes(
     assert not (tmp_path / "work").exists()
 
 
-@pytest.mark.parametrize("name,world_size,hf_id", SFT_PARAMS)
+@pytest.mark.parametrize("name,world_size,hf_id", SFT_PARAMS + PEFT_PARAMS)
 def test_offline_packed_sft_recipe_feeds_one_pack_per_micro_batch(
     name, world_size, hf_id, launch_size
 ):
     """Core joins a micro batch's packed rows as if each row's boundaries reached the full width,
     so offline packs need micro_batch_size 1; Bridge rejects anything else at config time."""
     launch_size(world_size)
-    cfg = _recipe(name)()
+    cfg = _build(name)
     cfg.finalize()
     assert cfg.data.dataset.enable_offline_packing
     assert cfg.train.micro_batch_size == 1
@@ -456,17 +481,17 @@ def test_sft_packs_keep_the_context_parallel_alignment(name, world_size, hf_id, 
         assert specs.max_single_sequence_length + pad_seq_to_mult <= specs.packed_sequence_size
 
 
-@pytest.mark.parametrize("name,world_size,hf_id", TULU3_PARAMS)
+@pytest.mark.parametrize("name,world_size,hf_id", TULU3_PARAMS + PEFT_PARAMS)
 def test_tulu3_recipes_read_the_pinned_dataset_revision(name, world_size, hf_id):
-    """The 2K and 8K recipes fine-tune on the first 10,000 Tulu 3 conversations at the dataset
-    revision Bridge pins."""
+    """The 2K and 8K SFT and the LoRA recipes fine-tune on the first 10,000 Tulu 3 conversations at
+    the dataset revision Bridge pins."""
     source = resolve_hf_dataset_source(_recipe(name)().data.dataset.hf_dataset)
     assert source.path_or_dataset == "allenai/tulu-3-sft-mixture"
     assert source.split == "train[:10000]"
     assert source.load_kwargs == {"revision": "b14afda60f1bbebe55d5d2fa1e4df5042f97f8be"}
 
 
-@pytest.mark.parametrize("name,world_size,hf_id", SFT_PARAMS)
+@pytest.mark.parametrize("name,world_size,hf_id", SFT_PARAMS + PEFT_PARAMS)
 def test_runner_dry_run_takes_a_pretrained_checkpoint(
     name, world_size, hf_id, monkeypatch, capsys, tmp_path
 ):
@@ -485,3 +510,103 @@ def test_runner_dry_run_takes_a_pretrained_checkpoint(
     output = capsys.readouterr().out
     assert "Recipe config (not finalized)" in output
     assert f"'pretrained_checkpoint': '{tmp_path}'" in output
+
+
+@pytest.mark.parametrize("name,world_size,hf_id", PEFT_PARAMS)
+def test_peft_recipe_validates_serializes_and_finalizes(
+    name, world_size, hf_id, launch_size, tmp_path, monkeypatch
+):
+    monkeypatch.chdir(tmp_path)
+    launch_size(world_size)
+    recipe = _recipe(name)
+    cfg = recipe()
+    assert type(cfg.model) is GLM5ModelConfig
+    assert cfg.forward_step == "megatron.training.forward_steps.llm_step:forward_step"
+    assert isinstance(cfg.model.peft, LoRAConfig)
+    # Native LoRA trains adapters on a frozen base, which the user supplies.
+    with pytest.raises(ValueError, match="pretrained_checkpoint"):
+        cfg.validate()
+    cfg.checkpoint.pretrained_checkpoint = str(tmp_path / "base")
+    before = deepcopy(cfg.to_dict())
+    cfg.validate()
+    assert cfg.to_dict() == before
+    fresh = recipe()  # Every call builds fresh config sections.
+    fresh.checkpoint.pretrained_checkpoint = str(tmp_path / "base")
+    assert fresh.to_dict() == before
+
+    restored = PretrainConfigContainer.from_dict(before)
+    assert restored.to_dict() == before
+    assert restored.model.peft == cfg.model.peft
+    restored.finalize()
+    assert isinstance(restored.data.dataset, GPTSFTDatasetConfig) and restored.data.has_cu_seqlens()
+    assert get_training_data_sequence_length(restored) == restored.model.seq_length == 2048
+    assert restored.model.transformer.max_seq_length_per_sample == 2048
+    # The adapters take the model's precision, which the bf16_mixed preset resolves at finalize.
+    assert restored.model.peft.lora_dtype is None
+    assert restored.model.transformer.bf16 and restored.optimizer.bf16
+    # Nothing is downloaded, packed or written before training starts.
+    assert not (tmp_path / "megatron_experiments").exists()
+    assert not (tmp_path / "work").exists()
+
+
+@pytest.mark.parametrize("name,world_size,hf_id", PEFT_PARAMS)
+def test_peft_packs_keep_bridges_padding(name, world_size, hf_id, launch_size):
+    """Bridge pads each conversation to a multiple of 4 in these recipes. Without context or
+    sequence parallelism finalization needs no larger multiple and keeps it, so the packs are the
+    ones Bridge builds."""
+    launch_size(world_size)
+    cfg = _build(name)
+    specs = cfg.data.dataset.offline_packing_specs
+    cfg.finalize()
+    model = cfg.model.transformer
+    assert (model.context_parallel_size, model.tensor_model_parallel_size) == (1, 1)
+    assert specs.pad_seq_to_mult == 4
+    assert specs.packed_sequence_size == 2048
+
+
+def _spec_paths(spec, prefix=""):
+    """Return the dotted path of every leaf a module spec builds, named by its submodule fields."""
+    if isinstance(spec, functools.partial):
+        submodules = spec.keywords.get("submodules")
+    else:
+        submodules = getattr(spec, "submodules", None)
+    if submodules is None or not dataclasses.is_dataclass(submodules):
+        return [prefix]
+    paths = []
+    for field in dataclasses.fields(submodules):
+        value = getattr(submodules, field.name)
+        if value is not None:
+            paths += _spec_paths(value, f"{prefix}.{field.name}" if prefix else field.name)
+    return paths
+
+
+@pytest.mark.parametrize("name,world_size,hf_id", PEFT_PARAMS)
+def test_lora_adapts_the_mla_projections_only(name, world_size, hf_id):
+    """As Bridge's LoRA does, the adapters go on the MLA projections of the DSA attention layers,
+    the MTP layer's included (it is built from the same spec). The DSA indexer, the dense MLP and
+    the experts stay frozen."""
+    cfg = _recipe(name)()
+    lora = cfg.model.peft
+    lora.validate()
+    stack = glm_hybrid_stack_spec(cfg.model).submodules
+    adapted = {
+        layer: sorted(
+            path
+            for path in _spec_paths(getattr(stack, layer))
+            if selected_components(lora, path)[0]
+        )
+        for layer in ("dsa_layer", "mlp_layer", "moe_layer")
+    }
+    assert adapted == {
+        "dsa_layer": [
+            "self_attention.linear_kv_down_proj",
+            "self_attention.linear_kv_up_proj",
+            "self_attention.linear_proj",
+            "self_attention.linear_q_down_proj",
+            "self_attention.linear_q_up_proj",
+        ],
+        "mlp_layer": [],
+        "moe_layer": [],
+    }
+    indexer = [path for path in _spec_paths(stack.dsa_layer) if ".indexer." in path]
+    assert indexer and not any(selected_components(lora, path)[0] for path in indexer)

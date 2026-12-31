@@ -21,10 +21,7 @@ import torch.nn as nn
 from megatron.core.distributed import DistributedDataParallelConfig, FullyShardedDataParallel
 from megatron.core.distributed.finalize_model_grads import finalize_model_grads
 from megatron.core.distributed.fsdp.mcore_fsdp_adapter import FullyShardedDataParallelV2
-from megatron.core.distributed.fsdp.src.megatron_fsdp.experimental import (
-    GradientFinalizationMode,
-    PrefetchOrder,
-)
+from megatron.core.distributed.fsdp.src.megatron_fsdp.experimental import GradientFinalizationMode
 from megatron.core.distributed.fsdp.src.megatron_fsdp.experimental.execution_order import (
     ExecutionEvent,
 )
@@ -180,7 +177,6 @@ def test_shared_context_across_virtual_pipeline_chunks(distributed_setup, proces
     # that scope, which owned the only finalize call, has since exited.
     assert current_fully_shard_context() is None
 
-    assert context.prefetch_order is PrefetchOrder.RECORDED
     inputs = torch.ones(2, 16, device=device, dtype=torch.bfloat16)
     backward_events = []
     for chunk in reversed(wrapped_chunks):

@@ -43,6 +43,7 @@ from megatron.core.transformer.experimental_attention_variant.dsv4_layer_config 
 )
 from megatron.core.transformer.mla_layer_config import MLALayerConfig
 from megatron.core.transformer.module import Float16Module
+from megatron.core.transformer.multi_token_prediction import MultiTokenPredictionBlock
 from megatron.core.transformer.transformer_layer import TransformerLayer
 from megatron.core.utils import divide, is_fa_min_version, is_torch_min_version
 from tests.unit_tests.test_utilities import Utils
@@ -540,23 +541,26 @@ class TestHybridModel:
 
     def test_forward_propagates_mtp_input_mask(self, mocker):
         class CaptureMTP(torch.nn.Module):
-            def __init__(self):
+            prepare_inputs = MultiTokenPredictionBlock.prepare_inputs
+
+            def __init__(self, model):
                 super().__init__()
+                self.config = model.config
+                self.sequence_parallel = model.config.sequence_parallel
+                self.cp_group = model.pg_collection.cp
+                self.tp_group = model.pg_collection.tp
+                self.tp_cp_group = model.pg_collection.tp_cp
                 self.mtp_input_mask = None
                 self.inference_context = None
 
-            def prepare_cp_layout(self, **kwargs):
-                return SimpleNamespace(**kwargs)
-
-            def forward(self, **kwargs):
-                self.mtp_input_mask = kwargs["mtp_input_mask"]
-                self.inference_context = kwargs["inference_params"]
-                hidden_states = kwargs["hidden_states"]
+            def forward(self, hidden_states, layer_inputs, *, mtp_input_mask, **kwargs):
+                self.mtp_input_mask = mtp_input_mask
+                self.inference_context = layer_inputs.inference_context
                 return torch.cat((hidden_states, hidden_states), dim=0)
 
         self.model.config.mtp_num_layers = 1
         self.model.mtp_process = True
-        self.model.mtp = CaptureMTP()
+        self.model.mtp = CaptureMTP(self.model)
         captured_loss_args = {}
 
         def capture_mtp_loss(**kwargs):

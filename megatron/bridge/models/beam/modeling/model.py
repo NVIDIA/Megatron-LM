@@ -523,6 +523,32 @@ def scaled_residual_add(
     return torch.add(residual * residual_scale, output.to(residual.dtype), alpha=sublayer_scale)
 
 
+def _beam_bda(
+    training: bool,
+    fused: bool,
+    *,
+    norm: Optional[torch.nn.Module],
+    coefs: Optional[Tuple[float, float]],
+):
+    """Return a Beam residual add with the same call contract as ``get_bias_dropout_add``."""
+
+    def _sandwich_residual_add(output_with_bias, residual, prob):
+        # Order is bias -> norm -> dropout -> add. Normalizing after dropout would undo
+        # its 1/(1-p) rescale.
+        output, bias = output_with_bias
+        if bias is not None:
+            output = output + bias
+        if norm is not None:
+            output = norm(output)
+        if training and prob > 0.0:
+            output = torch.nn.functional.dropout(output, p=prob)
+        if coefs is not None:
+            return scaled_residual_add(output, residual, coefs)
+        return residual + output.to(residual.dtype)
+
+    return _sandwich_residual_add
+
+
 @dataclasses.dataclass
 class BeamTransformerLayerSubmodules(TransformerLayerSubmodules):
     """``TransformerLayerSubmodules`` plus the two sandwich norms."""
@@ -534,7 +560,7 @@ class BeamTransformerLayerSubmodules(TransformerLayerSubmodules):
 class BeamTransformerLayerMixin:
     """Sandwich norms and depth-scaled residual adds for an attention-only or MLP-only hybrid layer.
 
-    The bias-dropout-add of the sublayer the layer owns is replaced by :meth:`_beam_bda`,
+    The bias-dropout-add of the sublayer the layer owns is replaced by :func:`_beam_bda`,
     which computes ``bias -> post norm -> dropout -> (depth-scaled) residual add``. The
     absent sublayer keeps its identity pass-through. Everything else of the base layer
     (offload commits, recompute hooks, viewless outputs) stays in place.
@@ -572,16 +598,19 @@ class BeamTransformerLayerMixin:
             if has_mlp and config.post_mlp_layernorm
             else None
         )
-        self._dsr_coefs = depth_scaled_residual_coefs(self.layer_number) if dsr else None
+        coefs = depth_scaled_residual_coefs(self.layer_number) if dsr else None
 
-        # The spec's bias-dropout-add may be a function or a module (IdentityFuncOp); drop a
-        # registered module before replacing it with a plain callable.
+        # A bound method would keep the layer and its process groups alive until cyclic
+        # GC, which can run in a forked data worker. Bind only the norm and coefficients.
+        # Unregister any IdentityFuncOp before replacing it with a plain callable.
         if has_attention and (self.post_self_attn_layernorm is not None or dsr):
             self._modules.pop("self_attn_bda", None)
-            self.self_attn_bda = functools.partial(self._beam_bda, is_attention=True)
+            self.self_attn_bda = functools.partial(
+                _beam_bda, norm=self.post_self_attn_layernorm, coefs=coefs
+            )
         if has_mlp and (self.post_mlp_layernorm is not None or dsr):
             self._modules.pop("mlp_bda", None)
-            self.mlp_bda = functools.partial(self._beam_bda, is_attention=False)
+            self.mlp_bda = functools.partial(_beam_bda, norm=self.post_mlp_layernorm, coefs=coefs)
 
     def _beam_build_post_norm(self, norm):
         if norm is IdentityOp:
@@ -609,27 +638,6 @@ class BeamTransformerLayerMixin:
         ):
             submodules.append(self.post_mlp_layernorm)
         return submodules
-
-    def _beam_bda(self, training: bool, fused: bool, *, is_attention: bool):
-        """Same call contract as ``get_bias_dropout_add``: returns ``f(x_with_bias, residual, prob)``."""
-        norm = self.post_self_attn_layernorm if is_attention else self.post_mlp_layernorm
-        coefs = self._dsr_coefs
-
-        def _sandwich_residual_add(output_with_bias, residual, prob):
-            # Order is bias -> norm -> dropout -> add. Normalizing after dropout would undo
-            # its 1/(1-p) rescale.
-            output, bias = output_with_bias
-            if bias is not None:
-                output = output + bias
-            if norm is not None:
-                output = norm(output)
-            if training and prob > 0.0:
-                output = torch.nn.functional.dropout(output, p=prob)
-            if coefs is not None:
-                return scaled_residual_add(output, residual, coefs)
-            return residual + output.to(residual.dtype)
-
-        return _sandwich_residual_add
 
 
 class BeamTransformerLayer(BeamTransformerLayerMixin, TransformerLayer):

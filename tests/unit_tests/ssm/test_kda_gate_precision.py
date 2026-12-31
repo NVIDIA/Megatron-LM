@@ -114,10 +114,8 @@ def test_gate_parameter_precision_through_bf16_wrapper(variant, monkeypatch):
                 max_seqlen_q=131,
                 max_seqlen_kv=131,
             )
-            packed_output, _ = layer(hidden, attention_mask=None, packed_seq_params=packed)
-            separate_output = torch.cat(
-                [layer(segment, attention_mask=None)[0] for segment in hidden.split([129, 131])]
-            )
+            packed_output, _ = layer(hidden, packed_seq_params=packed)
+            separate_output = torch.cat([layer(segment)[0] for segment in hidden.split([129, 131])])
             # Both KDA variants compute the decay gate inside the recurrence kernel.
             assert gate_in_kernel_calls == [True, True, True]
             torch.testing.assert_close(packed_output, separate_output, rtol=0.03, atol=0.002)

@@ -87,6 +87,11 @@ def test_mok_accepts_key_supported_configurations(overrides):
     assert _mok_transformer_config(**overrides).moe_megakernel_backend == "mok"
 
 
+def test_mok_rejects_expert_precision_overrides():
+    with pytest.raises(ValueError, match="--te-precision-config-file"):
+        _mok_transformer_config(quant_recipe=object())
+
+
 def test_native_moe_still_accepts_fp64_router():
     config = _mok_transformer_config(moe_megakernel_backend=None, moe_router_dtype="fp64")
     assert config.moe_router_dtype == "fp64"

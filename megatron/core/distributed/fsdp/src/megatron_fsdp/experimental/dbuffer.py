@@ -224,15 +224,12 @@ class DBuffer:
         Peers are the ranks of this rank's ``mesh_axis`` process group, in group-rank order.
         """
         placements = tuple(placements)
-        ranges = [
-            self.layout.get_rank_range(self.mesh, placements, peer)
-            for peer in dist.get_process_group_ranks(self.mesh.get_group(mesh_axis))
-        ]
+        ranges = self.layout.get_peer_ranges(self.mesh, placements, mesh_axis)
         local_buffer = buffer.local_buffer
         start = buffer.offset
         end = start + local_buffer.numel()
 
-        def _is_ranges_contiguous(parts: list[Range]) -> bool:
+        def _is_ranges_contiguous(parts: tuple[Range, ...]) -> bool:
             """Whether ``parts``, in order, cover ``[start, end)`` back to back."""
             offset = start
             for part in parts:
@@ -569,17 +566,18 @@ class DBuffer:
                 dist.all_gather_into_tensor(
                     output_tensor=view.local_buffer, input_tensor=inp.local_buffer, group=group
                 )
-            elif out.is_symmetric_memory:
-                symmetric_all_gather(
-                    inp.local_buffer,
-                    out.local_buffer,
-                    inp.offset - out.offset,
-                    group,
-                    barrier_channel(self.mesh, axis),
-                )
             else:
-                chunks = self._peer_chunks(view, input_placements, axis)
-                dist.all_gather(chunks, inp.local_buffer, group=group)
+                if out.is_symmetric_memory:
+                    symmetric_all_gather(
+                        inp.local_buffer,
+                        out.local_buffer,
+                        inp.offset - out.offset,
+                        group,
+                        barrier_channel(self.mesh, axis),
+                    )
+                else:
+                    chunks = self._peer_chunks(view, input_placements, axis)
+                    dist.all_gather(chunks, inp.local_buffer, group=group)
             inp = view
         return out
 
