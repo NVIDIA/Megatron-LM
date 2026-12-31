@@ -1032,6 +1032,18 @@ def _get_filesystem_reader(
     return FileSystemReader(checkpoint_dir)
 
 
+def _load_without_collectives(
+    state_dict: StateDict,
+    storage_reader: FileSystemReader,
+    planner: Optional[DefaultLoadPlanner] = None,
+) -> None:
+    """Keep reads rank-local on PyTorch 2.6, before checkpoint.load accepted no_dist."""
+    from ...utils import is_torch_min_version
+
+    load = checkpoint.load if is_torch_min_version("2.7a0") else checkpoint.load_state_dict
+    load(state_dict, storage_reader=storage_reader, planner=planner, no_dist=True)
+
+
 class TorchDistLoadShardedStrategy:
     """Basic load strategy for the PyT Distributed format."""
 
@@ -1081,7 +1093,7 @@ class TorchDistLoadShardedStrategy:
         pyt_state_dict = mcore_to_pyt_state_dict(sharded_state_dict, True)
         # Load PyT Distributed format
         fsr = _get_filesystem_reader(checkpoint_dir, cache_metadata=self.cache_metadata)
-        checkpoint.load(
+        _load_without_collectives(
             pyt_state_dict,
             fsr,
             planner=MCoreLoadPlanner(
@@ -1091,7 +1103,6 @@ class TorchDistLoadShardedStrategy:
                 flatten_state_dict=False,
                 flatten_sharded_tensors=False,
             ),
-            no_dist=True,
         )
 
         if self.cache_metadata:

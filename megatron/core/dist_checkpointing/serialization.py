@@ -34,6 +34,7 @@ from .strategies.torch import (
     TorchDistLoadShardedStrategy,
     TorchDistSaveShardedStrategy,
     _get_filesystem_reader,
+    _load_without_collectives,
 )
 from .utils import (
     extract_sharded_base,
@@ -239,10 +240,9 @@ def load_common_state_dict(
 
     unique_key = ShardedObject("common_state", None, (1,), (0,)).unique_key
     pyt_state_dict = {unique_key: io.BytesIO()}
-    torch.distributed.checkpoint.load(
+    _load_without_collectives(
         pyt_state_dict,
         storage_reader=_get_filesystem_reader(checkpoint_dir, cache_metadata=cache_metadata),
-        no_dist=True,
     )
 
     loaded = pyt_state_dict[unique_key]
