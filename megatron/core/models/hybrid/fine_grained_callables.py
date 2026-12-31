@@ -134,6 +134,25 @@ def validate_overlap_schedule(model):
             "overlap_moe_expert_parallel_comm with HybridModel does not support "
             "recompute_granularity='full' yet."
         )
+    if (
+        (
+            config.recompute_granularity == "selective"
+            and "mlp_fc1_act" in (getattr(config, "recompute_modules", None) or ())
+        )
+        or any(
+            getattr(layer_config, "recompute_granularity", None) == "selective"
+            and "mlp_fc1_act" in (getattr(layer_config, "recompute_modules", None) or ())
+            for layer_config in getattr(model.decoder, "layer_config_list", ())
+        )
+        or any(
+            getattr(getattr(layer, "mlp", None), "recompute_mlp_fc1_act", False)
+            for layer in getattr(model.decoder, "layers", ())
+        )
+    ):
+        raise ValueError(
+            "overlap_moe_expert_parallel_comm with HybridModel does not support "
+            "'mlp_fc1_act' recomputation."
+        )
     # This schedule supports physical layers that keep the global CP layout.
     # HybridStack.forward supplies the packed metadata for chunkwise linear layers.
     decoder = model.decoder

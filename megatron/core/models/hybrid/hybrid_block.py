@@ -443,6 +443,7 @@ class HybridStack(MegatronModule, LayerInterface):
 
         self._has_linear_layer_with_chunkwise_cp = bool(self._chunkwise_cp_layers)
         self.required_cp_layouts = frozenset(required_cp_layouts)
+        self._validate_hybrid_mlp_fc1_act_recompute()
 
         if self.config.cuda_graph_impl == "local":
             annotate_first_last_layer(self.layers)
@@ -501,6 +502,78 @@ class HybridStack(MegatronModule, LayerInterface):
                 f"Tried to build a `{attr_name}` for `{self.__class__.__name__}`, but the "
                 f"`{submodules.__class__.__name__}` doesn't have a `{attr_name}` spec configured."
             )
+
+    def _validate_hybrid_mlp_fc1_act_recompute(self) -> None:
+        """Validate HybridStack root-controlled settings against local 'mlp_fc1_act' layers."""
+        fc1_layers = []
+        for idx, (layer_config, layer) in enumerate(zip(self.layer_config_list, self.layers)):
+            inner = getattr(layer, "inner_layer", layer)
+            mlp_mod = getattr(inner, "mlp", None)
+            has_flag = getattr(mlp_mod, "recompute_mlp_fc1_act", False)
+            has_cfg = "mlp_fc1_act" in (layer_config.recompute_modules or ())
+            if has_cfg and layer_config.recompute_granularity != "selective":
+                raise ValueError(
+                    f"HybridStack layer {idx} specifies 'mlp_fc1_act' in recompute_modules "
+                    "without recompute_granularity='selective'."
+                )
+            if has_flag or has_cfg:
+                fc1_layers.append((idx, layer_config, inner, mlp_mod))
+        if not fc1_layers:
+            return
+
+        root = self.config
+        unsupported = {
+            "enable_mhc_connections": bool(root.enable_mhc_connections),
+            "wide_residual": root.wide_residual is not None,
+            f"cuda_graph_impl={root.cuda_graph_impl!r}": root.cuda_graph_impl != "none",
+            "enable_cuda_graph": bool(root.enable_cuda_graph),
+            "external_cuda_graph": bool(root.external_cuda_graph),
+            "fine_grained_activation_offloading": bool(root.fine_grained_activation_offloading),
+            "cpu_offloading": bool(root.cpu_offloading),
+            "delay_wgrad_compute": bool(root.delay_wgrad_compute),
+            "overlap_moe_expert_parallel_comm": bool(root.overlap_moe_expert_parallel_comm),
+            "fp4": bool(root.fp4),
+            "quant_recipe": root.quant_recipe is not None,
+        }
+        found = [name for name, bad in unsupported.items() if bad]
+        if found:
+            raise ValueError(
+                "HybridStack root config conflicts with layer-local 'mlp_fc1_act' recomputation: "
+                + ", ".join(found)
+                + "."
+            )
+        if root.fp8:
+            if root.fp8_recipe == "delayed":
+                raise ValueError(
+                    "Delayed scaling on HybridStack root config does not support layer-local "
+                    "'mlp_fc1_act' recomputation."
+                )
+            if root.fp8_recipe not in ("tensorwise", "blockwise"):
+                raise ValueError(
+                    "HybridStack root fp8_recipe for layer-local 'mlp_fc1_act' currently supports "
+                    f"only 'tensorwise' and 'blockwise', got {root.fp8_recipe!r}."
+                )
+            from megatron.core.utils import get_te_version, is_te_min_version
+
+            if not is_te_min_version("2.6.0dev0"):
+                raise ValueError(
+                    "'mlp_fc1_act' recompute for fp8 needs transformer-engine>=2.6.0dev0, "
+                    f"but your version is {get_te_version()}."
+                )
+            from megatron.core.extensions.transformer_engine import set_save_original_input
+
+            for idx, _lc, inner, mlp_mod in fc1_layers:
+                if getattr(mlp_mod, "recompute_mlp_fc1_act", False):
+                    if not hasattr(mlp_mod.linear_fc2, "save_original_input"):
+                        raise ValueError(
+                            f"HybridStack layer {idx} 'mlp_fc1_act' with root fp8 requires a "
+                            "Transformer Engine linear_fc2 backend exposing save_original_input."
+                        )
+                    set_save_original_input(mlp_mod.linear_fc2)
+                    if getattr(inner, "recompute_pre_mlp_layernorm", False) and hasattr(
+                        mlp_mod.linear_fc1, "save_original_input"
+                    ):
+                        set_save_original_input(mlp_mod.linear_fc1)
 
     def _shortcut_layer_pairs(self) -> tuple[tuple[int, int], ...]:
         """Return physical layer indices that must share one residual replay block."""

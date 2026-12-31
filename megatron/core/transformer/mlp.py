@@ -4,13 +4,20 @@ from __future__ import annotations
 import warnings
 from collections.abc import Callable
 from dataclasses import dataclass
-from typing import Optional, Protocol, cast
+from typing import TYPE_CHECKING, Optional, Protocol, cast
 
 import numpy as np
 import torch
 import torch.nn.functional as F
 
+from megatron.core import tensor_parallel
+from megatron.core.activation_policy.recompute.checkpointing import is_activation_recomputing
 from megatron.core.activations import situ_glu, squared_relu, tanh_soft_clamp
+
+if TYPE_CHECKING:
+    from megatron.core.activation_policy.recompute.checkpointing import (
+        CheckpointWithoutOutputManager,
+    )
 from megatron.core.dist_checkpointing import ShardedTensor
 from megatron.core.dist_checkpointing.mapping import (
     ReplicaId,
@@ -25,6 +32,7 @@ from megatron.core.fusions.fused_bias_geglu import (
 from megatron.core.fusions.fused_bias_gelu import bias_gelu_impl
 from megatron.core.fusions.fused_bias_swiglu import bias_swiglu_impl, weighted_bias_swiglu_impl
 from megatron.core.fusions.fused_weighted_squared_relu import weighted_squared_relu_impl
+from megatron.core.inference.utils import InferenceMode
 from megatron.core.process_groups_config import ProcessGroupCollection
 from megatron.core.transformer.layer_interface import (
     AuxInputs,
@@ -296,23 +304,56 @@ class MLP(MegatronModule, LayerInterface):
             name=(name + ".linear_fc2") if name is not None else None,
         )
 
+        # Scope selective 'mlp_fc1_act' recomputation strictly to dense MLP modules
+        # (excluding expert MLPs and SharedExpertMLP).
+        has_mlp_fc1_act_cfg = "mlp_fc1_act" in (self.config.recompute_modules or ())
+        if not is_expert and type(self) is MLP and has_mlp_fc1_act_cfg:
+            self.config._validate_mlp_fc1_act_recompute()
+        self.recompute_mlp_fc1_act = (
+            not is_expert
+            and type(self) is MLP
+            and self.config.recompute_granularity == "selective"
+            and has_mlp_fc1_act_cfg
+        )
+        self._active_ckpt_manager: Optional[CheckpointWithoutOutputManager] = None
+        if self.recompute_mlp_fc1_act:
+            if getattr(self.linear_fc2, "quant_recipe", None) is not None:
+                raise ValueError(
+                    "'mlp_fc1_act' recompute does not support per-module quant_recipe overrides "
+                    "on linear_fc2."
+                )
+            if self.config.fp8:
+                if not hasattr(self.linear_fc2, "save_original_input"):
+                    raise ValueError(
+                        "'mlp_fc1_act' recompute with fp8 requires a Transformer Engine "
+                        "linear_fc2 backend exposing save_original_input "
+                        "(transformer-engine>=2.6.0dev0), got "
+                        f"{type(self.linear_fc2).__name__}."
+                    )
+                from megatron.core.extensions.transformer_engine import set_save_original_input
+
+                set_save_original_input(self.linear_fc2)
+
     def forward_interface(self, hidden_states: torch.Tensor, aux_inputs: AuxInputs) -> LayerOutput:
         """Run the dense MLP and return any deferred output bias in LayerAuxOutputs.
 
         Dense execution ignores ``padding_mask`` and needs no per-token scaling.
         SequentialMLP calls each expert directly with routing weights as ``per_token_scale``.
         """
-        output, bias = self(hidden_states)
+        ckpt_manager = getattr(self, "_active_ckpt_manager", None)
+        if ckpt_manager is not None and type(self) is MLP:
+            # Transfer call-local manager ownership before self(...) runs forward pre-hooks so
+            # direct re-entrant self(...) calls inside hooks cannot bind to the outer manager.
+            self._active_ckpt_manager = None
+            output, bias = self(hidden_states, ckpt_manager=ckpt_manager)
+        else:
+            output, bias = self(hidden_states)
         return output, LayerAuxOutputs(bias=bias)
 
-    def forward(
-        self,
-        hidden_states: torch.Tensor,
-        per_token_scale: torch.Tensor | None = None,
-        *,
-        padding_mask: torch.Tensor | None = None,
-    ):
-        """Perform the forward pass through the MLP block."""
+    def _fc1_and_act(
+        self, hidden_states: torch.Tensor, per_token_scale: torch.Tensor | None = None
+    ) -> torch.Tensor:
+        """Run linear_fc1 followed by the configured activation function."""
         # [s, b, 4 * h/p]
         nvtx_range_push(suffix="linear_fc1")
         intermediate_parallel, bias_parallel = apply_module(self.linear_fc1)(hidden_states)
@@ -423,14 +464,43 @@ class MLP(MegatronModule, LayerInterface):
                 intermediate_parallel = intermediate_parallel * per_token_scale.unsqueeze(-1)
                 intermediate_parallel = intermediate_parallel.to(original_dtype)
         nvtx_range_pop(suffix="activation")
+        return cast(torch.Tensor, intermediate_parallel)
+
+    def forward(
+        self,
+        hidden_states: torch.Tensor,
+        per_token_scale: torch.Tensor | None = None,
+        *,
+        padding_mask: torch.Tensor | None = None,
+        ckpt_manager: Optional[CheckpointWithoutOutputManager] = None,
+    ) -> tuple[torch.Tensor, torch.Tensor | None]:
+        """Perform the forward pass through the MLP block."""
+        should_recompute_fc1_act = (
+            getattr(self, "recompute_mlp_fc1_act", False)
+            and self.training
+            and torch.is_grad_enabled()
+            and not InferenceMode.is_active()
+            and not is_activation_recomputing()
+            and per_token_scale is None
+            and hidden_states.requires_grad
+        )
+        fc1_act_ckpt = None
+        active_ckpt_manager = ckpt_manager if should_recompute_fc1_act else None
+        if should_recompute_fc1_act:
+            fc1_act_ckpt = tensor_parallel.CheckpointWithoutOutput(ckpt_manager=active_ckpt_manager)
+            intermediate_parallel = fc1_act_ckpt.checkpoint(
+                self._fc1_and_act, hidden_states, per_token_scale
+            )
+        else:
+            intermediate_parallel = self._fc1_and_act(hidden_states, per_token_scale)
 
         # [s, b, h]
         nvtx_range_push(suffix="linear_fc2")
-
-        output, output_bias = apply_module(self.linear_fc2)(
-            cast(torch.Tensor, intermediate_parallel)
-        )
+        output, output_bias = apply_module(self.linear_fc2)(intermediate_parallel)
         nvtx_range_pop(suffix="linear_fc2")
+
+        if fc1_act_ckpt is not None and active_ckpt_manager is None:
+            fc1_act_ckpt.discard_output_and_register_recompute(output)
 
         if per_token_scale is not None and output_bias is not None:
             # if this MLP is an expert, and bias is required, we add the bias to output directly

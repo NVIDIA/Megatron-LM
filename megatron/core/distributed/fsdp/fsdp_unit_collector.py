@@ -45,6 +45,7 @@ class _SelectiveRecompute(NamedTuple):
 
 _SELECTIVE_RECOMPUTES = (
     _SelectiveRecompute("recompute_mlp", "mlp"),  # TransformerLayer, "mlp"
+    _SelectiveRecompute("recompute_mlp_fc1_act", None),  # MLP, "mlp_fc1_act"
     _SelectiveRecompute("moe_layer_recompute", None),  # MoELayer or MoETransformerLayer, "moe"
     _SelectiveRecompute("shared_experts_recompute", "shared_experts"),  # MoELayer
     _SelectiveRecompute("recompute_up_proj", None),  # MLA variants, "mla_up_proj"

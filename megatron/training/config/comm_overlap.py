@@ -564,6 +564,10 @@ class CommOverlapConfig:
             assert "moe" not in (transformer_config.recompute_modules or []), (
                 "disable moe in recompute_modules when enabling overlap_moe_expert_parallel_comm"
             )
+            assert "mlp_fc1_act" not in (transformer_config.recompute_modules or []), (
+                "disable mlp_fc1_act in recompute_modules when enabling "
+                "overlap_moe_expert_parallel_comm"
+            )
             assert not transformer_config.moe_shared_expert_overlap, (
                 "disable moe_shared_expert_overlap when enabling overlap_moe_expert_parallel_comm"
             )
