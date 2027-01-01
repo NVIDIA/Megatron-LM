@@ -36,12 +36,13 @@ def bwd_wr_writeread_recompute_bf16(
     WR_NUM_STREAMS: gl.constexpr,
     HAS_RETENTION: gl.constexpr,
     BLOCK_COLS: gl.constexpr,
+    VEC: gl.constexpr = 1,
 ):
     """Replay the writes for one token row and one block of hidden features."""
     pid = gl.program_id(0)
     row = pid // gl.cdiv(H, BLOCK_COLS)
     col = (pid % gl.cdiv(H, BLOCK_COLS)) * BLOCK_COLS + gl.arange(
-        0, BLOCK_COLS, layout=gl.constexpr(BlockedLayout([1], [32], [4], [0]))
+        0, BLOCK_COLS, layout=gl.constexpr(BlockedLayout([VEC], [32], [gl.num_warps()], [0]))
     )
     mask = col < H
     wr_stream_values = ()
@@ -81,6 +82,99 @@ def bwd_wr_writeread_recompute_bf16(
 
 
 @g.jit
+def bwd_wr_writeread_recompute_bf16_readers(
+    wr_checkpoint_residual,
+    wr_updates_for_bwd,
+    wr_coefficients_for_bwd,
+    rmsnorm_inv_rms_for_bwd,
+    rmsnorm_gammas,
+    wr_output_residuals,
+    rmsnorm_bf16_outputs,
+    H: gl.constexpr,
+    WR_NUM_STREAMS: gl.constexpr,
+    HAS_RETENTION: gl.constexpr,
+    READER_INDICES: gl.constexpr,
+    BLOCK_COLS: gl.constexpr,
+    VEC: gl.constexpr = 1,
+):
+    """Replay writes and requested BF16 normalized reader activations for one row block."""
+    pid = gl.program_id(0)
+    row = pid // gl.cdiv(H, BLOCK_COLS)
+    col = (pid % gl.cdiv(H, BLOCK_COLS)) * BLOCK_COLS + gl.arange(
+        0, BLOCK_COLS, layout=gl.constexpr(BlockedLayout([VEC], [32], [gl.num_warps()], [0]))
+    )
+    mask = col < H
+    wr_stream_values = ()
+    for s in gl.static_range(WR_NUM_STREAMS):
+        wr_stream_values += (
+            gl.load(
+                wr_checkpoint_residual + row * WR_NUM_STREAMS * H + s * H + col,
+                mask,
+                0,
+                cache_modifier=".cg",
+            ).to(gl.float32),
+        )
+    for step in gl.static_range(len(wr_updates_for_bwd)):
+        wr_update = gl.load(
+            wr_updates_for_bwd[step] + row * H + col, mask, 0, cache_modifier=".cg"
+        ).to(gl.float32)
+        wr_write_coeffs = ()
+        wr_retain_coeffs = ()
+        for s in gl.static_range(WR_NUM_STREAMS):
+            wr_write_coeffs += (gl.load(wr_coefficients_for_bwd[step] + s),)
+            wr_retain_coeffs += (
+                (
+                    gl.load(wr_coefficients_for_bwd[step] + WR_NUM_STREAMS + s)
+                    if HAS_RETENTION[step]
+                    else 1.0
+                ),
+            )
+        for reader_slot in gl.static_range(len(READER_INDICES[step])):
+            wr_read_activation = None
+            wr_update_mix = 0.0
+            for s in gl.static_range(WR_NUM_STREAMS):
+                wr_read_coeff = gl.load(
+                    wr_coefficients_for_bwd[step]
+                    + (2 + READER_INDICES[step][reader_slot]) * WR_NUM_STREAMS
+                    + s
+                )
+                retained_read_coeff = wr_read_coeff * wr_retain_coeffs[s]
+                wr_read_activation = (
+                    retained_read_coeff * wr_stream_values[s]
+                    if wr_read_activation is None
+                    else gl.fma(retained_read_coeff, wr_stream_values[s], wr_read_activation)
+                )
+                wr_update_mix = gl.fma(wr_read_coeff, wr_write_coeffs[s], wr_update_mix)
+            wr_read_activation = gl.fma(wr_update_mix, wr_update, wr_read_activation)
+            inv_rms = gl.load(rmsnorm_inv_rms_for_bwd[step][reader_slot] + row)
+            rmsnorm_gamma = gl.load(rmsnorm_gammas[step][reader_slot] + col, mask, 0).to(gl.float32)
+            rmsnorm_output = (wr_read_activation * inv_rms) * rmsnorm_gamma
+            bf16_value = _round_bf16(rmsnorm_output) if VEC >= 2 else rmsnorm_output.to(gl.bfloat16)
+            gl.store(
+                rmsnorm_bf16_outputs[step][reader_slot] + row * H + col,
+                bf16_value,
+                mask,
+                cache_modifier=".cs",
+            )
+        if step < len(wr_output_residuals):
+            next_stream_values = ()
+            for s in gl.static_range(WR_NUM_STREAMS):
+                value = gl.fma(
+                    wr_write_coeffs[s], wr_update, wr_retain_coeffs[s] * wr_stream_values[s]
+                )
+                wr_output_residual = wr_output_residuals[step]
+                value = value.to(wr_output_residual.dtype.element_ty)
+                gl.store(
+                    wr_output_residual + row * WR_NUM_STREAMS * H + s * H + col,
+                    value,
+                    mask,
+                    cache_modifier=".cs",
+                )
+                next_stream_values += (value.to(gl.float32),)
+            wr_stream_values = next_stream_values
+
+
+@g.jit
 def _emit_columns(rmsnorm_output, col_data_ptrs, compact_col_scales, scale_offsets, data_mask):
     """Quantize each feature across 32 token rows and write one E8M0 scale per feature.
     The caller supplies zeros for padded rows and columns so the full scale tile is initialized.
@@ -102,6 +196,7 @@ def bwd_wr_writeread_recompute_mxfp8(
     wr_output_residuals,
     rmsnorm_mxfp8_col_data,
     rmsnorm_mxfp8_compact_col_scales,
+    rmsnorm_bf16_outputs,
     compact_scale_scratch,
     M: gl.constexpr,
     H: gl.constexpr,
@@ -185,12 +280,22 @@ def bwd_wr_writeread_recompute_mxfp8(
             )
             if not EVEN:
                 rmsnorm_output = gl.where(mask, rmsnorm_output, 0.0)
+            bf16_out = rmsnorm_bf16_outputs[step][reader_slot]
+            if bf16_out is not None:
+                gl.store(
+                    bf16_out + offsets, _round_bf16(rmsnorm_output), mask, cache_modifier=".cs"
+                )
             col_data = rmsnorm_mxfp8_col_data[step][reader_slot]
-            compact_col_scales = rmsnorm_mxfp8_compact_col_scales[step][reader_slot]
-            if compact_col_scales is None:
-                compact_col_scales = compact_scale_scratch + scratch_index * SCALE_BYTES_PER_OPERAND
-                scratch_index += 1
-            _emit_columns(rmsnorm_output, col_data + offsets, compact_col_scales, scale_index, mask)
+            if col_data is not None:
+                compact_col_scales = rmsnorm_mxfp8_compact_col_scales[step][reader_slot]
+                if compact_col_scales is None:
+                    compact_col_scales = (
+                        compact_scale_scratch + scratch_index * SCALE_BYTES_PER_OPERAND
+                    )
+                    scratch_index += 1
+                _emit_columns(
+                    rmsnorm_output, col_data + offsets, compact_col_scales, scale_index, mask
+                )
         if step < len(wr_output_residuals):
             next_stream_values = ()
             for s in gl.static_range(WR_NUM_STREAMS):
@@ -246,7 +351,7 @@ def bwd_wr_writeread_swizzle_scales(
             tl.store(rmsnorm_mxfp8_gemm_col_scales[k] + offset, value)
 
 
-def _check_scratch(checkpoint, tapes, targets, columns):
+def _check_scratch(checkpoint, tapes, targets, columns, bf16_outputs=()):
     """Check caller-owned buffers before handing their storage to the replay kernels."""
     m, h = tapes[0].update.shape
     supplied = list(targets)
@@ -280,6 +385,20 @@ def _check_scratch(checkpoint, tapes, targets, columns):
             ):
                 raise ValueError("invalid MXFP8 column allocation")
             supplied.extend((data, scale))
+    for per_tape in bf16_outputs:
+        for act in per_tape:
+            if act is None:
+                continue
+            if (
+                act.shape != (m, h)
+                or act.dtype != torch.bfloat16
+                or act.device != checkpoint.device
+                or not act.is_contiguous()
+                or act.storage_offset() != 0
+                or act.untyped_storage().nbytes() != act.numel() * act.element_size()
+            ):
+                raise ValueError("invalid BF16 replay activation allocation")
+            supplied.append(act)
 
     def address(t):
         return t.untyped_storage().data_ptr()
@@ -297,7 +416,7 @@ def _check_scratch(checkpoint, tapes, targets, columns):
 
 
 def _launch_column_replay(
-    wr_checkpoint_residual, saved_writes, wr_output_residuals, reader_columns
+    wr_checkpoint_residual, saved_writes, wr_output_residuals, reader_columns, reader_bf16_outputs
 ):
     """Launch one interval replay, followed by a swizzle only for readers that need GEMM scales."""
     m, h = saved_writes[0].update.shape
@@ -306,19 +425,29 @@ def _launch_column_replay(
     rmsnorm_mxfp8_col_data = []
     rmsnorm_mxfp8_compact_col_scales = []
     rmsnorm_mxfp8_gemm_col_scales = []
-    for saved, columns in zip(saved_writes, reader_columns, strict=True):
+    rmsnorm_bf16_outputs = []
+    for saved, columns, bf16s in zip(
+        saved_writes, reader_columns, reader_bf16_outputs, strict=True
+    ):
         # Forward allocates a fresh FP32 table. Each vector load reads four coefficients.
         if saved.coefficients.data_ptr() % 16:
             raise ValueError("MXFP8 replay requires 16-byte aligned wide-residual coefficients")
-        selected = tuple(i for i, column in enumerate(columns) if column is not None)
+        selected = tuple(
+            i for i in range(len(columns)) if columns[i] is not None or bf16s[i] is not None
+        )
         reader_indices.append(selected)
         rmsnorm_inv_rms_for_bwd.append(tuple(saved.rstd[i] for i in selected))
         rmsnorm_gammas.append(tuple(saved.gammas[i] for i in selected))
+        rmsnorm_bf16_outputs.append(tuple(bf16s[i] for i in selected))
         compact_col_scales = []
-        rmsnorm_mxfp8_col_data.append(tuple(columns[i]._columnwise_data for i in selected))
+        rmsnorm_mxfp8_col_data.append(
+            tuple(columns[i]._columnwise_data if columns[i] is not None else None for i in selected)
+        )
         for i in selected:
             column = columns[i]
-            if column._with_gemm_swizzled_scales:
+            if column is None:
+                compact_col_scales.append(None)
+            elif column._with_gemm_swizzled_scales:
                 # A None destination directs this reader to the next plane in scratch.
                 rmsnorm_mxfp8_gemm_col_scales.append(column._columnwise_scale_inv)
                 compact_col_scales.append(None)
@@ -349,6 +478,7 @@ def _launch_column_replay(
         wr_output_residuals=wr_output_residuals,
         rmsnorm_mxfp8_col_data=tuple(rmsnorm_mxfp8_col_data),
         rmsnorm_mxfp8_compact_col_scales=tuple(rmsnorm_mxfp8_compact_col_scales),
+        rmsnorm_bf16_outputs=tuple(rmsnorm_bf16_outputs),
         compact_scale_scratch=compact_scale_scratch,
         # Match forward rounding for standalone products. Explicit FMAs stay fused.
         enable_fp_fusion=False,
@@ -376,11 +506,56 @@ def _launch_column_replay(
         )
 
 
+def _launch_bf16_reader_replay(
+    wr_checkpoint_residual, saved_writes, wr_output_residuals, reader_bf16_outputs
+):
+    """Launch one vectorized BF16 replay that reconstructs residuals and requested BF16 readers."""
+    m, h = saved_writes[0].update.shape
+    wr_num_streams = saved_writes[0].num_streams
+    reader_indices, rmsnorm_inv_rms_for_bwd, rmsnorm_gammas, rmsnorm_bf16_outputs = [], [], [], []
+    for saved, bf16s in zip(saved_writes, reader_bf16_outputs, strict=True):
+        selected = tuple(i for i, act in enumerate(bf16s) if act is not None)
+        reader_indices.append(selected)
+        rmsnorm_inv_rms_for_bwd.append(tuple(saved.rstd[i] for i in selected))
+        rmsnorm_gammas.append(tuple(saved.gammas[i] for i in selected))
+        rmsnorm_bf16_outputs.append(tuple(bf16s[i] for i in selected))
+    if h >= 1024:
+        block_cols, num_warps = 1024, 2
+        vec = 8 if wr_checkpoint_residual.dtype == torch.bfloat16 else 4
+    else:
+        block_cols, num_warps, vec = 512, 4, 1
+    bwd_wr_writeread_recompute_bf16_readers[(m * cdiv(h, block_cols),)](
+        wr_checkpoint_residual=wr_checkpoint_residual,
+        wr_updates_for_bwd=tuple(saved.update for saved in saved_writes),
+        wr_coefficients_for_bwd=tuple(saved.coefficients for saved in saved_writes),
+        rmsnorm_inv_rms_for_bwd=tuple(rmsnorm_inv_rms_for_bwd),
+        rmsnorm_gammas=tuple(rmsnorm_gammas),
+        wr_output_residuals=wr_output_residuals,
+        rmsnorm_bf16_outputs=tuple(rmsnorm_bf16_outputs),
+        enable_fp_fusion=False,
+        num_warps=num_warps,
+        H=h,
+        WR_NUM_STREAMS=wr_num_streams,
+        HAS_RETENTION=tuple(saved.has_retention for saved in saved_writes),
+        READER_INDICES=tuple(reader_indices),
+        BLOCK_COLS=block_cols,
+        VEC=vec,
+    )
+
+
 @torch.no_grad()
 def replay_interval(
-    checkpoint, tapes, outputs=None, columns=None, *, prepare_columns, terminal_output=None
+    checkpoint,
+    tapes,
+    outputs=None,
+    columns=None,
+    *,
+    prepare_columns,
+    prepare_bf16=None,
+    bf16_outputs=None,
+    terminal_output=None,
 ):
-    """Rebuild the residual before each write and the columnwise activations requested by GEMMs.
+    """Rebuild the residual before each write and the activations requested by backward consumers.
 
     M is the number of token rows, S the stream count, H the hidden width and N the number
     of consecutive writes. A replay uses the same FP32 arithmetic and residual storage
@@ -394,13 +569,16 @@ def replay_interval(
         and reader order. Requested entries hold columnwise activations [M, H]. Others are None.
     prepare_columns [Sequence[Sequence[bool]]]: One flag per reader, grouped by write.
         True reconstructs that reader's columnwise MXFP8 activation for its weight gradient.
+    prepare_bf16 [Sequence[Sequence[bool]] | None]: Optional flags per reader, grouped by write.
+        True reconstructs that reader's BF16 activation for backward consumers.
+    bf16_outputs [Sequence[Sequence[Tensor | None]] | None]: Optional BF16 output buffers matching
+        ``prepare_bf16``.
     terminal_output [Tensor | None]: Optional [M, S * H] buffer for the residual after the
         final write. It has the checkpoint dtype, as do the intermediate residuals.
 
     Returns:
-        (predecessors, columns). The N predecessors start with the checkpoint itself.
-        Each requested reader receives its columnwise MXFP8 activation. Keep supplied
-        buffers live until all consumers, including deferred weight-gradient GEMMs, finish.
+        ``(predecessors, columns)`` when ``prepare_bf16`` is None, otherwise
+        ``(predecessors, columns, bf16_outputs)``.
     """
     tapes = tuple(tapes)
     # Forward validated each saved write; check only how the interval fits together.
@@ -420,6 +598,16 @@ def replay_interval(
         for tape, flags in zip(tapes, requested)
     ):
         raise ValueError("prepare_columns requires one boolean per reader for each write")
+    return_bf16 = prepare_bf16 is not None
+    if prepare_bf16 is None:
+        requested_bf16 = tuple((False,) * len(tape.rstd) for tape in tapes)
+    else:
+        requested_bf16 = tuple(tuple(flags) for flags in prepare_bf16)
+        if len(requested_bf16) != len(tapes) or any(
+            len(flags) != len(tape.rstd) or not all(isinstance(flag, bool) for flag in flags)
+            for tape, flags in zip(tapes, requested_bf16)
+        ):
+            raise ValueError("prepare_bf16 requires one boolean per reader for each write")
     scratch = () if outputs is None else tuple(outputs)
     terminal = () if terminal_output is None else (terminal_output,)
     if outputs is not None and len(scratch) != len(tapes) - 1:
@@ -428,8 +616,12 @@ def replay_interval(
         columns = tuple(tuple(per_tape) for per_tape in columns)
         if tuple(tuple(col is not None for col in cols) for cols in columns) != requested:
             raise ValueError("column entries must match requested transitions and readers")
-    if scratch or terminal or columns is not None:
-        _check_scratch(checkpoint, tapes, scratch + terminal, columns or ())
+    if bf16_outputs is not None:
+        bf16_outputs = tuple(tuple(per_tape) for per_tape in bf16_outputs)
+        if tuple(tuple(act is not None for act in acts) for acts in bf16_outputs) != requested_bf16:
+            raise ValueError("bf16_outputs entries must match requested transitions and readers")
+    if scratch or terminal or columns is not None or bf16_outputs is not None:
+        _check_scratch(checkpoint, tapes, scratch + terminal, columns or (), bf16_outputs or ())
     if outputs is None:
         scratch = tuple(torch.empty_like(checkpoint) for _ in tapes[:-1])
     if columns is None:
@@ -450,20 +642,44 @@ def replay_interval(
             )
             for tape, needs in zip(tapes, requested)
         )
+    if bf16_outputs is None:
+        bf16_outputs = tuple(
+            tuple(
+                (
+                    torch.empty((m, h), dtype=torch.bfloat16, device=checkpoint.device)
+                    if need
+                    else None
+                )
+                for need in needs
+            )
+            for needs in requested_bf16
+        )
     targets = scratch + terminal
-    if any(any(needs) for needs in requested):
-        _launch_column_replay(checkpoint, tapes, targets, columns)
+    has_columns = any(any(needs) for needs in requested)
+    has_bf16 = any(any(needs) for needs in requested_bf16)
+    if has_columns:
+        _launch_column_replay(checkpoint, tapes, targets, columns, bf16_outputs)
+    elif has_bf16:
+        _launch_bf16_reader_replay(checkpoint, tapes, targets, bf16_outputs)
     elif transitions := (tapes if terminal_output is not None else tapes[:-1]):
-        bwd_wr_writeread_recompute_bf16[(m * cdiv(h, 512),)](
+        if h >= 1024:
+            block_cols, num_warps = 1024, 2
+            vec = 8 if checkpoint.dtype == torch.bfloat16 else 4
+        else:
+            block_cols, num_warps, vec = 512, 4, 1
+        bwd_wr_writeread_recompute_bf16[(m * cdiv(h, block_cols),)](
             wr_checkpoint_residual=checkpoint,
             wr_updates_for_bwd=tuple(saved.update for saved in transitions),
             wr_coefficients_for_bwd=tuple(saved.coefficients for saved in transitions),
             wr_output_residuals=targets,
             enable_fp_fusion=False,
-            num_warps=4,
+            num_warps=num_warps,
             H=h,
             WR_NUM_STREAMS=streams,
             HAS_RETENTION=tuple(saved.has_retention for saved in transitions),
-            BLOCK_COLS=512,
+            BLOCK_COLS=block_cols,
+            VEC=vec,
         )
+    if return_bf16:
+        return (checkpoint, *scratch), columns, bf16_outputs
     return (checkpoint, *scratch), columns

@@ -7,7 +7,7 @@ from functools import lru_cache
 import torch
 from torch.autograd.function import once_differentiable
 
-from .residual_replay import ColumnSlot, ReplayInterval
+from .residual_replay import ActivationSlot, ColumnSlot, ReplayInterval
 
 
 def resolve_handoff_formats(routed, reads):
@@ -64,6 +64,7 @@ class _Boundary(torch.autograd.Function):
             previous_replay_interval,
             uses,
             mxfp8_columnwise_slots,
+            bf16_replay_slots,
             fuse,
             forward_options,
             backward_options,
@@ -88,7 +89,9 @@ class _Boundary(torch.autograd.Function):
             **forward_options,
         )
         result = [current.view_as(residual)]
-        for use, output, mxfp8_columnwise_slot in zip(uses, outputs, mxfp8_columnwise_slots):
+        for use, output, mxfp8_columnwise_slot, bf16_replay_slot in zip(
+            uses, outputs, mxfp8_columnwise_slots, bf16_replay_slots
+        ):
             mx, plain = output if isinstance(output, tuple) else (output, output)
             if ctx is not None and mxfp8_columnwise_slot is not None:
                 # Detached views survive checkpointed GEMM recomputation. Pin the slot
@@ -96,6 +99,9 @@ class _Boundary(torch.autograd.Function):
                 data = mx._rowwise_data
                 base = data if data._base is None else data._base
                 base._shortcut_columns = mxfp8_columnwise_slot
+            if ctx is not None and bf16_replay_slot is not None:
+                plain_base = plain if plain._base is None else plain._base
+                plain_base._shortcut_bf16 = bf16_replay_slot
             for fmt in use:
                 tensor = mx if fmt == "mxfp8" else plain
                 result.append(tensor.view(*leading, hidden))
@@ -109,7 +115,7 @@ class _Boundary(torch.autograd.Function):
         ctx.predecessor = None
         if replay_interval is not None:
             ctx.predecessor = replay_interval.record(
-                residual, current, saved, mxfp8_columnwise_slots
+                residual, current, saved, mxfp8_columnwise_slots, bf16_replay_slots
             )
             residual = None
         ctx.save_for_backward(
@@ -215,12 +221,16 @@ def _main_grad_target(parameter):
 
 
 def _accumulated(parameter):
-    """Mark ``parameter``'s gradient as accumulated and return TE's placeholder, which DDP's hook
+    """Mark ``parameter``'s gradient as accumulated and return a placeholder, which DDP's hook
     drops (zeros when it adds it anyway, ``zero_out_wgrad``)."""
-    from transformer_engine.pytorch.module.base import get_dummy_wgrad
-
     parameter.grad_added_to_main_grad = True
     zero = getattr(parameter, "zero_out_wgrad", False)
+    try:
+        from transformer_engine.pytorch.module.base import get_dummy_wgrad
+    except ImportError:
+        if zero:
+            return torch.zeros(parameter.shape, dtype=parameter.dtype, device=parameter.device)
+        return torch.empty(parameter.shape, dtype=parameter.dtype, device=parameter.device)
     return get_dummy_wgrad(list(parameter.shape), parameter.dtype, zero=zero)
 
 
@@ -328,6 +338,17 @@ def fused_seam(
     mxfp8_columnwise_slots = tuple(
         ColumnSlot() if with_grad and "mxfp8" in use else None for use in uses
     )
+    bf16_replay_slots = tuple(
+        (
+            ActivationSlot()
+            if with_grad
+            and replay_interval is not None
+            and replay_interval.checkpoint_residuals
+            and "bf16" in use
+            else None
+        )
+        for use in uses
+    )
     forward_options = dict(
         wr_num_streams=wr_num_streams,
         rmsnorm_epsilon=rmsnorm_epsilon,
@@ -343,6 +364,7 @@ def fused_seam(
         previous_replay_interval,
         uses,
         mxfp8_columnwise_slots,
+        bf16_replay_slots,
         fuse_wgrad_accumulation,
         forward_options,
         backward_options,
@@ -361,8 +383,8 @@ def fused_seam(
             raise ValueError("MXFP8 training readers require a ReplayInterval")
         if residual.is_cuda and not _trains_on(residual.device.index):
             raise ValueError(
-                "training through the fused shortcut seams requires a qualified GB300 (the fused "
-                f"backward is GB300-only); got {torch.cuda.get_device_name(residual.device)}"
+                "training through the fused shortcut seams requires a qualified GB300 (SM 10.3) "
+                f"or Rubin (SM 10.7) GPU; got {torch.cuda.get_device_name(residual.device)}"
             )
         flat = _Boundary.apply(options, *write_inputs, *wr_read_logits, *rmsnorm_gammas)
         for fmt, tensor in zip((fmt for use in uses for fmt in use), flat[1:]):

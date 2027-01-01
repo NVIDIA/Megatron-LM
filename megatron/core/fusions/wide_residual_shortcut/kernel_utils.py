@@ -82,10 +82,16 @@ def allocate_operand(shape, device, *, rowwise=True, columnwise=False, compact_s
     Returns:
         A TE MXFP8Tensor with its own quantizer so TE can adjust its usage independently.
     """
+    import transformer_engine.pytorch as te
     from transformer_engine.pytorch.tensor.mxfp8_tensor import MXFP8Quantizer
-    from transformer_engine_torch import DType  # constants does not re-export it in every TE
 
-    quantizer = MXFP8Quantizer(DType.kFloat8E4M3, rowwise=rowwise, columnwise=columnwise)
+    fp8_dtype = getattr(getattr(te, "DType", None), "kFloat8E4M3", None)
+    if fp8_dtype is None:
+        from transformer_engine_torch import DType  # constants does not re-export it in every TE
+
+        fp8_dtype = DType.kFloat8E4M3
+
+    quantizer = MXFP8Quantizer(fp8_dtype, rowwise=rowwise, columnwise=columnwise)
     quantizer.optimize_for_gemm = not compact_scales_for_tp
     if rowwise and not columnwise and shape[0] % 32:
         # The TE allocator enforces its GEMM row alignment. MCore consumes the raw rowwise
