@@ -19,6 +19,18 @@ class TrainingConfig:
     This does not change gradient clipping or the optimizer's own norm calculation.
     """
 
+    prefetch_next_step_batches: bool = False
+    """Read the next step's microbatches from the training data iterator right after the optimizer
+    step is launched, so the host loads data while the GPU runs the optimizer instead of at the
+    start of the next step. Holds one step of batches (as many as this rank read in the previous
+    step) in host memory, so the iterator must not reuse one buffer across batches. Applies only to
+    training data built by `pretrain` (not to a caller-provided `next_train_iterator`), and
+    automatically wraps only known-safe multi-worker repository `DataLoader`s (`num_workers > 0`
+    with Megatron samplers and a dedicated generator for `cyclic_iter`); external loaders
+    (`dataloader_type="external"`) require explicit opt-in via `supports_batch_prefetch = True`
+    (without `save_state`) to preserve parent RNG and checkpoint-restart determinism.
+    """
+
     vision_pretraining_type: Literal["classify", "inpaint", "dino"] | None = None
     """Vision pretraining objective, or None when vision pretraining is disabled."""
 
