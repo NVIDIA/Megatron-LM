@@ -538,8 +538,8 @@ class TestDistributedOptimizer:
             'dp_reshardable',
             'dp_zero_gather_scatter',
             'fully_reshardable',
-            # fsdp_dtensor uses a separate optimizer path. fully_sharded_model_space is
-            # deprecated and cannot be constructed with the current ShardedTensor API.
+            'fully_sharded_model_space',
+            # fsdp_dtensor uses a separate optimizer path.
         ],
     )
     def test_torch_dist_optimizer_state_dict_key_types(self, sharding_type):

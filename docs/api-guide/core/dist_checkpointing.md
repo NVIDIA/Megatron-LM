@@ -109,6 +109,15 @@ The refactor of the Distributed Optimizer introduces **two checkpoint formats**:
    - Slower than dp_reshardable.
    - Enabled via the ``--dist-ckpt-optim-fully-reshardable`` flag.
 
+### Rectangular model-space optimizer fragments
+
+`fully_sharded_model_space` maps ordinary parameters through
+`make_sharded_optimizer_fragment()`. Flat DP intervals become ordinary rectangular
+DCP chunks, including partial boundary rows and prepended expert/layer axes.
+The loader reuses the local optimizer buffer when DCP fills its views in place.
+It copies separately loaded chunks into that buffer without concatenating them.
+Ordinary fragments must fit within the local model shape.
+
 ### Workflow for Changing Model Parallelism
 
 You can combine formats to optimize both flexibility and performance:
@@ -148,4 +157,3 @@ Note that async saving for these formats requires the `nvidia-resiliency-ext` pa
 ## Subpackages
 
 - [dist_checkpointing.strategies package](dist_checkpointing.strategies.md)
-
