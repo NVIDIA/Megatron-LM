@@ -252,18 +252,19 @@ class GroupedMLPSubmodules:
 def _te_grouped_tensor_supports_sharded_weights() -> bool:
     """Whether TE threads the sharded parameters through its grouped-tensor path.
 
-    Added by https://github.com/NVIDIA/TransformerEngine/pull/3517.
-
-    TODO: replace with ``is_te_min_version`` once that fix ships in a bumped TE release. Fixed
-    and unfixed builds both report 2.20.0.dev0 today, so no version can distinguish them yet.
+    Added by https://github.com/NVIDIA/TransformerEngine/pull/3517. TE >= 2.21 includes
+    the fix (and TE 2.22 refactored ``_forward_grouped_tensor`` to take ``fwd_args``
+    instead of ``is_dist_weight``); on 2.20 prerelease builds we probe the signature.
     """
+    if is_te_min_version("2.21"):
+        return True
     try:
         from transformer_engine.pytorch.module.grouped_linear import _GroupedLinear
 
         signature = inspect.signature(_GroupedLinear._forward_grouped_tensor)
     except (ImportError, AttributeError, ValueError):
         return False
-    return "is_dist_weight" in signature.parameters
+    return "is_dist_weight" in signature.parameters or "fwd_args" in signature.parameters
 
 
 class _VirtualExpertFC2WgradStore:
@@ -452,17 +453,30 @@ class TEGroupedMLP(MegatronModule):
         # Imported lazily: a module-scope import can silently flip HAVE_GTP to False
         from megatron.core.tensor_parallel import gtp_api
 
-        # GTP wraps a grouped module's weight0..N as a set, so weight0 is representative -- the
-        # same assumption TE makes when it gates on weights[0].
-        fc1_weight0 = getattr(self.linear_fc1, "weight0", None)
+        # GTP wraps a grouped module's weight0..N as a set (or a single GroupedTensor when
+        # moe_single_grouped_weight=True), so weight0 / weight is representative -- the
+        # same assumption TE makes when it gates on weights[0] / weight.
+        fc1_weight0 = (
+            getattr(self.linear_fc1, "weight", None)
+            if self.config.moe_single_grouped_weight
+            else getattr(self.linear_fc1, "weight0", None)
+        )
         has_gtp_sharded_weights = gtp_api.HAVE_GTP and gtp_api.is_gtp_param(fc1_weight0)
-        # Two independent blockers keep a sharded layer off the grouped-tensor path:
+        # Two independent blockers keep a discrete sharded layer off the grouped-tensor path:
         #   1. Older TE mishandles sharded weights there. Probed rather than version-gated:
         #      fixed and unfixed builds currently share a version.
-        #   2. GTP's fp8 gather materializes row-wise data only, but that path needs column-wise
-        #      in forward for a trainable weight. Independent of the TE version.
+        #   2. For discrete per-expert weights, GTP's fp8 gather materializes row-wise data only,
+        #      but that path needs column-wise in forward for a trainable weight.
         blocked_by_te = not _te_grouped_tensor_supports_sharded_weights()
-        blocked_by_fp8_gather = getattr(fc1_weight0, "_gtp_native_fp8", False)
+        blocked_by_fp8_gather = not self.config.moe_single_grouped_weight and getattr(
+            fc1_weight0, "_gtp_native_fp8", False
+        )
+        if self.config.moe_single_grouped_weight and has_gtp_sharded_weights and blocked_by_te:
+            raise RuntimeError(
+                "moe_single_grouped_weight=True with GTP weight sharding requires a "
+                "Transformer Engine GroupedLinear that supports DistributedWeight on the "
+                "GroupedTensor path."
+            )
         if (
             self._use_grouped_tensor
             and not self._with_fused_impl
@@ -1373,6 +1387,23 @@ class TEGroupedMLP(MegatronModule):
                                 tp_group=self.tp_group,
                                 dp_group=metadata['dp_cp_group'],
                             )
+                packed_key = f'{name}.weight'
+                if packed_key in sub_sd and getattr(
+                    sub_sd[packed_key], '_is_whole_matrix_single_grouped', False
+                ):
+                    from megatron.core.tensor_parallel.gtp_ckpt_util import (
+                        apply_swiglu_to_whole_matrix_single_grouped_factory,
+                    )
+
+                    sub_sd[packed_key] = apply_swiglu_to_whole_matrix_single_grouped_factory(
+                        sub_sd[packed_key],
+                        sharded_offsets=sharded_offsets,
+                        singleton_local_shards=singleton_local_shards,
+                        num_global_experts=num_global_experts,
+                        local_expert_indices_offset=local_expert_indices_offset,
+                        tp_group=self.tp_group,
+                        dp_group=metadata['dp_cp_group'],
+                    )
             if singleton_local_shards:
                 replace_prefix_for_sharding(sub_sd, '', f'{prefix}experts.')
             else:

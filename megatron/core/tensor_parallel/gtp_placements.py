@@ -265,12 +265,81 @@ def grouped_gather_along_first_dim(
 # Whole-matrix placement
 # ---------------------------------------------------------------------------
 
+_SINGLE_GROUPED_CLASSES: dict = {}
+
+
+def is_whole_matrix_single_grouped(param) -> bool:
+    """Whether a GTP weight uses whole-matrix storage backed by one GroupedTensor."""
+    placement = getattr(param, "gtp_placement", None)
+    return isinstance(placement, WholeMatrixPlacement) and bool(
+        getattr(param, "gtp_single_grouped", False)
+    )
+
+
+class _WholeMatrixSingleGroupedMixin:
+    """Mixin for a single GroupedTensor parameter owning k = E/G whole experts."""
+
+    def materialize_group_for_forward(self):
+        """Return the gathered [E, m, n] GroupedTensor for forward GEMM."""
+        result = self.all_gather_and_prefetch(fwd=True)
+        return result[0] if isinstance(result, list) else result
+
+    def materialize_group_for_backward(self, nvtx_label=None):
+        """Return the gathered [E, m, n] GroupedTensor for backward GEMMs."""
+        result = self.all_gather_and_prefetch_bwd(nvtx_label=nvtx_label)
+        return result[0] if isinstance(result, list) else result
+
+    def finalize_group_grads(self, wgrads, nvtx_label=None):
+        """Reduce-scatter the materialized [E, m, n] gradient into [k, m, n] main_grad."""
+        if isinstance(wgrads, (list, tuple)):
+            (wgrads,) = wgrads
+        return self.wgrad_reduce_scatter([wgrads], nvtx_label=nvtx_label)
+
+    def checkpoint_expert_views(self):
+        """Expose the k owned experts as per-expert views with GTP/TP metadata."""
+        from megatron.core.tensor_parallel.layers import (
+            copy_gtp_attributes,
+            copy_tensor_model_parallel_attributes,
+        )
+
+        if getattr(self, "_gtp_native_fp8", False):
+            views = list(self.split_into_quantized_tensors())
+        else:
+            views = list(self.rowwise_data.view(self.shape).unbind(0))
+        for view in views:
+            copy_gtp_attributes(view, self)
+            copy_tensor_model_parallel_attributes(view, self)
+            view.gtp_placement = WholeMatrixPlacement(
+                has_local_shard=True, matrix_shape=tuple(view.shape)
+            )
+            view.gtp_remat_size = self.gtp_remat_size
+            view.pad_length = 0
+        return views
+
+
+def _single_grouped_subclass(base_cls: type) -> type:
+    """Cached subclass adding GTPShardedParam and whole-matrix single-grouped methods."""
+    from megatron.core.tensor_parallel.generalized_tensor_parallelism import (
+        _gtp_native_fp8_subclass,
+    )
+
+    sub = _SINGLE_GROUPED_CLASSES.get(base_cls)
+    if sub is None:
+        gtp_cls = _gtp_native_fp8_subclass(base_cls)
+        sub = type(
+            f"GTPWholeMatrixSingleGrouped_{base_cls.__name__}",
+            (_WholeMatrixSingleGroupedMixin, gtp_cls),
+            {},
+        )
+        _SINGLE_GROUPED_CLASSES[base_cls] = sub
+    return sub
+
 
 @dataclass(frozen=True)
 class WholeMatrixPlacement(GTPPlacement):
     """Assemble expert matrices from owners; reduce complete gradients onto those owners."""
 
-    matrix_shape: tuple[int, int] | None = None
+    matrix_shape: tuple[int, ...] | None = None
     name: str = "whole_matrix"
     shards_param_dim0: bool = False
     uses_direct_symm_ag: bool = False
@@ -307,12 +376,121 @@ class WholeMatrixPlacement(GTPPlacement):
         new_weights[0].weight_list = new_weights
         module.register_load_state_dict_pre_hook(self._fill_empty_local_shards_on_load)
 
+    @torch.no_grad()
+    def initialize_single_grouped_module(self, module, group, pad_length, replica_group):
+        """Redistribute a presharded GroupedTensor [E, m_shard, n] into [E/G, m, n] owners."""
+        from transformer_engine.pytorch.tensor.grouped_tensor import GroupedTensor
+
+        from megatron.core.extensions.te_batched_linear import (
+            _clear_high_precision_init_val,
+            _get_high_precision_init_val,
+        )
+        from megatron.core.fp8_utils import is_grouped_mxfp8tensor
+        from megatron.core.tensor_parallel.generalized_tensor_parallelism import (
+            _gtp_attach_attrs,
+            _init_gtp_runtime_attrs,
+        )
+        from megatron.core.tensor_parallel.layers import copy_tensor_model_parallel_attributes
+
+        old = module.weight
+        assert isinstance(old, GroupedTensor), f"Expected GroupedTensor weight, got {type(old)}"
+        num_experts, shard_rows, cols = old.shape
+        group_size = group.size()
+        assert num_experts % group_size == 0, (
+            f"Whole-matrix single-grouped storage requires num_local_experts ({num_experts}) "
+            f"to be divisible by expert_gtp_weight_remat_size ({group_size})."
+        )
+        owned_count = num_experts // group_size
+        rows = shard_rows * group_size - pad_length
+        is_mxfp8 = is_grouped_mxfp8tensor(old)
+
+        hp_init = None
+        if is_mxfp8:
+            getter = getattr(old, "get_high_precision_init_val", None)
+            hp_init = getter() if getter is not None else None
+            if hp_init is not None:
+                send = hp_init.to(device=old.device).contiguous()
+            else:
+                send = old.dequantize().to(device=old.device).contiguous()
+        else:
+            send = old.rowwise_data.view(old.shape).detach().contiguous()
+
+        received = torch.empty_like(send)
+        torch.distributed.all_to_all_single(received, send, group=group)
+        # received has shape [E, shard_rows, cols]: chunk r holds rank r's rows for owned experts.
+        complete = (
+            received.unflatten(0, (group_size, owned_count))
+            .transpose(0, 1)
+            .flatten(1, 2)[:, :rows, :]
+            .contiguous()
+        )
+
+        if is_mxfp8:
+            quantizer = old.quantizer.copy()
+            quantizer.set_usage(rowwise=True, columnwise=True)
+            quantizer.internal = False
+            quantizer.optimize_for_gemm = False
+            grouped = GroupedTensor.make_grouped_tensor_with_shapes(
+                num_tensors=owned_count,
+                shapes=[(rows, cols)] * owned_count,
+                quantizer=quantizer,
+                dtype=old.dtype,
+                device=old.device,
+            )
+            for idx in range(owned_count):
+                quantizer.update_quantized(complete[idx], grouped.quantized_tensors[idx])
+            param = torch.nn.Parameter(grouped, requires_grad=old.requires_grad)
+            if hp_init is not None:
+                param._high_precision_init_val = complete.cpu()
+                param.get_high_precision_init_val = MethodType(_get_high_precision_init_val, param)
+                param.clear_high_precision_init_val = MethodType(
+                    _clear_high_precision_init_val, param
+                )
+        else:
+            grouped = GroupedTensor.make_grouped_tensor_from_rowwise_data(
+                num_tensors=owned_count,
+                tensor_shape=(rows, cols),
+                rowwise_data=complete.reshape(-1),
+                dtype=old.dtype,
+            )
+            param = torch.nn.Parameter(grouped, requires_grad=old.requires_grad)
+
+        param.__class__ = _single_grouped_subclass(type(param))
+        _init_gtp_runtime_attrs(param)
+        if is_mxfp8:
+            param._gtp_native_fp8 = True
+            param._quantizer = quantizer
+            param.quantized = param
+            gather_q = quantizer.copy()
+            gather_q.internal = False
+            gather_q.optimize_for_gemm = False
+            param._gtp_gather_quantizer = gather_q
+        else:
+            param._gtp_native_fp8 = False
+            param._gtp_gather_quantizer = None
+
+        copy_tensor_model_parallel_attributes(param, old)
+        param.pad_length = 0
+        param.gtp_placement = WholeMatrixPlacement(
+            has_local_shard=True, matrix_shape=(num_experts, rows, cols)
+        )
+        param.gtp_single_grouped = True
+        param.gtp_total_num_experts = num_experts
+        owned_start = group.rank() * owned_count
+        param.gtp_owned_experts = (owned_start, owned_start + owned_count)
+        _gtp_attach_attrs(param, group, is_grouped=True, expert_idx=0, replica_group=replica_group)
+        param.weight_list = [param]
+        module._parameters["weight"] = param
+        return param
+
     def all_gather(self, weights, outputs, *, fwd) -> GTPCollectiveResult:
         """All-gather the expert stack into per-expert consumer views, in stream order.
 
         Dense tensors contribute their values; native MXFP8 contributes data and scales for
         one direction. Packing, collective and unpacking are ordered on the caller's GTP stream.
         """
+        if is_whole_matrix_single_grouped(weights[0]):
+            return self._all_gather_single_grouped(weights[0], outputs[0], fwd=fwd)
         group = weights[0].group
         sources = [
             part
@@ -343,6 +521,10 @@ class WholeMatrixPlacement(GTPPlacement):
         FP32 (the one-shot path ``row_shard`` uses), and the owners' results are FP32.
         """
         del alloc_scratch
+        if is_whole_matrix_single_grouped(weights[0]):
+            return self._reduce_scatter_single_grouped(
+                weights[0], grads[0], outputs[0], fp32_accumulation=fp32_accumulation
+            )
         group = weights[0].group
         owned = self._owned(weights)
         if fp32_accumulation and any(
@@ -372,6 +554,86 @@ class WholeMatrixPlacement(GTPPlacement):
         torch._foreach_copy_(outputs[owned], list(reduced.unbind(0)))
         self._release(stacked, reduced)
         return GTPCollectiveResult(outputs)
+
+    @staticmethod
+    def _all_gather_single_grouped(weight, output, *, fwd) -> GTPCollectiveResult:
+        """Zero-copy all-gather of a single GroupedTensor [E/G, m, n] into [E, m, n]."""
+        group = weight.group
+        group_size = group.size()
+        if getattr(weight, "_gtp_native_fp8", False):
+            if fwd:
+                src_data, dst_data = weight.rowwise_data, output.rowwise_data
+                src_scale, dst_scale = weight.scale_inv, output.scale_inv
+            else:
+                src_data, dst_data = weight.columnwise_data, output.columnwise_data
+                src_scale, dst_scale = weight.columnwise_scale_inv, output.columnwise_scale_inv
+            assert dst_data.numel() == src_data.numel() * group_size, (
+                f"GroupedTensor data size mismatch: dst={dst_data.numel()}, "
+                f"src={src_data.numel()} * {group_size}."
+            )
+            assert dst_scale.numel() == src_scale.numel() * group_size, (
+                f"GroupedTensor scale size mismatch: dst={dst_scale.numel()}, "
+                f"src={src_scale.numel()} * {group_size}."
+            )
+            with torch.distributed._coalescing_manager(group=group, async_ops=False):
+                torch.distributed.all_gather_into_tensor(dst_data, src_data, group=group)
+                torch.distributed.all_gather_into_tensor(dst_scale, src_scale, group=group)
+        else:
+            src_data, dst_data = weight.rowwise_data, output.rowwise_data
+            assert dst_data.numel() == src_data.numel() * group_size, (
+                f"GroupedTensor BF16 data size mismatch: dst={dst_data.numel()}, "
+                f"src={src_data.numel()} * {group_size}."
+            )
+            torch.distributed.all_gather_into_tensor(dst_data, src_data, group=group)
+        return GTPCollectiveResult([output])
+
+    @classmethod
+    def _reduce_scatter_single_grouped(
+        cls, weight, wgrad, output, *, fp32_accumulation=False
+    ) -> GTPCollectiveResult:
+        """Reduce-scatter a contiguous [E, m, n] wgrad into this rank's [E/G, m, n] owner slice."""
+        from megatron.core.tensor_parallel.gtp_symmetric_memory import uses_gtp_symm_pool
+
+        group = weight.group
+        device = wgrad.device
+        wgrad = wgrad.contiguous()
+        if fp32_accumulation:
+            if output is not None and output.dtype != torch.float32:
+                raise RuntimeError(
+                    "[GTP] fp32-accumulating reduce-scatter needs an FP32 output buffer"
+                )
+            from megatron.core.distributed.reduce_scatter_with_fp32_accumulation import (
+                reduce_scatter_with_fp32_accumulation,
+            )
+
+            reduced = (
+                torch.empty(weight.shape, dtype=torch.float32, device=device)
+                if output is None
+                else output
+            )
+            reduce_scatter_with_fp32_accumulation(
+                reduced, wgrad, op=torch.distributed.ReduceOp.SUM, group=group, async_op=False
+            )
+            return GTPCollectiveResult([reduced])
+
+        if uses_gtp_symm_pool(group, collective="rs"):
+            send = cls._rs_buffer(wgrad.shape, wgrad.dtype, device, group)
+            send.copy_(wgrad)
+            reduced = cls._rs_buffer(weight.shape, wgrad.dtype, device, group)
+            torch.distributed.reduce_scatter_tensor(reduced, send, group=group)
+            if output is None:
+                output = torch.empty(weight.shape, dtype=wgrad.dtype, device=device)
+            output.copy_(reduced)
+            cls._release(send, reduced)
+            return GTPCollectiveResult([output])
+
+        reduced = (
+            torch.empty(weight.shape, dtype=wgrad.dtype, device=device)
+            if output is None
+            else output
+        )
+        torch.distributed.reduce_scatter_tensor(reduced, wgrad, group=group)
+        return GTPCollectiveResult([reduced])
 
     @staticmethod
     def _owned(weights) -> slice:

@@ -123,6 +123,9 @@ def copy_gtp_attributes(destination, source):
         "pad_length",
         "group",
         "gtp_placement",
+        "gtp_single_grouped",
+        "gtp_total_num_experts",
+        "gtp_owned_experts",
     ):
         if hasattr(source, attr):
             setattr(destination, attr, getattr(source, attr))

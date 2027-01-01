@@ -364,3 +364,141 @@ def test_whole_matrix_collectives_replay_bit_exact(grad_dtype, storage):
     assert_replays_bit_exact(
         replay, (), backward=False, contention=True, what='GTP whole-matrix transport'
     )
+
+
+@pytest.mark.launch_on_gb200
+@pytest.mark.parametrize('fp32_accumulation', [False, True])
+@pytest.mark.parametrize('storage', ['bf16', 'mxfp8'])
+def test_whole_matrix_single_grouped_collectives_replay_bit_exact(fp32_accumulation, storage):
+    """Packed GroupedTensor gather/reduce: exact payloads, scales and owner gradients."""
+    from transformer_engine.pytorch.tensor.grouped_tensor import GroupedTensor
+
+    if storage == 'mxfp8':
+        _requires_mxfp8()
+    group = torch.distributed.group.WORLD
+    if group.size() < 2:
+        pytest.skip('requires at least two ranks')
+    shape, per_rank = (128, 256), 2
+    num_experts = per_rank * group.size()
+    quantizer = MXFP8Quantizer(tex.DType.kFloat8E4M3, rowwise=True, columnwise=True)
+    quantizer.internal = False
+    quantizer.optimize_for_gemm = False
+    base = torch.arange(shape[0] * shape[1], device='cuda', dtype=torch.float32).reshape(shape)
+    all_bf16 = torch.stack(
+        [(base / 32768 + index).to(torch.bfloat16) for index in range(num_experts)]
+    )
+    owned_slice = slice(group.rank() * per_rank, (group.rank() + 1) * per_rank)
+    owned_bf16 = all_bf16[owned_slice].contiguous()
+
+    def make_grouped(values, *, rowwise=True, columnwise=True):
+        count = values.shape[0]
+        if storage == 'mxfp8':
+            q = quantizer.copy()
+            q.set_usage(rowwise=rowwise, columnwise=columnwise)
+            gt = GroupedTensor.make_grouped_tensor_with_shapes(
+                num_tensors=count,
+                shapes=[shape] * count,
+                quantizer=q,
+                dtype=torch.bfloat16,
+                device='cuda',
+            )
+            for idx in range(count):
+                q.update_quantized(values[idx], gt.quantized_tensors[idx])
+            return gt
+        return GroupedTensor.make_grouped_tensor_from_rowwise_data(
+            num_tensors=count,
+            tensor_shape=shape,
+            rowwise_data=values.reshape(-1).clone(),
+            dtype=torch.bfloat16,
+        )
+
+    def make_empty_grouped(count, *, fwd):
+        if storage == 'mxfp8':
+            q = quantizer.copy()
+            q.set_usage(rowwise=fwd, columnwise=not fwd)
+            return GroupedTensor.make_grouped_tensor_with_shapes(
+                num_tensors=count,
+                shapes=[shape] * count,
+                quantizer=q,
+                dtype=torch.bfloat16,
+                device='cuda',
+            )
+        raw = torch.empty((count, *shape), dtype=torch.bfloat16, device='cuda')
+        return GroupedTensor.make_grouped_tensor_from_rowwise_data(
+            num_tensors=count,
+            tensor_shape=shape,
+            rowwise_data=raw.reshape(-1),
+            dtype=torch.bfloat16,
+        )
+
+    placement = WholeMatrixPlacement(has_local_shard=True, matrix_shape=(num_experts, *shape))
+    weight = make_grouped(owned_bf16)
+    weight.group = group
+    weight.gtp_placement = placement
+    weight.gtp_single_grouped = True
+    weight._gtp_native_fp8 = storage == 'mxfp8'
+    expected_all = make_grouped(all_bf16)
+
+    def contribution(rank, index):
+        return torch.cos(base / 1024 + rank + index).to(torch.bfloat16)
+
+    wgrad = torch.stack(
+        [contribution(group.rank(), index) for index in range(num_experts)]
+    ).contiguous()
+    expected_grad = torch.stack(
+        [
+            sum(contribution(r, index).double() for r in range(group.size()))
+            for index in range(owned_slice.start, owned_slice.stop)
+        ]
+    )
+
+    def replay():
+        result = {}
+        for fwd, usage in ((True, 'rowwise'), (False, 'columnwise')):
+            output = make_empty_grouped(num_experts, fwd=fwd)
+            collective = placement.all_gather([weight], [output], fwd=fwd)
+            if collective.handle is not None:
+                collective.handle.wait()
+            gathered = collective.outputs[0]
+            if storage == 'bf16':
+                actual = gathered.rowwise_data.view(num_experts, *shape)
+                torch.testing.assert_close(actual, all_bf16, rtol=0, atol=0)
+                result[f'{usage}.data'] = actual.clone()
+            elif fwd:
+                torch.testing.assert_close(
+                    gathered.rowwise_data, expected_all.rowwise_data, rtol=0, atol=0
+                )
+                torch.testing.assert_close(
+                    gathered.scale_inv, expected_all.scale_inv, rtol=0, atol=0
+                )
+                result['rowwise.data'] = gathered.rowwise_data.clone()
+                result['rowwise.scale'] = gathered.scale_inv.clone()
+            else:
+                torch.testing.assert_close(
+                    gathered.columnwise_data, expected_all.columnwise_data, rtol=0, atol=0
+                )
+                torch.testing.assert_close(
+                    gathered.columnwise_scale_inv, expected_all.columnwise_scale_inv, rtol=0, atol=0
+                )
+                result['columnwise.data'] = gathered.columnwise_data.clone()
+                result['columnwise.scale'] = gathered.columnwise_scale_inv.clone()
+
+        collective = placement.reduce_scatter(
+            [weight], [wgrad], [None], fp32_accumulation=fp32_accumulation
+        )
+        if collective.handle is not None:
+            collective.handle.wait()
+        reduced = collective.outputs[0]
+        assert reduced.dtype == (torch.float32 if fp32_accumulation else torch.bfloat16)
+        tol = 1e-3 if fp32_accumulation else 5e-2
+        torch.testing.assert_close(reduced.double(), expected_grad, rtol=tol, atol=tol)
+        result['gradient'] = reduced.clone()
+        return result
+
+    assert_replays_bit_exact(
+        replay,
+        (),
+        backward=False,
+        contention=True,
+        what='GTP whole-matrix single-grouped transport',
+    )

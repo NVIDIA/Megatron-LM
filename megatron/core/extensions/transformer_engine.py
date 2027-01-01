@@ -3866,16 +3866,30 @@ if HAVE_TE and is_te_min_version("1.9.0.dev0"):
                 grouped_splits = grouped_split_cache[param_name]
                 return grouped_splits[gemm_idx]
 
+            from megatron.core.tensor_parallel.gtp_ckpt_util import (
+                make_whole_matrix_single_grouped_checkpoint_factory,
+            )
+            from megatron.core.tensor_parallel.gtp_placements import is_whole_matrix_single_grouped
+
+            raw_weight = full_state_dict.get("weight", None)
+            is_wm_single = raw_weight is not None and is_whole_matrix_single_grouped(raw_weight)
+            if is_wm_single:
+                owned_start, owned_stop = raw_weight.gtp_owned_experts
+                owned_views = raw_weight.checkpoint_expert_views()
+                owned_weight_shards = []
+
             num_global_experts = get_pg_size(self._pg_collection.ep) * checkpoint_gemms
             local_expert_indices_offset = get_pg_rank(self._pg_collection.ep) * checkpoint_gemms
             ep_axis = len(sharded_offsets)
             extra_states = self._split_extra_state(full_state_dict["_extra_state"])
             for gemm_idx in range(checkpoint_gemms):
                 global_expert_idx = local_expert_indices_offset + gemm_idx
-                state_dict = {
-                    f"{gemm_idx}.weight": get_gemm_tensor("weight", gemm_idx),
-                    f"{gemm_idx}._extra_state": extra_states[gemm_idx],
-                }
+                state_dict = {f"{gemm_idx}._extra_state": extra_states[gemm_idx]}
+                if is_wm_single:
+                    if owned_start <= gemm_idx < owned_stop:
+                        state_dict[f"{gemm_idx}.weight"] = owned_views[gemm_idx - owned_start]
+                else:
+                    state_dict[f"{gemm_idx}.weight"] = get_gemm_tensor("weight", gemm_idx)
                 if self.use_bias:
                     state_dict[f"{gemm_idx}.bias"] = get_gemm_tensor("bias", gemm_idx)
                 if singleton_local_shards:
@@ -3906,9 +3920,20 @@ if HAVE_TE and is_te_min_version("1.9.0.dev0"):
                 )
                 # Empty local shards (e.g. GTP whole_matrix) are omitted from sub_sd.
                 if f"{gemm_idx}.weight" in sub_sd:
-                    sharded_state_dict[f"{prefix}weight{gemm_idx}"] = sub_sd[f"{gemm_idx}.weight"]
+                    if is_wm_single:
+                        owned_weight_shards.append((gemm_idx, sub_sd[f"{gemm_idx}.weight"]))
+                    else:
+                        sharded_state_dict[f"{prefix}weight{gemm_idx}"] = sub_sd[
+                            f"{gemm_idx}.weight"
+                        ]
                 if self.use_bias:
                     sharded_state_dict[f"{prefix}bias{gemm_idx}"] = sub_sd[f"{gemm_idx}.bias"]
+            if is_wm_single and owned_weight_shards:
+                sharded_state_dict[f"{prefix}weight"] = (
+                    make_whole_matrix_single_grouped_checkpoint_factory(
+                        raw_weight, owned_weight_shards
+                    )
+                )
             # Set the expert-DP replica_id, picking the group by what EGTP_remat does to each entry:
             #   - _extra_state ShardedObject: REPLICATED across EGTP_remat → need distinct ids
             #     to avoid duplicate-writer collisions → use the full ``expt_dp_gtp_remat``.
