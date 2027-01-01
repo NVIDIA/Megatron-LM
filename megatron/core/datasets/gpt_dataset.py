@@ -340,21 +340,18 @@ class GPTDataset(MegatronDataset):
             loss_mask = torch.zeros_like(loss_mask)
 
         if self.config.inter_document_masking:
-            # document_lengths come from _query_document_sample_shuffle_indices
-            # which fetches sequence_length + add_extra_token_to_sequence tokens
-            # total. The extra token is appended to the last document part (used
-            # to produce the shifted labels), so subtract it before computing
-            # cu_seqlens which should index into the sequence_length-sized tokens
-            # tensor.
-            if self.config.add_extra_token_to_sequence:
+            # An exact sample boundary can leave an empty slice of the previous
+            # document. It must not add a duplicate boundary to cu_seqlens.
+            document_lengths = [length for length in document_lengths if length > 0]
+            # Lengths exclude padding. Drop the shifted label only when it is a
+            # real token beyond the input, never from a padded final sample.
+            shortfall = self.config.sequence_length - sum(document_lengths)
+            if shortfall < 0:
                 document_lengths[-1] -= 1
                 if document_lengths[-1] == 0:
                     document_lengths.pop()
-            # If the sample was padded (e.g., the last validation sample),
-            # fold the padding into the last document so cu_seqlens[-1]
-            # equals sequence_length.
-            shortfall = self.config.sequence_length - sum(document_lengths)
-            if shortfall > 0:
+            elif shortfall > 0:
+                # Fold padding into the last document for fixed-width collation.
                 if document_lengths:
                     document_lengths[-1] += shortfall
                 else:
