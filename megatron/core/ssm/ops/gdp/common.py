@@ -237,12 +237,12 @@ def l2norm_fwd_kernel1(x, y, rstd, eps, D, BD: tl.constexpr):
             for BT in _BT_LIST
         ]
     ),
-    key=["D", "NB"],
+    # Keyed on D alone: a key that follows the token count re-tunes (25 configs, each
+    # timed behind a 256 MB cache flush) whenever a prefill brings a new size bucket.
+    key=["D"],
 )
 @triton.jit(do_not_specialize=["T"])
-def l2norm_fwd_kernel(
-    x, y, rstd, eps, T, D: tl.constexpr, BD: tl.constexpr, NB: tl.constexpr, BT: tl.constexpr
-):
+def l2norm_fwd_kernel(x, y, rstd, eps, T, D: tl.constexpr, BD: tl.constexpr, BT: tl.constexpr):
     """Block-of-rows L2 normalization, used when `D <= 512`."""
     i_t = tl.program_id(0)
     p_x = tl.make_block_ptr(x, (T, D), (D, 1), (i_t * BT, 0), (BT, BD), (1, 0))
@@ -276,13 +276,11 @@ def l2norm_fwd(x: torch.Tensor, eps: float = 1e-6) -> torch.Tensor:
 
     rstd = torch.empty((T,), dtype=torch.float32, device=x.device)
     if D <= 512:
-        # Tolerate a wide range of T before recompiling, to limit autotuning.
-        NB = triton.cdiv(T, 2048 * 32)
 
         def grid(meta):
             return (triton.cdiv(T, meta["BT"]),)
 
-        l2norm_fwd_kernel[grid](x=x, y=y, rstd=rstd, eps=eps, T=T, D=D, BD=BD, NB=NB)
+        l2norm_fwd_kernel[grid](x=x, y=y, rstd=rstd, eps=eps, T=T, D=D, BD=BD)
     else:
         l2norm_fwd_kernel1[(T,)](x=x, y=y, rstd=rstd, eps=eps, D=D, BD=BD)
     return y.view(x_shape_og)

@@ -918,7 +918,9 @@ def _kernel_make_viewless_tensor(inp, requires_grad):
     data, without linking the viewed tensor, referenced via the '._base'
     field.
     """
-    out = torch.empty((1,), dtype=inp.dtype, device=inp.device, requires_grad=requires_grad)
+    # The placeholder immediately adopts the input's storage. Even one element can
+    # grow the CUDA allocator's small pool on a stream with no cached blocks.
+    out = torch.empty((0,), dtype=inp.dtype, device=inp.device, requires_grad=requires_grad)
     out.data = inp.data
     return out
 

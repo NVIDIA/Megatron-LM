@@ -336,6 +336,13 @@ def add_inference_args(parser: ArgumentParser) -> ArgumentParser:
 
     group = parser.add_argument_group(title='Inference')
 
+    group.add_argument(
+        "--checkpoint-model-prefix",
+        default="",
+        help="Prefix to prepend to tensor keys when loading a standalone model from a "
+        "distributed checkpoint. For example, use 'language_model.' to load "
+        "'decoder.weight' from 'language_model.decoder.weight'.",
+    )
     group.add_argument("--temperature", type=float, default=1.0, help='Sampling temperature.')
     group.add_argument("--top_k", type=int, default=1, help='Top k sampling.')
     group.add_argument("--top_p", type=float, default=0.0, help='Top p sampling.')

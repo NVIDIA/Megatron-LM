@@ -264,12 +264,19 @@ class TestMambaMixer:
         with torch.no_grad():
             for p in (mixer.A_log, mixer.dt_bias, mixer.conv1d_weight, mixer.conv1d_bias):
                 p.add_(0.5)
-        if refresh_on_eval:
-            mixer.train()
-            mixer.eval()
-        else:
-            mixer.refresh_cache()
-            mixer.eval()  # already refreshed: eval() must not need to refresh again
+        # Refit and train/eval transitions can run with autograd enabled. Persistent
+        # inference caches must not retain graphs from the trainable source parameters.
+        with torch.enable_grad():
+            for _ in range(2):
+                if refresh_on_eval:
+                    mixer.train()
+                    mixer.eval()
+                else:
+                    mixer.refresh_cache()
+                    mixer.eval()  # already refreshed: eval() must not need to refresh again
+                for cache in (*caches, mixer._inference_cache.A_neg_exp):
+                    assert not cache.requires_grad
+                    assert cache.grad_fn is None
 
         with torch.no_grad():
             got = list(
