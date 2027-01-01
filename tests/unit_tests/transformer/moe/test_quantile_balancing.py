@@ -408,6 +408,45 @@ def test_qb_fused_atomic_matches_unfused_histogram():
     torch.testing.assert_close(fused_histogram, unfused_histogram)
 
 
+def test_qb_reduces_only_the_global_quantile_window(monkeypatch):
+    """Use the global rank for both passes, including an exact block boundary."""
+    router = torch.nn.Module()
+    router.expert_bias = torch.zeros(512)
+    router.qb_bin_bounds = torch.tensor([-1.0, 1.0])
+    router.qb_histogram = torch.zeros((512, 1000), dtype=torch.int32)
+    peer = torch.zeros_like(router.qb_histogram)
+    # 64 samples per expert, top-16: rank 2. Expert 0 hits bin 49
+    # exactly, the other experts need the next block and its prefix.
+    router.qb_histogram[:, 49] = 1
+    router.qb_histogram[:, 999] = 31
+    peer[0, 49] = 1
+    peer[0, 999] = 31
+    peer[1:, 50] = 2
+    peer[1:, 999] = 30
+    expected = get_updated_expert_bias_with_quantile(
+        router.qb_histogram + peer, router.qb_bin_bounds, router.expert_bias, 16
+    )
+    payloads = []
+
+    def reduce(tensor, group):
+        payloads.append(tensor.numel() * tensor.element_size())
+        if len(payloads) == 1:
+            tensor[0] += peer.view(512, 20, 50).sum(dim=-1)
+        else:
+            tensor[0, 0] += peer[0, :50]
+            tensor[0, 1:] += peer[1:, 50:100]
+
+    group = SimpleNamespace(size=lambda: 2)
+    monkeypatch.setattr(dist, "is_initialized", lambda: True)
+    monkeypatch.setattr(dist, "all_reduce", reduce)
+    _update_router_expert_bias_with_quantile(
+        [router], SimpleNamespace(moe_router_topk=16), reduction_groups=(group,)
+    )
+    assert payloads == [512 * 20 * 8, 512 * 50 * 4]
+    torch.testing.assert_close(router.expert_bias, expected[0], rtol=0, atol=0)
+    torch.testing.assert_close(router.qb_bin_bounds, expected[1], rtol=0, atol=0)
+
+
 def test_qb_finalize_updates_once_and_reset_preserves_buffers():
     router = torch.nn.Module()
     router.register_buffer("expert_bias", torch.zeros(2, dtype=torch.float32))
