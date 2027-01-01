@@ -13,16 +13,19 @@ of width 256, a 4-head indexer of width 128, a 2048-token budget and 4-token blo
 
 import contextlib
 import math
+from types import SimpleNamespace
 
 import pytest
 import torch
+import torch.nn.functional as F
 
-from megatron.bridge.models.qwen.qwen4_exp.modeling import norms, qsa
+from megatron.bridge.models.qwen.qwen4_exp.modeling import chunked_lm_head, norms, qsa
 from megatron.bridge.models.qwen.qwen4_exp.modeling.qsa_selection import select_document_blocks
 from megatron.core.packed_seq_params import PackedSeqParams
 from tests.unit_tests.determinism.kernels.harness import (
     CONTENTION_TOKENS,
     assert_replays_bit_exact,
+    deterministic_algorithms,
     seeded,
 )
 
@@ -185,3 +188,99 @@ def test_qsa_sparse_attention_replay(packed):
         what=f"QSA compiled FlexAttention packed={packed}",
     )
     assert set(grads) == {"in.query", "in.key", "in.value"}
+
+
+def _chunked_ce_loss(labels: torch.Tensor, logits: torch.Tensor) -> torch.Tensor:
+    logits_bsv = logits.transpose(0, 1).contiguous()
+    return F.cross_entropy(
+        logits_bsv.float().reshape(-1, logits_bsv.shape[-1]), labels.reshape(-1), reduction="none"
+    ).view_as(labels)
+
+
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16], ids=("bf16", "fp16"))
+def test_chunked_lm_head_deterministic_replay(dtype):
+    """Deterministic 2-pass chunked LM-head + CE replay (including non-divisible tail chunk)."""
+    seeded()
+    seq, batch, hidden_size, vocab = 515, 1, 512, 1024
+    hidden = torch.randn(seq, batch, hidden_size, device="cuda", dtype=dtype, requires_grad=True)
+    weight = (torch.randn(vocab, hidden_size, device="cuda", dtype=dtype) * 0.02).requires_grad_()
+    labels = torch.randint(0, vocab, (batch, seq), device="cuda", dtype=torch.long)
+    loss_mask = (torch.rand(batch, seq, device="cuda") > 0.25).to(torch.float32)
+    grad_out = torch.randn(batch, seq, device="cuda", dtype=torch.float32)
+    config = SimpleNamespace(
+        lm_head_chunk_size=192,
+        lm_head_fuse_loss_mask=True,
+        deterministic_mode=True,
+        pipeline_model_parallel_size=1,
+    )
+
+    def run(hidden, weight):
+        output_layer = SimpleNamespace(weight=weight, tp_group=None, sequence_parallel=False)
+        return chunked_lm_head.chunked_lm_head_output_processor(
+            hidden_states=hidden,
+            output_layer=output_layer,
+            output_weight=None,
+            labels=labels,
+            compute_language_model_loss=_chunked_ce_loss,
+            scale_logits=lambda t: t * 0.75,
+            config=config,
+            loss_mask=loss_mask,
+        )
+
+    with deterministic_algorithms(True):
+        _, grads = assert_replays_bit_exact(
+            run,
+            {"hidden": hidden, "weight": weight},
+            grad_outputs={"out": grad_out},
+            contention=True,
+            what=f"Qwen4-Exp chunked LM-head deterministic replay dtype={dtype}",
+        )
+    assert set(grads) == {"in.hidden", "in.weight"}
+
+
+@pytest.mark.parametrize("use_1pass", [False, True], ids=("two_pass", "one_pass_masked"))
+def test_chunked_lm_head_te_accum_replay(use_1pass):
+    """Non-deterministic TE te_general_gemm FP32 wgrad accumulation replay for 2-pass and 1-pass."""
+    seeded()
+    seq, batch, hidden_size, vocab = 512, 1, 512, 1024
+    hidden = torch.randn(
+        seq, batch, hidden_size, device="cuda", dtype=torch.bfloat16, requires_grad=True
+    )
+    weight = (
+        torch.randn(vocab, hidden_size, device="cuda", dtype=torch.bfloat16) * 0.02
+    ).requires_grad_()
+    labels = torch.randint(0, vocab, (batch, seq), device="cuda", dtype=torch.long)
+    loss_mask = (torch.rand(batch, seq, device="cuda") > 0.25).to(torch.float32)
+    if use_1pass:
+        grad_out = loss_mask * (1.0 / loss_mask.sum().clamp_min(1.0))
+    else:
+        grad_out = torch.randn(batch, seq, device="cuda", dtype=torch.float32)
+    config = SimpleNamespace(
+        lm_head_chunk_size=192,
+        lm_head_fuse_loss_mask=use_1pass,
+        deterministic_mode=False,
+        pipeline_model_parallel_size=1,
+    )
+
+    def run(hidden, weight):
+        output_layer = SimpleNamespace(weight=weight, tp_group=None, sequence_parallel=False)
+        return chunked_lm_head.chunked_lm_head_output_processor(
+            hidden_states=hidden,
+            output_layer=output_layer,
+            output_weight=None,
+            labels=labels,
+            compute_language_model_loss=_chunked_ce_loss,
+            scale_logits=lambda t: t * 0.75,
+            config=config,
+            loss_mask=loss_mask if use_1pass else None,
+        )
+
+    with deterministic_algorithms(False):
+        _, grads = assert_replays_bit_exact(
+            run,
+            {"hidden": hidden, "weight": weight},
+            grad_outputs={"out": grad_out},
+            contention=True,
+            what=f"Qwen4-Exp chunked LM-head TE accum replay use_1pass={use_1pass}",
+        )
+    assert set(grads) == {"in.hidden", "in.weight"}

@@ -63,6 +63,13 @@ class Qwen4ExpTransformerConfig(TransformerConfig):
     # TP preserves existing checkpoint layouts; EP distributes the frozen table
     # independently of attention tensor parallelism.
     ple_embedding_sharding: str = "tp"
+    # Optional sequence chunk size for the LM head + cross-entropy projection (None disables).
+    lm_head_chunk_size: int | None = None
+    # Opt-in 1-pass LM-head + masked CE fusion under PP=1 when loss_mask is supplied to forward().
+    # Strict contract: downstream grad_loss must be globally proportional to loss_mask
+    # (grad_loss == c * loss_mask for a single scalar c, e.g., globally-normalized masked
+    # next-token loss). Do not enable for per-sample/per-doc normalized or token-weighted losses.
+    lm_head_fuse_loss_mask: bool = False
     # Keep the vision builder on the qualified no-recompute path.
     vision_recompute_granularity: str | None = None
 
@@ -107,6 +114,8 @@ class Qwen4ExpModelConfig(ModelConfigOverrideMixin, HybridModelConfig, ModelConf
                 raise NotImplementedError(
                     "EP-sharded PLE currently requires expert_tensor_parallel_size=1."
                 )
+        if self.lm_head_chunk_size is not None and self.lm_head_chunk_size < 1:
+            raise ValueError("lm_head_chunk_size must be a positive integer or None.")
         if self.enable_mhc_connections:
             raise ValueError(
                 "Disable Core mHC expansion/contraction for the local Qwen4-Exp model."
