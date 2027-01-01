@@ -72,12 +72,13 @@ TRITON_22 = version.parse(triton.__version__) >= version.parse("2.2.0")
             ),
         ]
     ),
-    key=["chunk_size", "hdim", "dstate", "IS_CAUSAL"],
+    key=["chunk_size", "hdim", "dstate", "IS_CAUSAL", "FUSED_CB"],
 )
 @triton.jit
 def _chunk_scan_fwd_kernel(
     # Pointers to matrices
     cb_ptr,
+    B_ptr,
     x_ptr,
     z_ptr,
     out_ptr,
@@ -101,6 +102,9 @@ def _chunk_scan_fwd_kernel(
     stride_cb_head: tl.int64,
     stride_cb_csize_m: tl.int64,
     stride_cb_csize_k: tl.constexpr,
+    stride_B_seqlen: tl.int64,
+    stride_B_head: tl.int64,
+    stride_B_dstate: tl.constexpr,
     stride_x_seqlen: tl.int64,
     stride_x_head: tl.int64,
     stride_x_hdim: tl.constexpr,
@@ -135,6 +139,7 @@ def _chunk_scan_fwd_kernel(
     D_HAS_HDIM: tl.constexpr,
     HAS_Z: tl.constexpr,
     HAS_TARGET_ROWS: tl.constexpr,
+    FUSED_CB: tl.constexpr,
     BLOCK_SIZE_M: tl.constexpr,
     BLOCK_SIZE_N: tl.constexpr,
     BLOCK_SIZE_K: tl.constexpr,
@@ -154,7 +159,8 @@ def _chunk_scan_fwd_kernel(
             return
         if pid_m != target_row // BLOCK_SIZE_M:
             return
-    cb_ptr += pid_c * stride_cb_chunk + (pid_h // nheads_ngroups_ratio) * stride_cb_head
+    if not FUSED_CB:
+        cb_ptr += pid_c * stride_cb_chunk + (pid_h // nheads_ngroups_ratio) * stride_cb_head
     chunk_seqlen_start = tl.load(chunk_offsets_ptr + pid_c)
     if HAS_TARGET_ROWS:
         # Fixed windows need only a start offset.
@@ -165,6 +171,10 @@ def _chunk_scan_fwd_kernel(
     dt_ptr += pid_c * stride_dt_chunk + pid_h * stride_dt_head
     dA_cumsum_ptr += pid_c * stride_dA_cs_chunk + pid_h * stride_dA_cs_head
     C_ptr += chunk_seqlen_start * stride_C_seqlen + (pid_h // nheads_ngroups_ratio) * stride_C_head
+    if FUSED_CB:
+        B_ptr += (
+            chunk_seqlen_start * stride_B_seqlen + (pid_h // nheads_ngroups_ratio) * stride_B_head
+        )
 
     # M-block offsets and prev states
     #  - logic in next block may override these if there is an active offset
@@ -267,17 +277,43 @@ def _chunk_scan_fwd_kernel(
         acc *= scale_m[:, None]
 
     offs_k = tl.arange(0, BLOCK_SIZE_K)
-    cb_ptrs = cb_ptr + (offs_m[:, None] * stride_cb_csize_m + offs_k[None, :] * stride_cb_csize_k)
+    if FUSED_CB:
+        cb_state = tl.arange(0, 32)
+    else:
+        cb_ptrs = cb_ptr + (
+            offs_m[:, None] * stride_cb_csize_m + offs_k[None, :] * stride_cb_csize_k
+        )
     x_ptrs = x_ptr + (offs_k[:, None] * stride_x_seqlen + offs_n[None, :] * stride_x_hdim)
     dt_ptrs = dt_ptr + offs_k * stride_dt_csize
     dA_cumsum_ptrs = dA_cumsum_ptr + offs_k * stride_dA_cs_csize
     K_MAX = chunk_size_limit if not IS_CAUSAL else min((pid_m + 1) * BLOCK_SIZE_M, chunk_size_limit)
     for k in range(0, K_MAX, BLOCK_SIZE_K):
-        cb = tl.load(
-            cb_ptrs,
-            mask=(offs_m[:, None] < chunk_size) & (offs_k[None, :] < chunk_size - k),
-            other=0.0,
-        ).to(tl.float32)
+        if FUSED_CB:
+            cb = tl.zeros((BLOCK_SIZE_M, BLOCK_SIZE_K), tl.float32)
+            for j in range(0, dstate, 32):
+                cb_columns = k + offs_k
+                cb_state_ids = j + cb_state
+                c_tile = tl.load(
+                    C_ptr
+                    + offs_m[:, None] * stride_C_seqlen
+                    + cb_state_ids[None, :] * stride_C_dstate,
+                    (offs_m[:, None] < chunk_size_limit) & (cb_state_ids[None, :] < dstate),
+                    other=0,
+                )
+                b_tile = tl.load(
+                    B_ptr
+                    + cb_state_ids[:, None] * stride_B_dstate
+                    + cb_columns[None, :] * stride_B_seqlen,
+                    (cb_state_ids[:, None] < dstate) & (cb_columns[None, :] < chunk_size_limit),
+                    other=0,
+                )
+                cb += tl.dot(c_tile, b_tile)
+        else:
+            cb = tl.load(
+                cb_ptrs,
+                mask=(offs_m[:, None] < chunk_size) & (offs_k[None, :] < chunk_size - k),
+                other=0.0,
+            ).to(tl.float32)
         dA_cs_k = tl.load(dA_cumsum_ptrs, mask=offs_k < chunk_size - k, other=0.0).to(tl.float32)
         # If there's seq_idx, we already set cb[i, j] = 0 for seq_idx[i] != seq_idx[j].
         # So we don't need masking wrt seq_idx here.
@@ -294,7 +330,8 @@ def _chunk_scan_fwd_kernel(
             other=0.0,
         )
         acc += tl.dot(cb, x)
-        cb_ptrs += BLOCK_SIZE_K * stride_cb_csize_k
+        if not FUSED_CB:
+            cb_ptrs += BLOCK_SIZE_K * stride_cb_csize_k
         x_ptrs += BLOCK_SIZE_K * stride_x_seqlen
         dt_ptrs += BLOCK_SIZE_K * stride_dt_csize
         dA_cumsum_ptrs += BLOCK_SIZE_K * stride_dA_cs_csize
@@ -373,6 +410,7 @@ def _chunk_scan_fwd(
     initial_states=None,
     target_rows=None,
     chunk_starts=None,
+    B=None,
 ):
     assert seq_idx is not None, "this implementation requires seq_idx"
     has_target_rows = target_rows is not None
@@ -389,7 +427,10 @@ def _chunk_scan_fwd(
     _, ngroups, dstate = C.shape
     assert nheads % ngroups == 0
     assert C.shape == (seqlen, ngroups, dstate)
-    assert cb.shape == (nchunks, ngroups, chunk_size, chunk_size)
+    if B is None:
+        assert cb.shape == (nchunks, ngroups, chunk_size, chunk_size)
+    else:
+        assert cb is None and B.shape == C.shape and not has_target_rows
     if D is not None:
         assert D.shape == (nheads, headdim) or D.shape == (nheads,)
     if z is not None:
@@ -424,6 +465,7 @@ def _chunk_scan_fwd(
 
     _chunk_scan_fwd_kernel[grid](
         cb_ptr=cb,
+        B_ptr=B,
         x_ptr=x,
         z_ptr=z,
         out_ptr=out,
@@ -441,10 +483,13 @@ def _chunk_scan_fwd(
         dstate=dstate,
         seqlen=seqlen,
         nheads_ngroups_ratio=nheads // ngroups,
-        stride_cb_chunk=cb.stride(0),
-        stride_cb_head=cb.stride(1),
-        stride_cb_csize_m=cb.stride(2),
-        stride_cb_csize_k=cb.stride(3),
+        stride_cb_chunk=cb.stride(0) if cb is not None else 0,
+        stride_cb_head=cb.stride(1) if cb is not None else 0,
+        stride_cb_csize_m=cb.stride(2) if cb is not None else 0,
+        stride_cb_csize_k=cb.stride(3) if cb is not None else 0,
+        stride_B_seqlen=B.stride(0) if B is not None else 0,
+        stride_B_head=B.stride(1) if B is not None else 0,
+        stride_B_dstate=B.stride(2) if B is not None else 0,
         stride_x_seqlen=x.stride(0),
         stride_x_head=x.stride(1),
         stride_x_hdim=x.stride(2),
@@ -478,6 +523,7 @@ def _chunk_scan_fwd(
         D_HAS_HDIM=D.dim() == 2 if D is not None else True,
         HAS_Z=z is not None,
         HAS_TARGET_ROWS=has_target_rows,
+        FUSED_CB=B is not None,
         BLOCK_SIZE_DSTATE=max(triton.next_power_of_2(dstate), 16),
         IS_TRITON_22=TRITON_22,
         HAS_INITSTATES=initial_states is not None,
