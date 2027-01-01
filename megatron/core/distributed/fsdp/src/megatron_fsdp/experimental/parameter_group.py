@@ -514,29 +514,32 @@ class FsdpParameterGroup:
             return False
         return buffer.is_rowwise_allocated
 
-    def unshard_parameters(self, phase: Phase | None = None) -> None:
-        """Prepare this group's Parameters for the requested compute phase.
-
-        On the caller-selected all-gather stream, refresh compute weights, gather
-        missing data if sharded, update FsdpParameters, switch the module's
-        Parameters to their unsharded representations, and record readiness.
-        Reuse existing events so compute never waits for a later prefetch when its
-        weights are already available.
-        """
+    def missing_unshard_phases(self, phase: Phase | None) -> tuple[Phase, ...]:
+        """Return the requested phases that do not already have a readiness event."""
         requested_phases = (Phase.FORWARD, Phase.BACKWARD) if phase is None else (phase,)
-        missing_phases = tuple(p for p in requested_phases if p not in self._unshard_events)
-        if not missing_phases:
-            return
+        return tuple(p for p in requested_phases if p not in self._unshard_events)
 
-        if self._model_weight_is_stale:
-            # post_optimizer_model_weight and model_weight always have the same
-            # concrete type (DBuffer or QuantizedDBuffer). Mypy does not track this
-            # relationship across union-typed attributes, hence the arg-type ignore.
-            self.post_optimizer_model_weight.redistribute(
-                self.model_weight.placements, out=self.model_weight  # type: ignore[arg-type]
-            )
-            self._model_weight_is_stale = False
+    @property
+    def requires_outer_unshard(self) -> bool:
+        """Whether the optimizer-layout weights still need a DP-outer all-gather."""
+        return self._model_weight_is_stale
 
+    def unshard_outer(self) -> None:
+        """Refresh the persistent compute weights in place on the current stream."""
+        # post_optimizer_model_weight and model_weight always have the same
+        # concrete type (DBuffer or QuantizedDBuffer). Mypy does not track this
+        # relationship across union-typed attributes, hence the arg-type ignore.
+        self.post_optimizer_model_weight.redistribute(
+            self.model_weight.placements, out=self.model_weight  # type: ignore[arg-type]
+        )
+        self._model_weight_is_stale = False
+
+    def unshard_inner(self, missing_phases: tuple[Phase, ...]) -> None:
+        """Gather and bind unsharded parameters, then record readiness for the new phases.
+
+        The caller supplies the missing phases and orders the current stream after any
+        required DP-outer redistribution.
+        """
         ready_phases: tuple[Phase, ...]
         if self._unsharded_model_weight.is_alias_of(self.model_weight):
             ready_phases = (Phase.FORWARD, Phase.BACKWARD)

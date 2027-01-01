@@ -290,7 +290,7 @@ class FsdpModule:
         torch.cuda.nvtx.range_push(self._nvtx_label("forward"))
 
         if self.is_root():
-            context.allgather_stream.wait_stream(context.current_stream())
+            context.pre_forward()
 
         event = ExecutionEvent(cast(nn.Module, self), ExecutionEvent.Kind.PRE_FORWARD)
         order = context.execution_order
@@ -319,8 +319,10 @@ class FsdpModule:
             phase: Select the weights for this phase. None gathers both phases.
             wait: Make the compute stream wait for the gather. Prefetch uses False.
 
-        External schedulers must order the root's all-gather stream after the current
-        stream before issuing the gather.
+        External schedulers invoking this directly (rather than through the
+        automatic ``pre_forward`` hook) must first call ``context.pre_forward()``
+        before this when ``self.is_root()``; the automatic forward path makes
+        that call in ``pre_forward()`` immediately before this.
         """
         with self._nvtx_range("unshard"):
             if phase not in (Phase.FORWARD, Phase.BACKWARD, None):
@@ -333,9 +335,21 @@ class FsdpModule:
             gather_phase = phase
             if phase is Phase.BACKWARD and self._schedule_policy.unshard_all_planes_in_backward:
                 gather_phase = None
-            with torch.cuda.stream(self.context.allgather_stream):
+            context = self.context
+            allgather_stream = context.allgather_stream
+            outer_allgather_stream = context.outer_allgather_stream
+            with torch.cuda.stream(allgather_stream):
                 for group in self._parameter_groups:
-                    group.unshard_parameters(gather_phase)
+                    missing_phases = group.missing_unshard_phases(gather_phase)
+                    if not missing_phases:
+                        continue
+                    if group.requires_outer_unshard:
+                        # Root pre-forward has already ordered this stream after weight sync.
+                        with torch.cuda.stream(outer_allgather_stream):
+                            group.unshard_outer()
+                        if outer_allgather_stream is not allgather_stream:
+                            allgather_stream.wait_stream(outer_allgather_stream)
+                    group.unshard_inner(missing_phases)
 
             if not wait:
                 return
