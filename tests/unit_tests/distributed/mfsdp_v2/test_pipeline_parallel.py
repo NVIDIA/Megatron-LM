@@ -129,6 +129,65 @@ def test_shared_parameters_are_excluded_from_grad_norm(distributed_setup, proces
 
 
 @pytest.mark.skipif(torch.cuda.device_count() < 2, reason="Requires at least 2 CUDA devices.")
+def test_shared_parameters_are_excluded_from_count_zeros(
+    distributed_setup, process_group_collection
+):
+    """Count zero gradients in a shared embedding once across its two pipeline stages."""
+
+    class _PartialZeroSharedEmbeddingChunk(LanguageModule):
+        """One pipeline stage that leaves the last 4 of 8 shared embedding rows untouched."""
+
+        def __init__(
+            self,
+            config: TransformerConfig,
+            pg_collection: ProcessGroupCollection,
+            device: torch.device,
+        ) -> None:
+            super().__init__(config, pg_collection)
+            self.pre_process = self.pp_group.rank() == 0
+            self.post_process = not self.pre_process
+            self.share_embeddings_and_output_weights = True
+            self.device = device
+            if self.pre_process:
+                self.embedding = nn.Module()
+                self.embedding.word_embeddings = nn.Embedding(8, 4, device=device)
+            else:
+                self.output_layer = nn.Linear(4, 8, bias=False, device=device)
+            self.setup_embeddings_and_output_layer()
+
+        def forward(self) -> torch.Tensor:
+            if self.pre_process:
+                return self.embedding.word_embeddings(torch.arange(4, device=self.device)).sum()
+            return self.output_layer(torch.full((1, 4), 4.0, device=self.device))[:, :4].sum()
+
+    device = distributed_setup.device
+    config = TransformerConfig(
+        num_layers=2,
+        hidden_size=4,
+        num_attention_heads=1,
+        pipeline_model_parallel_size=2,
+        pipeline_dtype=torch.float32,
+    )
+    chunk = _PartialZeroSharedEmbeddingChunk(config, process_group_collection, device)
+    model = FullyShardedDataParallel(
+        config=config,
+        ddp_config=_mfsdp_v2_ddp_config(),
+        module=chunk,
+        pg_collection=process_group_collection,
+    )
+    optimizer = get_megatron_optimizer(
+        OptimizerConfig(optimizer="sgd", lr=1.0e-3), [model], pg_collection=process_group_collection
+    )
+    assert isinstance(optimizer, FullyShardedOptimizer)
+
+    model().backward()
+    finalize_model_grads([model], pg_collection=process_group_collection)
+
+    # 4 untouched rows * 4 hidden dims = 16 zero gradient entries, counted once across PP=2.
+    assert optimizer.count_zeros() == 16.0
+
+
+@pytest.mark.skipif(torch.cuda.device_count() < 2, reason="Requires at least 2 CUDA devices.")
 def test_shared_context_across_virtual_pipeline_chunks(distributed_setup, process_group_collection):
     """Shared chunks record their complete execution across separate backward calls."""
     device = distributed_setup.device
