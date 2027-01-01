@@ -871,12 +871,9 @@ class MegatronOptimizer(ABC):
 
         needed_groups = [_identifier_for(g) for g in current_groups]
         params_in_state_dict_order = [g['params'] for g in state_dict_groups]
-        # Duplicate identifiers here silently clobber: two saved groups with the same tuple
-        # collapse to whichever was inserted last, and one current group inherits the wrong
-        # override state (``max_lr`` etc.). Params are unaffected — they come from the
-        # current optimizer below — but the next step runs at the wrong LR / WD. Adding the
-        # distinguishing field to ``param_group_identifier_keys`` is the fix. See
-        # ``test_filter_reorder_distinguishes_groups_by_max_lr``.
+        # Groups with the same identifier share the last saved configuration, so all
+        # distinguishing overrides must be included in ``param_group_identifier_keys``.
+        # See ``test_filter_reorder_distinguishes_groups_by_max_lr``.
         loaded_groups_map = {_identifier_for(group): group for group in state_dict_groups}
 
         # A pre-split checkpoint is missing one specific thing: the indexer group. Both of
@@ -904,10 +901,8 @@ class MegatronOptimizer(ABC):
 
         final_groups = []
         for key, params in zip(needed_groups, params_in_state_dict_order):
-            # Update group's parameters to preserve state dict ordering
-            group = loaded_groups_map[key]
-            group['params'] = params
-            final_groups.append(group)
+            # Groups with identical settings still need distinct parameter lists.
+            final_groups.append({**loaded_groups_map[key], "params": params})
 
         return final_groups
 
