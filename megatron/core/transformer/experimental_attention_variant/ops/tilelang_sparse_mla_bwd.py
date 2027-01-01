@@ -5,6 +5,7 @@
 # examples/deepseek_v32/sparse_mla_bwd.py
 import threading
 from collections import OrderedDict
+from typing import Callable
 
 import torch
 
@@ -13,6 +14,7 @@ from .tilelang_utils import (
     T,
     _env_int,
     _get_cached_kernel,
+    _next_power_of_two,
     _normalize_sm_scale,
     _round_up,
     require_tilelang,
@@ -21,9 +23,11 @@ from .tilelang_utils import (
 )
 
 _SPARSE_MLA_BWD_BLOCK_SIZE = 32
-_tilelang_sparse_mla_preprocess_kernel_cache = OrderedDict()
-_tilelang_sparse_mla_bwd_kernel_cache = OrderedDict()
-_tilelang_sparse_mla_postprocess_kernel_cache = OrderedDict()
+# Bound the FP32 per-slot workspace independently of the query sequence length.
+_DKV_PARTIAL_BYTES = 128 * 1024 * 1024
+_tilelang_sparse_mla_preprocess_kernel_cache: OrderedDict = OrderedDict()
+_tilelang_sparse_mla_bwd_kernel_cache: OrderedDict = OrderedDict()
+_tilelang_sparse_mla_postprocess_kernel_cache: OrderedDict = OrderedDict()
 _tilelang_sparse_mla_bwd_cache_lock = threading.Lock()
 
 
@@ -45,15 +49,31 @@ def _normalize_block_h(block_h: int) -> int:
 
 
 def _get_bwd_kernel(
-    H: int, D: int, D_tail: int, topk: int, kv_group: int, sm_scale, max_block_h: int
+    H: int,
+    D: int,
+    D_tail: int,
+    topk: int,
+    kv_group: int,
+    sm_scale,
+    max_block_h: int,
+    deterministic: bool,
 ):
     max_block_h = _normalize_block_h(max_block_h)
-    key = (H, D, D_tail, topk, kv_group, _normalize_sm_scale(sm_scale), max_block_h)
+    key = (H, D, D_tail, topk, kv_group, _normalize_sm_scale(sm_scale), max_block_h, deterministic)
     return _get_cached_kernel(
         _tilelang_sparse_mla_bwd_kernel_cache,
         _tilelang_sparse_mla_bwd_cache_lock,
         key,
-        lambda: bwd(H, D, D_tail, topk, kv_group, sm_scale, max_block_h=max_block_h),
+        lambda: bwd(
+            H,
+            D,
+            D_tail,
+            topk,
+            kv_group,
+            sm_scale,
+            max_block_h=max_block_h,
+            deterministic=deterministic,
+        ),
     )
 
 
@@ -183,6 +203,7 @@ def bwd(  # pragma: no cover
     indices_dtype=T.int32 if HAVE_TILELANG else None,
     dtype=T.bfloat16 if HAVE_TILELANG else None,
     accum_dtype=T.float32 if HAVE_TILELANG else None,
+    deterministic=False,
 ):
     """Build sparse-MLA backward kernel."""
     require_tilelang()
@@ -217,6 +238,7 @@ def bwd(  # pragma: no cover
     block_H = min(_normalize_block_h(max_block_h), padded_H)
     assert padded_H % block_H == 0
     NH = padded_H // block_H
+    dkv_shape = [batch, seq_len, kv_group * NH, topk, D + D_tail] if deterministic else k_shape
     BS = block_size
     NS = tilelang.cdiv(topk, block_size)
 
@@ -231,7 +253,7 @@ def bwd(  # pragma: no cover
         Lse: T.Tensor(lse_shape, accum_dtype),
         Delta: T.Tensor(delta_shape, accum_dtype),
         dQ: T.Tensor(q_shape, dtype),
-        dKV: T.Tensor(k_shape, accum_dtype),
+        dKV: T.Tensor(dkv_shape, accum_dtype),
     ):
         with T.Kernel(seq_len, batch, kv_group * NH, threads=threads) as (s_i, by, bz):
             Q_shared = T.alloc_shared([block_H, D], dtype)
@@ -348,32 +370,44 @@ def bwd(  # pragma: no cover
                     policy=T.GemmWarpPolicy.FullCol,
                 )
 
-                for s in range(split_store):
-                    for bi_i, d_i in T.Parallel(BS, D):
-                        if bi_i < BS // split_store:
-                            acc_dkv_shared[bi_i, d_i] = acc_dkv[bi_i + s * (BS // split_store), d_i]
+                if deterministic:
+                    # Each CTA owns its (query, head block, top-k slot) contributions.
+                    # Even repeated keys in a single query have distinct destinations.
+                    T.copy(acc_dkv, dKV[by, s_i, bz, i_i * BS : (i_i + 1) * BS, :D])
+                    T.copy(acc_dkv_tail, dKV[by, s_i, bz, i_i * BS : (i_i + 1) * BS, D:])
+                else:
+                    for s in range(split_store):
+                        for bi_i, d_i in T.Parallel(BS, D):
+                            if bi_i < BS // split_store:
+                                acc_dkv_shared[bi_i, d_i] = acc_dkv[
+                                    bi_i + s * (BS // split_store), d_i
+                                ]
 
-                    for bi_i, d_i in T.Parallel(BS, D_tail):
-                        if bi_i < BS // split_store:
-                            acc_dkv_tail_shared[bi_i, d_i] = acc_dkv_tail[
-                                bi_i + s * (BS // split_store), d_i
+                        for bi_i, d_i in T.Parallel(BS, D_tail):
+                            if bi_i < BS // split_store:
+                                acc_dkv_tail_shared[bi_i, d_i] = acc_dkv_tail[
+                                    bi_i + s * (BS // split_store), d_i
+                                ]
+
+                        for bi_i, d_i in T.Parallel(BS // split_store, D // 4):
+                            idx = Indices[
+                                by, s_i, bz // NH, i_i * BS + bi_i + s * (BS // split_store)
                             ]
+                            if idx >= 0:
+                                T.atomic_addx4(
+                                    dKV[by, idx, bz // NH, d_i * 4], acc_dkv_shared[bi_i, d_i * 4]
+                                )
 
-                    for bi_i, d_i in T.Parallel(BS // split_store, D // 4):
-                        idx = Indices[by, s_i, bz // NH, i_i * BS + bi_i + s * (BS // split_store)]
-                        if idx >= 0:
-                            T.atomic_addx4(
-                                dKV[by, idx, bz // NH, d_i * 4], acc_dkv_shared[bi_i, d_i * 4]
-                            )
-
-                    # Atomically update dKV, dKV_tail tensors
-                    for bi_i, d_i in T.Parallel(BS // split_store, D_tail // 4):
-                        idx = Indices[by, s_i, bz // NH, i_i * BS + bi_i + s * (BS // split_store)]
-                        if idx >= 0:
-                            T.atomic_addx4(
-                                dKV[by, idx, bz // NH, D + d_i * 4],
-                                acc_dkv_tail_shared[bi_i, d_i * 4],
-                            )
+                        # Atomically update dKV, dKV_tail tensors
+                        for bi_i, d_i in T.Parallel(BS // split_store, D_tail // 4):
+                            idx = Indices[
+                                by, s_i, bz // NH, i_i * BS + bi_i + s * (BS // split_store)
+                            ]
+                            if idx >= 0:
+                                T.atomic_addx4(
+                                    dKV[by, idx, bz // NH, D + d_i * 4],
+                                    acc_dkv_tail_shared[bi_i, d_i * 4],
+                                )
 
             # Store the accumulated dQ
             T.copy(acc_dq, dQ_shared)
@@ -417,6 +451,56 @@ def sparse_mla_delta(o, do):  # pragma: no cover
     if squeeze_batch:
         delta = delta.squeeze(0)
     return delta
+
+
+def _deterministic_bwd(
+    kernel: Callable[..., torch.Tensor],
+    q: torch.Tensor,
+    kv: torch.Tensor,
+    do: torch.Tensor,
+    indices: torch.Tensor,
+    lse: torch.Tensor,
+    delta: torch.Tensor,
+    dkv: torch.Tensor,
+    max_block_h: int,
+) -> torch.Tensor:
+    """Reduce private dKV contributions with PyTorch's deterministic CUDA index_add_."""
+    batch, queries, heads, dim = q.shape
+    _, keys, groups, _ = kv.shape
+    topk = indices.size(-1)
+    if not indices.numel() or not keys:
+        return torch.zeros_like(q)
+    head_blocks = max(1, _next_power_of_two(heads // groups) // _normalize_block_h(max_block_h))
+    # At least one query must fit. Chunk the query axis, never materialize [queries, keys].
+    row_bytes = batch * groups * head_blocks * topk * dim * dkv.element_size()
+    chunk = min(queries, max(1, _DKV_PARTIAL_BYTES // row_bytes))
+    partials = dkv.new_empty((batch * chunk, groups * head_blocks, topk, dim))
+    dq = torch.empty_like(q)
+    batch_base = torch.arange(batch, device=q.device)[:, None, None, None] * keys
+    group_ids = torch.arange(groups, device=q.device)[:, None]
+    # Spread zero contributions across keys to avoid serializing all padding on key 0.
+    padding = torch.arange(topk, device=q.device, dtype=indices.dtype) % keys
+    for start in range(0, queries, chunk):
+        stop = min(start + chunk, queries)
+        slots = indices[:, start:stop].contiguous()
+        buf = partials[: batch * (stop - start)].unflatten(0, (batch, stop - start))
+        dq[:, start:stop] = kernel(
+            q[:, start:stop].contiguous(),
+            kv,
+            do[:, start:stop].contiguous(),
+            slots,
+            lse[:, start:stop].contiguous(),
+            delta[:, start:stop].contiguous(),
+            buf,
+        )
+        # Sum head blocks first, then accumulate repeated keys in a stable order.
+        values = buf.unflatten(2, (groups, head_blocks)).sum(dim=3) if head_blocks > 1 else buf
+        invalid = slots < 0
+        values.masked_fill_(invalid.unsqueeze(-1), 0)
+        rows = (torch.where(invalid, padding, slots) + batch_base) * groups + group_ids
+        dkv.view(-1, dim).index_add_(0, rows.flatten(), values.view(-1, dim))
+        del values
+    return dq
 
 
 def sparse_mla_bwd(q, kv, o, do, indices, lse, sm_scale=None, delta=None):  # pragma: no cover
@@ -508,7 +592,10 @@ def sparse_mla_bwd(q, kv, o, do, indices, lse, sm_scale=None, delta=None):  # pr
             delta = delta_padded
 
     # Get kernels
-    bwd_kernel = _get_bwd_kernel(H, D, D_tail, topk_bucketed, kv_group, sm_scale, max_block_h)
+    deterministic = torch.are_deterministic_algorithms_enabled()
+    bwd_kernel = _get_bwd_kernel(
+        H, D, D_tail, topk_bucketed, kv_group, sm_scale, max_block_h, deterministic
+    )
     postprocess_kernel = _get_postprocess_kernel(D, D_tail, kv_group)
 
     if delta is None:
@@ -516,7 +603,10 @@ def sparse_mla_bwd(q, kv, o, do, indices, lse, sm_scale=None, delta=None):  # pr
             raise ValueError("sparse_mla_bwd requires either output tensor o or precomputed delta")
         delta = _sparse_mla_delta_batched(o, do)
     dkv = torch.zeros_like(kv, dtype=torch.float32)
-    dq = bwd_kernel(q, kv, do, indices, lse, delta, dkv)
+    if deterministic:
+        dq = _deterministic_bwd(bwd_kernel, q, kv, do, indices, lse, delta, dkv, max_block_h)
+    else:
+        dq = bwd_kernel(q, kv, do, indices, lse, delta, dkv)
     dkv = postprocess_kernel(dkv)
 
     dq = dq[:, :S].contiguous()
