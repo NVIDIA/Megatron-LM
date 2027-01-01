@@ -5,7 +5,7 @@ import logging
 import math
 import warnings
 from dataclasses import dataclass
-from typing import Dict, List, Optional, Tuple, Union
+from typing import TYPE_CHECKING, Callable, Dict, List, Optional, Tuple, Union
 
 import numpy as np
 import torch
@@ -27,12 +27,21 @@ from megatron.core.inference.inference_request import (
     DynamicInferenceEventType,
     DynamicInferenceRequest,
     DynamicInferenceRequestRecord,
+    DynamicVLMInferenceRequest,
     LiveRequestSnapshot,
     ResumedGeneration,
     Status,
 )
 from megatron.core.inference.sampling_params import SamplingParams, is_no_op_top_k
 from megatron.core.utils import internal_api, nvtx_range_pop, nvtx_range_push
+
+if TYPE_CHECKING:
+    from megatron.core.inference.model_inference_wrappers.abstract_model_inference_wrapper import (
+        AbstractModelInferenceWrapper,
+    )
+    from megatron.core.inference.text_generation_controllers.text_generation_controller import (
+        TextGenerationController,
+    )
 
 logger = logging.getLogger(__name__)
 logger.setLevel(logging.INFO)
@@ -81,12 +90,30 @@ class RequestEntry:
 class RequestIntakeMixin:
     """Request admission and prefill scheduling for `DynamicInferenceEngine`."""
 
+    controller: "TextGenerationController"
+
+    # Only install on the engine rank producing rollout data. The callback must
+    # not retain the request or its device tensors, or modify the reply.
+    vision_feature_sink: Optional[
+        Callable[["AbstractModelInferenceWrapper", DynamicVLMInferenceRequest], None]
+    ] = None
+
     def _finalize_request(self, request_entry: RequestEntry) -> DynamicInferenceRequest:
         """Record the end of a request whose status is terminal and merge its record."""
         request = request_entry.record[-1]
         if request.status == Status.COMPLETED:
             request.add_event_finish()
             self.finished_request_count += 1
+            # merge() intentionally keeps only encoder inputs. A colocated
+            # learner may also reuse the projection, including on a cache hit.
+            if (
+                self.vision_feature_sink is not None
+                and isinstance(request, DynamicVLMInferenceRequest)
+                and len(request_entry.record.requests) == 1
+                and not getattr(self, "allow_stale_multimodal_embeddings", False)
+                and not getattr(request.sampling_params, "streaming", False)
+            ):
+                self.vision_feature_sink(self.controller.inference_wrapped_model, request)
         else:
             assert (
                 request.status == Status.FAILED

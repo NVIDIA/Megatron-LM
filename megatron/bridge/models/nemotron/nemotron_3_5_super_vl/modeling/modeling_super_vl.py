@@ -31,7 +31,7 @@ is not the canonical model selected by AutoBridge.
 
 import logging
 from collections import namedtuple
-from typing import Optional
+from typing import TYPE_CHECKING, Optional
 
 import torch
 
@@ -53,6 +53,9 @@ from megatron.core.process_groups_config import ProcessGroupCollection
 from megatron.core.transformer import MegatronModule
 from megatron.core.transformer.spec_utils import ModuleSpec
 from megatron.core.transformer.transformer_config import TransformerConfig
+
+if TYPE_CHECKING:
+    from .vision_cache import FrozenVisionCache
 
 
 def _ignore_transformer_engine_extra_state(
@@ -777,6 +780,7 @@ class Nemotron35SuperVLModel(MegatronModule):
         loss_mask: Optional[torch.Tensor],
         padding_mask: Optional[torch.Tensor],
         packed_seq_params: Optional[PackedSeqParams],
+        index: Optional[torch.Tensor] = None,
     ) -> tuple[
         Optional[torch.Tensor],
         Optional[torch.Tensor],
@@ -826,9 +830,10 @@ class Nemotron35SuperVLModel(MegatronModule):
                 )
 
         device = next(tensor.device for tensor, _ in sequence_tensors if tensor is not None)
-        index = self._context_parallel_index(
-            packed_seq_params=packed_seq_params, total_tokens=total_tokens, device=device
-        )
+        if index is None:
+            index = self._context_parallel_index(
+                packed_seq_params=packed_seq_params, total_tokens=total_tokens, device=device
+            )
         if index is None:
             return (
                 input_ids,
@@ -883,10 +888,14 @@ class Nemotron35SuperVLModel(MegatronModule):
         sound_length: Optional[torch.Tensor] = None,
         *,
         media_token_validity_mask: torch.Tensor | None = None,
+        frozen_vision_cache: Optional["FrozenVisionCache"] = None,
         inference_params=None,
         **kwargs,
     ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
         """Insert media into the expanded sequence, shard for CP, then call NemotronH.
+
+        Pass a frozen_vision_cache on all CP ranks to reuse this rollout's
+        projections. Raw inputs are still required for a collective fallback.
 
         Returns:
             Model output, or ``(output, local_loss_mask)`` when this model
@@ -902,22 +911,12 @@ class Nemotron35SuperVLModel(MegatronModule):
             has_sound_inputs = sound_clips[0, 0].item() != 0
 
         lm_input_ids = input_ids
+        replay = None
+        cp_index = None
         combined_embeddings = None
         if self.pre_process:
             if input_ids is None:
                 raise ValueError("The first Nemotron Omni pipeline stage requires input_ids.")
-            if images is not None and images.numel() > 0:
-                image_embeddings = self._encode_images(
-                    images, imgs_sizes, vision_packed_seq_params, num_frames
-                )
-            else:
-                image_embeddings = None
-
-            if has_sound_inputs:
-                sound_embeddings = self._encode_sound(sound_clips, sound_length)
-            else:
-                sound_embeddings = None
-
             # An explicit mask from the caller wins: padding and attention masks
             # answer "is this a real token", which is a different question from
             # "is this a media anchor".  They coincide only while every media
@@ -952,21 +951,51 @@ class Nemotron35SuperVLModel(MegatronModule):
             image_anchor_mask = input_ids == self.image_token_index
             if media_token_validity_mask is not None:
                 image_anchor_mask &= media_token_validity_mask.bool()
+            if frozen_vision_cache is not None:
+                cp_index = self._context_parallel_index(
+                    packed_seq_params=packed_seq_params,
+                    total_tokens=input_ids.size(1),
+                    device=input_ids.device,
+                )
+                replay = frozen_vision_cache.lookup(
+                    self,
+                    images if not has_sound_inputs and vision_packed_seq_params is None else None,
+                    imgs_sizes,
+                    num_frames,
+                    image_anchor_mask,
+                    cp_index,
+                )
+
+            if replay is None and images is not None and images.numel() > 0:
+                image_embeddings = self._encode_images(
+                    images, imgs_sizes, vision_packed_seq_params, num_frames
+                )
+            else:
+                image_embeddings = None
+
+            if has_sound_inputs:
+                sound_embeddings = self._encode_sound(sound_clips, sound_length)
+            else:
+                sound_embeddings = None
+
             input_ids_text = input_ids.masked_fill(image_anchor_mask, 0)
             combined_embeddings = self.language_model.embedding(
                 input_ids=input_ids_text, position_ids=position_ids
             )
 
-            if image_embeddings is None:
-                image_embeddings = combined_embeddings.new_empty((0, combined_embeddings.shape[-1]))
+            if replay is None:
+                if image_embeddings is None:
+                    image_embeddings = combined_embeddings.new_empty(
+                        (0, combined_embeddings.shape[-1])
+                    )
 
-            combined_embeddings = self._merge_projected_media(
-                combined_embeddings,
-                input_ids,
-                image_embeddings,
-                self.image_token_index,
-                media_token_validity_mask,
-            )
+                combined_embeddings = self._merge_projected_media(
+                    combined_embeddings,
+                    input_ids,
+                    image_embeddings,
+                    self.image_token_index,
+                    media_token_validity_mask,
+                )
 
             # ``sound_token_index`` is an ordinary vocabulary id.  In an
             # image-only/text-only batch it may therefore occur in generated
@@ -1006,7 +1035,19 @@ class Nemotron35SuperVLModel(MegatronModule):
             loss_mask=loss_mask,
             padding_mask=padding_mask,
             packed_seq_params=packed_seq_params,
+            index=cp_index,
         )
+
+        if replay is not None:
+            # The cache supplied only the rows owned by this rank, in CP order.
+            local_mask = (
+                self._select_sequence(media_token_validity_mask, cp_index, dim=1)
+                if cp_index is not None
+                else media_token_validity_mask
+            )
+            combined_embeddings = self._merge_projected_media(
+                combined_embeddings, lm_input_ids, replay, self.image_token_index, local_mask
+            )
 
         language_packed_seq_params = packed_seq_params
         if (
