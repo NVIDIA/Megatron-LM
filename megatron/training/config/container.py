@@ -1014,7 +1014,7 @@ class PretrainConfigContainer(ConfigContainerBase):
                 if self.ddp.average_in_collective:
                     raise ValueError("SFT with CP > 1 requires ddp.average_in_collective=False.")
             tp = transformer.tensor_model_parallel_size if transformer.sequence_parallel else 1
-            pool = self.get_data_parallel_size() if transformer.dynamic_context_parallel else 1
+            pool = self.get_batch_parallel_size() if transformer.dynamic_context_parallel else 1
             alignment = math.lcm(2 * cp * pool if cp * pool > 1 else 1, cp * pool * tp)
             dataset.validate_alignment(alignment)
             if not self.data.yields_unpacked_samples() and width % alignment:
@@ -1212,7 +1212,8 @@ class PretrainConfigContainer(ConfigContainerBase):
         if dataset is not None and not isinstance(dataset, CustomDatasetConfig):
             # The world size is known here: data_parallel_size gets the agreement check the other
             # fields got at validation, before anything is written.
-            data_parallel_size = self.get_data_parallel_size()
+            # GTP batch peers own distinct samples and participate in runtime CP.
+            data_parallel_size = self.get_batch_parallel_size()
             if self.data.is_sft() and transformer.dynamic_context_parallel:
                 # SFT pads each document to DP*CP alignment, then truncates to the pack
                 # width. That final width must preserve the same alignment.
@@ -1389,7 +1390,7 @@ class PretrainConfigContainer(ConfigContainerBase):
             # Dataset implementations own how the run's CP/SP alignment is applied.
             cp = transformer.context_parallel_size
             tp = transformer.tensor_model_parallel_size if transformer.sequence_parallel else 1
-            pool = self.get_data_parallel_size() if transformer.dynamic_context_parallel else 1
+            pool = self.get_batch_parallel_size() if transformer.dynamic_context_parallel else 1
             alignment = math.lcm(2 * cp * pool if cp * pool > 1 else 1, cp * pool * tp)
             dataset.finalize_alignment(alignment)
         elif dataset is not None:
