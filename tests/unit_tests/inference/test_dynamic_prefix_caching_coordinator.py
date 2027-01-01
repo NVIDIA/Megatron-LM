@@ -1375,6 +1375,23 @@ class TestPrefixCacheTTL:
         # rank_0's claim has aged out, so this falls back to load balancing.
         assert coordinator.get_best_data_parallel_rank(hashes) == rank_1
 
+    @pytest.mark.parametrize("hashes, media", [([11, 22], None), ([], ("image",))])
+    def test_first_route_after_idle_ignores_expired_affinity(self, monkeypatch, hashes, media):
+        """The first lookup after an idle period must not refresh a stale assignment."""
+        coordinator = self._coord(ttl=300.0)
+        busy, idle = coordinator._identities_list
+        coordinator._pending_counts[:] = [2, 0]
+        monkeypatch.setattr(time, "monotonic", lambda: 1000.0)
+        if media:
+            coordinator._update_media_affinity(media, busy)
+        else:
+            coordinator._update_rank_hashes(busy, hashes)
+
+        monkeypatch.setattr(time, "monotonic", lambda: 1300.0)
+        assert coordinator.get_best_data_parallel_rank(hashes, media) == busy
+        monkeypatch.setattr(time, "monotonic", lambda: 1301.0)
+        assert coordinator.get_best_data_parallel_rank(hashes, media) == idle
+
     def test_expiry_survives_an_engine_being_removed(self, monkeypatch):
         """Removing an engine renumbers ranks; queued expiry must not follow stale indices.
 

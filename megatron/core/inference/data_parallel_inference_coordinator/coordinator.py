@@ -611,10 +611,14 @@ class DataParallelInferenceCoordinator:
         if not use_prefix_affinity and not use_media_affinity:
             return None
 
+        # Scoring precedes the assignment update. After an idle period, a stale
+        # hit could otherwise win the request and renew its own timestamp.
+        now = time.monotonic()
         # Compute text affinity.
         n_ranks = len(identities)
         prefix_blocks = np.zeros(n_ranks, dtype=np.float64)
         if use_prefix_affinity:
+            self._expire_rank_hashes(now)
             prefix_blocks = self._prefix_depth_vector(request_hashes)
             if identities is not self._identities_list:
                 prefix_blocks = prefix_blocks[
@@ -624,6 +628,7 @@ class DataParallelInferenceCoordinator:
         # Compute multimodal affinity.
         media_hit = np.zeros(n_ranks, dtype=np.float64)
         if use_media_affinity:
+            self._expire_media_affinity(now)
             # Lookup engine ranks that have affinity with the keychain.
             media_identities = self._media_cache_affinity.get(media_hash_keychain, {})
             for media_identity in media_identities:
@@ -661,9 +666,6 @@ class DataParallelInferenceCoordinator:
         for h in request_hashes:
             self._hash_table.setdefault(h, {})[rank_idx] = now
             self._hash_expiry.append((now, h))
-        # Swept here rather than on a timer: the coordinator is a single event
-        # loop with nothing else to run it, and expiry only needs to keep pace
-        # with the traffic that grows the table.
         self._expire_rank_hashes(now)
 
     def _expire_rank_hashes(self, now):

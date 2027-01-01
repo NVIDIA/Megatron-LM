@@ -770,8 +770,8 @@ class InferenceConfig:
     """How long the coordinator assumes an engine still holds routed prefix blocks or media.
 
     The coordinator sees cacheable work being routed but never sees evictions, so its view only
-    gets staler. It prunes stale prefix-block entries on prefix updates and stale media-engine
-    assignments on media updates.
+    gets staler. It prunes expired prefix and media assignments before scoring the
+    corresponding affinity and when recording new assignments.
     """
 
     media_cache_coordinator_policy: MediaCacheCoordinatorPolicy = (
