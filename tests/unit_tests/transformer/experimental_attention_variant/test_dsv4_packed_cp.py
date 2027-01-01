@@ -431,10 +431,13 @@ def test_packed_cp_matches_full_attention_and_gradients(
 
 
 @pytest.mark.single_rank
+@pytest.mark.parametrize("padded", [False, True])
 @pytest.mark.parametrize("rotate", [False, True])
 @pytest.mark.parametrize("deterministic", [False, True])
 @pytest.mark.parametrize("with_indexer", [False, True])
-def test_packed_output_rope_backward_contract(monkeypatch, rotate, deterministic, with_indexer):
+def test_packed_output_rope_backward_contract(
+    monkeypatch, rotate, deterministic, with_indexer, padded
+):
     """Packed autograd restores backend inputs without changing the saved output or dO."""
     from megatron.core.transformer.experimental_attention_variant.csa_utils import (
         packed_sparse_attention as packed_attention,
@@ -445,11 +448,15 @@ def test_packed_output_rope_backward_contract(monkeypatch, rotate, deterministic
     sink = torch.zeros(2, requires_grad=True)
     indices = torch.zeros(4, 1, dtype=torch.int32)
     signs = torch.tensor([1.0, 1.0, -1.0, -1.0])
-    rope = (
-        SimpleNamespace(apply_=lambda x: x.mul_(signs), undo=lambda x, out: out.copy_(x * signs))
-        if rotate
-        else None
-    )
+    padding = torch.tensor([False, True, False, True]) if padded else None
+
+    def undo(x, out, padding_mask=None):
+        out.copy_(x * signs)
+        if padding_mask is not None:
+            out[padding_mask] = 0
+        return out
+
+    rope = SimpleNamespace(apply_=lambda x: x.mul_(signs), undo=undo) if rotate else None
     monkeypatch.setattr(packed_attention, "get_flash_mla_topk_alignment", lambda: 1)
     monkeypatch.setattr(packed_attention, "_ensure_dsa_namespace", lambda: None)
     monkeypatch.setattr(
@@ -512,7 +519,7 @@ def test_packed_output_rope_backward_contract(monkeypatch, rotate, deterministic
             1,
             4,
             (None, None, None),
-            None,
+            padding,
             k_indexer,
             kv[3:],
             SimpleNamespace(size=lambda: 1),
@@ -525,7 +532,7 @@ def test_packed_output_rope_backward_contract(monkeypatch, rotate, deterministic
         )
         attention_func = packed_attention.FusedCSAIndexerSparseAttnFromTopkFunc
     else:
-        args = (query, kv, sink, indices, None, 1.0, 0, None, None)
+        args = (query, kv, sink, indices, None, 1.0, 0, None, padding)
         attention_func = packed_attention.CSASparseAttnFunc
     if rotate or deterministic:
         args += (rope,)
@@ -536,6 +543,8 @@ def test_packed_output_rope_backward_contract(monkeypatch, rotate, deterministic
     upstream = torch.ones(1, 1, 4).expand_as(output)
     output.backward(upstream)
     expected = torch.ones_like(query) * (signs if rotate else 1)
+    if padded:
+        expected[padding] = 0
     torch.testing.assert_close(seen[0], expected)
     torch.testing.assert_close(query.grad, expected * 2)
     torch.testing.assert_close(output, saved)
