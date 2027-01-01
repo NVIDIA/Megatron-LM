@@ -22,10 +22,10 @@ from megatron.core.distributed.fsdp.src.megatron_fsdp.experimental import (
     GradientFinalizationMode,
     Placements,
     RuntimePolicy,
+    SharedWeightBuffer,
     fully_shard,
     fully_shard_context,
     fully_shard_optimizer,
-    share_weight_buffer,
 )
 from megatron.core.distributed.fsdp.src.megatron_fsdp.experimental.placement import RowAtomic
 from megatron.core.distributed.fsdp.src.megatron_fsdp.mixed_precision import MixedPrecisionPolicy
@@ -81,26 +81,29 @@ def _mb(num_bytes: int) -> str:
     return f"{num_bytes / 1024**2:.2f} MB"
 
 
+@torch.no_grad()
 def test_shared_gather_address(distributed_setup):
     """Resharding keeps one address, but every gather must refresh its contents."""
     if distributed_setup.world_size < 2:
         pytest.skip("Gathering requires at least two ranks.")
     device = distributed_setup.device
     mesh = init_device_mesh(device.type, (distributed_setup.world_size,))
-    a, b = [nn.Linear(8, 8, bias=False, device=device) for _ in range(2)]
+    x = torch.eye(8, device=device, dtype=torch.bfloat16)
+    a, b = [nn.Linear(8, 8, bias=False, device=device, dtype=x.dtype) for _ in range(2)]
     first, second = nn.init.ones_(a.weight), nn.init.zeros_(b.weight)
     with fully_shard_context(FsdpContext(device=device)):
         fully_shard(a, mesh, _default_placements())
         fully_shard(b, mesh, _default_placements())
 
-    x = torch.eye(8, device=device)
-    with torch.no_grad(), share_weight_buffer([a, b]):
-        torch.testing.assert_close(a(x), torch.ones_like(x))
-        address = first.data_ptr()
-        torch.testing.assert_close(b(x), torch.zeros_like(x))
-        assert second.data_ptr() == address != 0
-        torch.testing.assert_close(a(x), torch.ones_like(x))
-        assert first.data_ptr() == address
+    buffer = SharedWeightBuffer([a, b])
+    torch.testing.assert_close(a(x), torch.ones_like(x))
+    address = first.data_ptr()
+    torch.testing.assert_close(b(x), torch.zeros_like(x))
+    assert second.data_ptr() == address != 0
+    torch.testing.assert_close(a(x), torch.ones_like(x))
+    assert first.data_ptr() == address
+    buffer.close()
+    torch.testing.assert_close(b(x), torch.zeros_like(x))
     assert first.untyped_storage().nbytes() == second.untyped_storage().nbytes() == 0
 
 
