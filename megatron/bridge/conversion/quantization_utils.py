@@ -363,6 +363,13 @@ _FP4_E2M1_TABLE_VALUES = [
 ]
 
 
+def _fp4_e2m1_byte_pairs(dtype: torch.dtype, device: torch.device) -> torch.Tensor:
+    """Map each byte to its two E2M1 values, low nibble first."""
+    lut = torch.tensor(_FP4_E2M1_TABLE_VALUES, dtype=dtype, device=device)
+    codes = torch.arange(256, device=device)
+    return torch.stack((lut[codes & 0x0F], lut[codes >> 4]), dim=-1)
+
+
 def dequantize_mxfp4(
     blocks: torch.Tensor,
     scales: torch.Tensor,
@@ -385,9 +392,7 @@ def dequantize_mxfp4(
         Dequantized tensor with shape ``(*prefix, groups * bytes_per_group * 2)``.
     """
     assert blocks.shape[:-1] == scales.shape, f"{blocks.shape=} does not match {scales.shape=}"
-    lut = torch.tensor(_FP4_E2M1_TABLE_VALUES, dtype=dtype, device=blocks.device)
-    codes = torch.arange(256, device=blocks.device)
-    pairs = torch.stack((lut[codes & 0x0F], lut[codes >> 4]), dim=-1)
+    pairs = _fp4_e2m1_byte_pairs(dtype, blocks.device)
 
     *prefix_shape, G, B = blocks.shape
     rows_total = math.prod(prefix_shape) * G
@@ -418,12 +423,9 @@ def dequantize_mxfp4_e2m1_packed(
     ``scale`` is expected to be one scale per row and per K tile. ``uint8``
     E8M0 tensors use exponent bias 127 and are decoded to powers of two.
     """
-    w_u8 = weight_packed.view(torch.uint8)
-    lo = (w_u8 & 0xF).to(torch.int64)
-    hi = (w_u8 >> 4).to(torch.int64)
-
-    table = torch.tensor(_FP4_E2M1_TABLE_VALUES, dtype=torch.float32, device=weight_packed.device)
-    logical = torch.stack([table[lo], table[hi]], dim=-1).reshape(weight_packed.shape[0], -1)
+    pairs = _fp4_e2m1_byte_pairs(torch.float32, weight_packed.device)
+    packed = weight_packed.view(torch.uint8).reshape(-1)
+    logical = pairs.index_select(0, packed.int()).view(weight_packed.shape[0], -1)
 
     if scale.dtype == torch.uint8:
         scale_f32 = torch.ldexp(
@@ -441,9 +443,8 @@ def dequantize_mxfp4_e2m1_packed(
             f"weight={tuple(weight_packed.shape)} logical={tuple(logical.shape)} scale={tuple(scale.shape)}"
         )
     block_size = logical.shape[1] // scale_f32.shape[1]
-    scale_exp = scale_f32.repeat_interleave(block_size, dim=1)
-
-    return (logical * scale_exp).to(dtype)
+    logical.view(*scale_f32.shape, block_size).mul_(scale_f32.unsqueeze(-1))
+    return logical.to(dtype)
 
 
 def is_mxfp4_e2m1_scale_geometry(
