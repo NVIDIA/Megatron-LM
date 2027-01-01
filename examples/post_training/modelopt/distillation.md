@@ -128,7 +128,10 @@ TE key mapping); it does not duplicate checkpoint locations. The teacher's own c
 `DistillationConfig`. Inference containers have no distillation section.
 
 Post-training CLI entry points use `modelopt_inference_config_from_args(args)`
-once, before runtime initialization. After tokenizer setup,
+once, before runtime initialization. When the `--load` checkpoint holds a saved
+`run_config.yaml`, it keeps that model architecture and takes the parallel layout,
+sequence length, and initialization from the launch; otherwise the command line
+defines the model. After tokenizer setup,
 `resolve_tokenizer_vocab_size(cfg)` finalizes the same
 model config. Call `build_inference_models(cfg)` to construct it without DDP.
 CPU export passes `device="cpu"`; conversion disables the precision wrapper with

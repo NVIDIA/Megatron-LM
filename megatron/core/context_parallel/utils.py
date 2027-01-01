@@ -10,7 +10,13 @@ import torch
 
 from megatron.core.packed_seq_params import PackedSeqParams
 
-from .layout import CPLayout, THDCPLayoutPlan, _build_thd_zigzag_metadata, build_thd_cp_layout_plan
+from .layout import (
+    CPLayout,
+    THDCPLayoutPlan,
+    _build_thd_zigzag_metadata,
+    build_packed_cp_source_indices,
+    build_thd_cp_layout_plan,
+)
 from .module import attach_cp_layout_views
 
 
@@ -32,6 +38,11 @@ class ContextParallelBatch:
     # CP-rank-major indices into the producer's unsharded packed input; -1 denotes padding.
     # IO consumers reuse the producer's mapping rather than infer a second partition policy.
     source_token_indices: dict[CPLayout, torch.Tensor] | None = None
+    # Original physical packed boundaries before any layout-specific CP/SP padding.
+    # These describe the coordinate system of source_token_indices, not its target views.
+    source_cu_seqlens: torch.Tensor | None = None
+    # Host-known original physical count; reuse producer metadata without another device read.
+    source_token_count: int | None = None
 
     def __post_init__(self) -> None:
         """Attach concrete layouts without mutating caller-owned packed metadata."""
@@ -280,6 +291,12 @@ def get_batches_on_this_cp_rank(
         batch = dict(batch)
         cp_group = _resolve_dynamic_cp_group_for_batch(batch, dynamic_cp_group_func)
 
+    source_cu_seqlens = batch.get("cu_seqlens_padded")
+    if source_cu_seqlens is None:
+        source_cu_seqlens = batch.get("cu_seqlens")
+    if source_cu_seqlens is not None:
+        source_cu_seqlens = source_cu_seqlens.squeeze(0)
+
     requested_layouts = set(additional_layouts)
     requested_layouts.add(boundary_layout)
     cp_size = 1 if cp_group is None else torch.distributed.get_world_size(cp_group)
@@ -343,15 +360,21 @@ def get_batches_on_this_cp_rank(
             )
         source_indices = {"zigzag": zigzag_metadata.rank_order_indices.view(cp_size, -1)}
         if "contiguous" in requested_layouts:
-            source_indices["contiguous"] = torch.arange(
-                zigzag_metadata.source_token_count, device=cu_seqlens.device
-            ).view(cp_size, -1)
+            source_indices["contiguous"] = build_packed_cp_source_indices(
+                cu_seqlens,
+                cu_seqlens_padded,
+                cp_size=cp_size,
+                layout="contiguous",
+                source_token_count=zigzag_metadata.source_token_count,
+            )
         return ContextParallelBatch(
             boundary_layout=boundary_layout,
             batches_by_layout=batches_by_layout,
             packed_seq_params_by_layout=packed_seq_params_by_layout,
             thd_plan=thd_plan,
             source_token_indices=source_indices,
+            source_cu_seqlens=source_cu_seqlens,
+            source_token_count=zigzag_metadata.source_token_count,
         )
 
     has_sequence_data = any(
@@ -396,13 +419,27 @@ def get_batches_on_this_cp_rank(
     }
 
     source_indices = None
+    source_token_count = None
     if batch.get("cu_seqlens") is not None:
-        params = packed_seq_params_by_layout[boundary_layout]
-        indices = torch.arange(params.total_tokens, device=batch["cu_seqlens"].device)
-        source_indices = {layout: indices.view(cp_size, -1) for layout in requested_layouts}
+        cu_seqlens = batch["cu_seqlens"].squeeze(0)
+        cu_seqlens_padded = batch.get("cu_seqlens_padded")
+        if cu_seqlens_padded is not None:
+            cu_seqlens_padded = cu_seqlens_padded.squeeze(0)
+        # Without a zigzag CP view, all requested layouts preserve physical order.
+        source_token_count = packed_seq_params_by_layout[boundary_layout].total_tokens
+        indices = build_packed_cp_source_indices(
+            cu_seqlens,
+            cu_seqlens_padded,
+            cp_size=cp_size,
+            layout="contiguous",
+            source_token_count=source_token_count,
+        )
+        source_indices = {layout: indices for layout in requested_layouts}
     return ContextParallelBatch(
         boundary_layout=boundary_layout,
         batches_by_layout=batches_by_layout,
         packed_seq_params_by_layout=packed_seq_params_by_layout,
         source_token_indices=source_indices,
+        source_cu_seqlens=source_cu_seqlens,
+        source_token_count=source_token_count,
     )

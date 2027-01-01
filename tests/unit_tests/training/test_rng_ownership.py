@@ -285,7 +285,7 @@ def test_checkpoint_policy_retains_current_run_precedence(
 
 
 def test_cached_logits_identity_uses_dataset_seed_not_legacy_args(monkeypatch, run_config):
-    from megatron.training.distillation import utils
+    from megatron.training.distillation.legacy import utils
 
     monkeypatch.setattr(global_vars, "_GLOBAL_ARGS", None)
     run_config.train.train_samples = 16

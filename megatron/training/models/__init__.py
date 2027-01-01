@@ -17,6 +17,28 @@ from megatron.training.models.transforms import ModelTransformConfig
 MambaModelConfig = HybridModelConfig
 MambaModelBuilder = HybridModelBuilder
 
+_MULTIMODAL_MODEL_ATTRS = ("freeze_vision_model", "vision_config", "vision", "image_token_index")
+
+
+def is_text_model_config(model_config: object) -> bool:
+    """Return whether ``model_config`` is a text-only GPT or Hybrid model config.
+
+    Accepts stock ``GPTModelConfig`` / ``HybridModelConfig`` and text Bridge subclasses
+    (e.g. ``BridgeGPTModelConfig``, ``BridgeHybridModelConfig``,
+    ``Qwen35HybridModelConfig``) while rejecting multimodal / VLM subclasses that declare
+    vision fields on the model or transformer config.
+    """
+    if not isinstance(model_config, (GPTModelConfig, HybridModelConfig)):
+        return False
+    transformer = getattr(model_config, "transformer", None)
+    return not any(
+        hasattr(owner, attr)
+        for owner in (model_config, transformer)
+        if owner is not None
+        for attr in _MULTIMODAL_MODEL_ATTRS
+    )
+
+
 __all__ = [
     "DistillationConfig",
     "ModelTransformConfig",
@@ -36,4 +58,5 @@ __all__ = [
     "MambaModelBuilder",
     "GPTModelConfig",
     "GPTModelBuilder",
+    "is_text_model_config",
 ]

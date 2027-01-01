@@ -12,7 +12,7 @@ from megatron.training.config import DataConfig
 from megatron.training.config.dataset_config import dataset_type_from_family
 from megatron.training.datasets.sft_dataset import MockSFTDataset
 from megatron.training.datasets.varlen_dataset import MockVarlenDataset
-from megatron.training.distillation import utils as distillation_utils
+from megatron.training.distillation.legacy import utils as distillation_utils
 
 BOOLS = dict(reset_position_ids=False, reset_attention_mask=False, eod_mask_loss=False)
 

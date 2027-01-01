@@ -9,15 +9,17 @@ from types import SimpleNamespace
 import pytest
 import torch
 
+from megatron.core.datasets.gpt_dataset import GPTDatasetConfig
 from megatron.training.config import DataConfig, TrainingConfig
-from megatron.training.distillation import cached_logits_loss
-from megatron.training.distillation import utils as distillation_utils
-from megatron.training.distillation.cached_logits_loss import (
+from megatron.training.datasets.sft_dataset import MockSFTDataset
+from megatron.training.distillation.legacy import cached_logits_loss
+from megatron.training.distillation.legacy import utils as distillation_utils
+from megatron.training.distillation.legacy.cached_logits_loss import (
     CachedLogitsKDLoss,
     LossFuncCallable,
     make_teacher_tar_dataset,
 )
-from megatron.training.distillation.utils import (
+from megatron.training.distillation.legacy.utils import (
     LOGPROBS_TAR_MEMBER_SUFFIX,
     META_TAR_MEMBER,
     LogprobsReshardPlan,
@@ -26,6 +28,62 @@ from megatron.training.distillation.utils import (
 )
 
 zstandard = pytest.importorskip("zstandard")
+
+
+def test_old_flattened_sft_payload_reshards_original_sample_columns(tmp_path, monkeypatch):
+    dataset_cfg = GPTDatasetConfig(
+        sequence_length=8,
+        random_seed=1,
+        reset_position_ids=False,
+        reset_attention_mask=False,
+        eod_mask_loss=False,
+    )
+    cfg = SimpleNamespace(
+        data=DataConfig(dataset=dataset_cfg, dataset_type=MockSFTDataset),
+        train=SimpleNamespace(micro_batch_size=1, global_batch_size=4),
+    )
+    monkeypatch.setattr(cached_logits_loss, "get_run_config", lambda: cfg)
+    monkeypatch.setattr(distillation_utils, "get_run_config", lambda: cfg)
+    # Two historical flattened MBS=2 microbatches, concatenated by the old writer.
+    full = torch.arange(32).reshape(8, 4, 1)
+    old = torch.stack(
+        (full[:, :2].transpose(0, 1).reshape(16), full[:, 2:].transpose(0, 1).reshape(16)), dim=1
+    ).unsqueeze(-1)
+    low, high = v2_pack_indices(old)
+    _write_tar(
+        tmp_path / "dp0__0-4.tar",
+        {
+            "saver": {
+                "format_version": 2,
+                "mbs_save": 2,
+                "dp_size_save": 1,
+                "gbs_save": 4,
+                "cp_size_save": 2,
+            }
+        },
+        {
+            f"0-4{LOGPROBS_TAR_MEMBER_SUFFIX}": _torch_save_bytes(
+                {
+                    "format_version": 2,
+                    "values": old.float(),
+                    "indices_low": low,
+                    "bit_17": high,
+                    "cu_seqlens_padded": torch.tensor([[0, 4, 8]] * 4),
+                }
+            )
+        },
+    )
+    for rank in range(2):
+        reader = make_teacher_tar_dataset(
+            str(tmp_path), 0, 1, rank, 2, ignore_hash=True, execution_cp_size=2
+        )
+        _, values, indices = list(reader)[0]
+        for microbatch, (value, index) in enumerate(zip(values, indices)):
+            expected = full[:, microbatch * 2 + rank : microbatch * 2 + rank + 1]
+            assert torch.equal(index, expected)
+            assert torch.equal(value, expected.float())
+    with pytest.raises(ValueError, match="not supported for packed"):
+        make_teacher_tar_dataset(str(tmp_path), 0, 1, 0, 2, ignore_hash=True, execution_cp_size=4)
 
 
 def _torch_save_bytes(payload) -> bytes:

@@ -1,7 +1,7 @@
 # Copyright (c) 2026, NVIDIA CORPORATION. All rights reserved.
 
 from dataclasses import dataclass
-from typing import Literal
+from typing import Any, Literal
 
 
 @dataclass(kw_only=True)
@@ -34,12 +34,20 @@ class ModelTransformConfig:
     """Offline speculative decoding: the base model's layer count. The model is built with
     ``num_layers=0``, and ModelOpt reads this from the built ``TransformerConfig``."""
 
-    def validate(self, transformer_impl: str | None = None) -> None:
+    def validate(self, transformer_or_impl: Any = None) -> None:
         """Validate transformation settings before allocating models or loading checkpoints.
 
         Args:
-            transformer_impl: The model's ``TransformerConfig.transformer_impl``, if known.
+            transformer_or_impl: The model's ``TransformerConfig``, or its ``transformer_impl``
+                string when validating only the implementation backend.
         """
+        if isinstance(transformer_or_impl, str) or transformer_or_impl is None:
+            transformer_impl = transformer_or_impl
+            pp_size, vp_size = 1, None
+        else:
+            transformer_impl = getattr(transformer_or_impl, "transformer_impl", None)
+            pp_size = getattr(transformer_or_impl, "pipeline_model_parallel_size", 1)
+            vp_size = getattr(transformer_or_impl, "virtual_pipeline_model_parallel_size", None)
         if self.qad_train_target not in (None, "mtp", "base", "both"):
             raise ValueError(f"Unsupported qad_train_target: {self.qad_train_target}")
         if self.real_quant_cfg not in ("None", "fp8_real_quant", "fp8_blockwise_real_quant"):
@@ -48,4 +56,8 @@ class ModelTransformConfig:
             raise ValueError(
                 "ModelOpt transformations require the ModelOpt layer spec and cannot be "
                 "combined with transformer_impl='inference_optimized'."
+            )
+        if pp_size > 1 and vp_size is not None:
+            raise ValueError(
+                "ModelOpt integration does not currently support virtual pipeline parallel."
             )

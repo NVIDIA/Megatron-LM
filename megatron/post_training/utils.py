@@ -21,6 +21,43 @@ def is_distillation_model(model) -> bool:
     return isinstance(unwrapped, DistillationModel)
 
 
+def has_modelopt_checkpoint(checkpoint) -> bool:
+    """Return whether ``checkpoint`` resolves to a checkpoint containing ModelOpt state."""
+    if checkpoint is None or (checkpoint.load is None and checkpoint.pretrained_checkpoint is None):
+        return False
+    try:
+        from megatron.post_training.checkpointing import has_modelopt_state
+    except ImportError:
+        return False
+    from megatron.training import print_rank_0
+    from megatron.training.checkpointing import resolve_checkpoint_load_dir
+
+    load_dir, _ = resolve_checkpoint_load_dir(checkpoint)
+    if load_dir is not None and has_modelopt_state(load_dir, checkpoint=checkpoint):
+        print_rank_0("ModelOpt checkpoint detected")
+        return True
+    return False
+
+
+def ensure_modelopt_transformations(model_config, checkpoint) -> bool:
+    """Populate default ``ModelTransformConfig`` when loading a ModelOpt checkpoint.
+
+    Ensures ``api.pretrain()`` / ``run_recipe.py`` match ``pretrain_gpt.py`` /
+    ``pretrain_hybrid.py`` checkpoint auto-detection when ``model_config.transformations``
+    is left ``None``.
+    """
+    if not hasattr(model_config, "transformations") or model_config.transformations is not None:
+        return False
+    if not getattr(model_config, "restore_modelopt_state", False) and not has_modelopt_checkpoint(
+        checkpoint
+    ):
+        return False
+    from megatron.training.models.transforms import ModelTransformConfig
+
+    model_config.transformations = ModelTransformConfig()
+    return True
+
+
 def should_use_modelopt_config(args, checkpoint=None) -> bool:
     """Return whether CLI inputs require the ModelOpt-aware model configuration.
 
@@ -28,22 +65,15 @@ def should_use_modelopt_config(args, checkpoint=None) -> bool:
     state, or for distillation. ``checkpoint`` is the registered section at runtime; before
     registration it is translated from the CLI arguments.
     """
-    from megatron.post_training.checkpointing import has_modelopt_state
-    from megatron.training import print_rank_0
     from megatron.training.argument_utils import checkpoint_config_from_args
-    from megatron.training.checkpointing import resolve_checkpoint_load_dir
 
     if getattr(args, "modelopt_enabled", False):
         return True
-    if checkpoint is None:
-        checkpoint = checkpoint_config_from_args(args)
-    load_dir, _ = resolve_checkpoint_load_dir(checkpoint)
-    if load_dir is not None and has_modelopt_state(load_dir, checkpoint=checkpoint):
-        print_rank_0("ModelOpt checkpoint detected")
-        return True
     if getattr(args, "export_kd_teacher_load", None) is not None:
         return True
-    return False
+    if checkpoint is None:
+        checkpoint = checkpoint_config_from_args(args)
+    return has_modelopt_checkpoint(checkpoint)
 
 
 def modelopt_version_higher_than(target_version: str):

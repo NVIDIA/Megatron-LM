@@ -9,9 +9,13 @@ import torch
 
 import megatron.core.context_parallel.module as cp_module
 import megatron.core.models.hybrid.hybrid_block as hybrid_block_module
-from megatron.core.context_parallel import get_batches_on_this_cp_rank
+from megatron.core.context_parallel import (
+    build_packed_cp_source_indices,
+    get_batches_on_this_cp_rank,
+)
 from megatron.core.context_parallel.module import (
     finalize_packed_seq_params,
+    is_unscheduled_idm,
     prepare_module_cp_input,
 )
 from megatron.core.models.common.embeddings.rotary_pos_embedding import RotaryEmbedding
@@ -27,6 +31,26 @@ from megatron.core.transformer.transformer_layer import TransformerLayer
 
 def _group(size=2):
     return SimpleNamespace(size=lambda: size, rank=lambda: 0)
+
+
+@pytest.mark.parametrize(
+    "ordinary,scheduler,dynamic,expected",
+    [
+        (True, None, False, True),
+        (False, None, False, False),
+        (True, "dp_balanced", False, False),
+        (True, None, True, False),
+    ],
+)
+def test_unscheduled_idm_predicate(ordinary, scheduler, dynamic, expected):
+    config = SimpleNamespace(sequence_packing_scheduler=scheduler, dynamic_context_parallel=dynamic)
+    assert is_unscheduled_idm(config, ordinary) is expected
+
+
+def test_idm_cp_one_needs_no_resolved_layout():
+    cp_module.validate_idm_cp_boundary(
+        SimpleNamespace(context_parallel_size=1), ordinary_idm=True, micro_batch_size=2
+    )
 
 
 @pytest.mark.parametrize(
@@ -53,6 +77,60 @@ def test_unscheduled_idm_boundary_contract(layout, pp, mbs, graph, dynamic, erro
             cp_module.validate_idm_cp_boundary(config, ordinary_idm=True, micro_batch_size=mbs)
     else:
         cp_module.validate_idm_cp_boundary(config, ordinary_idm=True, micro_batch_size=mbs)
+
+
+@pytest.mark.parametrize("cp_size", [1, 2])
+@pytest.mark.parametrize("layout", ["contiguous", "zigzag"])
+def test_cpu_source_indices_match_packed_producer(monkeypatch, cp_size, layout):
+    monkeypatch.setattr(torch.distributed, "get_world_size", lambda group: group.size())
+    monkeypatch.setattr(torch.distributed, "get_rank", lambda group: group.rank())
+    boundaries = torch.tensor([0, 3, 8], dtype=torch.int32)
+    batch = get_batches_on_this_cp_rank(
+        {
+            "tokens": torch.arange(8).reshape(1, 8),
+            "cu_seqlens": boundaries.unsqueeze(0),
+            "max_seqlen": torch.tensor([5], dtype=torch.int32),
+        },
+        boundary_layout=layout,
+        dynamic_cp=False,
+        cp_group=_group(cp_size),
+    )
+    expected = build_packed_cp_source_indices(boundaries, cp_size=cp_size, layout=layout)
+    torch.testing.assert_close(batch.source_token_indices[layout], expected)
+    source = expected[0]
+    actual = batch.get_batch()["tokens"].reshape(-1)
+    # The producer fills new padding with zero, while source maps mark it -1.
+    torch.testing.assert_close(actual, source.clamp_min(0))
+
+
+@pytest.mark.parametrize("cp_size", [1, 2])
+def test_producer_retains_source_physical_boundaries_before_cp_sp_padding(monkeypatch, cp_size):
+    monkeypatch.setattr(torch.distributed, "get_world_size", lambda group: group.size())
+    monkeypatch.setattr(torch.distributed, "get_rank", lambda group: group.rank())
+    logical = torch.tensor([[0, 3, 8]], dtype=torch.int32)
+    physical = torch.tensor([[0, 4, 12]], dtype=torch.int32)
+    batch = get_batches_on_this_cp_rank(
+        {
+            "tokens": torch.arange(12).reshape(1, 12),
+            "cu_seqlens": logical,
+            "cu_seqlens_padded": physical,
+            "max_seqlen": torch.tensor([8], dtype=torch.int32),
+        },
+        boundary_layout="zigzag",
+        dynamic_cp=False,
+        cp_group=_group(cp_size),
+        sequence_parallel=True,
+        tp_group=_group(4),
+    )
+    torch.testing.assert_close(batch.source_cu_seqlens, physical[0])
+    assert batch.source_cu_seqlens.data_ptr() == physical.data_ptr()
+    assert batch.source_token_count == 12
+    if cp_size == 2:
+        params = batch.get_packed_seq_params()
+        torch.testing.assert_close(params.cu_seqlens_q, logical[0])
+        torch.testing.assert_close(
+            params.cu_seqlens_q_padded, torch.tensor([0, 4, 16], dtype=torch.int32)
+        )
 
 
 def _batch(monkeypatch):
