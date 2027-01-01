@@ -32,6 +32,7 @@ from megatron.bridge.models.qwen.qwen3.modeling.utils import (
     AllGatherVisionEmbeddings,
     PatchMergerSubmodules,
     collapse_thw,
+    distribute_vision_embeddings,
     ensure_requires_grad_for_cp_collective,
     get_dist_train_vision_dp_data,
     get_vision_cp_data,
@@ -192,6 +193,43 @@ def _is_packed_input_pre_sharded(
     return True
 
 
+def _get_cp_vision_chunk_counts(
+    vision_mask: torch.Tensor,
+    packed_seq_params: PackedSeqParams,
+    *,
+    cp_group: torch.distributed.ProcessGroup,
+    pre_sharded: bool,
+) -> list[int] | None:
+    """Count vision rows in segment and zigzag chunk order, or return None for other layouts."""
+    _, physical_cu_seqlens = get_packed_seq_q_cu_seqlens(packed_seq_params)
+    if physical_cu_seqlens is None or physical_cu_seqlens.ndim != 1:
+        return None
+
+    cp_size = cp_group.size()
+    chunks = 2 if pre_sharded else 2 * cp_size
+    # Each local segment contains its left and right chunks, including padding.
+    offsets = physical_cu_seqlens.tolist()
+    lengths = [end - start for start, end in zip(offsets, offsets[1:])]
+    if not lengths or offsets[0] != 0 or any(n < 0 or n % (2 * cp_size) for n in lengths):
+        return None
+    if pre_sharded:
+        lengths = [length // cp_size for length in lengths]
+    if sum(lengths) != vision_mask.numel():
+        # A full row may include trailing padding outside the described segments.
+        return None
+
+    counts = torch.stack(
+        [part.reshape(chunks, -1).sum(1) for part in vision_mask.flatten().split(lengths)]
+    )
+    if pre_sharded:
+        # Only the two counts per segment are missing on the other ranks.
+        gathered = [torch.empty_like(counts) for _ in range(cp_size)]
+        torch.distributed.all_gather(gathered, counts, group=cp_group)
+        pairs = torch.stack(gathered, dim=1)
+        counts = torch.cat((pairs[:, :, 0], pairs[:, :, 1].flip(1)), dim=1)
+    return counts.flatten().tolist()
+
+
 def _get_cp_local_vision_embed_indices(
     vision_mask: torch.Tensor,
     packed_seq_params: PackedSeqParams,
@@ -207,67 +245,26 @@ def _get_cp_local_vision_embed_indices(
     per-chunk vision-token counts reconstructs offsets into the full, natural
     vision-embedding order without communicating token IDs.
     """
-    _, physical_cu_seqlens = get_packed_seq_q_cu_seqlens(packed_seq_params)
-    if not isinstance(physical_cu_seqlens, torch.Tensor):
-        raise ValueError(
-            "Pre-sharded packed CP vision selection requires physical cu_seqlens metadata."
-        )
-
-    cp_size = cp_group.size()
-    cp_rank = cp_group.rank()
-    chunk_count = 2 * cp_size
-    cu_seqlens = physical_cu_seqlens.tolist()
-    local_vision_mask = vision_mask.reshape(-1)
-    expected_local_tokens = cu_seqlens[-1] // cp_size
-    if local_vision_mask.numel() != expected_local_tokens:
-        raise ValueError(
-            "Pre-sharded packed CP vision mask length does not match the global packed-sequence metadata."
-        )
-
-    segment_count = len(cu_seqlens) - 1
-    local_counts = torch.zeros(segment_count, 2, dtype=torch.long, device=local_vision_mask.device)
-    for segment_idx in range(segment_count):
-        segment_length = cu_seqlens[segment_idx + 1] - cu_seqlens[segment_idx]
-        chunk_length = segment_length // chunk_count
-        local_start = cu_seqlens[segment_idx] // cp_size
-        local_counts[segment_idx, 0] = local_vision_mask[
-            local_start : local_start + chunk_length
-        ].sum()
-        local_counts[segment_idx, 1] = local_vision_mask[
-            local_start + chunk_length : local_start + 2 * chunk_length
-        ].sum()
-
-    gathered_counts = [torch.empty_like(local_counts) for _ in range(cp_size)]
-    torch.distributed.all_gather(gathered_counts, local_counts, group=cp_group)
-
-    full_counts = torch.zeros(
-        segment_count, chunk_count, dtype=torch.long, device=local_vision_mask.device
+    counts = _get_cp_vision_chunk_counts(
+        vision_mask, packed_seq_params, cp_group=cp_group, pre_sharded=True
     )
-    for rank, rank_counts in enumerate(gathered_counts):
-        full_counts[:, rank] = rank_counts[:, 0]
-        full_counts[:, chunk_count - 1 - rank] = rank_counts[:, 1]
-
-    gathered_vision_count = int(full_counts.sum().item())
+    if counts is None:
+        raise ValueError("Pre-sharded packed CP vision mask does not match physical cu_seqlens.")
+    gathered_vision_count = sum(counts)
     if gathered_vision_count != vision_embed_count:
         raise ValueError(
             f"Packed CP ranks contain {gathered_vision_count} vision tokens, but the vision encoder produced "
             f"{vision_embed_count} embeddings."
         )
 
-    flattened_counts = full_counts.reshape(-1)
-    offsets = (torch.cumsum(flattened_counts, dim=0) - flattened_counts).reshape(
-        segment_count, chunk_count
-    )
+    chunk_count = 2 * cp_group.size()
+    cp_rank = cp_group.rank()
+    start = 0
     index_parts = []
-    for segment_idx in range(segment_count):
-        for local_chunk_idx, full_chunk_idx in enumerate((cp_rank, chunk_count - 1 - cp_rank)):
-            count = int(local_counts[segment_idx, local_chunk_idx].item())
-            if count == 0:
-                continue
-            start = int(offsets[segment_idx, full_chunk_idx].item())
-            index_parts.append(
-                torch.arange(start, start + count, dtype=torch.long, device=embed_device)
-            )
+    for i, count in enumerate(counts):
+        if count and i % chunk_count in (cp_rank, chunk_count - 1 - cp_rank):
+            index_parts.append(torch.arange(start, start + count, device=embed_device))
+        start += count
 
     if not index_parts:
         return torch.empty(0, dtype=torch.long, device=embed_device)
@@ -618,7 +615,7 @@ class Qwen3VLModel(MegatronModule):
         """Forward function of the Qwen3VL model.
         # there is a workaround for supporting sequence packing with context parallelism
         # Packed batches already arrive in MCore THD layout from the collator. The
-        # model only applies rank-local CP indices after merging vision embeddings.
+        # model can route vision rows directly to their language CP rank before merging.
 
         Args:
             image_data (torch.Tensor): input image of shape [total_thw_size, n_features].
@@ -751,6 +748,7 @@ class Qwen3VLModel(MegatronModule):
 
             vision_embeds = None
             empty_vision_anchor = None
+            vision_chunk_counts = None
 
             if vision_grid_thw is not None and vision_grid_thw.shape[0] > 0:
                 if cp_size > 1 and self.config.vision_dp_when_cp:
@@ -796,16 +794,43 @@ class Qwen3VLModel(MegatronModule):
                         hidden_states=vision_data, grid_thw=vision_grid_thw
                     )
                 if cp_size > 1 and self.config.vision_dp_when_cp:
+                    assert deepstack_feature_lists is not None
                     ensure_requires_grad_for_cp_collective(
                         (vision_embeds, *deepstack_feature_lists)
                     )
-                    vision_embeds = AllGatherVisionEmbeddings.apply(
-                        vision_embeds, seqlen_on_cp_ranks, self.pg_collection.cp
-                    )
-                    for i in range(len(deepstack_feature_lists)):
-                        deepstack_feature_lists[i] = AllGatherVisionEmbeddings.apply(
-                            deepstack_feature_lists[i], seqlen_on_cp_ranks, self.pg_collection.cp
+                    if (
+                        not self.use_dist_train
+                        and not legacy_packed_bshd
+                        and (packed_input_pre_sharded or packed_cp_index is not None)
+                        and vision_mask is not None
+                        and packed_seq_params.qkv_format == "thd"
+                        and packed_seq_params.local_cp_size is None
+                        and packed_seq_params.cp_partition_mode in (None, "zigzag")
+                        and self.config.global_cp_layout == "zigzag"
+                    ):
+                        vision_chunk_counts = _get_cp_vision_chunk_counts(
+                            vision_mask,
+                            packed_seq_params,
+                            cp_group=self.pg_collection.cp,
+                            pre_sharded=packed_input_pre_sharded,
                         )
+                    if vision_chunk_counts is not None:
+                        vision_embeds, *deepstack_feature_lists = distribute_vision_embeddings(
+                            (vision_embeds, *deepstack_feature_lists),
+                            seqlen_on_cp_ranks,
+                            vision_chunk_counts,
+                            self.pg_collection.cp,
+                        )
+                    else:
+                        vision_embeds = AllGatherVisionEmbeddings.apply(
+                            vision_embeds, seqlen_on_cp_ranks, self.pg_collection.cp
+                        )
+                        for i in range(len(deepstack_feature_lists)):
+                            deepstack_feature_lists[i] = AllGatherVisionEmbeddings.apply(
+                                deepstack_feature_lists[i],
+                                seqlen_on_cp_ranks,
+                                self.pg_collection.cp,
+                            )
             elif self.vision_model is not None and not self.use_dist_train:
                 # Text-only batch: run vision_model on empty grid_thw so DDP/FSDP hooks and
                 # vision CUDA graphs stay aligned with multimodal peers without vision injection.
@@ -819,7 +844,15 @@ class Qwen3VLModel(MegatronModule):
             combined_embeddings = self.language_model.embedding(
                 input_ids=input_ids, position_ids=None  # NOTE: disable
             )  # [text_seq_len, b, h_language]
-            if empty_vision_anchor is not None:
+            if vision_chunk_counts is not None and packed_cp_index is not None:
+                # Select after embedding to preserve dropout RNG consumption. The result
+                # already owns its storage, so it can be updated without a full-row clone.
+                combined_embeddings = _select_sequence(
+                    combined_embeddings, packed_cp_index, seq_dim=0
+                )
+                vision_mask = _select_sequence(vision_mask, packed_cp_index, seq_dim=1)
+                lm_input_ids = _select_sequence(input_ids, packed_cp_index, seq_dim=1)
+            elif empty_vision_anchor is not None:
                 combined_embeddings = combined_embeddings + empty_vision_anchor.to(
                     device=combined_embeddings.device, dtype=combined_embeddings.dtype
                 )
@@ -828,7 +861,7 @@ class Qwen3VLModel(MegatronModule):
 
             if vision_embeds is not None:
                 combined_embeddings = combined_embeddings.transpose(0, 1).contiguous()
-                if packed_input_pre_sharded:
+                if packed_input_pre_sharded and vision_chunk_counts is None:
                     if vision_mask is None:
                         raise ValueError(
                             "Pre-sharded packed CP vision inputs require a rank-local vision mask."
@@ -901,7 +934,7 @@ class Qwen3VLModel(MegatronModule):
                     )
                 elif cp_size > 1 and packed_cp_index is None and not packed_input_pre_sharded:
                     raise ValueError("Qwen3VLModel requires input_ids for packed CP slicing")
-                elif packed_cp_index is not None:
+                elif packed_cp_index is not None and vision_chunk_counts is None:
                     lm_input_ids = _select_sequence(input_ids, packed_cp_index, seq_dim=1)
                     vision_mask_local = _select_sequence(vision_mask, packed_cp_index, seq_dim=1)
                     if deepstack_feature_lists is not None:
