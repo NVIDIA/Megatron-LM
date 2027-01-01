@@ -2,7 +2,7 @@
 
 import torch
 
-from .barrier import symm_mem_sync
+from .barrier import decoupled_barrier, symm_mem_sync_if
 from .kernel_config import SYMM_MEM_KERNEL_CONFIG
 from .multimem_asm import add_v8_bf16_from_u32, asm_rsqrt, ld_128, st_128
 from .utils import sync_threads
@@ -126,8 +126,10 @@ def _multimem_reduce_scatter_residual_add_kernel(
     NUMEL_PER_THREAD: tl.constexpr,
     RANK: tl.constexpr,
     WORLD_SIZE: tl.constexpr,
+    SYNC: tl.constexpr = True,
 ):
-    symm_mem_sync(
+    symm_mem_sync_if(
+        SYNC,
         signal_pad_ptrs,
         None,
         RANK,
@@ -201,7 +203,8 @@ def _multimem_reduce_scatter_residual_add_kernel(
             st_128(multicast_ptrs, nx, ny, nz, nw, mask=mask, multicast_op=True)
 
     sync_threads()
-    symm_mem_sync(
+    symm_mem_sync_if(
+        SYNC,
         signal_pad_ptrs,
         None,
         RANK,
@@ -218,6 +221,7 @@ def fused_multimem_rs_add_norm_ag(
     residual_input_tensor: torch.Tensor,
     rms_norm_weights: torch.Tensor,
     eps: float,
+    decoupled_barriers: bool = False,
 ) -> torch.Tensor:
     """
     Calls a multicast reduce-scatter + residual add + rms norm + all-gather
@@ -231,6 +235,8 @@ def fused_multimem_rs_add_norm_ag(
         residual_input_tensor: torch.Tensor, the residual input to be added.
         rms_norm_weights: torch.Tensor, the weights for rms norm.
         eps: float, epsilon value for rms norm.
+        decoupled_barriers: if True, sync in separate one-block barrier kernels instead
+            of inside every block (see `symm_mem_sync_if`).
     Returns:
         residual_output_tensor: torch.Tensor, the output of the full fused operation.
     """
@@ -269,6 +275,8 @@ def fused_multimem_rs_add_norm_ag(
     SYMM_MEM_KERNEL_CONFIG.check_num_blocks(num_blocks)
 
     hsize = input_tensor.size(-1)
+    if decoupled_barriers:
+        decoupled_barrier(symm_mem_hdl)
     _multimem_reduce_scatter_residual_add_kernel[(num_blocks, 1, 1)](
         residual_output_tensor.data_ptr(),
         residual_input_tensor.data_ptr(),
@@ -283,6 +291,9 @@ def fused_multimem_rs_add_norm_ag(
         RANK=symm_mem_hdl.rank,
         WORLD_SIZE=symm_mem_hdl.world_size,
         num_warps=num_warps,
+        SYNC=not decoupled_barriers,
     )
+    if decoupled_barriers:
+        decoupled_barrier(symm_mem_hdl)
 
     return residual_output_tensor
