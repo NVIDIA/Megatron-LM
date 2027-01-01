@@ -11,6 +11,7 @@ from megatron.core.fusions.fused_bias_dropout import get_bias_dropout_add
 from megatron.core.process_groups_config import ProcessGroupCollection
 from megatron.core.transformer.identity_op import IdentityFuncOp, IdentityOp
 from megatron.core.transformer.layer_interface import LayerAuxOutputs
+from megatron.core.transformer.module import Float16Module
 from megatron.core.transformer.spec_utils import ModuleSpec, build_module
 from megatron.core.transformer.streamwise_residual_ops import streamwise_sigmoid_writeback
 from megatron.core.transformer.transformer_config import TransformerConfig
@@ -264,6 +265,34 @@ class TestStreamwiseSigmoidWideResidualRead:
 
 
 class TestStreamwiseSigmoidWideResidualConnection:
+
+    @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
+    def test_mixed_precision_preserves_controller_logits(self, dtype):
+        config = _wide_config(
+            learned_retention=True,
+            params_dtype=dtype,
+            bf16=dtype == torch.bfloat16,
+            fp16=dtype == torch.float16,
+        )
+        controllers = nn.ModuleList(
+            [
+                StreamwiseSigmoidWideResidualRead(config, 1, "shortcut_routed"),
+                StreamwiseSigmoidWideResidualConnection(config, 1, "test", operation="read"),
+                StreamwiseSigmoidWideResidualConnection(config, 1, "test", operation="write"),
+                StreamwiseSigmoidResidualReadout(config),
+            ]
+        )
+        # These values round to the same number in both BF16 and FP16.
+        logits = torch.tensor([1.0, 1.0001, 1.0002], dtype=torch.float32)
+        checkpoint = {}
+        for name, param in controllers.named_parameters():
+            checkpoint[name] = torch.zeros_like(param, dtype=torch.float32)
+            checkpoint[name][:3].copy_(logits)
+
+        wrapped = Float16Module(config, controllers)
+        wrapped.load_state_dict(checkpoint)
+        for param in wrapped.parameters():
+            torch.testing.assert_close(param[:3], logits, rtol=0, atol=0)
 
     def test_maps_materialize_expected_initial_factors(self):
         config = _wide_config(num_streams=3, init_scale=0.2)
