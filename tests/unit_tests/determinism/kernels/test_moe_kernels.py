@@ -2710,3 +2710,45 @@ def test_ep_invariant_tree_replays(weighted):
     assert_replays_bit_exact(
         fn, inputs, replays=3, contention=True, what=f"EP-invariant tree, weighted={weighted}"
     )
+
+
+@pytest.mark.parametrize("score_function", ["softmax", "sigmoid"])
+@pytest.mark.single_rank
+def test_topk_routing_no_grad_vs_grad_replays_bit_exact(score_function):
+    """Unfused top-k routing outside InferenceMode must keep sorted=True under torch.no_grad()
+    (activation-checkpoint forward) and replay bit-identically with grad-enabled recomputation."""
+    seeded()
+    logits = torch.randn(4096, 256, device="cuda", dtype=torch.float32, requires_grad=True)
+    expert_bias = (
+        torch.linspace(-0.05, 0.05, 256, device="cuda", dtype=torch.float32)
+        if score_function == "sigmoid"
+        else None
+    )
+    kwargs = dict(
+        topk=8,
+        use_pre_softmax=False,
+        score_function=score_function,
+        expert_bias=expert_bias,
+        scaling_factor=2.5 if score_function == "sigmoid" else None,
+        fused=False,
+    )
+
+    with torch.no_grad():
+        probs_no_grad, map_no_grad = moe_utils.topk_routing_with_score_function(
+            logits.detach(), **kwargs
+        )
+    probs_grad, map_grad = moe_utils.topk_routing_with_score_function(logits, **kwargs)
+    assert torch.equal(map_no_grad, map_grad)
+    assert torch.equal(probs_no_grad, probs_grad.detach())
+
+    def route(x):
+        probs, routing_map = moe_utils.topk_routing_with_score_function(x, **kwargs)
+        return probs, routing_map
+
+    assert_replays_bit_exact(
+        route,
+        (logits,),
+        replays=3,
+        contention=True,
+        what=f"unfused topk routing[{score_function=}]",
+    )
