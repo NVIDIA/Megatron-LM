@@ -1975,13 +1975,17 @@ class TestMoEModules:
         not hasattr(torch, "float8_e8m0fnu") or torch.cuda.get_device_capability()[0] < 10,
         reason="MXFP8 parameter storage needs Blackwell",
     )
-    @pytest.mark.parametrize("backend", ["vllm", "cutlass", "trtllm"])
+    @pytest.mark.parametrize("backend", ["vllm", "cutlass", "trtllm", "flashinfer_fused_finalize"])
     @pytest.mark.single_rank
     def test_mxfp8_expert_weight_build_replays(self, backend):
-        """Canonical and write-through routed expert stacks build bit-exactly."""
+        """Canonical, CUTLASS, write-through routed and fused-finalize expert stacks build
+        bit-exactly."""
         from types import SimpleNamespace
 
         from megatron.core.inference.moe import InferenceGroupedGemmBackend
+        from megatron.core.inference.moe.flashinfer_fused_finalize_mxfp8 import (
+            HAVE_FLASHINFER_FUSED_FINALIZE_MXFP8,
+        )
         from megatron.core.inference.moe.flashinfer_mxfp8 import (
             HAVE_FLASHINFER_CUTLASS_MXFP8,
             HAVE_FLASHINFER_ROUTED_MXFP8,
@@ -1993,9 +1997,14 @@ class TestMoEModules:
             pytest.skip("requires FlashInfer CUTLASS MXFP8")
         if backend == "trtllm" and not HAVE_FLASHINFER_ROUTED_MXFP8:
             pytest.skip("requires FlashInfer routed MXFP8")
+        if backend == "flashinfer_fused_finalize" and not HAVE_FLASHINFER_FUSED_FINALIZE_MXFP8:
+            pytest.skip("requires the FlashInfer fused-finalize MXFP8 MoE")
 
         class GroupedMLPStub:
             _stack_mxfp8_linear_weight = InferenceGroupedMLP._stack_mxfp8_linear_weight
+            _build_flashinfer_fused_finalize_mxfp8_weights = (
+                InferenceGroupedMLP._build_flashinfer_fused_finalize_mxfp8_weights
+            )
 
         seeded()
         weights = tuple(
@@ -2006,9 +2015,15 @@ class TestMoEModules:
             grouped = GroupedMLPStub()
             grouped.num_local_experts = 2
             grouped.inference_grouped_gemm_backend = InferenceGroupedGemmBackend.from_config(
-                "vllm" if backend == "vllm" else "flashinfer"
+                backend if backend in ("vllm", "flashinfer_fused_finalize") else "flashinfer"
             )
-            grouped.config = SimpleNamespace(inference_flashinfer_backend=backend)
+            grouped.config = SimpleNamespace(
+                inference_flashinfer_backend=(
+                    "trtllm" if backend == "flashinfer_fused_finalize" else backend
+                ),
+                inference_moe_locality_domains=False,
+                moe_router_topk=2,
+            )
             grouped.linear_fc1 = SimpleNamespace()
             grouped.linear_fc2 = SimpleNamespace()
             for linear, offset in ((grouped.linear_fc1, 0), (grouped.linear_fc2, 2)):
@@ -2032,11 +2047,19 @@ class TestMoEModules:
                     else:
                         assert weight.data.data_ptr() == stack.data[i].data_ptr()
                         assert weight.scale.data_ptr() == stack.scale[i].data_ptr()
-            return (
+            stacks = (
                 grouped._fc1_weight.data.view(torch.uint8),
                 grouped._fc1_weight.scale.view(torch.uint8),
                 grouped._fc2_weight.data.view(torch.uint8),
                 grouped._fc2_weight.scale.view(torch.uint8),
+            )
+            if backend != "flashinfer_fused_finalize":
+                return stacks
+            # The fused-finalize copy is repacked from the canonical stacks without requantization.
+            fused_finalize = grouped._flashinfer_fused_finalize_weights
+            return stacks + tuple(
+                getattr(fused_finalize, name).view(torch.uint8)
+                for name in ("fc1_data", "fc1_scale", "fc2_data", "fc2_scale")
             )
 
         assert_replays_bit_exact(
