@@ -626,6 +626,17 @@ def _omit_empty_local_shards(param_groups: List[Dict]) -> List[Dict]:
     return [param_group for param_group in param_groups if param_group['params']]
 
 
+def _init_sgd_state(opt, config=None):
+    """Match the momentum buffers saved by the selected SGD backend."""
+    for group in opt.param_groups:
+        # FusedSGD allocates buffers even at zero momentum, unlike torch.optim.SGD.
+        if isinstance(opt, CPUSGD) and group['momentum'] == 0:
+            continue
+        for param in group['params']:
+            if 'momentum_buffer' not in opt.state[param]:
+                opt.state[param]['momentum_buffer'] = torch.zeros_like(param)
+
+
 def _get_megatron_optimizer_based_on_param_groups(
     config: OptimizerConfig,
     model_chunks: List[MegatronModule],
@@ -801,7 +812,11 @@ def _get_megatron_optimizer_based_on_param_groups(
                 weight_decay=config.weight_decay,
                 momentum=config.sgd_momentum,
             )
-            init_state_fn = None
+            # A non-None initializer would opt SGD into DistributedOptimizer checkpointing.
+            if config.use_distributed_optimizer:
+                init_state_fn = None
+            else:
+                init_state_fn = _init_sgd_state
         else:
             raise Exception('{} optimizer is not supported.'.format(config.optimizer))
     else:
