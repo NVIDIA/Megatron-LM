@@ -7,7 +7,7 @@ from __future__ import annotations
 import logging
 from importlib import import_module
 from types import ModuleType
-from typing import TYPE_CHECKING, Optional, Tuple
+from typing import TYPE_CHECKING, Callable, Optional, Tuple
 
 from torch import Tensor
 
@@ -228,6 +228,16 @@ def run_fused_absorbed_sparse_attention(
     return result
 
 
+def supports_indexer_loss_in_backward(
+    config: TransformerConfig, query: Optional[Tensor] = None
+) -> bool:
+    """Only opt in when the backend can emit an aligned teacher in backward."""
+    if _get_dsa_kernel_backend(config) != "cudnn":
+        return False
+    fn = _resolve_fused_hook(config, "supports_indexer_loss_in_backward")
+    return fn is not None and fn(query)
+
+
 def run_fused_dsa_attention(
     *,
     config: TransformerConfig,
@@ -259,8 +269,12 @@ def run_fused_dsa_attention(
     local_packed_cp_query_start: int = 0,
     local_packed_cp_query_len: Optional[int] = None,
     pg_collection: Optional[ProcessGroupCollection] = None,
-) -> Optional[Tuple[Tensor, Tensor]]:
-    """Optional full fused DSA hook for backends that fuse indexer and attention together."""
+    backward_loss: Optional[Callable[[Tensor], Tensor]] = None,
+) -> Optional[Tuple[Tensor, Tensor] | Tuple[Tensor, Tensor, Tensor]]:
+    """Run combined DSA, returning output and loss, or output, indices and lengths.
+
+    With backward_loss, the callback logs the deferred KL and returns its gradient scale.
+    """
     fn = _resolve_fused_hook(config, "run_fused_dsa_attention")
     if fn is None:
         return None
@@ -294,6 +308,7 @@ def run_fused_dsa_attention(
         local_packed_cp_query_start=local_packed_cp_query_start,
         local_packed_cp_query_len=local_packed_cp_query_len,
         pg_collection=pg_collection,
+        **({"backward_loss": backward_loss} if backward_loss is not None else {}),
     )
     if result is None:
         _log_declined_hook(config, "run_fused_dsa_attention", "backend returned None")
@@ -301,6 +316,7 @@ def run_fused_dsa_attention(
 
 
 __all__ = [
+    "supports_indexer_loss_in_backward",
     "run_fused_absorbed_sparse_attention",
     "run_fused_dsa_attention",
     "run_fused_qk_topk",

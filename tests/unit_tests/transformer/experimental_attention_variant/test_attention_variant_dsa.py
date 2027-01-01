@@ -2885,6 +2885,50 @@ class TestDSAttention:
         assert isinstance(self.sparse_attention.indexer, DSAIndexer)
         assert self.config.experimental_attention_variant_loss_scale_func is None
 
+    @pytest.mark.parametrize("freq", [1, 4])
+    def test_backward_teacher_dispatch(self, monkeypatch, freq):
+        """Only computing layers request a teacher and publish the consumed slots."""
+        layer = self.sparse_attention
+        monkeypatch.setattr(layer, "training", True)
+        monkeypatch.setattr(layer, "index_share", freq > 1)
+        monkeypatch.setattr(layer, "index_topk_freq", freq)
+        monkeypatch.setattr(self.config, "dsa_indexer_topk_freq", freq)
+        monkeypatch.setattr(self.config, "dsa_indexer_use_sparse_loss", True)
+        monkeypatch.setattr(self.config, "dsa_indexer_loss_in_backward", True)
+        monkeypatch.setattr(self.config, "attention_backend", "auto")
+        monkeypatch.setattr(self.config, "dsa_kernel_backend", "cudnn")
+        monkeypatch.setattr(dsa_kernels, "supports_indexer_loss_in_backward", lambda *_: True)
+        slots, counts = {}, {}
+        monkeypatch.setattr(layer, "_get_index_share_topk_holder", lambda *_: slots)
+        monkeypatch.setattr(layer, "_get_index_share_topk_length_holder", lambda *_: counts)
+        student = (torch.ones(4, 1, 2, 4), torch.ones(4, 1, 4), torch.ones(4, 1, 2))
+        monkeypatch.setattr(layer.indexer, "forward_before_topk", lambda *_: student)
+        indices = torch.zeros(1, 4, 1, dtype=torch.int32)
+        lengths = torch.ones(1, 4, dtype=torch.int32)
+        expected = torch.zeros(4, 1, 256)
+
+        def fused(**kwargs):
+            assert callable(kwargs["backward_loss"])
+            return expected, indices, lengths
+
+        monkeypatch.setattr(dsa_kernels, "run_fused_dsa_attention", fused)
+        output = layer(
+            query=torch.randn(4, 1, 16, 96),
+            key=torch.randn(4, 1, 1, 96),
+            value=None,
+            up_v_weight=torch.randn(16, 16, 64),
+            x=torch.randn(4, 1, 256),
+            qr=torch.randn(4, 1, 64),
+            attention_mask=None,
+            attn_mask_type=AttnMaskType.causal,
+        )
+        assert output is expected
+        if freq > 1:
+            assert slots[layer.layer_number] is indices
+            assert counts[layer.layer_number] is lengths
+        else:
+            assert not slots and not counts
+
     def test_unfused_backend_skips_full_fused_attention(self, monkeypatch):
         """attention_backend=unfused must bypass optional full fused DSA kernels."""
         seq_len = 4
