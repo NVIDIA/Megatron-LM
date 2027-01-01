@@ -349,18 +349,15 @@ class TestStreamCkptDequant:
             )
         self._check_results(results, truth, f"{recipe} fully parallel broadcast")
 
-    @pytest.mark.parametrize('exchange_algo', ['gather_rounds', 'gather_object'])
     @_print_rank_failures
-    def test_fully_parallel_other_exchange_algorithms_rejected(
-        self, tmp_path_dist_ckpt, exchange_algo
-    ):
-        """Only the `broadcast` exchange replicates quantized storage; the others are refused."""
+    def test_fully_parallel_gather_object_rejected(self, tmp_path_dist_ckpt):
+        """Streaming dequantization requires broadcast to replicate quantized storage."""
         world = Utils.world_size
         if world < 2:
             pytest.skip("Fully parallel load needs at least 2 ranks")
         data = _random_data((128, 128), seed=3)
         with TempNamedDir(
-            tmp_path_dist_ckpt / f'stream_dequant_fpsl_{exchange_algo}', sync=True
+            tmp_path_dist_ckpt / 'stream_dequant_fpsl_gather_object', sync=True
         ) as ckpt_dir:
             save(
                 {'w': ShardedTensor.from_rank_offsets('w', data, replica_id=Utils.rank)},
@@ -376,7 +373,7 @@ class TestStreamCkptDequant:
                         TorchDistLoadShardedStrategy(stream_ckpt_dequant=True),
                         None,
                         False,
-                        exchange_algo,
+                        'gather_object',
                     ),
                 )
 

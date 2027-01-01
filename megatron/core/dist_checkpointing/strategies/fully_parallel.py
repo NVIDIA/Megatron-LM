@@ -181,8 +181,7 @@ class FullyParallelLoadStrategyWrapper:
         exchange_algo (str): algorithm to use for exchanging the data.
             Options:
             - broadcast - each rank broadcasts individual tensors to others
-            - gather_object (default) - ranks all_gather_object the whole loaded state dicts
-            - gather_rounds (default) - ranks all gather individual tensors in rounds
+            - gather_object - ranks all_gather_object the whole loaded state dicts
             See method docs for more details.
     """
 
@@ -196,6 +195,10 @@ class FullyParallelLoadStrategyWrapper:
         pg_cache_path: Optional[str] = None,
         pg_cache_create: bool = False,
     ):
+        if exchange_algo == 'gather_rounds':
+            raise NotImplementedError(
+                "The gather_rounds checkpoint exchange was removed. Use broadcast or gather_object."
+            )
         self.base_strategy = strategy
         if parallelization_group is None:
             parallelization_group = (
