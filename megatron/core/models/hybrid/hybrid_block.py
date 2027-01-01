@@ -13,6 +13,11 @@ from typing import List, Optional, Sequence, Tuple, Union
 import torch
 from torch import Tensor, nn
 
+from megatron.core.activation_policy.recompute._integration import (
+    resolve_and_project_hybrid_recompute_policies,
+    validate_built_layer_recompute_policy,
+)
+from megatron.core.activation_policy.recompute.policy import LayerRecomputePolicy
 from megatron.core.context_parallel import CPLayout, THDCPLayoutPlan
 from megatron.core.context_parallel.module import attach_cp_layout_views, get_cp_boundary_layout
 from megatron.core.dist_checkpointing.mapping import ShardedStateDict
@@ -157,6 +162,7 @@ class HybridStack(MegatronModule, LayerInterface):
         boundary_layout: CPLayout | None = None,
         schedule_group_sizes: Sequence[int] | None = None,
         preceding_shortcut_pairs: int = 0,
+        vp_stage: Optional[int] = None,
     ) -> None:
         """
         Args:
@@ -237,6 +243,23 @@ class HybridStack(MegatronModule, LayerInterface):
         self.pg_collection = pg_collection
 
         self._mhc_block_end_plan: Optional[Tuple[bool, ...]] = None
+        self.vp_stage = vp_stage
+
+        self.layer_recompute_policies: Optional[tuple[LayerRecomputePolicy, ...]] = None
+        self._has_full_recompute_policy = False
+        if self.config.recompute_policy is not None and not is_mtp_layer:
+            pp_rank = self.pp_group.rank() if self.pp_group is not None else 0
+            self.layer_recompute_policies, self._has_full_recompute_policy, layer_config_list = (
+                resolve_and_project_hybrid_recompute_policies(
+                    self.config,
+                    layer_config_list,
+                    submodules,
+                    custom_layer_types,
+                    pp_rank=pp_rank,
+                    vp_stage=vp_stage,
+                    pp_layer_offset=pp_layer_offset,
+                )
+            )
 
         self.layer_config_list = layer_config_list
         self.schedule_group_sizes = schedule_group_sizes
@@ -381,6 +404,13 @@ class HybridStack(MegatronModule, LayerInterface):
                         hash_moe_layer_threshold=hash_moe_layer_threshold,
                         name=layer_name,
                     )
+                    if self.layer_recompute_policies is not None:
+                        validate_built_layer_recompute_policy(
+                            layer,
+                            self.layer_recompute_policies[i],
+                            i + pp_layer_offset,
+                            is_hybrid=True,
+                        )
                 elif type(layer_config) is layer_utils.GDNLayerConfig:
                     gdn_layer_spec_name = (
                         "gdn2_layer"
@@ -886,12 +916,20 @@ class HybridStack(MegatronModule, LayerInterface):
             recompute=RecomputeInputs(residual_stream_plan=residual_stream_plan),
         )
         with outer_quantization_context:
-            if self.config.recompute_granularity == "full" and self.training:
+            use_checkpointed_forward = self.training and (
+                self.config.recompute_granularity == "full" or self._has_full_recompute_policy
+            )
+            if use_checkpointed_forward:
                 if inference_context is not None:
                     raise ValueError(
                         "Full activation recomputation does not support inference_context."
                     )
-                hidden_states = checkpointed_forward(self, hidden_states, aux_inputs=inputs)
+                hidden_states = checkpointed_forward(
+                    self,
+                    hidden_states,
+                    aux_inputs=inputs,
+                    layer_recompute_policies=self.layer_recompute_policies,
+                )
             else:
                 for index, manager in enumerate(mhc_layer_managers):
                     if manager is not None:

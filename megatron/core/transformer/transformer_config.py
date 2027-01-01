@@ -13,6 +13,7 @@ import torch
 import torch.nn.functional as F
 
 from megatron.core._rank_utils import warn_single_rank
+from megatron.core.activation_policy.recompute.policy import RecomputePolicyConfig
 from megatron.core.activations import squared_relu
 from megatron.core.context_parallel import CPLayout
 from megatron.core.enums import Fp4Recipe, Fp8Recipe
@@ -770,6 +771,11 @@ class TransformerConfig(ModelParallelConfig):
     "shortcut_pre_mlp_layernorm", and "residual_stream" use output-discarding checkpointing;
     "core_attn", "mlp", "moe", "shared_experts", and "gdn" use normal checkpointing.
     """
+
+    recompute_policy: Optional[RecomputePolicyConfig] = None
+    """Optional static per-layer activation recomputation policy. Mutually exclusive with legacy
+    ``recompute_granularity``, ``recompute_method``, ``recompute_num_layers``,
+    ``recompute_modules``, ``moe_layer_recompute``, and ``distribute_saved_activations``."""
 
     #########################
     # custom recipe related
@@ -3952,116 +3958,12 @@ class TransformerConfig(ModelParallelConfig):
                     f"false when sequence parallel is enabled: {self.sequence_parallel}"
                 )
 
-        if self.recompute_modules is None:
+        explicit_recompute_modules = bool(self.recompute_modules)
+        if self.recompute_policy is not None:
+            self._validate_recompute_policy(explicit_recompute_modules=explicit_recompute_modules)
+            self.recompute_modules = []
+        elif self.recompute_modules is None:
             self.recompute_modules = ["core_attn"]
-
-        if self.recompute_granularity == "selective":
-            from megatron.core.ssm.kda_layer_config import KDALayerConfig
-
-            is_kda_variant = isinstance(self, KDALayerConfig) or (
-                self.experimental_attention_variant == "kda"
-            )
-            if len(self.recompute_modules) > 0:
-                allowed_modules = {
-                    "core_attn",
-                    "moe_act",
-                    "layernorm",
-                    "mla_up_proj",
-                    "mlp",
-                    "moe",
-                    "shared_experts",
-                    "gdn",
-                    "gdn_norm_out",
-                    "gdp_in_proj",
-                    "gdp_qkv",
-                    "mhc",
-                    "shortcut_pre_mlp_layernorm",
-                    "residual_stream",
-                    "dsa_simple_routing",
-                    "dsa_indexer_k",
-                    "dsa_selected_scores",
-                }
-                invalid_modules = set(self.recompute_modules) - allowed_modules
-                assert not invalid_modules, (
-                    f"Invalid choices for recompute_modules: {invalid_modules}. "
-                    f"Allowed modules are: {allowed_modules}"
-                )
-
-            if "moe_act" in self.recompute_modules and not self.moe_grouped_gemm:
-                raise ValueError(
-                    "moe_act in recompute_modules is only supported with moe_grouped_gemm."
-                )
-
-            if "mla_up_proj" in self.recompute_modules and not self.multi_latent_attention:
-                raise ValueError(
-                    "mla_up_proj in recompute_modules is only supported with "
-                    "multi_latent_attention."
-                )
-
-            if (
-                "gdn_norm_out" in self.recompute_modules
-                and not self.is_hybrid_model
-                and not is_kda_variant
-                and not is_gated_delta_net_variant(self.experimental_attention_variant)
-            ):
-                raise ValueError(
-                    "gdn_norm_out in recompute_modules is only supported with "
-                    f"GDN-family layers, but got {self.experimental_attention_variant=}."
-                )
-
-            if (
-                "gdn" in self.recompute_modules
-                and not self.is_hybrid_model
-                and not is_kda_variant
-                and not is_gated_delta_net_variant(self.experimental_attention_variant)
-            ):
-                raise ValueError(
-                    "gdn in recompute_modules is only supported with GDN-family layers, but got "
-                    f"{self.experimental_attention_variant=} and {self.is_hybrid_model=}."
-                )
-
-            if "gdn" in self.recompute_modules and "gdn_norm_out" in self.recompute_modules:
-                raise ValueError(
-                    "'gdn' and 'gdn_norm_out' in recompute_modules cannot be used together. "
-                    "'gdn' recomputes the full GDN-family layer, including gated norm."
-                )
-
-            if "core_attn" in self.recompute_modules:
-                warnings.warn(
-                    "If you are using transformer_engine as the transformer implementation, "
-                    "the core_attn is from transformer_engine and may be the fused version. "
-                    "For fused attention, you have no need to set 'core_attn' to recompute. "
-                    "Please check that the core_attn recompute is really needed."
-                )
-
-            if "shared_experts" in self.recompute_modules:
-                if (
-                    self.moe_shared_expert_intermediate_size is not None
-                    and self.moe_shared_expert_overlap
-                ):
-                    raise ValueError(
-                        "shared_experts recompute cannot work with --moe-shared-expert-overlap."
-                    )
-
-            if self.fp8:
-                fp8_output_discarding_modules = {
-                    "moe_act",
-                    "layernorm",
-                    "shortcut_pre_mlp_layernorm",
-                }
-                if fp8_output_discarding_modules & set(self.recompute_modules):
-                    if self.fp8_recipe == 'delayed':
-                        raise ValueError(
-                            "Delayed scaling does not support moe_act, layernorm, or "
-                            "shortcut_pre_mlp_layernorm recompute for fp8."
-                        )
-                    if not is_te_min_version("2.6.0dev0"):
-                        raise ValueError(
-                            "moe_act, layernorm, and shortcut_pre_mlp_layernorm recompute for "
-                            "fp8 need "
-                            "transformer-engine>=2.6.0dev0, "
-                            f"but your version is {get_te_version()}."
-                        )
 
         if self.moe_layer_recompute:
             warnings.warn(
@@ -4076,15 +3978,7 @@ class TransformerConfig(ModelParallelConfig):
             if "moe" not in self.recompute_modules:
                 self.recompute_modules.append("moe")
 
-        if (
-            self.moe_megakernel_backend == "te"
-            and self.recompute_granularity == "selective"
-            and "moe_act" in self.recompute_modules
-        ):
-            raise ValueError(
-                "The TE MoE backend manages its expert activation internally. "
-                "Use 'moe' instead of 'moe_act' in recompute_modules."
-            )
+        self._validate_recompute_settings()
 
         # Validation for "mhc" in recompute_modules
         if self.recompute_granularity == "selective" and "mhc" in self.recompute_modules:
@@ -6273,6 +6167,268 @@ class TransformerConfig(ModelParallelConfig):
         found = [name for name, bad in unsupported.items() if bad]
         if found:
             raise ValueError("moe_fuse_input_grad is not supported with: " + ", ".join(found) + ".")
+
+    _ALLOWED_RECOMPUTE_MODULES = frozenset(
+        {
+            "core_attn",
+            "moe_act",
+            "layernorm",
+            "mla_up_proj",
+            "mlp",
+            "moe",
+            "shared_experts",
+            "gdn",
+            "gdn_norm_out",
+            "gdp_in_proj",
+            "gdp_qkv",
+            "mhc",
+            "shortcut_pre_mlp_layernorm",
+            "residual_stream",
+            "dsa_simple_routing",
+            "dsa_indexer_k",
+            "dsa_selected_scores",
+        }
+    )
+
+    def _validate_recompute_policy(self, *, explicit_recompute_modules: bool) -> None:
+        """Validate top-level ``recompute_policy`` constraints and legacy mutual exclusion."""
+        if not isinstance(self.recompute_policy, RecomputePolicyConfig):
+            raise TypeError(
+                "recompute_policy must be a RecomputePolicyConfig or None, "
+                f"got {type(self.recompute_policy)!r}."
+            )
+
+        legacy_conflicts = [
+            name
+            for name, active in (
+                ("recompute_granularity", self.recompute_granularity is not None),
+                ("recompute_method", self.recompute_method is not None),
+                ("recompute_num_layers", self.recompute_num_layers is not None),
+                ("recompute_modules", explicit_recompute_modules),
+                ("moe_layer_recompute", bool(self.moe_layer_recompute)),
+                ("distribute_saved_activations", bool(self.distribute_saved_activations)),
+            )
+            if active
+        ]
+        if legacy_conflicts:
+            raise ValueError(
+                "recompute_policy cannot be combined with legacy recompute settings: "
+                + ", ".join(legacy_conflicts)
+                + "."
+            )
+
+        unsupported = [
+            name
+            for name, active in (
+                ("cpu_offloading", bool(self.cpu_offloading)),
+                (f"cuda_graph_impl={self.cuda_graph_impl!r}", self.cuda_graph_impl != "none"),
+                ("enable_cuda_graph", bool(self.enable_cuda_graph)),
+                ("external_cuda_graph", bool(self.external_cuda_graph)),
+                ("overlap_moe_expert_parallel_comm", bool(self.overlap_moe_expert_parallel_comm)),
+                ("enable_mhc_connections", bool(self.enable_mhc_connections)),
+                ("wide_residual", self.wide_residual is not None),
+                (
+                    "DSA index sharing (dsa_indexer_topk_freq > 1)",
+                    self.experimental_attention_variant == "dsa"
+                    and (self.dsa_indexer_topk_freq or 1) > 1,
+                ),
+                ("moe_shortcut_connection", bool(self.moe_shortcut_connection)),
+            )
+            if active
+        ]
+        if unsupported:
+            raise ValueError(
+                "recompute_policy is not supported with: " + ", ".join(unsupported) + "."
+            )
+
+        declared_modules = self.recompute_policy.all_selective_modules()
+        invalid_modules = declared_modules - self._ALLOWED_RECOMPUTE_MODULES
+        if invalid_modules:
+            raise ValueError(
+                f"Invalid choices in recompute_policy modules: {sorted(invalid_modules)}. "
+                f"Allowed modules are: {sorted(self._ALLOWED_RECOMPUTE_MODULES)}."
+            )
+        unsupported_policy_modules = declared_modules & {
+            "mhc",
+            "residual_stream",
+            "shortcut_pre_mlp_layernorm",
+        }
+        if unsupported_policy_modules:
+            raise ValueError(
+                "recompute_policy does not yet support block- or shortcut-scoped modules: "
+                f"{sorted(unsupported_policy_modules)}."
+            )
+        if self.moe_fuse_input_grad and (
+            self.recompute_policy.has_full_mode() or bool(declared_modules & {"layernorm", "moe"})
+        ):
+            raise ValueError(
+                "moe_fuse_input_grad is not supported with recompute_policy containing "
+                "'full', 'layernorm', or 'moe'."
+            )
+
+    def _validate_recompute_settings(self, *, check_moe_fuse_input_grad: bool = False) -> None:
+        """Validate selective/full recompute module invariants on this config."""
+        shortcut_pre_norm_recompute = "shortcut_pre_mlp_layernorm" in (self.recompute_modules or [])
+        if shortcut_pre_norm_recompute and not self.moe_shortcut_connection:
+            raise ValueError(
+                "shortcut_pre_mlp_layernorm recompute and shortcut_post_norm offload require "
+                "moe_shortcut_connection=True."
+            )
+        if shortcut_pre_norm_recompute and self.recompute_granularity != "selective":
+            raise ValueError(
+                "shortcut_pre_mlp_layernorm in recompute_modules requires "
+                "recompute_granularity='selective'."
+            )
+        if self.moe_shortcut_connection and self.recompute_granularity == "full":
+            raise ValueError(
+                "moe_shortcut_connection is not supported with full activation recomputation"
+            )
+
+        if self.recompute_granularity == "selective":
+            from megatron.core.models.gpt.experimental_attention_variant_module_specs import (
+                is_gated_delta_net_variant,
+            )
+            from megatron.core.ssm.kda_layer_config import KDALayerConfig
+
+            is_kda_variant = isinstance(self, KDALayerConfig) or (
+                self.experimental_attention_variant == "kda"
+            )
+            if len(self.recompute_modules) > 0:
+                invalid_modules = set(self.recompute_modules) - self._ALLOWED_RECOMPUTE_MODULES
+                assert not invalid_modules, (
+                    f"Invalid choices for recompute_modules: {invalid_modules}. "
+                    f"Allowed modules are: {set(self._ALLOWED_RECOMPUTE_MODULES)}"
+                )
+
+            if "moe_act" in self.recompute_modules and not self.moe_grouped_gemm:
+                raise ValueError(
+                    "moe_act in recompute_modules is only supported with moe_grouped_gemm."
+                )
+
+            if self.moe_megakernel_backend == "te" and "moe_act" in self.recompute_modules:
+                raise ValueError(
+                    "The TE MoE backend manages its expert activation internally. "
+                    "Use 'moe' instead of 'moe_act' in recompute_modules."
+                )
+
+            if self.moe_megakernel_backend == "mok" and "moe_act" in self.recompute_modules:
+                raise ValueError(
+                    "MOK executes routed experts inside its megakernel and does not support "
+                    "recompute_modules=['moe_act']. Use whole-MoE recompute instead."
+                )
+
+            if self.moe_megakernel_backend == "mok" and "shared_experts" in self.recompute_modules:
+                raise ValueError(
+                    "MOK does not support recompute_modules=['shared_experts']; shared-expert "
+                    "computation is fused into the megakernel. Use whole-MoE recompute "
+                    "instead."
+                )
+
+            if "mla_up_proj" in self.recompute_modules and not self.multi_latent_attention:
+                raise ValueError(
+                    "mla_up_proj in recompute_modules is only supported with "
+                    "multi_latent_attention."
+                )
+
+            if (
+                "gdn_norm_out" in self.recompute_modules
+                and not self.is_hybrid_model
+                and not is_kda_variant
+                and not is_gated_delta_net_variant(self.experimental_attention_variant)
+            ):
+                raise ValueError(
+                    "gdn_norm_out in recompute_modules is only supported with "
+                    f"GDN-family layers, but got {self.experimental_attention_variant=}."
+                )
+
+            if (
+                "gdn" in self.recompute_modules
+                and not self.is_hybrid_model
+                and not is_kda_variant
+                and not is_gated_delta_net_variant(self.experimental_attention_variant)
+            ):
+                raise ValueError(
+                    "gdn in recompute_modules is only supported with GDN-family layers, but got "
+                    f"{self.experimental_attention_variant=} and {self.is_hybrid_model=}."
+                )
+
+            if "gdn" in self.recompute_modules and "gdn_norm_out" in self.recompute_modules:
+                raise ValueError(
+                    "'gdn' and 'gdn_norm_out' in recompute_modules cannot be used together. "
+                    "'gdn' recomputes the full GDN-family layer, including gated norm."
+                )
+
+            if "core_attn" in self.recompute_modules:
+                warnings.warn(
+                    "If you are using transformer_engine as the transformer implementation, "
+                    "the core_attn is from transformer_engine and may be the fused version. "
+                    "For fused attention, you have no need to set 'core_attn' to recompute. "
+                    "Please check that the core_attn recompute is really needed."
+                )
+
+            if "shared_experts" in self.recompute_modules:
+                if (
+                    self.moe_shared_expert_intermediate_size is not None
+                    and self.moe_shared_expert_overlap
+                ):
+                    raise ValueError(
+                        "shared_experts recompute cannot work with --moe-shared-expert-overlap."
+                    )
+
+            if self.fp8:
+                fp8_output_discarding_modules = {
+                    "moe_act",
+                    "layernorm",
+                    "shortcut_pre_mlp_layernorm",
+                }
+                if fp8_output_discarding_modules & set(self.recompute_modules):
+                    if self.fp8_recipe == 'delayed':
+                        raise ValueError(
+                            "Delayed scaling does not support moe_act, layernorm, or "
+                            "shortcut_pre_mlp_layernorm recompute for fp8."
+                        )
+                    if not is_te_min_version("2.6.0dev0"):
+                        raise ValueError(
+                            "moe_act, layernorm, and shortcut_pre_mlp_layernorm recompute for "
+                            "fp8 need "
+                            "transformer-engine>=2.6.0dev0, "
+                            f"but your version is {get_te_version()}."
+                        )
+
+        if self.fine_grained_activation_offloading and self.offload_modules:
+            if self.moe_megakernel_backend == "te" and self.recompute_granularity == "full":
+                raise ValueError(
+                    "The TE MoE backend does not support full recompute with "
+                    "fine-grained activation offloading."
+                )
+            if (
+                "gdp_qkv" in self.offload_modules
+                and self.recompute_granularity == "selective"
+                and "gdp_in_proj" in self.recompute_modules
+            ):
+                raise ValueError(
+                    "gdp_qkv cannot be set in offload_modules together with gdp_in_proj in "
+                    "recompute_modules, because gdp_in_proj discards the input of the causal "
+                    "conv and rematerializes it at the start of the mixer backward, leaving "
+                    "nothing for the gdp_qkv offload group to keep on the host."
+                )
+            if self.recompute_granularity == "selective" and "moe" in self.recompute_modules:
+                offload_inside_moe = {
+                    "moe_act",
+                    "expert_fc1",
+                    "fused_group_mlp",
+                    "fused_moe_op",
+                } & set(self.offload_modules)
+                assert not offload_inside_moe, (
+                    f"Cannot offload {offload_inside_moe} while recomputing the entire MoE layer. "
+                    f"'moe' in recompute_modules wraps the full MoE forward in a checkpoint, "
+                    f"so offloading activations inside it is redundant and will cause errors. "
+                    f"Either remove 'moe' from --recompute-modules or remove "
+                    f"{offload_inside_moe} from --offload-modules."
+                )
+
+        if check_moe_fuse_input_grad and self.moe_fuse_input_grad:
+            self._validate_moe_fuse_input_grad()
 
 
 @dataclass

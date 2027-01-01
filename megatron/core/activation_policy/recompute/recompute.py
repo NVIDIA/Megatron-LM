@@ -1,10 +1,12 @@
 # Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+from collections.abc import Sequence
 from contextlib import nullcontext
 from dataclasses import replace
 from typing import List, Optional, Set, Tuple, Union
 
 from torch import Tensor
 
+from megatron.core.activation_policy.recompute.policy import LayerRecomputePolicy
 from megatron.core.packed_seq_params import PackedSeqParams
 from megatron.core.quantization.context import get_quantization_context
 from megatron.core.quantization.utils import is_quantization_enabled
@@ -82,6 +84,11 @@ def checkpointed_forward(
     layer_offset: int = 0,
     *,
     aux_inputs: AuxInputs | None = None,
+    rotary_pos_cos: Optional[Tensor] = None,
+    rotary_pos_sin: Optional[Tensor] = None,
+    rotary_pos_cos_sin: Optional[Tensor] = None,
+    sequence_len_offset: Optional[Tensor] = None,
+    layer_recompute_policies: Optional[Sequence[LayerRecomputePolicy]] = None,
 ) -> Union[Tensor, Tuple[Tensor, List[Tensor]]]:
     """Run a block with full activation checkpointing.
 
@@ -103,8 +110,12 @@ def checkpointed_forward(
                 context,
                 context_mask,
                 rotary_pos_emb,
+                rotary_pos_cos,
+                rotary_pos_sin,
+                rotary_pos_cos_sin,
                 attention_bias,
                 packed_seq_params,
+                sequence_len_offset,
                 padding_mask,
             )
         ):
@@ -115,7 +126,18 @@ def checkpointed_forward(
         is_dual_rope = isinstance(aux_inputs.rotary.pos_emb, (tuple, list))
     else:
         is_dual_rope = isinstance(rotary_pos_emb, (tuple, list))
-        static_tensors = [context_mask, *_checkpoint_rope(rotary_pos_emb), padding_mask, None]
+        attention_bias_is_tensor = isinstance(attention_bias, Tensor)
+        static_tensors = [
+            context_mask,
+            *_checkpoint_rope(rotary_pos_emb),
+            padding_mask,
+            None,
+            rotary_pos_cos,
+            rotary_pos_sin,
+            rotary_pos_cos_sin,
+            sequence_len_offset,
+            attention_bias if attention_bias_is_tensor else None,
+        ]
         if use_inner_quantization_context:
             quant_context = get_quantization_context
 
@@ -150,10 +172,24 @@ def checkpointed_forward(
 
             # The legacy TransformerBlock path must thread updated cross-attention
             # context between layers until it can use the same replay path as HybridStack.
-            attention_mask, context, context_mask, local_rope, global_rope, padding_mask, _ = (
-                tensors
-            )
+            (
+                attention_mask,
+                context,
+                context_mask,
+                local_rope,
+                global_rope,
+                padding_mask,
+                _,
+                rotary_pos_cos,
+                rotary_pos_sin,
+                rotary_pos_cos_sin,
+                sequence_len_offset,
+                attention_bias_tensor,
+            ) = tensors
             rotary_pos_emb = (local_rope, global_rope) if is_dual_rope else global_rope
+            layer_attention_bias = (
+                attention_bias_tensor if attention_bias_is_tensor else attention_bias
+            )
             for index in range(start, end):
                 layer = self.layers[index]
                 residual = hidden_states
@@ -169,9 +205,13 @@ def checkpointed_forward(
                         context=context,
                         context_mask=context_mask,
                         rotary_pos_emb=rotary_pos_emb,
-                        attention_bias=attention_bias,
+                        rotary_pos_cos=rotary_pos_cos,
+                        rotary_pos_sin=rotary_pos_sin,
+                        rotary_pos_cos_sin=rotary_pos_cos_sin,
+                        attention_bias=layer_attention_bias,
                         inference_context=None,
                         packed_seq_params=packed_seq_params,
+                        sequence_len_offset=sequence_len_offset,
                         padding_mask=padding_mask,
                     )
                 if isinstance(output, tuple):
@@ -213,14 +253,31 @@ def checkpointed_forward(
         else:
             hidden_states, context = cf(*args)
 
-        if self.config.recompute_method == "uniform":
+        if layer_recompute_policies is not None:
+            if (start + layer_offset) in extract_layer_indices:
+                intermediate_hidden_states.append(hidden_states)
+        elif self.config.recompute_method == "uniform":
             if (end - 1 + layer_offset) in extract_layer_indices:
                 intermediate_hidden_states.append(hidden_states)
         else:
             if (start + layer_offset) in extract_layer_indices:
                 intermediate_hidden_states.append(hidden_states)
 
-    if self.config.recompute_method == 'uniform':
+    if layer_recompute_policies is not None:
+        if len(layer_recompute_policies) != len(self.layers):
+            raise ValueError(
+                f"layer_recompute_policies length ({len(layer_recompute_policies)}) must match "
+                f"number of layers in block ({len(self.layers)})."
+            )
+        for layer_idx, policy in enumerate(layer_recompute_policies):
+            use_checkpoint = policy.mode == "full"
+            # Reentrant checkpointing requires a grad-tracking input tensor. Under explicit
+            # per-layer policy, fall back to eager for this layer instead of shifting the
+            # whole-layer checkpoint onto a later layer.
+            if use_checkpoint and not hidden_states.requires_grad:
+                use_checkpoint = False
+            chunk_runner(layer_idx, layer_idx + 1, use_checkpoint)
+    elif self.config.recompute_method == 'uniform':
         # Uniformly divide the total number of layers and checkpoint
         # the input activation of each divided chunk.
         layer_idx = 0

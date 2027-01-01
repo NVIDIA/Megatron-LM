@@ -69,7 +69,11 @@ def enable_recompute_input_grad(chunks):
         for module in chunk.modules():
             if isinstance(module, (TransformerBlock, HybridStack)):
                 config = module.config
-                if config.recompute_granularity is not None:
+                policies = getattr(module, "layer_recompute_policies", None)
+                has_active_policy = config.recompute_policy is not None and (
+                    any(p.mode != "none" for p in policies) if policies is not None else True
+                )
+                if config.recompute_granularity is not None or has_active_policy:
                     module.register_forward_pre_hook(_require_input_grad, with_kwargs=True)
 
 
