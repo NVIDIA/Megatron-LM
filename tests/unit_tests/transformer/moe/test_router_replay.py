@@ -1,9 +1,16 @@
 # Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+import gc
+
 import pytest
 import torch
 
+from megatron.core.transformer.moe import router_replay as rr_module
 from megatron.core.transformer.moe.moe_utils import topk_routing_with_score_function
-from megatron.core.transformer.moe.router_replay import RouterReplay, RouterReplayAction
+from megatron.core.transformer.moe.router_replay import (
+    ChunkedRouterReplay,
+    RouterReplay,
+    RouterReplayAction,
+)
 
 
 def setup_function():
@@ -125,3 +132,144 @@ def test_set_replay_data_length_mismatch():
         RouterReplay.set_replay_data(
             [torch.tensor([[0, 1]], dtype=torch.long), torch.tensor([[1, 0]], dtype=torch.long)]
         )
+
+
+def test_duplicate_expert_ids_rejected_vs_unique_accepted():
+    rr = RouterReplay()
+    rr.set_router_replay_action(RouterReplayAction.REPLAY_FORWARD)
+    logits = torch.randn(1, 4)
+
+    with pytest.raises(ValueError, match=r"1 row\(s\).*first offending row 0: \[1, 1\]"):
+        rr.set_target_indices(torch.tensor([[1, 1]], dtype=torch.long))
+    assert rr.target_topk_idx is None
+    assert rr.replay_backward_list == []
+
+    # Non-adjacent duplicate for topk > 2 and 3D [runs, tokens, topk] coordinates.
+    with pytest.raises(ValueError, match=r"1 row\(s\).*first offending row 1: \[3, 1, 3\]"):
+        rr.set_target_indices(torch.tensor([[0, 2, 1], [3, 1, 3]], dtype=torch.long))
+    indices_3d = torch.tensor([[[0, 1], [2, 3]], [[1, 0], [2, 2]]], dtype=torch.long)
+    with pytest.raises(ValueError, match=r"first offending row \(1, 1\): \[2, 2\]"):
+        rr.set_target_indices(indices_3d)
+
+    # Empty, topk=1, valid 3D, and unique [[0, 1]] targets are accepted.
+    rr.set_target_indices(torch.empty(0, 2, dtype=torch.long))
+    rr.set_target_indices(torch.tensor([[1], [1]], dtype=torch.long))
+    rr.set_target_indices(torch.tensor([[[0, 1], [2, 3]], [[1, 0], [3, 2]]], dtype=torch.long))
+    rr.set_target_indices(torch.tensor([[0, 1]], dtype=torch.long))
+    _, routing_map = topk_routing_with_score_function(
+        logits=logits, topk=2, use_pre_softmax=False, router_replay=rr, score_function="softmax"
+    )
+    assert routing_map.sum(dim=1).eq(2).all()
+
+
+def test_set_replay_data_is_atomic_on_duplicate():
+    r1 = RouterReplay()
+    r2 = RouterReplay()
+    valid = torch.tensor([[0, 1]], dtype=torch.long)
+    dup = torch.tensor([[2, 2]], dtype=torch.long)
+    with pytest.raises(ValueError, match="duplicate expert IDs"):
+        RouterReplay.set_replay_data([valid, dup])
+    assert r1.target_topk_idx is None and r1.replay_backward_list == []
+    assert r2.target_topk_idx is None and r2.replay_backward_list == []
+
+
+def test_replay_call_override_transpose_and_inplace_mutation():
+    rr = RouterReplay()
+    rr.set_router_replay_action(RouterReplayAction.REPLAY_FORWARD)
+    logits = torch.randn(2, 4)
+
+    with pytest.raises(ValueError, match="duplicate expert IDs"):
+        with RouterReplay.replay_indices_for_call(rr, torch.tensor([[1, 1], [0, 2]])):
+            pass
+    assert rr.call_topk_idx is None
+
+    # A transposed view of valid rows becomes invalid and must not reuse the base entry.
+    target = torch.tensor([[0, 1], [0, 1]], dtype=torch.long)
+    rr.set_target_indices(target)
+    with pytest.raises(ValueError, match="duplicate expert IDs"):
+        with RouterReplay.replay_indices_for_call(rr, target.t()):
+            pass
+
+    # In-place mutation after set_target_indices is caught on forward and backward (without pop).
+    target[0, 1] = 0
+    with pytest.raises(ValueError, match="duplicate expert IDs"):
+        rr.get_replay_topk(logits, 2)
+    rr.set_router_replay_action(RouterReplayAction.REPLAY_BACKWARD)
+    with pytest.raises(ValueError, match="duplicate expert IDs"):
+        rr.get_replay_topk(logits, 2)
+    assert len(rr.replay_backward_list) == 1
+    with pytest.raises(ValueError, match="duplicate expert IDs"):
+        ChunkedRouterReplay(rr, [1, 1])
+    assert len(rr.replay_backward_list) == 1
+
+
+def test_inference_mode_tensor_replayed_and_revalidated():
+    rr = RouterReplay()
+    rr.set_router_replay_action(RouterReplayAction.REPLAY_FORWARD)
+    scores = torch.tensor([[0.1, 0.9, 0.2]])
+    with torch.inference_mode():
+        target = torch.tensor([[0, 2]], dtype=torch.long)
+    rr.set_target_indices(target)
+    with torch.no_grad():
+        probs, idx = rr.get_replay_topk(scores, 2)
+    assert torch.equal(idx, target)
+    torch.testing.assert_close(probs, scores.gather(1, target))
+
+    with torch.inference_mode():
+        target[0, 1] = 0
+        with pytest.raises(ValueError, match="duplicate expert IDs"):
+            rr.get_replay_topk(scores, 2)
+
+
+@pytest.mark.parametrize("pad_tokens", [0, 2])
+def test_chunked_sliced_target_validated_once(monkeypatch, pad_tokens):
+    calls = 0
+    orig = RouterReplay.validate_replay_indices
+
+    def _counting_validate(topk_indices):
+        nonlocal calls
+        calls += 1
+        return orig(topk_indices)
+
+    monkeypatch.setattr(RouterReplay, "validate_replay_indices", staticmethod(_counting_validate))
+    rr = RouterReplay()
+    rr.set_router_replay_action(RouterReplayAction.REPLAY_FORWARD)
+    backing = torch.tensor([[[0, 1], [2, 3]]] * 6, dtype=torch.long)
+    target = backing[:, 1, :]  # Non-contiguous slice of a 3D tensor.
+    rr.set_target_indices(target)
+    assert calls == 1
+
+    chunk_tokens = [2, 2, 2] if pad_tokens == 0 else [2, 2, 2, 2]
+    replay = ChunkedRouterReplay(rr, chunk_tokens, pad_tokens=pad_tokens)
+    for i, n in enumerate(chunk_tokens):
+        chunk = replay.chunk_indices(i)
+        with RouterReplay.replay_indices_for_call(rr, chunk):
+            rr.get_replay_topk(torch.randn(n, 4), 2)
+    rr.set_router_replay_action(RouterReplayAction.REPLAY_BACKWARD)
+    bwd_replay = ChunkedRouterReplay(rr, chunk_tokens, pad_tokens=pad_tokens)
+    for i, n in enumerate(chunk_tokens):
+        chunk = bwd_replay.chunk_indices(i)
+        with RouterReplay.replay_indices_for_call(rr, chunk):
+            rr.get_replay_topk(torch.randn(n, 4), 2)
+    assert calls == 1
+
+
+def test_cuda_graph_capture_skips_validation_without_caching(monkeypatch):
+    rr = RouterReplay()
+    rr.set_router_replay_action(RouterReplayAction.REPLAY_FORWARD)
+    dup = torch.tensor([[1, 1]], dtype=torch.long)
+    monkeypatch.setattr(rr_module, "_is_capturing", lambda _t: True)
+    rr.set_target_indices(dup)
+    monkeypatch.setattr(rr_module, "_is_capturing", lambda _t: False)
+    with pytest.raises(ValueError, match="duplicate expert IDs"):
+        rr.get_replay_topk(torch.randn(1, 4), 2)
+
+
+def test_validation_cache_evicts_collected_tensors():
+    rr = RouterReplay()
+    t = torch.tensor([[0, 1]], dtype=torch.long)
+    rr._ensure_validated(t)
+    assert len(rr._validated_tensor_versions) == 1
+    del t
+    gc.collect()
+    assert len(rr._validated_tensor_versions) == 0
