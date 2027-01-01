@@ -555,6 +555,8 @@ class FsdpModule:
 
                 if context.gradient_finalization_mode is GradientFinalizationMode.REDUCE_INNER_ONLY:
                     continue
+                with torch.cuda.stream(inner_reduction_stream):
+                    grad = group.reduce_accumulated_inner_gradients()
                 # Finalize the DP-outer reduction. When overlap is enabled its stream is
                 # distinct, so it overlaps the following group's DP-inner reduce; the
                 # persistent accumulator and its optimizer-layout view stay alive across
@@ -563,7 +565,7 @@ class FsdpModule:
                 if context.outer_reduction_stream is not inner_reduction_stream:
                     context.outer_reduction_stream.wait_stream(inner_reduction_stream)
                 with torch.cuda.stream(context.outer_reduction_stream):
-                    group.reduce_outer_gradients()
+                    group.reduce_outer_gradients(grad)
 
     def _accumulate_local_gradients(self, group: FsdpParameterGroup) -> None:
         """Accumulate on compute without waiting for other groups' inner reductions."""

@@ -24,7 +24,7 @@ import torch
 import torch.distributed._symmetric_memory as symm_mem
 from torch import nn
 from torch.distributed import DeviceMesh
-from torch.distributed.tensor import Partial, Replicate
+from torch.distributed.tensor import Partial, Replicate, Shard
 from torch.distributed.tensor.placement_types import Placement
 
 from ..mixed_precision import MixedPrecisionPolicy
@@ -833,22 +833,55 @@ class FsdpParameterGroup:
             self._install_sharded_grads()
         self.partial_grad = None
 
-    def reduce_outer_gradients(self) -> None:
+    def reduce_accumulated_inner_gradients(self) -> DBuffer:
+        """Reduce remaining inner DP axes of ``main_grad`` in-place before DP-outer.
+
+        When ``main_grad`` keeps ``Partial`` on both DP-outer and DP-inner (e.g.
+        hybrid ZeRO-1), microbatches only accumulate locally, so both axes remain
+        unreduced on the last microbatch. Reducing the inner axes here lets the
+        caller run inner and outer reductions on separate streams, overlapping
+        the two axes across groups with no scratch allocation. Returns the reduced
+        view into ``main_grad`` (or ``main_grad`` unchanged if at most one axis
+        remains).
+        """
+        assert self.main_grad is not None
+        assert self.pre_optimizer_main_grad is not None
+        target_placements = self.pre_optimizer_main_grad.placements
+        changed_axes = [
+            axis
+            for axis, (old, new) in enumerate(zip(self.main_grad.placements, target_placements))
+            if old != new
+        ]
+        reduced = self.main_grad
+        if len(changed_axes) > 1 and all(
+            isinstance(self.main_grad.placements[axis], Partial)
+            and isinstance(target_placements[axis], (Replicate, Shard))
+            for axis in changed_axes
+        ):
+            for axis in reversed(changed_axes[1:]):
+                placements = list(reduced.placements)
+                placements[axis] = target_placements[axis]
+                reduced = reduced.redistribute(placements, out=reduced.view(placements))
+        return reduced
+
+    def reduce_outer_gradients(self, source: DBuffer | None = None) -> None:
         """Finalize the deferred DP-outer reduction into the optimizer-layout view.
 
         All-reduce (HSDP) or reduce-scatter (HFSDP) the accumulator across DP-outer
         into ``pre_optimizer_main_grad`` (the persistent buffer's optimizer-layout
         view backing each sharded ``.grad``). Runs after
-        ``reduce_inner_gradients`` on the last microbatch; the caller can run it on
-        its own stream to overlap the DP-inner reductions (see
-        ``FsdpModule._reduce_gradient_groups``). main_grad and its view are
-        persistent, so running on a separate stream needs no cross-stream free.
+        ``reduce_inner_gradients`` (or ``reduce_accumulated_inner_gradients``) on the
+        last microbatch; the caller can run it on its own stream to overlap the
+        DP-inner reductions (see ``FsdpModule._reduce_gradient_groups``). main_grad
+        and its views are persistent, so running on a separate stream needs no
+        cross-stream free.
         """
         assert self.main_grad is not None
         assert self.pre_optimizer_main_grad is not None
-        if self.pre_optimizer_main_grad is self.main_grad:
+        source = self.main_grad if source is None else source
+        if self.pre_optimizer_main_grad is source:
             return
-        self.main_grad.redistribute(self.main_weight.placements, out=self.pre_optimizer_main_grad)
+        source.redistribute(self.main_weight.placements, out=self.pre_optimizer_main_grad)
         # When pre_optimizer_main_grad is narrower than main_grad, zero_grad(set_to_none=False)
         # clears only the optimizer shard. Overwrite all of main_grad on the next step.
         self._main_grad_is_fresh_if_grads = False
