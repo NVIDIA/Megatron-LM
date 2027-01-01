@@ -291,6 +291,11 @@ class OptimizerConfig:
     fp8_recipe: Optional[str] = None
     """The type of fp8 recipe will affect the processing logic inside distributed optimizer."""
 
+    fp4_param: bool = False
+    """If true, the model keeps its parameters in FP4 (``--fp4-param-gather``). Like a
+    non-delayed fp8_recipe, this makes the distributed optimizer keep the FP32 main params, since
+    NVFP4 params have no flat view the optimizer could update in place."""
+
     fp16: bool = False
     """If true, train with fp16 mixed precision training. Defaults to False."""
 
@@ -937,7 +942,11 @@ class OptimizerConfig:
             self.use_precision_aware_optimizer
             and (
                 self.main_params_dtype not in (torch.float32, 'fp32')
-                or (self.fp8_recipe is None or self.fp8_recipe == "delayed")
+                or (
+                    (self.fp8_recipe is None or self.fp8_recipe == "delayed")
+                    # FP4 runs keep the default fp8_recipe, so check FP4 params separately.
+                    and not self.fp4_param
+                )
                 or self.optimizer_cpu_offload
             )
         )

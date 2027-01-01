@@ -145,3 +145,23 @@ def test_paramkey_matches():
     #  it has the attribute.
     setattr(p_with_attr, "is_embedding_or_output_parameter", False)
     assert not has_attr.matches(p_with_attr, "interesting.bias")
+
+
+@pytest.mark.parametrize("fp8_recipe", [None, "delayed"])
+def test_fp4_param_keeps_main_params_in_distributed_optimizer(fp8_recipe):
+    """FP4 params need FP32 main params in the distributed optimizer, as a non-delayed
+    fp8_recipe does, whatever the (unused) fp8_recipe is."""
+    config = OptimizerConfig(use_precision_aware_optimizer=True, fp8_recipe=fp8_recipe)
+    assert config.use_precision_aware_optimizer_no_fp8_or_ds_fp8
+
+    config = OptimizerConfig(
+        use_precision_aware_optimizer=True, fp8_recipe=fp8_recipe, fp4_param=True
+    )
+    assert not config.use_precision_aware_optimizer_no_fp8_or_ds_fp8
+
+    # Unchanged: CPU offload and low-precision main params take the precision-aware path.
+    for kwargs in ({"optimizer_cpu_offload": True}, {"main_params_dtype": torch.float16}):
+        config = OptimizerConfig(
+            use_precision_aware_optimizer=True, fp8_recipe=fp8_recipe, fp4_param=True, **kwargs
+        )
+        assert config.use_precision_aware_optimizer_no_fp8_or_ds_fp8

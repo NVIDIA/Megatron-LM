@@ -399,7 +399,7 @@ class PretrainConfigContainer(ConfigContainerBase):
         """Return an optimizer copy with authoritative model precision, without mutation."""
         precision = {
             name: getattr(self.model.transformer, name)
-            for name in ("fp16", "bf16", "params_dtype", "fp8_recipe")
+            for name in ("fp16", "bf16", "params_dtype", "fp8_recipe", "fp4_param")
         }
         # An inactive model recipe must not select the optimizer's quantized path.
         if not self.model.transformer.fp8 and not self.model.transformer.fp4:

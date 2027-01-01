@@ -434,6 +434,23 @@ class TestFP4Param:
     @pytest.mark.skipif(not is_nvfp4_available, reason=reason_for_no_nvfp4)
     @pytest.mark.skipif(not is_te_min_version("2.7.0.dev0"), reason="TE 2.7.0.dev0 is required")
     @pytest.mark.parametrize("tp_size", [2])
+    def test_nvfp4_precision_aware_optimizer(self, tp_size):
+        """NVFP4 params with the precision-aware optimizer and the default fp8_recipe.
+
+        fp8_recipe stays at its "delayed" default in an FP4 run. The distributed optimizer must
+        still keep FP32 main params for the NVFP4 params.
+        """
+        kwargs = {
+            "overlap_param_gather": True,
+            "overlap_grad_reduce": True,
+            "use_precision_aware_optimizer": True,
+            "fp8_recipe": "delayed",
+        }
+        self.run_test(tp_size=tp_size, inference=False, **kwargs)
+
+    @pytest.mark.skipif(not is_nvfp4_available, reason=reason_for_no_nvfp4)
+    @pytest.mark.skipif(not is_te_min_version("2.7.0.dev0"), reason="TE 2.7.0.dev0 is required")
+    @pytest.mark.parametrize("tp_size", [2])
     def test_nvfp4_eval_transition(self, tp_size):
         kwargs = {"overlap_param_gather": True, "overlap_grad_reduce": True}
         self.run_test_with_eval_transition(tp_size=tp_size, **kwargs)
