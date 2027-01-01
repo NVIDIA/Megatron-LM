@@ -106,6 +106,20 @@ class MambaInferenceStateConfig:
             mamba_conv_states_shape, mamba_ssm_states_shape = (
                 decoder.mamba_state_shapes_per_request()
             )
+            if Symbols.GDN in present_recurrent_symbols:
+                from megatron.core.ssm.ops.common.causal_conv1d_triton import (
+                    CAUSAL_CONV1D_UPDATE_WIDTHS,
+                )
+
+                # GDN decode runs its conv through causal_conv1d_update, so refuse a width that
+                # kernel cannot compute here, at startup, instead of at the first decode step.
+                # The conv state's last dimension is the layer's linear_conv_kernel_dim.
+                conv_width = mamba_conv_states_shape[-1]
+                if conv_width not in CAUSAL_CONV1D_UPDATE_WIDTHS:
+                    raise ValueError(
+                        "GDN dynamic inference supports linear_conv_kernel_dim 2 to 4, "
+                        f"got {conv_width}."
+                    )
             if conv_states_dtype is None:
                 conv_states_dtype = model.config.params_dtype
             if model.config.batch_invariant_mode:

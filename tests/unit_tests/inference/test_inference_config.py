@@ -91,6 +91,26 @@ class TestInferenceConfig:
         with pytest.raises(NotImplementedError, match="GDN2"):
             MambaInferenceStateConfig.from_model(model)
 
+    @pytest.mark.parametrize("width", [1, 4, 5])
+    def test_mamba_inference_state_config_checks_gdn_conv_width(self, width):
+        """GDN decode's conv kernel computes widths 2 to 4, so a GDN model with any other
+        linear_conv_kernel_dim must fail here, before serving, not decode wrong tokens."""
+        gdn = SimpleNamespace(chunk_size=64, ssm_inference_chunk_size=64, num_householder=1)
+        layers = [SimpleNamespace(self_attention=gdn)]
+        model = self._hybrid_model([Symbols.GDN])
+        model.decoder = SimpleNamespace(
+            layer_type_list=[Symbols.GDN],
+            layers=layers,
+            physical_layers=lambda: tuple(layers),
+            mamba_state_shapes_per_request=lambda: ((64, width), (8, 32, 64)),
+        )
+
+        if width == 4:
+            assert MambaInferenceStateConfig.from_model(model).conv_states_shape == (64, 4)
+        else:
+            with pytest.raises(ValueError, match="linear_conv_kernel_dim 2 to 4"):
+                MambaInferenceStateConfig.from_model(model)
+
     def test_mutual_exclusivity_with_transformer_config(self):
         """
         Ensure mutual exclusivity between fields in `InferenceConfig` and
