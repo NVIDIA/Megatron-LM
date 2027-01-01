@@ -24,6 +24,7 @@ from megatron.core import parallel_state
 from megatron.core.extensions.transformer_engine import te_general_gemm
 from megatron.core.fusions.fused_embedding_wgrad import accumulate_embedding_wgrad
 from megatron.core.fusions.fused_softmax import FusedScaleMaskSoftmax
+from megatron.core.inference.utils import InferenceMode
 from megatron.core.ops.loss.cross_entropy import (
     VocabParallelCrossEntropy,
     vocab_parallel_cross_entropy,
@@ -143,6 +144,37 @@ class TestTensorParallelLayers:
         finally:
             gtp.reset_gtp_state()
             gtp._GTP_PARAMS.clear()
+
+    @pytest.mark.parametrize("strided", [False, True], ids=["contiguous", "strided"])
+    def test_vocab_parallel_embedding_inference_lookup_replays(self, monkeypatch, strided):
+        """Check inference dispatch and exact replay for contiguous and strided weights."""
+        world = torch.distributed.get_world_size()
+        if world < 2:
+            pytest.skip("Requires at least two ranks")
+        Utils.destroy_model_parallel()
+        Utils.initialize_model_parallel(tensor_model_parallel_size=world)
+        seeded(1234)
+        config = _config(deterministic_mode=False)
+        module = VocabParallelEmbedding(
+            8192, 1024, init_method=init_method_normal(0.02), config=config
+        ).cuda()
+        if strided:
+            module.weight = torch.nn.Parameter(module.weight.detach().t().contiguous().t())
+            assert module.weight.stride(1) != 1
+        ids = torch.randint(0, 8192, (2, 1024), device="cuda")
+        with torch.no_grad():
+            expected = module(ids)
+            monkeypatch.setattr(InferenceMode, "_is_active", True)
+            assert module._use_fused_inference_lookup() == (not strided)
+            assert_replays_bit_exact(
+                module,
+                (ids,),
+                replays=4,
+                backward=False,
+                contention=True,
+                what="VocabParallelEmbedding[inference lookup]",
+            )
+            assert torch.equal(module(ids), expected)
 
     @pytest.mark.parametrize(
         "deterministic_branch", [True, False], ids=["weight_index", "F.embedding"]
