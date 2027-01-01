@@ -179,6 +179,53 @@ class TestGPTOSSBridgeModelConfig:
 class TestGPTOSSBridgeMegatronToHFConfig:
     """Builder config to Hugging Face config export for GPT-OSS."""
 
+    def test_custom_attention_layers_roundtrip(self):
+        layer_types = ["full_attention", "sliding_attention", "sliding_attention"]
+        source = _gpt_oss_config(num_hidden_layers=3, layer_types=layer_types)
+        bridge = GPTOSSBridge()
+
+        model_config = bridge.hf_config_to_model_config(source)
+
+        assert model_config.window_attn_skip_freq == [0, 1, 1]
+        reloaded = GptOssConfig.from_dict(bridge.megatron_to_hf_config(model_config))
+        assert reloaded.layer_types == layer_types
+
+    @pytest.mark.parametrize(
+        "layer_types", [["full_attention"], ["full_attention", "linear_attention"]]
+    )
+    def test_invalid_attention_layers(self, layer_types):
+        source = _gpt_oss_config()
+        source.layer_types = layer_types
+        with pytest.raises(ValueError, match="GPT-OSS"):
+            GPTOSSBridge().hf_config_to_model_config(source)
+
+    @pytest.mark.parametrize(
+        ("schedule", "expected"),
+        [
+            (None, ["sliding_attention", "sliding_attention", "sliding_attention"]),
+            (1, ["full_attention", "full_attention", "full_attention"]),
+            (3, ["sliding_attention", "sliding_attention", "full_attention"]),
+        ],
+    )
+    def test_export_native_attention_schedule(self, schedule, expected):
+        bridge = GPTOSSBridge()
+        model_config = bridge.hf_config_to_model_config(_gpt_oss_config(num_hidden_layers=3))
+        model_config.window_attn_skip_freq = schedule
+
+        reloaded = GptOssConfig.from_dict(bridge.megatron_to_hf_config(model_config))
+
+        assert reloaded.layer_types == expected
+
+    @pytest.mark.parametrize("window_size", [None, (-1, 0)])
+    def test_native_unbounded_window_exports_full_attention(self, window_size):
+        bridge = GPTOSSBridge()
+        model_config = bridge.hf_config_to_model_config(_gpt_oss_config())
+        model_config.window_size = window_size
+
+        reloaded = GptOssConfig.from_dict(bridge.megatron_to_hf_config(model_config))
+
+        assert reloaded.layer_types == ["full_attention", "full_attention"]
+
     def test_megatron_to_hf_config_from_model_config(self):
         model_config = GPTOSSBridge().hf_config_to_model_config(_gpt_oss_config())
 
@@ -193,8 +240,9 @@ class TestGPTOSSBridgeMegatronToHFConfig:
         assert hf_config["rope_scaling"] == _EXPECTED_YARN_ROPE_SCALING
         assert hf_config["torch_dtype"] == "bfloat16"
 
-    def test_exported_config_reloads_as_the_source_architecture(self):
-        source = _gpt_oss_config()
+    @pytest.mark.parametrize("sliding_window", [1, 32])
+    def test_exported_config_reloads_as_the_source_architecture(self, sliding_window):
+        source = _gpt_oss_config(sliding_window=sliding_window)
         hf_config = GPTOSSBridge.megatron_to_hf_config(
             GPTOSSBridge().hf_config_to_model_config(source)
         )
@@ -215,6 +263,7 @@ class TestGPTOSSBridgeMegatronToHFConfig:
             "rms_norm_eps",
             "tie_word_embeddings",
             "attention_bias",
+            "sliding_window",
         ):
             assert getattr(reloaded, name) == getattr(source, name), name
         assert rope_theta_from_hf(reloaded) == rope_theta_from_hf(source)
