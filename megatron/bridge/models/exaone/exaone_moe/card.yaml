@@ -1,0 +1,58 @@
+# Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# Historical results adapted from NVIDIA-NeMo/Megatron-Bridge (Apache-2.0).
+# https://github.com/NVIDIA-NeMo/Megatron-Bridge/blob/0ccde23a411049f90314d24d2ebb05a0b1cb753c/examples/model_verification_cards/k-exaone-2/card.yaml
+
+title: K-EXAONE 2.0 750B-A37B
+summary: >-
+  The eight pipeline stages distribute 78 decoder layers and four MTP steps. LoRA adapts attention
+  on packed SQuAD. The source card reports GPU import and inference and leaves H100 adapter training
+  unverified.
+
+verification_index:
+  training:
+    H100:
+      unverified: [peft]
+
+model:
+  hf_id: LGAI-EXAONE/K-EXAONE-2.0-750B-A37B
+  architecture: ExaoneMoeForCausalLM
+
+items:
+  peft:
+    H100:
+      status: unverified
+      variants:
+        - recipe: megatron.bridge.models.exaone.exaone_moe.recipes.h100.exaone_moe:exaone_moe_2_0_750b_a37_peft_128gpu_h100_bf16_config
+          num_gpus: 128
+          precision: bf16
+          seq_length: 2048
+          parallelism: {tp: 4, pp: 8, cp: 1, ep: 16}
+          dataset: squad
+          batch: {global_batch_size: 32, micro_batch_size: 1}
+
+# Historical observations only. Native verification status is recorded above.
+bridge_cards:
+  k-exaone-2:
+    source: https://github.com/NVIDIA-NeMo/Megatron-Bridge/blob/0ccde23a411049f90314d24d2ebb05a0b1cb753c/examples/model_verification_cards/k-exaone-2/card.yaml
+    model:
+      hf_id: LGAI-EXAONE/K-EXAONE-2.0-750B-A37B
+      hf_revision: 4bb394fd12f57be7174be7c80c30cc05472bf9e1  # pragma: allowlist secret
+      architecture: ExaoneMoeForCausalLM
+      min_transformers_version: 5.9.0
+    verification_environment:
+      base_container: nvcr.io/nvidia/nemo:26.08
+      bridge_commit: 766f7106e6502f71f799706a1dd874644eadb9ef  # pragma: allowlist secret
+    model_level:
+      verified:
+        - hf_to_megatron_gpu
+        - manual_forward_pass
+        - inference
+      unverified:
+        - hf_to_megatron_cpu
+        - megatron_to_hf_cpu
+        - megatron_to_hf_gpu
+    items:
+      peft:
+        H100:
+          status: unverified
+          precision: bf16

@@ -1,0 +1,28 @@
+# Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+
+title: EXAONE 4.5 VL 33B
+summary: >-
+  The four-H100 LoRA recipe fine-tunes on CORD-v2 receipts. It adapts the language model, the
+  MTP layer, the vision tower and the vision projection. Start from an imported EXAONE 4.5 checkpoint.
+
+verification_index:
+  training:
+    H100:
+      unverified: [peft]
+
+model:
+  hf_id: LGAI-EXAONE/EXAONE-4.5-33B
+  architecture: Exaone4_5_ForConditionalGeneration
+
+items:
+  peft:
+    H100:
+      status: unverified
+      variants:
+        - recipe: megatron.bridge.models.exaone.exaone45.recipes.h100.exaone45:exaone45_vl_33b_peft_4gpu_h100_bf16_config
+          num_gpus: 4
+          precision: bf16
+          seq_length: 4096
+          parallelism: {tp: 4, pp: 1, cp: 1, ep: 1}
+          dataset: cord_v2
+          batch: {global_batch_size: 32, micro_batch_size: 1}

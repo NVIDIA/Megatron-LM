@@ -1,0 +1,54 @@
+# Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# Historical results adapted from NVIDIA-NeMo/Megatron-Bridge (Apache-2.0).
+# https://github.com/NVIDIA-NeMo/Megatron-Bridge/blob/0ccde23a411049f90314d24d2ebb05a0b1cb753c/examples/model_verification_cards/deepseek-v4-flash/card.yaml
+
+title: DeepSeek-V4-Flash
+summary: >-
+  The eight-GPU proxy keeps six full-width blocks and the MTP layer. It exercises sliding-window,
+  CSA and HCA attention with natural routing. Full-model Bridge results do not establish proxy
+  throughput. Use checkpoint.save_optim=False with HybridEP.
+
+verification_index:
+  training:
+    GB200:
+      unverified: [pretrain]
+
+model:
+  hf_id: deepseek-ai/DeepSeek-V4-Flash
+  architecture: DeepseekV4ForCausalLM
+
+items:
+  pretrain:
+    GB200:
+      status: unverified
+      variants:
+        - recipe: megatron.bridge.models.deepseek.deepseek_v4.recipes.gb200.deepseek_v4:deepseek_v4_flash_proxy_pretrain_8gpu_gb200_bf16_config
+          num_gpus: 8
+          precision: bf16
+          seq_length: 4096
+          parallelism: {tp: 1, pp: 1, cp: 1, ep: 8}
+          dataset: mock_gpt
+          batch: {global_batch_size: 256, micro_batch_size: 1}
+          scope: proxy
+
+# Historical observations only. Native verification status is recorded above.
+bridge_cards:
+  deepseek-v4-flash:
+    source: https://github.com/NVIDIA-NeMo/Megatron-Bridge/blob/0ccde23a411049f90314d24d2ebb05a0b1cb753c/examples/model_verification_cards/deepseek-v4-flash/card.yaml
+    model:
+      hf_id: deepseek-ai/DeepSeek-V4-Flash
+      hf_revision: 60d8d70770c6776ff598c94bb586a859a38244f1  # pragma: allowlist secret
+      architecture: DeepseekV4ForCausalLM
+      min_transformers_version: 5.12.0
+    verification_environment:
+      base_container: nvcr.io/nvidia/nemo:26.08
+      bridge_commit: 07c5cc30d0510d437bfbbe7b12d9d98387295d89  # pragma: allowlist secret
+    model_level:
+      verified:
+        - hf_to_megatron_gpu
+        - megatron_to_hf_gpu
+      unverified:
+        - hf_to_megatron_cpu
+        - inference
+        - manual_forward_pass
+        - megatron_to_hf_cpu

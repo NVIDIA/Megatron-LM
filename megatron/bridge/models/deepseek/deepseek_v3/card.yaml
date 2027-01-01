@@ -1,0 +1,224 @@
+# Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# Historical results adapted from NVIDIA-NeMo/Megatron-Bridge (Apache-2.0).
+# https://github.com/NVIDIA-NeMo/Megatron-Bridge/blob/0ccde23a411049f90314d24d2ebb05a0b1cb753c/examples/model_verification_cards/deepseek-v3/card.yaml
+# https://github.com/NVIDIA-NeMo/Megatron-Bridge/blob/0ccde23a411049f90314d24d2ebb05a0b1cb753c/examples/model_verification_cards/moonlight-16b-a3b/card.yaml
+
+title: DeepSeek-V3 and Moonlight 16B-A3B
+summary: >-
+  DeepSeek-V3 uses 16 pipeline stages and natural routing. Moonlight shares the architecture
+  and omits query LoRA. Native pretraining starts with mock data. Moonlight fine-tuning packs
+  SQuAD and uses the checkpoint tokenizer.
+
+verification_index:
+  training:
+    H100:
+      unverified: [pretrain, sft, peft]
+
+model:
+  variants:
+    - hf_id: deepseek-ai/DeepSeek-V3
+      architecture: DeepseekV3ForCausalLM
+    - hf_id: moonshotai/Moonlight-16B-A3B
+      architecture: DeepseekV3ForCausalLM
+      hf_revision: 476b36a473d4467f94469414bef6cee75c9c8172  # pragma: allowlist secret
+
+items:
+  pretrain:
+    H100:
+      status: unverified
+      variants:
+        - recipe: megatron.bridge.models.deepseek.deepseek_v3.recipes.h100.deepseek_v3:deepseek_v3_pretrain_1024gpu_h100_bf16_config
+          hf_id: deepseek-ai/DeepSeek-V3
+          num_gpus: 1024
+          precision: bf16
+          seq_length: 4096
+          parallelism: {tp: 2, pp: 16, cp: 1, ep: 64}
+          dataset: mock_gpt
+          batch: {global_batch_size: 4096, micro_batch_size: 1}
+        - recipe: megatron.bridge.models.deepseek.deepseek_v3.recipes.h100.moonlight:moonlight_16b_pretrain_8gpu_h100_bf16_config
+          hf_id: moonshotai/Moonlight-16B-A3B
+          num_gpus: 8
+          precision: bf16
+          seq_length: 4096
+          parallelism: {tp: 2, pp: 1, cp: 1, ep: 8}
+          dataset: mock_gpt
+          batch: {global_batch_size: 2048, micro_batch_size: 1}
+        - recipe: megatron.bridge.models.deepseek.deepseek_v3.recipes.h100.moonlight:moonlight_16b_pretrain_16gpu_h100_bf16_config
+          hf_id: moonshotai/Moonlight-16B-A3B
+          num_gpus: 16
+          precision: bf16
+          seq_length: 4096
+          parallelism: {tp: 1, pp: 1, cp: 1, ep: 8}
+          dataset: mock_gpt
+          batch: {global_batch_size: 1024, micro_batch_size: 2}
+        - recipe: megatron.bridge.models.deepseek.deepseek_v3.recipes.h100.moonlight:moonlight_16b_pretrain_16gpu_h100_bf16_deterministic_config
+          hf_id: moonshotai/Moonlight-16B-A3B
+          num_gpus: 16
+          precision: bf16
+          seq_length: 4096
+          parallelism: {tp: 1, pp: 1, cp: 1, ep: 8}
+          dataset: mock_gpt
+          batch: {global_batch_size: 1024, micro_batch_size: 2}
+          deterministic: true
+  sft:
+    H100:
+      status: unverified
+      variants:
+        - recipe: megatron.bridge.models.deepseek.deepseek_v3.recipes.h100.moonlight:moonlight_16b_sft_8gpu_h100_bf16_tp1_config
+          hf_id: moonshotai/Moonlight-16B-A3B
+          num_gpus: 8
+          precision: bf16
+          seq_length: 8192
+          parallelism: {tp: 1, pp: 1, cp: 1, ep: 8}
+          dataset: squad
+          batch: {global_batch_size: 8, micro_batch_size: 1}
+  peft:
+    H100:
+      status: unverified
+      variants:
+        - recipe: megatron.bridge.models.deepseek.deepseek_v3.recipes.h100.moonlight:moonlight_16b_peft_2gpu_h100_bf16_config
+          hf_id: moonshotai/Moonlight-16B-A3B
+          num_gpus: 2
+          precision: bf16
+          seq_length: 4096
+          parallelism: {tp: 1, pp: 1, cp: 1, ep: 2}
+          dataset: squad
+          batch: {global_batch_size: 128, micro_batch_size: 1}
+        - recipe: megatron.bridge.models.deepseek.deepseek_v3.recipes.h100.moonlight:moonlight_16b_peft_4gpu_h100_bf16_config
+          hf_id: moonshotai/Moonlight-16B-A3B
+          num_gpus: 4
+          precision: bf16
+          seq_length: 2048
+          parallelism: {tp: 1, pp: 1, cp: 1, ep: 4}
+          dataset: squad
+          batch: {global_batch_size: 32, micro_batch_size: 1}
+
+# Historical observations only. Native verification status is recorded above.
+bridge_cards:
+  deepseek-v3:
+    source: https://github.com/NVIDIA-NeMo/Megatron-Bridge/blob/0ccde23a411049f90314d24d2ebb05a0b1cb753c/examples/model_verification_cards/deepseek-v3/card.yaml
+    model:
+      hf_id: deepseek-ai/DeepSeek-V3
+      hf_revision: e815299b0bcbac849fa540c768ef21845365c9eb  # pragma: allowlist secret
+      architecture: DeepseekV3ForCausalLM
+      min_transformers_version: 5.8.0
+    verification_environment:
+      base_container: nvcr.io/nvidia/nemo:26.08
+      bridge_commit: c3836699a2e006528a1338902874f96da0f5d219  # pragma: allowlist secret
+    model_level:
+      verified:
+        - hf_to_megatron_gpu
+        - megatron_to_hf_cpu
+        - megatron_to_hf_gpu
+        - inference
+      unverified:
+        - hf_to_megatron_cpu
+        - manual_forward_pass
+    items:
+      pretrain_performance:
+        H100:
+          status: verified
+          recipe: deepseek_v3_pretrain_1024gpu_h100_bf16_config
+          num_gpus: 1024
+          precision: bf16
+          bridge_commit: 79308d0d99fb8c09b3f1a22baa68a4ffa4f4ce1e  # pragma: allowlist secret
+          last_verified: '2026-08-15'
+          metrics:
+            initial_loss: 11.89496
+            final_loss: 6.815285
+            last_10_steps_step_time_ms_avg: 61756.13
+            last_10_steps_model_tflops_per_gpu_avg: 276.03
+            last_10_steps_tokens_per_second_per_gpu_avg: 1061.206
+          note: >-
+            A separate benchmark shares this name. It used PP8, VPP4, global batch 16,384 and
+            forced expert balancing. The native recipe uses PP16 and global batch 4,096.
+  moonlight-16b-a3b:
+    source: https://github.com/NVIDIA-NeMo/Megatron-Bridge/blob/0ccde23a411049f90314d24d2ebb05a0b1cb753c/examples/model_verification_cards/moonlight-16b-a3b/card.yaml
+    model:
+      hf_id: moonshotai/Moonlight-16B-A3B
+      hf_revision: 476b36a473d4467f94469414bef6cee75c9c8172  # pragma: allowlist secret
+      architecture: DeepseekV3ForCausalLM
+      min_transformers_version: 5.8.1
+    verification_environment:
+      base_container: nvcr.io/nvidia/pytorch:26.04-py3
+      bridge_commit: 93c6930597fd3766acd177288b7a8607d7b96ad7  # pragma: allowlist secret
+    model_level:
+      verified:
+        - hf_to_megatron_cpu
+        - hf_to_megatron_gpu
+        - megatron_to_hf_cpu
+        - megatron_to_hf_gpu
+        - manual_forward_pass
+        - inference
+    items:
+      pretrain:
+        H100:
+          status: verified
+          recipe: moonlight_16b_pretrain_16gpu_h100_bf16_config
+          num_gpus: 16
+          precision: bf16
+          enabled_features:
+            moe_dispatcher: hybridep
+          bridge_commit: 411c6b1dc26eef50124843fbf9b6253b7b6c43cb  # pragma: allowlist secret
+          last_verified: '2026-07-22'
+          metrics:
+            initial_loss: 12.43248
+            final_loss: 5.15842
+            last_10_steps_step_time_ms_avg: 11636.35
+            last_10_steps_model_tflops_per_gpu_avg: 386.59
+            last_10_steps_tokens_per_second_per_gpu_avg: 22528.026
+          note: >-
+            The run used indexed RedPajama2 data and a SentencePiece tokenizer.
+      checkpoint_resume:
+        H100:
+          status: verified
+          recipe: moonlight_16b_pretrain_16gpu_h100_bf16_config
+          num_gpus: 16
+          precision: bf16
+          bridge_commit: 411c6b1dc26eef50124843fbf9b6253b7b6c43cb  # pragma: allowlist secret
+          last_verified: '2026-07-22'
+          metrics:
+            initial_loss: 5.775853
+            final_loss: 5.150805
+            last_10_steps_step_time_ms_avg: 11717.96
+            last_10_steps_model_tflops_per_gpu_avg: 383.92
+            last_10_steps_tokens_per_second_per_gpu_avg: 22371.129
+          note: >-
+            This resumes the indexed-data run.
+      sft:
+        H100:
+          status: verified
+          recipe: moonlight_16b_sft_8gpu_h100_bf16_tp1_config
+          num_gpus: 8
+          precision: bf16
+          enabled_features:
+            sequence_packing: offline
+            moe_dispatcher: hybridep
+          bridge_commit: 4b8a6929348d6e25e32744d89228254cc3985564  # pragma: allowlist secret
+          last_verified: '2026-07-22'
+          metrics:
+            initial_loss: 1.770799
+            final_loss: 1.180197
+            last_10_steps_step_time_ms_avg: 562.14
+            last_10_steps_model_tflops_per_gpu_avg: 229.5
+            last_10_steps_tokens_per_second_per_gpu_avg: 14572.882
+          note: >-
+            Bridge packed Tulu 3 and disabled validation.
+      peft:
+        H100:
+          status: verified
+          recipe: moonlight_16b_peft_4gpu_h100_bf16_config
+          num_gpus: 4
+          precision: bf16
+          enabled_features:
+            sequence_packing: offline
+          bridge_commit: 411c6b1dc26eef50124843fbf9b6253b7b6c43cb  # pragma: allowlist secret
+          last_verified: '2026-07-22'
+          metrics:
+            initial_loss: 1.264324
+            final_loss: 1.100755
+            last_10_steps_step_time_ms_avg: 3822.84
+            last_10_steps_model_tflops_per_gpu_avg: 67.38
+            last_10_steps_tokens_per_second_per_gpu_avg: 4285.819
+          note: >-
+            Bridge packed Tulu 3 and disabled validation.

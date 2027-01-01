@@ -1,0 +1,89 @@
+# Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# Historical results adapted from NVIDIA-NeMo/Megatron-Bridge (Apache-2.0).
+# https://github.com/NVIDIA-NeMo/Megatron-Bridge/blob/0ccde23a411049f90314d24d2ebb05a0b1cb753c/examples/model_verification_cards/inkling-2-small/card.yaml
+
+title: Inkling 2 Small
+summary: >-
+  The text LoRA variants pack Tulu 3 conversations into 8K rows. The image-text variant uses
+  CORD-v2 with the native Inkling2Processor and a 3,072-token image budget. The image encoder
+  and projection stay frozen.
+
+verification_index:
+  training:
+    GB200:
+      unverified: [peft]
+
+model:
+  hf_id: thinkingmachines/Inkling-2-Small
+  architecture: Inkling2ForConditionalGeneration
+
+items:
+  peft:
+    GB200:
+      status: unverified
+      variants:
+        - recipe: megatron.bridge.models.inkling.inkling2.recipes.gb200.inkling2:inkling2_small_peft_32gpu_gb200_bf16_config
+          num_gpus: 32
+          precision: bf16
+          seq_length: 8192
+          parallelism: {tp: 4, pp: 1, cp: 1, ep: 32}
+          dataset: tulu3
+          batch: {global_batch_size: 8, micro_batch_size: 1}
+        - recipe: megatron.bridge.models.inkling.inkling2.recipes.gb200.inkling2:inkling2_small_peft_16gpu_gb200_bf16_config
+          num_gpus: 16
+          precision: bf16
+          seq_length: 8192
+          parallelism: {tp: 2, pp: 1, cp: 1, ep: 16}
+          note: >-
+            Early, unoptimized layout with full activation recomputation.
+          dataset: tulu3
+          batch: {global_batch_size: 8, micro_batch_size: 1}
+        - recipe: megatron.bridge.models.inkling.inkling2.recipes.gb200.inkling2:inkling2_small_peft_32gpu_gb200_bf16_multimodal_config
+          num_gpus: 32
+          precision: bf16
+          seq_length: 4096
+          parallelism: {tp: 4, pp: 2, cp: 1, ep: 16}
+          dataset: cord_v2
+          batch: {global_batch_size: 8, micro_batch_size: 1}
+
+# Historical observations only. Native verification status is recorded above.
+bridge_cards:
+  inkling-2-small:
+    source: https://github.com/NVIDIA-NeMo/Megatron-Bridge/blob/0ccde23a411049f90314d24d2ebb05a0b1cb753c/examples/model_verification_cards/inkling-2-small/card.yaml
+    model:
+      hf_id: thinkingmachines/Inkling-2-Small
+      hf_revision: 78cb6c0ef68e1f089b77e78cfd94783d05b5c41b  # pragma: allowlist secret
+      architecture: Inkling2ForConditionalGeneration
+      min_transformers_version: 5.23.0
+    verification_environment:
+      base_container: nvcr.io/nvidia/nemo:26.10
+      bridge_commit: 4c0e4224000bfc0b9f8978edb1a242b9f3d00cb9  # pragma: allowlist secret
+    model_level:
+      verified:
+        - hf_to_megatron_gpu
+        - megatron_to_hf_gpu
+        - manual_forward_pass
+        - inference
+      unverified:
+        - hf_to_megatron_cpu
+        - megatron_to_hf_cpu
+    items:
+      peft:
+        GB200:
+          status: verified
+          recipe: inkling2_small_peft_32gpu_gb200_bf16_config
+          num_gpus: 32
+          precision: bf16
+          enabled_features:
+            sequence_packing: offline
+            moe_dispatcher: hybridep
+          last_verified: '2026-11-11'
+          metrics:
+            initial_loss: 1.324133
+            final_loss: 0.7994129
+            last_10_steps_step_time_ms_avg: 1427.08
+            last_10_steps_model_tflops_per_gpu_avg: 142.31
+            last_10_steps_tokens_per_second_per_gpu_avg: 1435.098
+          note: >-
+            A 30-step run on a pre-release tree with overrides and checkpoint saves disabled.
+            The FLOP count estimates a full backward pass.

@@ -2,5 +2,7 @@ include megatron/core/requirements.txt
 include megatron/core/README.md
 include megatron/core/package_info.py
 recursive-include megatron/core/tuning/tables *.json
+recursive-include megatron/bridge/models card.yaml
+include megatron/bridge/models/verification_cards.md
 global-exclude LICENSE
 recursive-include requirements *
