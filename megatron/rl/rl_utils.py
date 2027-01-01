@@ -64,6 +64,11 @@ from megatron.core.models.common.embeddings.rotary_pos_embedding import RotaryEm
 from megatron.core.models.common.language_module.language_module import LanguageModule
 from megatron.core.num_microbatches_calculator import reconfigure_num_microbatches_calculator
 from megatron.core.optimizer import MegatronOptimizer
+from megatron.core.ops.loss.liger_selected_logprobs import (
+    SelectedLogprobsContext,
+    configure_liger_selected_logprobs,
+    liger_selected_logprobs,
+)
 from megatron.core.packed_seq_params import PackedSeqParams
 from megatron.core.pipeline_parallel import get_forward_backward_func
 from megatron.core.pipeline_parallel.utils import get_pp_last_rank, is_pp_last_stage
@@ -702,6 +707,16 @@ def get_inference_interface(args, loop, model):
     global _INFERENCE_INTERFACE
     if _INFERENCE_INTERFACE is None:
         _eager_train_comm_warmup()
+        cfg = get_run_config()
+        if cfg.rl.rl_logprobs_impl == "liger" and args.bf16:
+            # Collective over all ranks: size Liger's native kernel for one training micro-batch.
+            configure_liger_selected_logprobs(
+                tp_group=mpu.get_tensor_model_parallel_group(),
+                max_tokens=args.micro_batch_size * args.seq_length // args.context_parallel_size,
+                hidden_size=args.hidden_size,
+                local_vocab_size=cfg.tokenizer.padded_vocab_size
+                // args.tensor_model_parallel_size,
+            )
         _INFERENCE_INTERFACE = loop.run_until_complete(
             MegatronLocal.launch(
                 model[0],
@@ -1427,6 +1442,28 @@ def get_logprobs(model, tokens, position_ids, no_grad=False, sequence_packing=Fa
                     packed_seq_params,
                 )
 
+            fused_logprobs = cfg.rl.rl_logprobs_impl == "liger"
+            processor_kwargs = {}
+            if fused_logprobs:
+                # Labels aligned with every input position; the last position gets a dummy
+                # label whose logprob is dropped below, as with the native path.
+                labels_in = (
+                    local_labels
+                    if cp_size > 1
+                    else torch.cat([tokens[:, 1:], tokens[:, -1:]], dim=1)
+                )
+                processor_kwargs = dict(
+                    output_processor=liger_selected_logprobs,
+                    output_processor_context=SelectedLogprobsContext(
+                        labels=labels_in,
+                        out_dtype=(
+                            torch.float32
+                            if is_batch_invariant_mode_enabled() or fp32_output
+                            else torch.bfloat16 if args.bf16 else torch.float16
+                        ),
+                    ),
+                )
+
             with torch.no_grad() if no_grad else nullcontext():
                 logits_or_hidden_states = model(
                     tokens_in,
@@ -1435,6 +1472,7 @@ def get_logprobs(model, tokens, position_ids, no_grad=False, sequence_packing=Fa
                     packed_seq_params=packed_seq_params_in,
                     runtime_gather_output=False,
                     fp32_output=fp32_output,
+                    **processor_kwargs,
                 )
 
             set_model_config_attribute(model, "flash_decode", flash_decode)
@@ -1448,10 +1486,14 @@ def get_logprobs(model, tokens, position_ids, no_grad=False, sequence_packing=Fa
         tp_group = pg_collection.tp
         with nvtx_range("rl/log-softmax", time=True):
             # No one else reads the logits, the model's backward pass included: hand them over.
+            if fused_logprobs:
+                # The output processor already returned log p(label) per position.
+                local_logprobs = logits
             if cp_size > 1:
-                local_logprobs = vocab_parallel_selective_log_softmax(
-                    logits, local_labels, tp_group, owns_logits=True
-                )
+                if not fused_logprobs:
+                    local_logprobs = vocab_parallel_selective_log_softmax(
+                        logits, local_labels, tp_group, owns_logits=True
+                    )
                 # Differentiable all-gather so training pass can backprop through the reassembly.
                 # With no-grad, this acts as a plain all_gather.
                 gathered = torch.distributed.nn.functional.all_gather(
@@ -1463,10 +1505,13 @@ def get_logprobs(model, tokens, position_ids, no_grad=False, sequence_packing=Fa
             else:
                 # We do not need logprobs for the n+1 token: the last position gets a dummy
                 # label and its logprob is dropped, as with context parallelism above.
-                labels = torch.cat([tokens[:, 1:], tokens[:, -1:]], dim=1)
-                logprobs = vocab_parallel_selective_log_softmax(
-                    logits, labels, tp_group, owns_logits=True
-                )[:, :-1]
+                if fused_logprobs:
+                    logprobs = local_logprobs[:, :-1]
+                else:
+                    labels = torch.cat([tokens[:, 1:], tokens[:, -1:]], dim=1)
+                    logprobs = vocab_parallel_selective_log_softmax(
+                        logits, labels, tp_group, owns_logits=True
+                    )[:, :-1]
         return logprobs
 
 
