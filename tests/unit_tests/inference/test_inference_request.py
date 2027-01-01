@@ -57,6 +57,7 @@ def _make_dynamic_request(**kwargs):
         pytest.param(torch.tensor([[True, False], [False, True]]), id="bool"),
         pytest.param(torch.empty((0, 3), dtype=torch.float32), id="empty"),
         pytest.param(torch.arange(12, dtype=torch.float32).reshape(3, 4).T, id="noncontiguous"),
+        pytest.param(torch.arange(4)[1::4], id="strided-singleton"),
     ],
 )
 def test_tensor_binary_serialization_round_trip(tensor):
@@ -276,6 +277,12 @@ def test_multimodal_serialization_generates_stable_content_keys():
     assert tensor_a["media_hash_keychain"] == tensor_b["media_hash_keychain"]
     # Shape participates in identity even when the flattened bytes are equal.
     assert tensor_a["media_hash_keychain"] != tensor_c["media_hash_keychain"]
+
+
+def test_media_cache_key_ignores_singleton_stride():
+    view = torch.arange(4, dtype=torch.bfloat16)[1::4]
+    dense = torch.tensor([1], dtype=torch.bfloat16)
+    assert compute_media_cache_key("image", view) == compute_media_cache_key("image", dense)
 
 
 def test_two_raw_images_get_one_ordered_key_each():
