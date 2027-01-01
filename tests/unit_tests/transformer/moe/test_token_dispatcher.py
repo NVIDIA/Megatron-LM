@@ -2,6 +2,7 @@
 
 import dataclasses
 import weakref
+from contextlib import nullcontext
 from types import SimpleNamespace
 
 import pytest
@@ -111,6 +112,424 @@ def test_hybridep_explicit_capacity_and_dynamic_retry():
         Utils.destroy_model_parallel()
 
 
+def _assert_bitwise_equal(actual, expected):
+    """Bit-level equality (torch.equal treats -0 and +0 as equal)."""
+    assert actual.dtype == expected.dtype and actual.shape == expected.shape
+    int_dtype = {torch.bfloat16: torch.int16, torch.float32: torch.int32}[actual.dtype]
+    mismatch = actual.view(int_dtype) != expected.view(int_dtype)
+    assert not mismatch.any(), f"{int(mismatch.sum())} of {mismatch.numel()} elements differ"
+
+
+class _ZeroGrad(torch.autograd.Function):
+    """Identity in the forward; the backward passes an all-zero gradient."""
+
+    @staticmethod
+    def forward(ctx, x):
+        return x.view_as(x)
+
+    @staticmethod
+    def backward(ctx, grad):
+        return torch.zeros_like(grad)
+
+
+def _hybridep_ep1_config(local_combine, hidden_size, num_experts, topk, fused_residual_add=False):
+    extra = {}
+    if fused_residual_add:
+        extra = {"moe_hybridep_ep1_fused_residual_add": True, "hidden_dropout": 0.0}
+    return TransformerConfig(
+        num_layers=1,
+        hidden_size=hidden_size,
+        num_attention_heads=64,
+        num_moe_experts=num_experts,
+        moe_router_topk=topk,
+        moe_token_dispatcher_type="flex",
+        moe_flex_dispatcher_backend="hybridep",
+        moe_hybridep_routing_map_mode="indices",
+        moe_expert_rank_capacity_factor=1.2,
+        moe_grouped_gemm=True,
+        moe_use_grouped_tensor=True,
+        bf16=True,
+        params_dtype=torch.bfloat16,
+        moe_hybridep_ep1_local_combine=local_combine,
+        **extra,
+    )
+
+
+def test_hybridep_ep1_local_combine_config_validation():
+    with pytest.raises(ValueError, match="moe_hybridep_ep1_local_combine"):
+        TransformerConfig(
+            num_layers=1,
+            hidden_size=128,
+            num_attention_heads=4,
+            num_moe_experts=4,
+            moe_token_dispatcher_type="flex",
+            moe_flex_dispatcher_backend="deepep",
+            moe_hybridep_ep1_local_combine=True,
+        )
+
+
+def test_hybridep_dispatch_outputs_unchanged_without_local_combine(monkeypatch):
+    """Without local_combine, HybridEPDispatch keeps its five outputs and does not build a
+    row_id_map, so code that wraps the autograd function sees the same interface."""
+
+    group = object()
+
+    class FakeHybridEPBuffer:
+        # Matches the dispatch group, so forward reuses this buffer instead of building one.
+        def __init__(self):
+            self.group = group
+
+        def dispatch_with_permute(self, **kwargs):
+            return (
+                kwargs["hidden"],
+                kwargs["probs"],
+                None,
+                torch.ones(2, dtype=torch.int32),
+                ("h",),
+            )
+
+    monkeypatch.setattr(fused_a2a, "_hybrid_ep_buffer", FakeHybridEPBuffer())
+    monkeypatch.setattr(fused_a2a, "HAVE_HYBRIDEP_DENSE_ROUTING", True)
+    ctx = SimpleNamespace()
+    hidden, probs = torch.randn(2, 4), torch.randn(2, 4)
+    topk_idx = torch.tensor([[0, 1], [2, 3]], dtype=torch.int16)
+    outputs = fused_a2a.HybridEPDispatch.forward(
+        ctx, hidden, None, probs, group, 2, topk_idx=topk_idx, num_of_experts=4
+    )
+    assert len(outputs) == 5
+    assert ctx.row_id_map is None
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available()
+    or not fused_a2a.HAVE_HYBRIDEP
+    or not HAVE_HYBRIDEP_DENSE_ROUTING
+    or not fused_a2a.HAVE_TE_MOE_UNPERMUTE,
+    reason="requires CUDA, HybridEP dense routing and TE's moe_unpermute",
+)
+def test_hybridep_ep1_local_combine_bitwise(monkeypatch):
+    """EP=1: the local combine (TE unpermute in HybridEP's order) is bitwise equal to HybridEP's
+    combine, in the MoE combine and in the dispatch backward (token and probability gradients),
+    and HybridEP's combine kernel is not launched. Shapes as in gpt-oss-20b: hidden 2880, 32 local
+    experts, top-4, capacity-padded permuted buffer with 256-row expert alignment."""
+    Utils.initialize_model_parallel(expert_model_parallel_size=1)
+    try:
+        group = parallel_state.get_expert_tensor_and_model_parallel_group()
+        assert group.size() == 1
+        num_tokens, hidden_size, num_experts, topk = 4096, 2880, 32, 4
+        gen = torch.Generator(device="cuda").manual_seed(1234)
+
+        def wide_range(shape, dtype):
+            # Values over ~2^+-24 so that the fp32 sum of a token's rows depends on the order.
+            mantissa = torch.randn(shape, device="cuda", generator=gen)
+            exponent = torch.randint(-24, 25, shape, device="cuda", generator=gen)
+            return (mantissa * torch.exp2(exponent.float())).to(dtype)
+
+        # Distinct top-4 experts per token; ~5% of the routes dropped, 16 tokens routed nowhere.
+        scores = torch.rand(num_tokens, num_experts, device="cuda", generator=gen)
+        topk_idx = scores.argsort(dim=-1)[:, :topk]
+        dropped = torch.rand(num_tokens, topk, device="cuda", generator=gen) < 0.05
+        dropped[:16] = True
+        valid = ~dropped
+        route_counts = torch.zeros(num_tokens, num_experts, dtype=torch.int32, device="cuda")
+        route_counts.scatter_add_(1, topk_idx, valid.to(torch.int32))
+        routing_map = route_counts > 0
+        probs = torch.rand(num_tokens, num_experts, device="cuda", generator=gen) * routing_map
+        tokens = wide_range((num_tokens, hidden_size), torch.bfloat16)
+        out_grad = wide_range((num_tokens, hidden_size), torch.bfloat16)
+
+        managers = {}
+
+        def run(local_combine):
+            config = _hybridep_ep1_config(local_combine, hidden_size, num_experts, topk)
+            manager = _HybridEPManager(group, num_experts, num_experts, config)
+            managers[local_combine] = manager
+            assert manager.local_combine == local_combine
+            hidden = tokens.clone().requires_grad_()
+            token_probs = probs.clone().requires_grad_()
+            manager.setup_metadata(routing_map, token_probs)
+            dispatched = manager.dispatch(hidden)
+            dispatched, permuted_probs = manager.get_permuted_hidden_states_by_experts(dispatched)
+            # Expert stand-in: scale every permuted row by its probability and a power of two.
+            row_scale = torch.exp2(
+                torch.randint(
+                    -24, 25, (dispatched.size(0), 1), device="cuda", generator=gen.manual_seed(7)
+                ).float()
+            )
+            expert_out = (dispatched.float() * row_scale * permuted_probs.unsqueeze(-1)).to(
+                torch.bfloat16
+            )
+            combined = manager.combine(expert_out)
+            combined.backward(out_grad)
+            torch.cuda.synchronize()
+            return combined.detach(), hidden.grad, token_probs.grad
+
+        ref = run(local_combine=False)
+
+        hybrid_ep_combines = []
+        buffer = fused_a2a._hybrid_ep_buffer
+        hybrid_ep_combine_with_unpermute = buffer.combine_with_unpermute
+
+        def counting_combine_with_unpermute(**kwargs):
+            hybrid_ep_combines.append(kwargs)
+            return hybrid_ep_combine_with_unpermute(**kwargs)
+
+        monkeypatch.setattr(buffer, "combine_with_unpermute", counting_combine_with_unpermute)
+        local = run(local_combine=True)
+        assert not hybrid_ep_combines, "the local combine must not call HybridEP's combine"
+        for actual, expected in zip(local, ref):
+            _assert_bitwise_equal(actual, expected)
+
+        # Kernel level, with special values: -0, bf16/fp32 subnormals and order-sensitive rows.
+        manager = managers[True]
+        manager.setup_metadata(routing_map, probs)
+        manager.dispatch(tokens)
+        handle, row_id_map = manager.handle, manager.local_combine_row_id_map
+        num_permuted = manager.num_permuted_tokens
+        # Source row of every (token, local expert), -1 if not routed.
+        dense_rows = handle[0][:num_tokens, 0].long()
+        sources = handle[6][dense_rows.clamp(min=0)].long()
+        sources[dense_rows < 0] = -1
+        # The map lists each token's routed rows and their experts in ascending expert order.
+        num_routed = (sources >= 0).sum(dim=-1)
+        assert torch.equal(row_id_map[:, 2 * num_experts].long(), num_routed)
+        expert_order = (sources < 0).to(torch.uint8).sort(dim=-1, stable=True).indices
+        listed = torch.arange(num_experts, device="cuda") < num_routed.unsqueeze(-1)
+        assert torch.equal(
+            row_id_map[:, :num_experts].long()[listed], sources.gather(-1, expert_order)[listed]
+        )
+        assert torch.equal(
+            row_id_map[:, num_experts : 2 * num_experts].long()[listed], expert_order[listed]
+        )
+        rows = wide_range((num_permuted, hidden_size), torch.bfloat16)
+        rows[::7] = -0.0
+        rows[1::11, ::3] = 2.0**-130
+        rows[2::13, 1::5] = -(2.0**-133)
+        # Tokens whose rows in ascending expert order are 1, 2^-24, 2^-24, -1: in that order the
+        # fp32 sum is 0, in the reverse order it is 2^-23.
+        full = ((sources >= 0).sum(dim=-1) == topk).nonzero().squeeze(-1)[:64]
+        ascending_experts = (sources[full] < 0).to(torch.uint8).sort(dim=-1, stable=True).indices
+        ordered_sources = sources[full].gather(-1, ascending_experts[:, :topk])
+        for k, value in enumerate((1.0, 2.0**-24, 2.0**-24, -1.0)):
+            rows[ordered_sources[:, k]] = value
+        permuted_probs = torch.rand(num_permuted, device="cuda", generator=gen)
+        permuted_probs[::5] = -0.0
+        permuted_probs[1::9] = 2.0**-140
+        expected = hybrid_ep_combine_with_unpermute(
+            hidden=rows, probs=permuted_probs, handle=handle, pad_multiple=manager.pad_multiple
+        )
+        actual = fused_a2a.hybrid_ep_local_combine(rows, permuted_probs, handle, row_id_map)
+        _assert_bitwise_equal(actual[0], expected[0])
+        _assert_bitwise_equal(actual[1], expected[1])
+
+        # HybridEP's semantics, independently: per token, fp32 sum from +0 of its routed rows in
+        # ascending expert order, and each routed probability plus +0. The descending order (TE's
+        # own row_id_map order) differs, so these inputs do test the order.
+        ascending = torch.zeros(num_tokens, hidden_size, device="cuda")
+        descending = torch.zeros(num_tokens, hidden_size, device="cuda")
+        for expert in range(num_experts):
+            for acc, e in ((ascending, expert), (descending, num_experts - 1 - expert)):
+                routed = (sources[:, e] >= 0).unsqueeze(-1)
+                acc += torch.where(routed, rows[sources[:, e].clamp(min=0)].float(), 0.0)
+        _assert_bitwise_equal(ascending.to(torch.bfloat16), expected[0])
+        assert not torch.equal(
+            descending.to(torch.bfloat16).view(torch.int16), expected[0].view(torch.int16)
+        )
+        routed_probs = torch.where(sources >= 0, permuted_probs[sources.clamp(min=0)] + 0.0, 0.0)
+        _assert_bitwise_equal(routed_probs, expected[1])
+        manager.combine(rows)  # release the handle
+    finally:
+        reset_hybrid_ep_buffer()
+        Utils.destroy_model_parallel()
+
+
+def test_hybridep_ep1_fused_residual_add_config_validation():
+    base = dict(
+        num_layers=1,
+        hidden_size=128,
+        num_attention_heads=4,
+        num_moe_experts=4,
+        moe_token_dispatcher_type="flex",
+        moe_flex_dispatcher_backend="hybridep",
+        hidden_dropout=0.0,
+    )
+    assert TransformerConfig(**base).moe_hybridep_ep1_fused_residual_add is False
+    with pytest.raises(ValueError, match="requires moe_hybridep_ep1_local_combine"):
+        TransformerConfig(**base, moe_hybridep_ep1_fused_residual_add=True)
+    flags = dict(moe_hybridep_ep1_local_combine=True, moe_hybridep_ep1_fused_residual_add=True)
+    assert TransformerConfig(**base, **flags).moe_hybridep_ep1_fused_residual_add
+    for override, match in (
+        ({"hidden_dropout": 0.1}, "hidden_dropout"),
+        ({"fp32_residual_connection": True}, "fp32_residual_connection"),
+        ({"moe_shared_expert_intermediate_size": 128}, "shared experts"),
+    ):
+        with pytest.raises(ValueError, match=match):
+            TransformerConfig(**{**base, **override}, **flags)
+
+
+def test_hybridep_ep1_quantized_dispatch_config_validation():
+    """The quantized dispatch needs the TE fused grouped MLP under the MXFP8 recipe with a static
+    budget, and refuses per-module precision overrides (quant_recipe): an override can run the
+    experts under another recipe than the MXFP8 autocast the dispatch quantizes for."""
+    from megatron.core.quantization.quant_config import RecipeConfig
+
+    base = dict(
+        num_layers=1,
+        hidden_size=128,
+        num_attention_heads=4,
+        num_moe_experts=4,
+        moe_token_dispatcher_type="flex",
+        moe_flex_dispatcher_backend="hybridep",
+        moe_expert_rank_capacity_factor=4.0,
+        moe_grouped_gemm=True,
+        use_transformer_engine_op_fuser=True,
+        fp8="e4m3",
+        fp8_recipe="mxfp8",
+        bf16=True,
+        params_dtype=torch.bfloat16,
+        moe_hybridep_ep1_quantized_dispatch=True,
+    )
+    assert TransformerConfig(**base).moe_hybridep_ep1_quantized_dispatch
+    for override, match in (
+        ({"moe_flex_dispatcher_backend": "deepep"}, "'hybridep' flex dispatcher"),
+        ({"use_transformer_engine_op_fuser": False}, "use_transformer_engine_op_fuser"),
+        ({"fp8_recipe": "tensorwise"}, "MXFP8 recipe"),
+        ({"moe_expert_rank_capacity_factor": None}, "static dispatch budget"),
+        ({"quant_recipe": RecipeConfig(matchers=[], config_dict={})}, "quant_recipe"),
+    ):
+        with pytest.raises(ValueError, match=match):
+            TransformerConfig(**{**base, **override})
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available()
+    or not fused_a2a.HAVE_HYBRIDEP
+    or not HAVE_HYBRIDEP_DENSE_ROUTING
+    or not fused_a2a.HAVE_TE_MOE_UNPERMUTE_RESIDUAL,
+    reason="requires CUDA, HybridEP dense routing and TE's moe_unpermute with a residual",
+)
+@pytest.mark.parametrize(
+    "num_tokens", [4096, 4000], ids=["aligned", "unaligned"]
+)  # 4000: HybridEP's token slots (a multiple of 64) exceed the valid tokens
+def test_hybridep_ep1_fused_residual_add_bitwise(monkeypatch, num_tokens):
+    """moe_hybridep_ep1_fused_residual_add: the EP=1 local combine that also adds the residual
+    (one TE unpermute kernel) is bitwise equal to the combine followed by a separate add, with the
+    local combine and with HybridEP's combine kernel: combine output, token, probability and
+    residual gradients. The combined rows are rounded to bf16 before the add (the inputs make
+    a single rounding differ). Shapes as in gpt-oss-20b: hidden 2880, 32 local experts, top-4."""
+    Utils.initialize_model_parallel(expert_model_parallel_size=1)
+    try:
+        group = parallel_state.get_expert_tensor_and_model_parallel_group()
+        assert group.size() == 1
+        hidden_size, num_experts, topk = 2880, 32, 4
+        gen = torch.Generator(device="cuda").manual_seed(4321)
+
+        def wide_range(shape, dtype):
+            mantissa = torch.randn(shape, device="cuda", generator=gen)
+            exponent = torch.randint(-24, 25, shape, device="cuda", generator=gen)
+            return (mantissa * torch.exp2(exponent.float())).to(dtype)
+
+        scores = torch.rand(num_tokens, num_experts, device="cuda", generator=gen)
+        topk_idx = scores.argsort(dim=-1)[:, :topk]
+        dropped = torch.rand(num_tokens, topk, device="cuda", generator=gen) < 0.05
+        dropped[:16] = True  # tokens routed nowhere
+        route_counts = torch.zeros(num_tokens, num_experts, dtype=torch.int32, device="cuda")
+        route_counts.scatter_add_(1, topk_idx, (~dropped).to(torch.int32))
+        routing_map = route_counts > 0
+        probs = torch.rand(num_tokens, num_experts, device="cuda", generator=gen) * routing_map
+        tokens = wide_range((num_tokens, hidden_size), torch.bfloat16)
+        residual0 = wide_range((num_tokens, hidden_size), torch.bfloat16)
+        residual0[::5] = -0.0  # incl. tokens routed nowhere: -0 + (+0) = +0
+        residual0[3::17, ::7] = 2.0**-130
+        out_grad = wide_range((num_tokens, hidden_size), torch.bfloat16)
+
+        residual_unpermutes = []
+        te_unpermute = fused_a2a.te_moe_unpermute
+
+        def counting_unpermute(*args, **kwargs):
+            if kwargs.get("residual") is not None:
+                residual_unpermutes.append(1)
+            return te_unpermute(*args, **kwargs)
+
+        monkeypatch.setattr(fused_a2a, "te_moe_unpermute", counting_unpermute)
+        managers = {}
+
+        def run(local_combine, fused):
+            config = _hybridep_ep1_config(
+                local_combine, hidden_size, num_experts, topk, fused_residual_add=fused
+            )
+            manager = _HybridEPManager(group, num_experts, num_experts, config)
+            managers[(local_combine, fused)] = manager
+            assert manager.supports_fused_residual_add() == fused
+            hidden = tokens.clone().requires_grad_()
+            token_probs = probs.clone().requires_grad_()
+            residual = residual0.clone().requires_grad_()
+            manager.setup_metadata(routing_map, token_probs)
+            dispatched = manager.dispatch(hidden)
+            dispatched, permuted_probs = manager.get_permuted_hidden_states_by_experts(dispatched)
+            row_scale = torch.exp2(
+                torch.randint(
+                    -24, 25, (dispatched.size(0), 1), device="cuda", generator=gen.manual_seed(7)
+                ).float()
+            )
+            expert_out = (dispatched.float() * row_scale * permuted_probs.unsqueeze(-1)).to(
+                torch.bfloat16
+            )
+            if fused:
+                out = manager.combine(expert_out, residual=residual)
+            else:
+                out = residual + manager.combine(expert_out)
+            out.backward(out_grad)
+            torch.cuda.synchronize()
+            return out.detach(), hidden.grad, token_probs.grad, residual.grad
+
+        hybridep_ref = run(local_combine=False, fused=False)
+        local_ref = run(local_combine=True, fused=False)
+        assert not residual_unpermutes
+        fused = run(local_combine=True, fused=True)
+        assert len(residual_unpermutes) == 1, "the residual must be added in the combine kernel"
+        names = ("output", "token grad", "probs grad", "residual grad")
+        for name, actual, local, hybridep in zip(names, fused, local_ref, hybridep_ref):
+            assert actual is not None, name
+            _assert_bitwise_equal(actual, local)
+            _assert_bitwise_equal(actual, hybridep)
+        _assert_bitwise_equal(fused[3], out_grad)
+
+        # A manager without the flag rejects a residual instead of ignoring it.
+        with pytest.raises(RuntimeError, match="cannot add a residual"):
+            managers[(True, False)].combine(tokens, residual=residual0)
+
+        # Kernel level: residual + combine, and the first rounding matters for these inputs.
+        manager = managers[(True, True)]
+        manager.setup_metadata(routing_map, probs)
+        manager.dispatch(tokens)
+        handle, row_id_map = manager.handle, manager.local_combine_row_id_map
+        rows = wide_range((manager.num_permuted_tokens, hidden_size), torch.bfloat16)
+        combined, _ = fused_a2a.hybrid_ep_local_combine(rows, None, handle, row_id_map)
+        with_residual, _ = fused_a2a.hybrid_ep_local_combine(
+            rows, None, handle, row_id_map, residual=residual0
+        )
+        _assert_bitwise_equal(with_residual, residual0 + combined)
+        dense_rows = handle[0][:num_tokens, 0].long()
+        sources = handle[6][dense_rows.clamp(min=0)].long()
+        sources[dense_rows < 0] = -1
+        row_sum = torch.zeros(num_tokens, hidden_size, device="cuda")
+        for expert in range(num_experts):
+            routed = (sources[:, expert] >= 0).unsqueeze(-1)
+            row_sum += torch.where(routed, rows[sources[:, expert].clamp(min=0)].float(), 0.0)
+        single_rounding = (row_sum + residual0.float()).to(torch.bfloat16)
+        assert (single_rounding.view(torch.int16) != with_residual.view(torch.int16)).any()
+        # Nothing dispatched: residual + 0.
+        empty, _ = fused_a2a.hybrid_ep_local_combine(
+            rows[:0], None, handle, row_id_map, residual=residual0
+        )
+        _assert_bitwise_equal(empty, residual0 + torch.zeros_like(residual0))
+        manager.combine(rows)  # release the handle
+    finally:
+        reset_hybrid_ep_buffer()
+        Utils.destroy_model_parallel()
+
+
 def test_pad_routing_map_does_not_modify_input():
     routing_map = torch.tensor(
         [[True, False], [False, True], [False, False], [False, False]], dtype=torch.bool
@@ -207,6 +626,9 @@ class MoEModelTestContainer:
             moe_ncclep_zero_copy=kwargs.get("moe_ncclep_zero_copy", False),
             moe_dispatch_fwd_dtype=kwargs.get("moe_dispatch_fwd_dtype", 'bf16'),
             moe_combine_bwd_dtype=kwargs.get("moe_combine_bwd_dtype", 'bf16'),
+            moe_hybridep_ep1_quantized_dispatch=kwargs.get(
+                "moe_hybridep_ep1_quantized_dispatch", False
+            ),
             use_transformer_engine_op_fuser=kwargs.get("use_transformer_engine_op_fuser", False),
             gated_linear_unit=kwargs.get("gated_linear_unit", False),
             activation_func=kwargs.get("activation_func", F.gelu),
@@ -456,6 +878,187 @@ class MoEModelTestContainer:
         assert not torch.isnan(out_var).any() and not torch.isnan(grad_var).any()
         torch.testing.assert_close(out_var, out_ref, rtol=rtol, atol=atol)
         torch.testing.assert_close(grad_var, grad_ref, rtol=rtol, atol=atol)
+
+    @staticmethod
+    def _zero_routing_prob_grads(layer):
+        """Make the gradient that reaches the routing probabilities of ``layer`` exactly zero.
+
+        TE's fused grouped MLP accumulates the activation-scale gradient (dprob) with atomics in
+        this configuration (op fuser, MXFP8, gated SiLU): even the flag-off reference does not
+        replay its input and router gradients bitwise (two or three distinct results over eight
+        identical runs on VR200), and TE refuses deterministic mode here. With dprob replaced by
+        zeros, every compared tensor is deterministic: the output, the input gradient and every
+        parameter gradient, the router's included (it keeps its aux-loss gradient).
+        """
+        route = layer.route
+
+        def route_zero_prob_grads(*args, **kwargs):
+            probs, routing_map = route(*args, **kwargs)
+            return _ZeroGrad.apply(probs), routing_map
+
+        layer.route = route_zero_prob_grads
+        return layer
+
+    def hybridep_ep1_quantized_dispatch_parity_test(self, local_combine=False):
+        """Full MoE-layer fwd+bwd (and a no-grad forward) under MXFP8, HybridEP dispatch vs the EP=1
+        quantized dispatch (moe_hybridep_ep1_quantized_dispatch) with identical weights: bitwise
+        equal outputs, input grad and parameter grads, and the quantized path must have engaged.
+        With local_combine the variant also enables moe_hybridep_ep1_local_combine (the MoE
+        combine and the dispatch backward then run locally with TE; HybridEP's combine kernel
+        must not run), while the reference keeps both flags off. Both layers get a zero
+        gradient at the routing probabilities (see _zero_routing_prob_grads)."""
+        torch.manual_seed(42)
+        x = torch.randn((32, 8, self.config.hidden_size), dtype=self.test_dtype).cuda()
+        x[..., ::97] *= 100.0
+        out_grad = torch.randn_like(x)
+
+        def run(layer):
+            inp = x.clone().detach().requires_grad_(True)
+            with get_fp8_context(layer.config):
+                out, _ = layer(inp)
+            out.backward(out_grad)
+            grads = {
+                name: (param.main_grad if hasattr(param, "main_grad") else param.grad).clone()
+                for name, param in layer.named_parameters()
+            }
+            return out.detach(), inp.grad.detach(), grads
+
+        ref_layer = self._zero_routing_prob_grads(self.new_moe_layer())
+        out_ref, grad_ref, param_grads_ref = run(ref_layer)
+
+        var_layer = self.new_moe_layer(
+            moe_hybridep_ep1_quantized_dispatch=True, moe_hybridep_ep1_local_combine=local_combine
+        )
+        var_layer.load_state_dict(ref_layer.state_dict())
+        self._zero_routing_prob_grads(var_layer)
+        assert var_layer.token_dispatcher._comm_manager.local_combine == local_combine
+        hybrid_ep_combines = []
+        buffer = fused_a2a._hybrid_ep_buffer
+        hybrid_ep_combine_with_unpermute = buffer.combine_with_unpermute
+
+        def counting_combine_with_unpermute(**kwargs):
+            hybrid_ep_combines.append(kwargs)
+            return hybrid_ep_combine_with_unpermute(**kwargs)
+
+        calls = []
+        quantized_dispatch = token_dispatcher.hybrid_ep_local_quantized_dispatch
+
+        def counted(*args, **kwargs):
+            calls.append(1)
+            return quantized_dispatch(*args, **kwargs)
+
+        def run_eval(layer):
+            # Inference forward: no grad, so the quantized dispatch skips the columnwise copy.
+            with torch.no_grad(), get_fp8_context(layer.config):
+                out, _ = layer(x)
+            return out
+
+        token_dispatcher.hybrid_ep_local_quantized_dispatch = counted
+        buffer.combine_with_unpermute = counting_combine_with_unpermute
+        try:
+            out_var, grad_var, param_grads_var = run(var_layer)
+            num_train_calls = len(calls)
+            eval_var = run_eval(var_layer)
+        finally:
+            token_dispatcher.hybrid_ep_local_quantized_dispatch = quantized_dispatch
+            buffer.combine_with_unpermute = hybrid_ep_combine_with_unpermute
+        eval_ref = run_eval(ref_layer)
+
+        assert num_train_calls > 0, "the EP=1 quantized dispatch did not engage"
+        if local_combine:
+            assert not hybrid_ep_combines, "the local combine must not call HybridEP's combine"
+        else:
+            assert hybrid_ep_combines, "without the local combine HybridEP's combine must run"
+        assert len(calls) > num_train_calls, "the EP=1 quantized dispatch did not engage in eval"
+        torch.testing.assert_close(eval_var, eval_ref, rtol=0, atol=0)
+        torch.testing.assert_close(out_var, out_ref, rtol=0, atol=0)
+        torch.testing.assert_close(grad_var, grad_ref, rtol=0, atol=0)
+        assert param_grads_var.keys() == param_grads_ref.keys()
+        for name, grad in param_grads_ref.items():
+            torch.testing.assert_close(param_grads_var[name], grad, rtol=0, atol=0, msg=name)
+
+    def hybridep_ep1_fused_residual_add_parity_test(self, quantized_dispatch=False):
+        """Full MoE-layer fwd+bwd (and a no-grad forward) with moe_hybridep_ep1_fused_residual_add:
+        layer(x, residual=r) adds r inside the local combine kernel and is bitwise equal to
+        r + layer(x) of the same layer without the flag (output, input, residual and parameter
+        gradients). A layer that cannot fuse (flag off) adds a given residual separately, with the
+        same bits. With quantized_dispatch, both layers also use the EP=1 quantized dispatch.
+        Every layer gets a zero gradient at the routing probabilities (see
+        _zero_routing_prob_grads)."""
+        torch.manual_seed(42)
+        x = torch.randn((32, 8, self.config.hidden_size), dtype=self.test_dtype).cuda()
+        x[..., ::97] *= 100.0
+        residual = torch.randn_like(x) * torch.exp2(torch.randint_like(x, -12, 13))
+        residual[::3] = -0.0
+        out_grad = torch.randn_like(x)
+
+        def run(layer, pass_residual):
+            inp = x.clone().detach().requires_grad_(True)
+            res = residual.clone().detach().requires_grad_(True)
+            with get_fp8_context(layer.config):
+                if pass_residual:
+                    out, bias = layer(inp, residual=res)
+                else:
+                    out, bias = layer(inp)
+                    out = res + out
+            assert bias is None
+            out.backward(out_grad)
+            grads = {
+                name: (param.main_grad if hasattr(param, "main_grad") else param.grad).clone()
+                for name, param in layer.named_parameters()
+            }
+            return out.detach(), inp.grad.detach(), res.grad.detach(), grads
+
+        def run_eval(layer, pass_residual):
+            with torch.no_grad(), get_fp8_context(layer.config):
+                if pass_residual:
+                    return layer(x, residual=residual)[0]
+                return residual + layer(x)[0]
+
+        flags = dict(
+            moe_hybridep_ep1_quantized_dispatch=quantized_dispatch,
+            moe_hybridep_ep1_local_combine=True,
+            hidden_dropout=0.0,
+        )
+        ref_layer = self.new_moe_layer(**flags)
+        var_layer = self.new_moe_layer(**flags, moe_hybridep_ep1_fused_residual_add=True)
+        var_layer.load_state_dict(ref_layer.state_dict())
+        fallback_layer = self.new_moe_layer(**flags)
+        fallback_layer.load_state_dict(ref_layer.state_dict())
+        for layer in (ref_layer, var_layer, fallback_layer):
+            self._zero_routing_prob_grads(layer)
+        assert var_layer.supports_fused_residual_add()
+        assert not ref_layer.supports_fused_residual_add()
+
+        residual_unpermutes = []
+        te_unpermute = fused_a2a.te_moe_unpermute
+
+        def counting_unpermute(*args, **kwargs):
+            if kwargs.get("residual") is not None:
+                residual_unpermutes.append(1)
+            return te_unpermute(*args, **kwargs)
+
+        fused_a2a.te_moe_unpermute = counting_unpermute
+        try:
+            ref = run(ref_layer, pass_residual=False)
+            assert not residual_unpermutes
+            var = run(var_layer, pass_residual=True)
+            assert len(residual_unpermutes) == 1, "the residual was not added in the combine"
+            fallback = run(fallback_layer, pass_residual=True)
+            assert len(residual_unpermutes) == 1, "a layer without the flag must not fuse"
+            eval_var = run_eval(var_layer, pass_residual=True)
+            assert len(residual_unpermutes) == 2
+            eval_ref = run_eval(ref_layer, pass_residual=False)
+        finally:
+            fused_a2a.te_moe_unpermute = te_unpermute
+
+        torch.testing.assert_close(eval_var, eval_ref, rtol=0, atol=0)
+        for other in (var, fallback):
+            for actual, expected in zip(other[:3], ref[:3]):
+                _assert_bitwise_equal(actual, expected)
+            assert other[3].keys() == ref[3].keys()
+            for name, grad in ref[3].items():
+                torch.testing.assert_close(other[3][name], grad, rtol=0, atol=0, msg=name)
 
     @pytest.mark.internal
     def dispatcher_capacity_test(self):
@@ -1293,6 +1896,261 @@ def test_hybridep_dispatch_passes_dense_routing_metadata(monkeypatch):
     assert "dense_routing" not in fake_buffer.kwargs
 
 
+def is_te_row_gather_group_quantize_available():
+    """TE group_quantize with a row_index gather and an MXFP8-capable GPU."""
+    try:
+        import transformer_engine.pytorch as te
+        import transformer_engine_torch as tex
+    except ImportError:
+        return False
+    return "row_index" in (tex.group_quantize.__doc__ or "") and te.is_mxfp8_available()
+
+
+def _mxfp8_group_quantize(rows, tokens_per_expert, columnwise=True):
+    """What the TE fused grouped MLP does with bf16 dispatched rows."""
+    import transformer_engine_torch as tex
+    from transformer_engine.pytorch import DType
+    from transformer_engine.pytorch.tensor.mxfp8_tensor import MXFP8Quantizer
+
+    quantizer = MXFP8Quantizer(DType.kFloat8E4M3, rowwise=True, columnwise=columnwise)
+    quantizer.optimize_for_gemm = True
+    quantizer.internal = True
+    return tex.group_quantize(
+        rows,
+        quantizer,
+        tokens_per_expert.numel(),
+        tokens_per_expert,
+        tensor_offsets=tex.splits_to_offsets(tokens_per_expert, rows.shape[-1]),
+    )
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available()
+    or not is_hybrid_ep_available()
+    or not is_te_row_gather_group_quantize_available(),
+    reason="requires HybridEP, TE row-gather group_quantize and MXFP8 hardware",
+)
+@pytest.mark.launch_on_gb200  # MXFP8 hardware: only the GB200 lane runs it
+@pytest.mark.internal
+@pytest.mark.parametrize("local_combine", [False, True])
+@pytest.mark.parametrize("routing_map_mode", ["bool", "indices"])
+@pytest.mark.parametrize("capacity_factor", [4.0, 0.5])  # 0.5: over budget, tokens are dropped
+def test_hybridep_ep1_quantized_dispatch_bitwise(
+    routing_map_mode, capacity_factor, local_combine, monkeypatch
+):
+    """EP=1 quantized dispatch == HybridEP dispatch + TE MXFP8 group quantization, bitwise:
+    data and scales of the quantized operands of the dispatch and of the combine backward, permuted
+    probs, tokens per expert, the overflow flag, the combine with the returned handle and the
+    dispatch backward. With local_combine the quantized arm also runs the EP=1 local combine
+    (moe_hybridep_ep1_local_combine): the quantized dispatch then returns the row_id_map, both of
+    its combines run locally, and the reference is still the plain HybridEP path."""
+    if routing_map_mode == "indices" and not HAVE_HYBRIDEP_DENSE_ROUTING:
+        pytest.skip("Dense HybridEP routing API is not available")
+    if local_combine and not fused_a2a.HAVE_TE_MOE_UNPERMUTE:
+        pytest.skip("TE's moe_unpermute is not available")
+    Utils.initialize_model_parallel(expert_model_parallel_size=1)
+    try:
+        group = parallel_state.get_expert_model_parallel_group()
+        assert group.size() == 1
+        num_experts, topk, hidden_size, num_tokens = 8, 2, 2880, 1024
+        torch.manual_seed(1234)
+        scores = torch.rand(num_tokens, num_experts, device="cuda")
+        routing_map = torch.zeros_like(scores, dtype=torch.bool)
+        routing_map.scatter_(1, torch.topk(scores, topk, dim=1).indices, True)
+        routing_map[: num_tokens // 2, 0] = True  # an uneven load (and overflow at 0.5)
+        hidden = torch.randn(num_tokens, hidden_size, dtype=torch.bfloat16, device="cuda")
+        hidden[:, ::97] *= 1000.0
+        expert_out = torch.randn(4 * num_tokens, hidden_size, dtype=torch.bfloat16, device="cuda")
+        grad_combined = torch.randn(num_tokens, hidden_size, dtype=torch.bfloat16, device="cuda")
+
+        def run(quantized):
+            model_config = TransformerConfig(
+                num_layers=1,
+                hidden_size=hidden_size,
+                num_attention_heads=8,
+                num_moe_experts=num_experts,
+                moe_router_topk=topk,
+                moe_token_dispatcher_type="flex",
+                moe_flex_dispatcher_backend="hybridep",
+                moe_hybridep_routing_map_mode=routing_map_mode,
+                moe_expert_rank_capacity_factor=capacity_factor,
+                moe_grouped_gemm=True,
+                use_transformer_engine_op_fuser=True,
+                add_bias_linear=False,  # with an fc2 bias the combine backward keeps bf16 rows
+                fp8="e4m3",
+                fp8_recipe="mxfp8",
+                bf16=True,
+                params_dtype=torch.bfloat16,
+                moe_hybridep_ep1_quantized_dispatch=quantized,
+                moe_hybridep_ep1_local_combine=quantized and local_combine,
+            )
+            manager = _HybridEPManager(group, num_experts, num_experts, model_config)
+            x = hidden.clone().requires_grad_(True)
+            probs = (scores * routing_map).requires_grad_(True)
+            manager.setup_metadata(routing_map, probs)
+            # The quantized dispatch engages only under an MXFP8 autocast, as in an MXFP8 layer.
+            with get_fp8_context(model_config):
+                dispatched = manager.dispatch(x)
+            if quantized:
+                assert isinstance(manager.handle, fused_a2a._LocalQuantizedHandle)
+                assert (manager.local_combine_row_id_map is not None) == local_combine
+            dispatched_probs = manager.dispatched_probs
+            tokens_per_expert = manager.tokens_per_expert.clone()
+            over_budget = manager.over_budget.clone()
+            num_rows = manager.num_permuted_tokens
+            # The combine backward: HybridEP's permute of the gradient (default) or its gather
+            # into MXFP8 (quantized dispatch handle).
+            combine_ctx = SimpleNamespace(
+                handle=manager.handle,
+                pad_multiple=manager.pad_multiple,
+                num_permuted_tokens=num_rows,
+                fused=False,
+            )
+            combine_grad = fused_a2a.HybridEPCombine.backward(combine_ctx, grad_combined)[0]
+            combined = manager.combine(expert_out[:num_rows])
+            torch.manual_seed(7)
+            grad_rows = torch.randn(num_rows, hidden_size, dtype=torch.bfloat16, device="cuda")
+            grad_probs = torch.randn(num_rows, dtype=torch.float32, device="cuda")
+            torch.autograd.backward([dispatched, dispatched_probs], [grad_rows, grad_probs])
+            return (
+                dispatched,
+                dispatched_probs.detach(),
+                tokens_per_expert,
+                over_budget,
+                combined,
+                x.grad,
+                probs.grad,
+                combine_grad,
+            )
+
+        ref = run(False)
+        hybrid_ep_combines = []
+        if local_combine:
+            buffer = fused_a2a._hybrid_ep_buffer
+            hybrid_ep_combine_with_unpermute = buffer.combine_with_unpermute
+
+            def counting_combine_with_unpermute(**kwargs):
+                hybrid_ep_combines.append(kwargs)
+                return hybrid_ep_combine_with_unpermute(**kwargs)
+
+            monkeypatch.setattr(buffer, "combine_with_unpermute", counting_combine_with_unpermute)
+        out = run(True)
+        assert not hybrid_ep_combines, "the local combine must not call HybridEP's combine"
+        rows, probs_ref, tpe_ref, over_ref, combined_ref, x_grad_ref, probs_grad_ref, dy_ref = ref
+        grouped, probs_out, tpe_out, over_out, combined_out, x_grad_out, probs_grad_out, dy = out
+
+        from transformer_engine.pytorch.tensor.grouped_tensor import GroupedTensor
+
+        assert torch.equal(tpe_out, tpe_ref)
+        assert torch.equal(over_out, over_ref)
+        assert bool(over_ref.item()) == (capacity_factor < 1)
+        num_used = int(tpe_ref.sum().item())
+        assert torch.equal(probs_out[:num_used], probs_ref[:num_used])
+
+        # Only the rows of the expert segments are defined (and read by the GEMMs); their data
+        # and scales are a prefix of each buffer in the GEMM-swizzled layouts.
+        rowwise_scale_cols = (hidden_size // 32 + 3) // 4 * 4
+        columnwise_scale_cols = (hidden_size + 127) // 128 * 128
+        for what, bf16_rows, quantized in (
+            ("dispatch", rows, grouped),
+            ("combine bwd", dy_ref, dy),
+        ):
+            assert not isinstance(bf16_rows, GroupedTensor) and isinstance(quantized, GroupedTensor)
+            assert quantized._with_gemm_swizzled_scales
+            expected = _mxfp8_group_quantize(bf16_rows.detach(), tpe_ref)
+            for name, numel in (
+                ("rowwise_data", num_used * hidden_size),
+                ("columnwise_data", num_used * hidden_size),
+                ("scale_inv", num_used * rowwise_scale_cols),
+                ("columnwise_scale_inv", num_used // 32 * columnwise_scale_cols),
+            ):
+                a = getattr(expected, name).reshape(-1).view(torch.uint8)[:numel]
+                b = getattr(quantized, name).reshape(-1).view(torch.uint8)[:numel]
+                differ = int((a != b).sum())
+                assert differ == 0, f"{what} {name}: {differ}/{numel} bytes differ"
+
+        torch.testing.assert_close(combined_out, combined_ref, rtol=0, atol=0)
+        torch.testing.assert_close(x_grad_out, x_grad_ref, rtol=0, atol=0)
+        torch.testing.assert_close(probs_grad_out, probs_grad_ref, rtol=0, atol=0)
+        torch.cuda.synchronize()
+    finally:
+        reset_hybrid_ep_buffer()
+        Utils.destroy_model_parallel()
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available()
+    or not is_hybrid_ep_available()
+    or not is_te_row_gather_group_quantize_available(),
+    reason="requires HybridEP, TE row-gather group_quantize and MXFP8 hardware",
+)
+@pytest.mark.launch_on_gb200  # MXFP8 hardware: only the GB200 lane runs it
+@pytest.mark.internal
+def test_hybridep_ep1_quantized_dispatch_engagement():
+    """The EP=1 quantized dispatch engages only under an MXFP8 autocast: a layer kept in bf16
+    (first_last_layers_bf16) or a forward outside the FP8 context keeps HybridEP's bf16 rows. Its
+    combine backward quantizes the gradient only when the recipe's gradients are E4M3 (not with
+    fp8='hybrid', whose gradients are E5M2) and FC2 consumes it directly (not with
+    deterministic_mode, which scales the probabilities after FC2)."""
+    from transformer_engine.pytorch.tensor.grouped_tensor import GroupedTensor
+
+    Utils.initialize_model_parallel(expert_model_parallel_size=1)
+    try:
+        group = parallel_state.get_expert_model_parallel_group()
+        num_experts, topk, hidden_size, num_tokens = 8, 2, 2880, 1024
+        torch.manual_seed(1234)
+        scores = torch.rand(num_tokens, num_experts, device="cuda")
+        routing_map = torch.zeros_like(scores, dtype=torch.bool)
+        routing_map.scatter_(1, torch.topk(scores, topk, dim=1).indices, True)
+        hidden = torch.randn(num_tokens, hidden_size, dtype=torch.bfloat16, device="cuda")
+
+        def dispatch(fp8, in_fp8_context, deterministic_mode=False):
+            model_config = TransformerConfig(
+                deterministic_mode=deterministic_mode,
+                num_layers=1,
+                hidden_size=hidden_size,
+                num_attention_heads=8,
+                num_moe_experts=num_experts,
+                moe_router_topk=topk,
+                moe_token_dispatcher_type="flex",
+                moe_flex_dispatcher_backend="hybridep",
+                moe_expert_rank_capacity_factor=4.0,
+                moe_grouped_gemm=True,
+                use_transformer_engine_op_fuser=True,
+                add_bias_linear=False,
+                fp8=fp8,
+                fp8_recipe="mxfp8",
+                bf16=True,
+                params_dtype=torch.bfloat16,
+                moe_hybridep_ep1_quantized_dispatch=True,
+            )
+            manager = _HybridEPManager(group, num_experts, num_experts, model_config)
+            manager.setup_metadata(routing_map, scores * routing_map)
+            with get_fp8_context(model_config) if in_fp8_context else nullcontext():
+                dispatched = manager.dispatch(hidden)
+            return dispatched, manager.handle
+
+        dispatched, handle = dispatch("e4m3", in_fp8_context=True)
+        assert isinstance(dispatched, GroupedTensor)
+        assert isinstance(handle, fused_a2a._LocalQuantizedHandle) and handle.quantize_combine_grad
+        dispatched, handle = dispatch("hybrid", in_fp8_context=True)
+        assert isinstance(dispatched, GroupedTensor)
+        assert isinstance(handle, fused_a2a._LocalQuantizedHandle)
+        assert not handle.quantize_combine_grad
+        dispatched, handle = dispatch("e4m3", in_fp8_context=True, deterministic_mode=True)
+        assert isinstance(dispatched, GroupedTensor)
+        assert isinstance(handle, fused_a2a._LocalQuantizedHandle)
+        assert not handle.quantize_combine_grad
+        dispatched, handle = dispatch("e4m3", in_fp8_context=False)
+        assert not isinstance(dispatched, GroupedTensor)
+        assert dispatched.dtype == torch.bfloat16
+        assert not isinstance(handle, fused_a2a._LocalQuantizedHandle)
+        torch.cuda.synchronize()
+    finally:
+        reset_hybrid_ep_buffer()
+        Utils.destroy_model_parallel()
+
+
 @pytest.mark.skipif(
     not is_deep_ep_v2_available() and not is_hybrid_ep_available() and not is_nccl_ep_available(),
     reason="Deep EP v2, Hybrid EP and NCCL EP are not available",
@@ -1512,3 +2370,78 @@ class TestFlexDispatcher:
             max_seq_length_per_sample=256,
         )
         container.dispatcher_thd_parity_vs_alltoall_test(rtol=rtol, atol=atol)
+
+    @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA not available")
+    @pytest.mark.skipif(
+        not is_op_fuser_available(), reason="op-fuser (static-shape/zero-copy) needs TE>=2.14"
+    )
+    @pytest.mark.launch_on_gb200  # MXFP8 hardware: only the GB200 lane runs it
+    @pytest.mark.internal
+    @pytest.mark.parametrize("local_combine", [False, True])
+    # 'hybrid' (E4M3 forward, E5M2 gradients) is the format of the gpt-oss VR200 target; there
+    # the combine backward keeps HybridEP's bf16 gradient rows.
+    @pytest.mark.parametrize("fp8", ["e4m3", "hybrid"])
+    def test_hybridep_ep1_quantized_dispatch_parity(self, local_combine, fp8):
+        if not is_hybrid_ep_available():
+            pytest.skip("Hybrid EP is not available")
+        if not is_te_row_gather_group_quantize_available():
+            pytest.skip("TE row-gather group_quantize or MXFP8 hardware is not available")
+        if local_combine and not fused_a2a.HAVE_TE_MOE_UNPERMUTE:
+            pytest.skip("TE's moe_unpermute is not available")
+        container = MoEModelTestContainer(
+            tp_size=1,
+            ep_size=1,
+            pp_size=1,
+            num_moe_experts=8,
+            moe_router_topk=2,
+            moe_router_load_balancing_type="aux_loss",
+            moe_token_dispatcher_type="flex",
+            moe_flex_dispatcher_backend="hybridep",
+            moe_grouped_gemm=True,
+            use_transformer_engine_op_fuser=True,
+            gated_linear_unit=True,
+            activation_func=F.silu,
+            # 256 tokens x top-2 over 8 experts padded to 256 rows each needs up to 2048 rows.
+            moe_expert_rank_capacity_factor=8.0,
+            fp8=fp8,
+            fp8_recipe="mxfp8",
+            hidden_size=1024,
+            test_dtype=torch.bfloat16,
+        )
+        container.hybridep_ep1_quantized_dispatch_parity_test(local_combine=local_combine)
+
+    @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA not available")
+    @pytest.mark.skipif(
+        not is_op_fuser_available(), reason="op-fuser (static-shape/zero-copy) needs TE>=2.14"
+    )
+    @pytest.mark.launch_on_gb200  # MXFP8 hardware: only the GB200 lane runs it
+    @pytest.mark.internal
+    @pytest.mark.parametrize("quantized_dispatch", [False, True])
+    @pytest.mark.parametrize("fp8", ["e4m3", "hybrid"])
+    def test_hybridep_ep1_fused_residual_add_parity(self, quantized_dispatch, fp8):
+        if not is_hybrid_ep_available():
+            pytest.skip("Hybrid EP is not available")
+        if not is_te_row_gather_group_quantize_available():
+            pytest.skip("TE row-gather group_quantize or MXFP8 hardware is not available")
+        if not fused_a2a.HAVE_TE_MOE_UNPERMUTE_RESIDUAL:
+            pytest.skip("TE's moe_unpermute with a residual is not available")
+        container = MoEModelTestContainer(
+            tp_size=1,
+            ep_size=1,
+            pp_size=1,
+            num_moe_experts=8,
+            moe_router_topk=2,
+            moe_router_load_balancing_type="aux_loss",
+            moe_token_dispatcher_type="flex",
+            moe_flex_dispatcher_backend="hybridep",
+            moe_grouped_gemm=True,
+            use_transformer_engine_op_fuser=True,
+            gated_linear_unit=True,
+            activation_func=F.silu,
+            moe_expert_rank_capacity_factor=8.0,
+            fp8=fp8,
+            fp8_recipe="mxfp8",
+            hidden_size=1024,
+            test_dtype=torch.bfloat16,
+        )
+        container.hybridep_ep1_fused_residual_add_parity_test(quantized_dispatch=quantized_dispatch)

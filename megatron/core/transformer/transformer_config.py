@@ -1390,6 +1390,40 @@ class TransformerConfig(ModelParallelConfig):
     bool path (with a warning): a pad-to-capacity routing map can hold more than topk assignments
     per token, which dense top-k indices cannot represent."""
 
+    moe_hybridep_ep1_quantized_dispatch: bool = False
+    """For the 'hybridep' flex dispatcher with a single-rank expert-parallel group (EP=1) and an
+    MXFP8 recipe: skip HybridEP's dispatch copy and permute and let Transformer Engine gather the
+    routed token rows straight into the MXFP8 input of the grouped expert GEMMs (one kernel instead
+    of copy + permute + quantize). Bitwise equal to the default path. Requires
+    moe_expert_rank_capacity_factor (static dispatch budget), use_transformer_engine_op_fuser and
+    moe_grouped_gemm; dispatches that do not meet the runtime conditions (EP = 1, bf16 inputs,
+    128-row aligned experts, an active MXFP8 autocast, i.e. not a layer kept in bf16) keep
+    HybridEP's path. Not supported with quant_recipe (per-module precision overrides). The combine
+    backward gathers the gradient into MXFP8 as well when the expert MLP has no fc2 bias,
+    fp8='e4m3' and deterministic_mode is off. Defaults to False."""
+
+    moe_hybridep_ep1_local_combine: bool = False
+    """When the HybridEP communication group (expert-tensor x expert parallel) has a single rank,
+    run HybridEP's combine (the MoE combine and the combine in the dispatch backward) locally with
+    Transformer Engine's unpermute instead of HybridEP's combine kernel. The local reduction sums
+    each token's expert rows in fp32 in HybridEP's order and is bitwise equal to HybridEP's
+    combine. Has no effect when the group has more than one rank. Requires the 'hybridep' flex
+    dispatcher without moe_permute_fusion_into_hybridep. Also applies to the dispatches of
+    moe_hybridep_ep1_quantized_dispatch."""
+
+    moe_hybridep_ep1_fused_residual_add: bool = False
+    """With moe_hybridep_ep1_local_combine: add the residual of the MoE layer's bias-dropout-add
+    (no bias, no dropout) inside the local combine kernel, i.e. Transformer Engine's unpermute
+    returns ``residual + combine(expert rows)`` and the transformer layer skips its separate add.
+    Bitwise equal to the separate add, forward and backward: each combined row is rounded to the
+    data type before it is added to the residual, and the residual's gradient is the incoming
+    gradient. Applies to MoE layers whose combine runs locally (a HybridEP group of one rank) and
+    whose bias-dropout-add is a plain residual add; layers that do not qualify at run time (e.g.
+    MoE or MLP recompute, recomputed or offloaded pre-MLP layernorm, MLP chunking, inference, a
+    residual connection module, partial CUDA graphs of the MoE layer) keep the separate add.
+    Requires hidden_dropout 0, no fp32 residual connection, no shared experts and no MoE latent
+    projection."""
+
     moe_ncclep_zero_copy: bool = False
     """For the 'ncclep' flex dispatcher: use the NCCL symmetric-memory zero-copy IO path
     (ep_bootstrap zero_copy + symm-mem-backed receive/combine buffers) instead of the default HBM
@@ -3436,12 +3470,71 @@ class TransformerConfig(ModelParallelConfig):
                 "than topk assignments per token, which dense top-k indices cannot represent. "
                 "HybridEP will use the bool routing-map path."
             )
+        if self.moe_hybridep_ep1_local_combine and (
+            self.moe_token_dispatcher_type != "flex"
+            or self.moe_flex_dispatcher_backend != "hybridep"
+            or self.moe_permute_fusion_into_hybridep
+        ):
+            raise ValueError(
+                "moe_hybridep_ep1_local_combine requires moe_token_dispatcher_type='flex', "
+                "moe_flex_dispatcher_backend='hybridep' and "
+                "moe_permute_fusion_into_hybridep=False."
+            )
+        if self.moe_hybridep_ep1_fused_residual_add:
+            if not self.moe_hybridep_ep1_local_combine:
+                raise ValueError(
+                    "moe_hybridep_ep1_fused_residual_add requires moe_hybridep_ep1_local_combine."
+                )
+            if self.hidden_dropout != 0.0:
+                raise ValueError(
+                    "moe_hybridep_ep1_fused_residual_add requires hidden_dropout=0: the fused add "
+                    "applies no dropout to the MoE output."
+                )
+            if self.fp32_residual_connection:
+                raise ValueError(
+                    "moe_hybridep_ep1_fused_residual_add does not support "
+                    "fp32_residual_connection (the fused add keeps the MoE output dtype)."
+                )
+            if self.moe_shared_expert_intermediate_size is not None or self.moe_latent_size:
+                raise ValueError(
+                    "moe_hybridep_ep1_fused_residual_add does not support shared experts or "
+                    "moe_latent_size: their outputs are added to the combined rows before the "
+                    "residual."
+                )
 
         if self.moe_flex_dispatcher_backend == "ncclep":
             if self.moe_token_dispatcher_type != "flex":
                 raise ValueError(
                     "moe_flex_dispatcher_backend='ncclep' requires "
                     "moe_token_dispatcher_type='flex'."
+                )
+
+        if self.moe_hybridep_ep1_quantized_dispatch:
+            if (
+                self.moe_token_dispatcher_type != "flex"
+                or self.moe_flex_dispatcher_backend != "hybridep"
+            ):
+                raise ValueError(
+                    "moe_hybridep_ep1_quantized_dispatch requires the 'hybridep' flex dispatcher."
+                )
+            if not (self.use_transformer_engine_op_fuser and self.moe_grouped_gemm):
+                raise ValueError(
+                    "moe_hybridep_ep1_quantized_dispatch requires use_transformer_engine_op_fuser "
+                    "and moe_grouped_gemm: only the TE fused grouped MLP consumes the MXFP8 "
+                    "GroupedTensor it produces."
+                )
+            if not self.fp8 or self.fp8_recipe != Fp8Recipe.mxfp8:
+                raise ValueError("moe_hybridep_ep1_quantized_dispatch requires the MXFP8 recipe.")
+            if self.moe_expert_rank_capacity_factor is None:
+                raise ValueError(
+                    "moe_hybridep_ep1_quantized_dispatch requires moe_expert_rank_capacity_factor "
+                    "(a static dispatch budget)."
+                )
+            if self.quant_recipe is not None:
+                raise ValueError(
+                    "moe_hybridep_ep1_quantized_dispatch does not support quant_recipe: a "
+                    "per-module precision override can run the experts under another recipe than "
+                    "the MXFP8 autocast the dispatch quantizes for."
                 )
 
         if self.moe_dispatch_fwd_dtype != 'bf16' or self.moe_combine_bwd_dtype != 'bf16':
