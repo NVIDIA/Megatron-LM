@@ -94,15 +94,16 @@ try:
         preprocess_state_dict_for_uneven_dtensor,
     )
     from megatron.core.transformer.fsdp_dtensor_checkpoint import (
+        _strip_wrapper_prefixes,
         get_model_ep_rank_and_size,
+        get_pp_global_layer_prefixes,
         handle_experts_in_state_dict,
         handle_fp8_extra_state_case,
         handle_mla_down_proj_in_state_dict,
         handle_mtp_in_state_dict,
-        handle_pp_layers_in_state_dict,
         handle_swiglu_in_state_dict,
-        localize_pp_layers_in_optimizer_state_dict,
         print_diff_in_state_dicts,
+        rename_pp_layer_keys,
         validate_fsdp_dtensor_model_load,
     )
 
@@ -1249,7 +1250,9 @@ def save_checkpoint(
                 ensure_directory_exists(checkpoint_name, check_parent=False)
 
             if ckpt_format == 'fsdp_dtensor':
-                state_dict = preprocess_fsdp_dtensor_state_dict(cfg.model.transformer, state_dict, model[0])
+                state_dict = preprocess_fsdp_dtensor_state_dict(
+                    cfg.model.transformer, state_dict, model
+                )
 
             if checkpoint.async_save:
                 from nvidia_resiliency_ext.checkpointing.async_ckpt.filesystem_async import (
@@ -2228,8 +2231,90 @@ def _localize_redundant_extra_states(state_dict):
     dict_list_map_inplace(_maybe_localize, state_dict)
 
 
+def _build_fsdp_dtensor_global_fqn_lookup(config, model_chunks, layer_prefix_maps):
+    """Present this rank's model chunks as one model to checkpoint handlers.
+
+    For example, two chunks' local ``decoder.layers.0`` can appear as global
+    ``decoder.layers.0`` and ``decoder.layers.4``. The returned model-like view
+    provides ``named_parameters()`` and ``named_modules()`` over the existing
+    parameters and modules in that shared namespace.
+    """
+    parameters = {}
+    modules = {}
+    for chunk, layer_prefixes in zip(model_chunks, layer_prefix_maps):
+        parameters_in_chunk = rename_pp_layer_keys(
+            dict(chunk.named_parameters(remove_duplicate=False)), layer_prefixes
+        )
+        for name, parameter in parameters_in_chunk.items():
+            name = _strip_wrapper_prefixes(name)
+            if name in parameters and parameters[name] is not parameter:
+                raise ValueError(f"Non-unique Megatron-FSDP optimizer parameter name: {name}")
+            parameters[name] = parameter
+        modules_in_chunk = rename_pp_layer_keys(
+            dict(chunk.named_modules(remove_duplicate=False)), layer_prefixes
+        )
+        for name, module in modules_in_chunk.items():
+            modules[_strip_wrapper_prefixes(name)] = module
+    if config.num_moe_experts:
+        # Existing SwiGLU handlers also query local expert indices.
+        ep_rank, ep_size = get_model_ep_rank_and_size(model_chunks[0])
+        parameters.update(
+            handle_experts_in_state_dict(
+                parameters,
+                config.num_moe_experts,
+                ep_rank=ep_rank,
+                ep_size=ep_size,
+            )
+        )
+    return types.SimpleNamespace(
+        config=config,
+        # Wrapped-model helpers walk ``module`` to find the model's process-group collection.
+        module=model_chunks[0] if model_chunks else None,
+        parameters_by_fqn=parameters,
+        named_parameters=parameters.items,
+        named_modules=modules.items,
+    )
+
+
 def preprocess_fsdp_dtensor_state_dict(config, raw_state_dict, model):
+    """Prepare model and optimizer state for ``fsdp_dtensor`` checkpoint save/load.
+
+    Each local chunk's model state dict is renamed to global layer FQNs and merged
+    under ``model``. The handlers get a single model-like view over all chunks
+    through ``named_parameters()`` and ``named_modules()``.
+
+    The handlers then apply FP8, SwiGLU, MLA, expert-name and MTP transforms and
+    attach DCP chunk metadata for uneven DTensor shards.
+
+    Tensor views share their original storage. The caller performs I/O and
+    restores the raw chunk dictionaries after loading.
+    """
     state_dict = raw_state_dict.copy()
+    model_chunks = model if isinstance(model, (list, tuple)) else [model]
+    layer_prefix_maps = [get_pp_global_layer_prefixes(chunk) for chunk in model_chunks]
+    model_state_dict = {}
+    for chunk_index, (chunk, layer_prefixes) in enumerate(zip(model_chunks, layer_prefix_maps)):
+        model_key = "model" if len(model_chunks) == 1 else f"model{chunk_index}"
+        if model_key in state_dict:
+            renamed_chunk = rename_pp_layer_keys(state_dict.pop(model_key), layer_prefixes)
+            duplicates = model_state_dict.keys() & renamed_chunk.keys()
+            if duplicates:
+                raise ValueError(
+                    f"Non-unique model state dict key across model chunks: {sorted(duplicates)[0]}"
+                )
+            model_state_dict.update(renamed_chunk)
+    state_dict['model'] = model_state_dict
+    model = _build_fsdp_dtensor_global_fqn_lookup(config, model_chunks, layer_prefix_maps)
+
+    if 'optimizer' in state_dict:
+        optimizer_names = list(state_dict['optimizer']['state'])
+        optimizer_names.extend(state_dict['optimizer'].get('param_to_group_meta', {}))
+        for name in optimizer_names:
+            if _strip_wrapper_prefixes(name) not in model.parameters_by_fqn:
+                raise ValueError(
+                    f"Megatron-FSDP optimizer parameter has no model owner: {name}"
+                )
+
     handle_fp8_extra_state_case(state_dict['model'])
 
     def apply(handler):
@@ -2241,9 +2326,6 @@ def preprocess_fsdp_dtensor_state_dict(config, raw_state_dict, model):
         if 'optimizer' in state_dict:
             state_dict['optimizer'] = optimizer_state_dict
 
-    # The handlers below resolve keys against live module paths, which number each pipeline
-    # stage's layers from 0. Optimizer FQNs use global layer indices, so localize them first.
-    apply(localize_pp_layers_in_optimizer_state_dict)
     if (
         config.gated_linear_unit
         and config.activation_func is torch.nn.functional.silu
@@ -2260,9 +2342,6 @@ def preprocess_fsdp_dtensor_state_dict(config, raw_state_dict, model):
     # Rename the MTP inner layer to the name used on disk. Runs after the handlers above
     # because they resolve keys against live module paths, which still use the new name.
     apply(handle_mtp_in_state_dict)
-    # Rename stage-local layer indices to the global ones used on disk, so pipeline stages
-    # do not overwrite each other's layers. Runs last for the same reason as the MTP rename.
-    apply(handle_pp_layers_in_state_dict)
     preprocess_state_dict_for_uneven_dtensor(state_dict)
 
     return state_dict
@@ -2732,10 +2811,19 @@ def _load_base_checkpoint(
         raw_optimizer_state_dict = (
             state_dict['optimizer'].copy() if 'optimizer' in state_dict else None
         )
-        raw_model_state_dict = state_dict['model'].copy() if 'model' in state_dict else None
+        raw_model_state_dicts = {
+            key: value.copy() for key, value in state_dict.items() if re.fullmatch(r"model\d*", key)
+        }
         model = state_dict.pop('_model')
+        if gpt_compat_layer_maps is not None and len(model) > 1:
+            raise NotImplementedError(
+                "GPT-to-Hybrid fsdp_dtensor checkpoint loading with virtual pipeline "
+                "parallelism is not supported."
+            )
         cfg = get_run_config()
-        state_dict = preprocess_fsdp_dtensor_state_dict(cfg.model.transformer, state_dict, model[0])
+        state_dict = preprocess_fsdp_dtensor_state_dict(
+            cfg.model.transformer, state_dict, model
+        )
         fs_storage_reader = torch.distributed.checkpoint.FileSystemReader(checkpoint_name)
         state_dict_metadata = fs_storage_reader.read_metadata().state_dict_metadata
         if gpt_compat_layer_maps is not None:
@@ -2784,8 +2872,8 @@ def _load_base_checkpoint(
         if raw_optimizer_state_dict is not None:
             state_dict['optimizer'] = raw_optimizer_state_dict
 
-        if raw_model_state_dict is not None:
-            state_dict['model'] = raw_model_state_dict
+        state_dict.pop("model")
+        state_dict.update(raw_model_state_dicts)
     else:
         raise NotImplementedError(f'checkpoint format {ckpt_format} not supported')
 
