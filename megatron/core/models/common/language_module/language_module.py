@@ -271,7 +271,11 @@ class LanguageModule(MegatronModule):
         ):
             return
 
-        if self.config.pipeline_model_parallel_size == 1:
+        # A single-stage decoder can share both layers even if the encoder is on other ranks.
+        single_stage = self.config.pipeline_model_parallel_size == 1
+        if single_stage or (
+            self.share_embeddings_and_output_weights and self.pre_process and self.post_process
+        ):
             # When the input embedding and the output projection share the same
             # weight tensor on the same pipeline stage, that weight is touched by
             # two different backward producers:
@@ -290,6 +294,8 @@ class LanguageModule(MegatronModule):
             # add for ``grad_added_to_main_grad=True`` params, dropping the
             # embedding's contribution.
             self.shared_embedding_or_output_weight().zero_out_wgrad = True
+
+        if single_stage:
             return
 
         self._warn_if_shared_embedding_is_unsynchronized()
