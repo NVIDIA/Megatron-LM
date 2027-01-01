@@ -79,6 +79,15 @@ class TestPatternParsing:
         result = parse_hybrid_layer_pattern("M*-EG")
         assert result == ['M', '*', '-', 'E', 'G']
 
+    def test_bracketed_groups(self):
+        # Brackets mark EP-overlap schedule entries; the layers stay in order.
+        result = parse_hybrid_layer_pattern("[M*-]M*-|[M*-][M*-]/MM")
+        assert result == ['M', '*', '-'] * 4
+
+    def test_malformed_group(self):
+        with pytest.raises(ValueError, match="matching"):
+            parse_hybrid_layer_pattern("[M*-M*-")
+
     def test_invalid_symbol(self):
         with pytest.raises(ValueError, match="Invalid layer symbol"):
             parse_hybrid_layer_pattern("M*X")

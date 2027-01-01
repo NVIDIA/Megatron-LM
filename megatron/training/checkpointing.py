@@ -3564,6 +3564,18 @@ def load_checkpoint(
         if sharded_sd_metadata is None:
             sharded_sd_metadata = {}
         sharded_sd_metadata['dp_cp_group'] = dp_cp_group
+
+        # Several load decisions below read the checkpoint's tensor keys. Read them at most once.
+        checkpoint_tensor_keys = None
+
+        def get_checkpoint_tensor_keys():
+            nonlocal checkpoint_tensor_keys
+            if checkpoint_tensor_keys is None:
+                checkpoint_tensor_keys = dist_checkpointing.load_tensors_metadata(
+                    checkpoint_name
+                ).keys()
+            return checkpoint_tensor_keys
+
         # Optimizer load templates use the content version to select checkpoint-era FQNs.
         sharded_sd_metadata['checkpoint_version'] = state_dict.get('checkpoint_version', 0)
         if gen_sd_optim is not None and (sharded_sd_metadata['checkpoint_version'] or 0) < 3.1:
@@ -3571,7 +3583,7 @@ def load_checkpoint(
             # run that saved the checkpoint. Recover those grad dtypes from the checkpoint's keys
             # so that a run with a different main-grad dtype still addresses the same tensors.
             sharded_sd_metadata['legacy_grad_dtypes'] = get_legacy_grad_dtypes(
-                dist_checkpointing.load_tensors_metadata(checkpoint_name).keys()
+                get_checkpoint_tensor_keys()
             )
         if ckpt_type == CheckpointType.GLOBAL and (
             cfg.model.transformer.wide_residual is not None
@@ -3580,7 +3592,7 @@ def load_checkpoint(
             # Some checkpoints store each residual branch as one residual_connection{suffix}
             # module; the wide-residual layers then address its tensors by those keys.
             sharded_sd_metadata["combined_residual_keys"] = has_combined_residual_keys(
-                dist_checkpointing.load_tensors_metadata(checkpoint_name).keys()
+                get_checkpoint_tensor_keys()
             )
         if loading_pretrained_checkpoint and getattr(args, 'allow_llm_only_checkpoint', False):
             sharded_sd_metadata['load_from_llm_only_checkpoint'] = True
@@ -3642,6 +3654,12 @@ def load_checkpoint(
                 retarget_sharded_state_dict_to_gpt_checkpoint,
             )
 
+            # GPT saves either homogeneous layer axes or indexed layer keys. The content
+            # metadata does not record every TransformerBlock switch that selects the
+            # indexed format, so read the format from the checkpoint's tensor keys.
+            gpt_checkpoint_keys = (
+                get_checkpoint_tensor_keys() if ckpt_type == CheckpointType.GLOBAL else None
+            )
             # The optimizer sharded state dict is built from the (hybrid) model sharded
             # state dict, so its entries carry the same ``decoder.layers.<i>.`` keys and
             # sharding; the same retargeting points them at the GPT checkpoint too.
@@ -3651,7 +3669,9 @@ def load_checkpoint(
                     sd_key == 'optimizer' or re.fullmatch(r'optimizer\d+', sd_key)
                 )
                 if is_model or is_optim:
-                    retarget_sharded_state_dict_to_gpt_checkpoint(sub_sd, gpt_compat_layer_maps)
+                    retarget_sharded_state_dict_to_gpt_checkpoint(
+                        sub_sd, gpt_compat_layer_maps, gpt_checkpoint_keys
+                    )
 
         if model_sharded_state_dict_modifier is not None:
             for model_key in ('model', *(f'model{i}' for i in range(len(model)))):

@@ -7,17 +7,22 @@ A GPTModel decoder layer packs self-attention and an MLP into a single
 sub-modules under ``decoder.layers.<i>.``. HybridModel gives every sub-block
 its own layer: in a pattern such as ``M*-M*-`` each GPT layer corresponds to
 one attention ('*') position and one MLP ('-' dense or 'E' MoE) position,
-while SSM ('M') positions have no GPT counterpart.
+while SSM ('M') positions have no GPT counterpart. Bracketed groups (``[*-]``)
+only select EP-overlap schedule entries: their layers stay flat under
+``decoder.layers``, so ``[M*-][M*-]`` pairs exactly like ``M*-M*-``.
 
 Rather than rewriting the checkpoint on disk, the hybrid run's own sharded
 state dict is retargeted at load time:
 
-* attention and MLP entries are rewritten to the GPT checkpoint's canonical
-  homogeneous-layer format: the layer index is dropped from the storage
-  ``key`` (``decoder.layers.<g>.mlp...`` -> ``decoder.layers.mlp...``) and
-  the matching GPT layer index becomes a prepended sharding axis, exactly
+* attention and MLP entries are rewritten to the GPT checkpoint's layer
+  format. In the homogeneous-layer format, the layer index is dropped from the
+  storage ``key`` (``decoder.layers.<g>.mlp...`` -> ``decoder.layers.mlp...``)
+  and the matching GPT layer index becomes a prepended sharding axis, exactly
   mirroring ``TransformerBlock.sharded_state_dict`` with
-  ``non_homogeneous_layers=False`` (the format GPTModel training saves);
+  ``non_homogeneous_layers=False``. If the GPT checkpoint instead stores
+  indexed layer keys (``non_homogeneous_layers=True``), the key takes the GPT
+  layer index (``decoder.layers.<g>.mlp...`` -> ``decoder.layers.<i>.mlp...``)
+  and no axis is added;
 * ``decoder.final_norm`` is pointed at GPT's ``decoder.final_layernorm``;
 * HybridModel's empty ``output_layer._extra_state`` entry stays local because
   GPT checkpoints intentionally omit that backward-compatibility key;
@@ -57,6 +62,7 @@ from megatron.core.dist_checkpointing.mapping import (
     ShardedTensorFactory,
 )
 from megatron.core.models.hybrid.hybrid_layer_allocation import (
+    HybridLayerPattern,
     Symbols,
     get_layer_maps_from_layer_type_list,
     parse_hybrid_pattern,
@@ -119,11 +125,16 @@ def gpt_compatible_layer_maps(hybrid_layer_pattern: str) -> GPTCompatLayerMaps:
             f"('/{parsed.mtp_pattern}'), which have no source weights in a GPT "
             f"checkpoint. Remove the MTP part of the pattern to load a GPT checkpoint."
         )
-    main_pattern = (parsed.main_pattern or '').replace(Symbols.PIPE, '')
-    if not main_pattern:
+    if not (parsed.main_pattern or '').replace(Symbols.PIPE, ''):
         raise ValueError("Hybrid layer pattern is empty; set --hybrid-layer-pattern.")
 
-    layer_type_list = list(main_pattern)
+    # Brackets only group layers into EP-overlap schedule entries; the layers
+    # themselves stay flat under decoder.layers, one global index each.
+    layer_type_list = [
+        symbol
+        for segment in parsed.main_pattern.split(Symbols.PIPE)
+        for symbol in HybridLayerPattern.parse(segment).layers
+    ]
     translatable = set(_GPT_SOURCED_SYMBOLS) | set(_FRESH_INIT_SYMBOLS)
     unknown = sorted(set(layer_type_list) - translatable)
     if unknown:
@@ -202,14 +213,34 @@ def _prepend_gpt_layer_axis(entry, gpt_layer_idx: int, num_gpt_layers: int):
     return entry
 
 
+def _indexed_layer_key_prefixes(checkpoint_keys: Iterable[str] | None) -> frozenset:
+    """Return the key prefixes under which a checkpoint stores indexed layer keys.
+
+    A checkpoint key such as ``optimizer.state.exp_avg.decoder.layers.3.mlp...``
+    contributes the prefix ``optimizer.state.exp_avg.``. The format is decided
+    per prefix because a checkpoint can mix formats, for example a homogeneous
+    language model next to an indexed vision encoder.
+    """
+    if checkpoint_keys is None:
+        return frozenset()
+    prefixes = set()
+    for key in checkpoint_keys:
+        layer_match = _DECODER_LAYER_KEY_RE.search(key)
+        if layer_match is not None:
+            prefixes.add(key[: layer_match.start()])
+    return frozenset(prefixes)
+
+
 def retarget_sharded_state_dict_to_gpt_checkpoint(
-    sharded_state_dict: ShardedStateDict, layer_maps: GPTCompatLayerMaps
+    sharded_state_dict: ShardedStateDict,
+    layer_maps: GPTCompatLayerMaps,
+    checkpoint_keys: Iterable[str] | None = None,
 ) -> None:
     """Point a hybrid model's sharded state dict at a GPT checkpoint, in place.
 
     Only the storage lookup metadata (``key`` and sharding axes) of each
-    ``ShardedBase`` entry is rewritten into the GPT checkpoint's homogeneous
-    layer format; the nested state dict structure (used by the subsequent
+    ``ShardedBase`` entry is rewritten into the GPT checkpoint's layer format;
+    the nested state dict structure (used by the subsequent
     ``load_state_dict``) keeps the hybrid model's own names. Entries of layers
     with no GPT counterpart are replaced by ``LocalNonpersistentObject`` so the
     loaded state dict returns their current (freshly initialized) values.
@@ -225,7 +256,13 @@ def retarget_sharded_state_dict_to_gpt_checkpoint(
             state dict.
         layer_maps: maps from :func:`gpt_compatible_layer_maps` derived from
             the same pattern the model was built with.
+        checkpoint_keys: tensor keys of the GPT checkpoint, for example from
+            ``load_tensors_metadata``. An entry whose key prefix (the text before
+            ``decoder.layers.``) has indexed layer keys (``decoder.layers.<i>.``)
+            in the checkpoint is keyed by its GPT layer index. Other entries, or
+            all entries if this is omitted, use the homogeneous format.
     """
+    indexed_prefixes = _indexed_layer_key_prefixes(checkpoint_keys)
 
     def _retarget(entry):
         if not isinstance(entry, ShardedBase):
@@ -249,12 +286,14 @@ def retarget_sharded_state_dict_to_gpt_checkpoint(
                     f"used to derive the GPT layer maps. The pattern and the "
                     f"instantiated model do not match."
                 )
-            # GPT checkpoints use the homogeneous layer format: no layer index
-            # in the key, the layer is a sharding axis instead.
-            entry.key = (
-                f'{entry.key[:layer_match.start()]}decoder.layers.'
-                f'{entry.key[layer_match.end():]}'
-            )
+            key_prefix = entry.key[: layer_match.start()]
+            suffix = entry.key[layer_match.end() :]
+            if key_prefix in indexed_prefixes:
+                entry.key = f'{key_prefix}decoder.layers.{gpt_idx}.{suffix}'
+                return entry
+            # Homogeneous GPT checkpoints have no layer index in the key; the
+            # layer is a sharding axis instead.
+            entry.key = f'{key_prefix}decoder.layers.{suffix}'
             return _prepend_gpt_layer_axis(entry, gpt_idx, layer_maps.num_gpt_layers)
 
         for hybrid_prefix, gpt_prefix in _GPT_FINAL_NORM_KEY_MAP.items():
