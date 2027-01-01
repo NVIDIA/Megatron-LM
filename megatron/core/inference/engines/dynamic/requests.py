@@ -17,6 +17,7 @@ from megatron.core.inference.batch_dimensions_utils import (
 )
 from megatron.core.inference.contexts.dynamic_context import (
     BlockOverflowError,
+    InvalidRequestError,
     MaxSequenceLengthOverflowError,
     PromptPreparationError,
     TokenOverflowError,
@@ -404,6 +405,17 @@ class RequestIntakeMixin:
             assert (
                 request.sampling_params.return_log_probs
             ), "top_n_logprobs requires sampling_params.return_log_probs to be True"
+            # The step takes the top n over logits that span the model's (padded) vocabulary;
+            # a larger n would raise there, failing the whole batch.
+            if request.sampling_params.top_n_logprobs > self.controller.vocab_size:
+                request.status = Status.FAILED
+                request.add_event_error_nontransient(
+                    InvalidRequestError(
+                        request_id,
+                        f"top_n_logprobs {request.sampling_params.top_n_logprobs} exceeds the "
+                        f"vocabulary size {self.controller.vocab_size}",
+                    )
+                )
         if (
             request.sampling_params.return_log_probs
             and not request.sampling_params.skip_prompt_log_probs
@@ -442,6 +454,11 @@ class RequestIntakeMixin:
                     )
                 eod = -1
             request.sampling_params.termination_id = eod
+
+        # An empty prompt gives prefill nothing to compute, which the step cannot schedule.
+        if len(request.prompt_tokens) == 0:
+            request.status = Status.FAILED
+            request.add_event_error_nontransient(InvalidRequestError(request_id, "prompt is empty"))
 
         if len(request.prompt_tokens) > self.context.max_tokens and not self.enable_chunked_prefill:
             request.status = Status.FAILED
@@ -639,6 +656,19 @@ class RequestIntakeMixin:
                 block_hash_salt=_weight_scoped_salt(self._weight_epoch, None),
             )
             if not tokens.is_cuda:
+                # Refuse token IDs outside the embedding table while they are on the host. In
+                # the step, such an ID fails the embedding lookup or, with tensor parallelism,
+                # embeds as zeros; checking on the GPU would wait for the step that is running.
+                out_of_vocab = (tokens < 0) | (tokens >= self.controller.vocab_size)
+                if out_of_vocab.any():
+                    request.status = Status.FAILED
+                    request.add_event_error_nontransient(
+                        InvalidRequestError(
+                            request_id,
+                            f"prompt token ID {tokens[out_of_vocab][0].item()} is outside the "
+                            f"vocabulary [0, {self.controller.vocab_size})",
+                        )
+                    )
                 # Copy the prompt to the GPU without blocking. A plain copy, or hashing the
                 # tokens on the GPU, would wait for the step that is running.
                 request.prompt_tokens = request.remaining_prompt_tokens = tokens.pin_memory().to(
@@ -652,8 +682,12 @@ class RequestIntakeMixin:
         """Admit a built request, resuming the generation its preparer handed back, if any."""
         params = request.offload_params if isinstance(request.offload_params, dict) else {}
         wire = params.pop(RESUMED_GENERATION_FIELD, None)
-        # New request path.
-        if wire is None or _PROMPT_PREPARATION_ERROR_FIELD in params:
+        # New request path, also taken by a request add_request already refused.
+        if (
+            wire is None
+            or _PROMPT_PREPARATION_ERROR_FIELD in params
+            or request.status == Status.FAILED
+        ):
             return self._add_request(request)
 
         # Resumed request path.

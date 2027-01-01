@@ -164,6 +164,14 @@ class PromptPreparationError(ContextOverflowError):
         super().__init__(request_id, message=message, is_transient=False)
 
 
+class InvalidRequestError(ContextOverflowError):
+    """The request cannot run on this model, e.g. its prompt is empty or holds a token ID
+    outside the vocabulary."""
+
+    def __init__(self, request_id, message: Optional[str] = None) -> None:
+        super().__init__(request_id, message=message, is_transient=False)
+
+
 class BlockOverflowError(ContextOverflowError):
     """Adding request would overflow available memory blocks."""
 
@@ -227,6 +235,7 @@ class ContextErrorFactory:
             "TokenOverflowError": TokenOverflowError,
             "MaxSequenceLengthOverflowError": MaxSequenceLengthOverflowError,
             "PromptPreparationError": PromptPreparationError,
+            "InvalidRequestError": InvalidRequestError,
             "BlockOverflowError": BlockOverflowError,
             "ActiveRequestCountOverflowError": ActiveRequestCountOverflowError,
         }[obj["type"]]
