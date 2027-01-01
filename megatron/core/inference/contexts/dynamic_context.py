@@ -4200,7 +4200,7 @@ class DynamicInferenceContext(MTPContextMixin, BaseInferenceContext):
                 # Roll back the pin so a failed add does not leak ref counts on
                 # the matched blocks (which would make them permanently unevictable).
                 if matched_tensor is not None:
-                    self.kv_block_allocator.pc_state.block_ref_counts[matched_tensor] -= 1
+                    self.kv_block_allocator.pc_state.unretain(matched_tensor)
                 raise BlockOverflowError(req.request_id)
             self._queue_kv_page_zeroing(new_block_ids)
 

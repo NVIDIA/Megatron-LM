@@ -3,6 +3,8 @@
 """Unit tests for ``InferenceClient.add_request_streaming``."""
 
 import asyncio
+import os
+import weakref
 from unittest.mock import MagicMock, patch
 
 import msgpack
@@ -17,8 +19,23 @@ from megatron.core.inference.sampling_params import SamplingParams
 pytestmark = pytest.mark.asyncio
 
 
-def _make_client():
+def _fake_zmq_socket():
+    """A mocked socket whose FD is always readable.
+
+    Tests queue replies on the mock without signalling an FD, so the receiver must
+    re-check the socket on every loop iteration rather than wait for an edge.
+    """
     fake_socket = MagicMock(name="zmq_socket")
+    read_fd, write_fd = os.pipe()
+    os.write(write_fd, b"\0")
+    weakref.finalize(fake_socket, os.close, read_fd)
+    weakref.finalize(fake_socket, os.close, write_fd)
+    fake_socket.getsockopt.side_effect = lambda option: read_fd if option == zmq.FD else 0
+    return fake_socket
+
+
+def _make_client():
+    fake_socket = _fake_zmq_socket()
     fake_context = MagicMock(name="zmq_context")
     fake_context.socket.return_value = fake_socket
     with patch("megatron.core.inference.inference_client.zmq.Context", return_value=fake_context):
