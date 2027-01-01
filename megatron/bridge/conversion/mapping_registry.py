@@ -240,6 +240,10 @@ class MegatronMappingRegistry:
                         reverse_dict_patterns[key] = None
                 self._reverse_patterns.append((reverse_dict_patterns, mapping))
 
+        # Exact names override wildcard rules regardless of registration order.
+        # Sorting is stable, preserving precedence among rules of the same kind.
+        self._compiled_patterns.sort(key=lambda item: item[0] is not None)
+
     def set_process_groups_from_pg_collection(self, pg_collection: Any) -> None:
         """Install a process-group collection on all mappings returned by this registry."""
         self._pg_collection = pg_collection

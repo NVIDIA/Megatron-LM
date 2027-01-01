@@ -657,3 +657,21 @@ class TestExportIfMissingFromSource:
 
         assert resolved.export_if_missing_from_source
         assert registry.exports_if_missing_from_source("model.layers.2.self_attn.k_proj.weight")
+
+
+@pytest.mark.parametrize("exact_first", [False, True])
+def test_megatron_lookup_prefers_exact_mapping(exact_first):
+    wildcard = DirectMapping(
+        megatron_param="decoder.layers.*.mlp.weight", hf_param="model.layers.*.mlp.weight"
+    )
+    exact = DirectMapping(
+        megatron_param="decoder.layers.0.mlp.weight", hf_param="model.layers.0.dense_mlp.weight"
+    )
+    registry = MegatronMappingRegistry(*((exact, wildcard) if exact_first else (wildcard, exact)))
+    assert registry.megatron_to_hf_lookup("decoder.layers.0.mlp.weight").hf_param == (
+        "model.layers.0.dense_mlp.weight"
+    )
+    assert registry.megatron_to_hf_lookup("decoder.layers.1.mlp.weight").hf_param == (
+        "model.layers.1.mlp.weight"
+    )
+    assert registry.megatron_to_hf_lookup("missing") is None
