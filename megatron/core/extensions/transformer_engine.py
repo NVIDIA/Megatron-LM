@@ -2026,6 +2026,32 @@ class TELinear(te.pytorch.Linear):
             super().backward_dw()
 
 
+@lru_cache(maxsize=None)
+def te_layernorm_linear_supports_return_input() -> bool:
+    """Whether the installed TE ``LayerNormLinear`` can return its input (``return_input``)."""
+    if not HAVE_TE:
+        return False
+    return "return_input" in inspect.signature(te.pytorch.LayerNormLinear.__init__).parameters
+
+
+class ReturnedInputCapture:
+    """Receives the input that a fused-norm linear layer returns with ``return_input=True``.
+
+    ``TransformerLayer`` uses it for ``fuse_attn_residual_grad``. The layer gives the residual
+    tensor as ``source``. The linear layer returns its input only when its input is ``source``
+    itself, and only once. The returned tensor has the values of ``source``. When the caller
+    uses it in place of ``source``, its gradient goes into the backward of the linear layer.
+    """
+
+    def __init__(self, source: Tensor):
+        self.source = source
+        self.returned_input: Optional[Tensor] = None
+
+    def claims(self, inp: Tensor) -> bool:
+        """Whether the linear layer must return ``inp`` for this capture."""
+        return self.returned_input is None and inp is self.source
+
+
 class TELayerNormColumnParallelLinear(te.pytorch.LayerNormLinear):
     """Wrapper for the Transformer-Engine's `LayerNormLinear` layer
     that combines layernorm and linear layers."""
@@ -2204,6 +2230,9 @@ class TELayerNormColumnParallelLinear(te.pytorch.LayerNormLinear):
         if self.config.normalization == "RMSNorm":
             self.layer_norm_weight.is_rmsnorm_weight = True
 
+        # Set by TransformerLayer around the attention call for fuse_attn_residual_grad.
+        self.returned_input_capture: Optional[ReturnedInputCapture] = None
+
         # Set proper partition_stride
         setattr(self.weight, 'partition_stride', stride)
         if bias and hasattr(self, 'bias') and self.bias is not None:
@@ -2261,8 +2290,21 @@ class TELayerNormColumnParallelLinear(te.pytorch.LayerNormLinear):
         if x.dtype != self.layer_norm_weight.dtype:
             x = x.to(self.layer_norm_weight.dtype)
 
-        with quant_context:
-            out = super().forward(x, is_first_microbatch=_is_first_microbatch)
+        # TE reads ``return_input`` at each forward call. Set it only for this call.
+        capture = self.returned_input_capture
+        return_input = capture is not None and capture.claims(x)
+        if return_input:
+            self.return_input = True
+        try:
+            with quant_context:
+                out = super().forward(x, is_first_microbatch=_is_first_microbatch)
+        finally:
+            if return_input:
+                self.return_input = False
+        if return_input:
+            # TE adds the returned input as the last output.
+            capture.returned_input = out[-1]
+            out = out[:-1] if len(out) > 2 else out[0]
 
         self.is_first_microbatch = False
 

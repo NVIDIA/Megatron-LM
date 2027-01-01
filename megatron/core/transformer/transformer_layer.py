@@ -5,7 +5,7 @@ import functools
 import logging
 import warnings
 from abc import ABC
-from contextlib import AbstractContextManager, nullcontext
+from contextlib import AbstractContextManager, contextmanager, nullcontext
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Dict, Optional, Protocol, Union
 
@@ -597,6 +597,8 @@ class _TransformerLayer(GraphableMegatronModule, BaseTransformerLayer, TwoStageA
 
         self._set_offload_modules()
         self._moe_input_num_reads = self._moe_input_multi_read_num_reads()
+        # A name, not the module: a module attribute would register its parameters twice.
+        self._attn_residual_grad_linear_name = self._find_attn_residual_grad_linear_name()
         self.off_interface = _get_offloading_interface()
         self.mlp_norm_manager = None
         # @jcasper how should we handle nvfuser?
@@ -912,24 +914,30 @@ class _TransformerLayer(GraphableMegatronModule, BaseTransformerLayer, TwoStageA
             )
             # Transitional glue while TransformerLayer takes flat arguments. Rebuild the
             # layer core's inputs after CP conversion and preserve the local BDA convention.
-            attention_output_with_bias = call_layer_for_bda(
-                self.self_attention,
-                input_layernorm_output,
-                AuxInputs(
-                    attention_mask=attention_mask,
-                    inference_context=inference_context,
-                    rotary=RotaryInputs(
-                        pos_emb=rotary_pos_emb,
-                        cos=rotary_pos_cos,
-                        sin=rotary_pos_sin,
-                        cos_sin=rotary_pos_cos_sin,
+            with self._capture_attn_residual(
+                residual, input_layernorm_output, inference_context
+            ) as residual_capture:
+                attention_output_with_bias = call_layer_for_bda(
+                    self.self_attention,
+                    input_layernorm_output,
+                    AuxInputs(
+                        attention_mask=attention_mask,
+                        inference_context=inference_context,
+                        rotary=RotaryInputs(
+                            pos_emb=rotary_pos_emb,
+                            cos=rotary_pos_cos,
+                            sin=rotary_pos_sin,
+                            cos_sin=rotary_pos_cos_sin,
+                        ),
+                        attention_bias=attention_bias,
+                        packed_seq_params=packed_seq_params,
+                        sequence_len_offset=sequence_len_offset,
                     ),
-                    attention_bias=attention_bias,
-                    packed_seq_params=packed_seq_params,
-                    sequence_len_offset=sequence_len_offset,
-                ),
-            )
+                )
         nvtx_range_pop(suffix="self_attention")
+        if residual_capture is not None and residual_capture.returned_input is not None:
+            # Same values as the residual. Its gradient goes into the fused RMSNorm backward.
+            residual = residual_capture.returned_input
 
         if cp_reverse is not None:
             attention_output_with_bias = cp_reverse.restore_output(attention_output_with_bias)
@@ -1535,6 +1543,65 @@ class _TransformerLayer(GraphableMegatronModule, BaseTransformerLayer, TwoStageA
         residual = outputs[num_reads] if returns_residual else hidden_states
         shared_expert_input = outputs[2] if num_reads == 3 else None
         return outputs[0], outputs[1], shared_expert_input, residual
+
+    def _find_attn_residual_grad_linear_name(self) -> Optional[str]:
+        """Name of the self-attention linear layer that adds the residual gradient.
+
+        Used for ``fuse_attn_residual_grad``. TransformerConfig rejects the settings the option
+        does not support. This checks what only the built layer knows: the input RMSNorm is
+        fused into the first linear layer of the self-attention, a TE LayerNormLinear. Returns
+        ``None`` where the default path runs.
+        """
+        if not self.config.fuse_attn_residual_grad or not isinstance(
+            self.input_layernorm, IdentityOp
+        ):
+            return None
+        from megatron.core.extensions.transformer_engine import TELayerNormColumnParallelLinear
+
+        # Fused MLA has linear_qkv_down_proj; standard self-attention has linear_qkv.
+        for name in ("linear_qkv_down_proj", "linear_qkv"):
+            linear = getattr(self.self_attention, name, None)
+            if (
+                isinstance(linear, TELayerNormColumnParallelLinear)
+                and getattr(linear, "normalization", None) == "RMSNorm"
+            ):
+                return name
+        return None
+
+    @contextmanager
+    def _capture_attn_residual(
+        self,
+        residual: Tensor,
+        attention_input: Tensor,
+        inference_context: BaseInferenceContext | None,
+    ):
+        """Let the attention's fused-norm linear return the residual (``fuse_attn_residual_grad``).
+
+        Yields a ``ReturnedInputCapture``, or ``None`` where the default path runs. After the
+        attention call, ``returned_input`` of the capture is the tensor to use as the residual.
+        It stays ``None`` if the attention changed its input before the linear layer.
+        """
+        name = self._attn_residual_grad_linear_name
+        if not (
+            name is not None
+            and self.training
+            and torch.is_grad_enabled()
+            and residual.requires_grad
+            and attention_input is residual
+            and inference_context is None
+            and self._get_residual_connection_for_self_attention(operation="read") is None
+        ):
+            yield None
+            return
+        from megatron.core.extensions.transformer_engine import ReturnedInputCapture
+
+        linear = getattr(self.self_attention, name)
+        capture = ReturnedInputCapture(residual)
+        linear.returned_input_capture = capture
+        try:
+            yield capture
+        finally:
+            linear.returned_input_capture = None
 
     def _pre_mlp_layernorm_and_residual(
         self,

@@ -988,6 +988,33 @@ class TransformerConfig(ModelParallelConfig):
     reader) until the norm backward runs.
     """
 
+    fuse_attn_residual_grad: bool = False
+    """Add the residual gradient of the attention input inside the fused input RMSNorm backward.
+
+    The attention input feeds the residual add and the attention's first linear layer. When
+    the input RMSNorm is fused into that linear layer (a Transformer Engine LayerNormLinear:
+    ``linear_qkv``, or ``linear_qkv_down_proj`` of fused MLA), autograd adds the 2 input
+    gradients with a separate [tokens, hidden] elementwise add in each layer. With this option
+    the linear layer runs with Transformer Engine's ``return_input=True`` and the layer takes
+    the residual from the returned tensor. The residual gradient then goes into the linear
+    layer's backward, and ``rmsnorm_bwd_add`` adds it inside the RMSNorm backward kernel. The
+    separate add goes away. Transformer Engine uses the fused add only when the gradient has
+    the dtype of the norm weight and its norm backend supports it; otherwise it adds the
+    gradient itself, with the same result as the default path.
+
+    Requires a Transformer Engine with ``LayerNormLinear(return_input=...)``, RMSNorm and
+    ``transformer_impl='transformer_engine'``. The config rejects fp32_residual_connection,
+    full recompute, 'attn_norm' or 'qkv_linear' in offload_modules, mHC connections and
+    wide_residual. These use the default path: layers without self-attention, layers whose
+    input norm is not fused into a TE LayerNormLinear, a residual connection module, the
+    two-stage attention path, inputs that the attention changes before its first linear layer
+    (for example a context-parallel layout conversion), evaluation and inference.
+
+    The forward output does not change. The input gradient of the layer can differ from the
+    default path by one rounding (one add in FP32 instead of a rounded norm gradient plus an
+    add). The gradients of the parameters of this layer do not change.
+    """
+
     use_grouped_gemm_for_shared_expert: bool = False
     """Use GroupedLinear(num_groups=1) for the shared expert MLP to trigger the
     Transformer Engine grouped SwiGLU fusion path. Only effective when
@@ -6241,6 +6268,42 @@ class TransformerConfig(ModelParallelConfig):
 
         if self.moe_fuse_input_grad:
             self._validate_moe_fuse_input_grad()
+
+        if self.fuse_attn_residual_grad:
+            self._validate_fuse_attn_residual_grad()
+
+    def _validate_fuse_attn_residual_grad(self):
+        """Reject the settings that ``fuse_attn_residual_grad`` does not support."""
+        from megatron.core.extensions.transformer_engine import (
+            te_layernorm_linear_supports_return_input,
+        )
+
+        offload_modules = (
+            (self.offload_modules or []) if self.fine_grained_activation_offloading else []
+        )
+        unsupported = {
+            f"normalization={self.normalization!r} (needs 'RMSNorm')": (
+                self.normalization != "RMSNorm"
+            ),
+            f"transformer_impl={self.transformer_impl!r} (needs 'transformer_engine')": (
+                self.transformer_impl != "transformer_engine"
+            ),
+            "a Transformer Engine without LayerNormLinear(return_input=...)": (
+                not te_layernorm_linear_supports_return_input()
+            ),
+            # The residual is cast to FP32, so it cannot be the tensor that the linear returns.
+            "fp32_residual_connection": self.fp32_residual_connection,
+            "full recompute": self.recompute_granularity == "full",
+            "'attn_norm' in offload_modules": "attn_norm" in offload_modules,
+            "'qkv_linear' in offload_modules": "qkv_linear" in offload_modules,
+            "enable_mhc_connections": self.enable_mhc_connections,
+            "wide_residual": self.wide_residual is not None,
+        }
+        found = [name for name, bad in unsupported.items() if bad]
+        if found:
+            raise ValueError(
+                "fuse_attn_residual_grad is not supported with: " + ", ".join(found) + "."
+            )
 
     def _validate_moe_fuse_input_grad(self):
         """Reject the settings that ``moe_fuse_input_grad`` does not support."""

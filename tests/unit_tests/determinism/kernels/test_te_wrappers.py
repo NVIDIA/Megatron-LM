@@ -1021,6 +1021,48 @@ class TestTEWrappers:
             what=f"TELayerNormColumnParallelLinear[{normalization}]",
         )
 
+    @pytest.mark.skipif(
+        not (HAVE_TE and te_ext.te_layernorm_linear_supports_return_input()),
+        reason="needs TE LayerNormLinear(return_input=...)",
+    )
+    def test_te_layernorm_column_parallel_linear_returned_input_replays(self):
+        """fuse_attn_residual_grad: the residual gradient goes into ``rmsnorm_bwd_add``."""
+
+        class _ResidualBlock(torch.nn.Module):
+            def __init__(self, linear):
+                super().__init__()
+                self.linear = linear
+
+            def forward(self, x):
+                capture = te_ext.ReturnedInputCapture(x)
+                self.linear.returned_input_capture = capture
+                try:
+                    out, _ = self.linear(x)
+                finally:
+                    self.linear.returned_input_capture = None
+                assert capture.returned_input is not None
+                return out + capture.returned_input
+
+        seeded()
+        linear = TELayerNormColumnParallelLinear(
+            HIDDEN,
+            HIDDEN,
+            config=_config(normalization="RMSNorm"),
+            init_method=init_method_normal(0.02),
+            gather_output=False,
+            bias=False,
+            skip_bias_add=False,
+            is_expert=False,
+        ).cuda()
+        x = torch.randn(TOKENS, 2, HIDDEN, device="cuda", dtype=torch.bfloat16, requires_grad=True)
+        assert_module_replays_bit_exact(
+            _ResidualBlock(linear),
+            (x,),
+            replays=3,
+            contention=True,
+            what="TELayerNormColumnParallelLinear[return_input]",
+        )
+
     @pytest.mark.parametrize("fused_norm", [False, True], ids=["linear", "layernorm-linear"])
     def test_batch_invariant_linear_3d_input_replays(self, monkeypatch, fused_norm):
         """The GEMM and RMSNorm replacements replay a 3-D input and match its flattened rows."""
