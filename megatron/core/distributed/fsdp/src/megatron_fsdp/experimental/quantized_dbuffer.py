@@ -1,4 +1,4 @@
-# Copyright (c) 2026, NVIDIA CORPORATION. All rights reserved.
+# Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
 # you may not use this file except in compliance with the License.
@@ -18,9 +18,10 @@ import functools
 from collections.abc import Iterable
 
 import torch
+import torch.distributed as dist
 import torch.nn.functional as F
 from torch.distributed import DeviceMesh
-from torch.distributed.tensor.placement_types import Placement
+from torch.distributed.tensor.placement_types import Placement, Replicate
 
 try:
     import transformer_engine.pytorch as te
@@ -407,10 +408,23 @@ class QuantizedDBuffer:
                 "Expected out rowwise-data placements "
                 f"{new_placements!r}, got {out.rowwise_data.placements!r}."
             )
-        for plane, out_plane in zip(
-            self.planes_for(rowwise=rowwise, columnwise=columnwise),
-            out.planes_for(rowwise=rowwise, columnwise=columnwise),
+        selected_in = self.planes_for(rowwise=rowwise, columnwise=columnwise)
+        selected_out = out.planes_for(rowwise=rowwise, columnwise=columnwise)
+        axes = [
+            ax for ax, (old, new) in enumerate(zip(self.placements, new_placements)) if old != new
+        ]
+        if axes and all(
+            self.placements[ax].is_shard() and new_placements[ax].is_replicate() for ax in axes
         ):
+            inps = list(selected_in)
+            placements = [list(plane.placements) for plane in selected_in]
+            for axis in axes:
+                with dist._coalescing_manager(self.mesh.get_group(axis), async_ops=False):
+                    for idx, (inp, out_plane, pl) in enumerate(zip(inps, selected_out, placements)):
+                        pl[axis] = Replicate()
+                        inps[idx] = inp.allgather(axis, out=out_plane.view(pl))
+            return out
+        for plane, out_plane in zip(selected_in, selected_out):
             plane.redistribute(out_plane.placements, out=out_plane)
         return out
 
