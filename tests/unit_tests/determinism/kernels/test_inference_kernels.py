@@ -620,7 +620,8 @@ def _expected_rows_per_expert(probs, routing_map, num_local, prob_dtype):
     return expected
 
 
-def test_inference_permute_row_order_is_a_permutation_per_expert():
+@pytest.mark.parametrize("strided", [False, True])
+def test_inference_permute_row_order_is_a_permutation_per_expert(strided):
     """The permute kernel claims rows with ``tl.atomic_add``: row order inside an expert block
     is scheduling-dependent, but the per-expert multiset of (token, probability) rows, the
     expert offsets and the gathered hidden states must not change -- and must match what
@@ -630,6 +631,10 @@ def test_inference_permute_row_order_is_a_permutation_per_expert():
 
     seeded()
     hidden_states, probs, routing_map, valid, num_local = _permute_case()
+    if strided:
+        hidden_states = hidden_states.t().contiguous().t()
+        probs = torch.stack((probs, torch.zeros_like(probs)), dim=-1).flatten(1)[:, ::2]
+        routing_map = torch.nn.functional.pad(routing_map, (0, 3), value=-1)[:, :-3]
     runs = []
     for _ in range(3):
         perm_h, perm_p, perm_map, offs = permute_tokens(
@@ -1014,7 +1019,7 @@ def test_mask_routing_padding_replays():
     real = _dev_scalar(37 + 8192)
 
     def fn(routing_map):
-        mask_routing_padding(routing_map, real, tp_rank=1)
+        mask_routing_padding(routing_map[:, 1::2], real, tp_rank=1)
         return routing_map
 
     assert_replays_bit_exact(fn, (routing_map,), backward=False, what="mask_routing_padding")

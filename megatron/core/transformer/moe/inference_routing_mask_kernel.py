@@ -40,6 +40,8 @@ def _mask_routing_padding_kernel(
     real_token_count_ptr,  # int32* [1]
     total_rows: tl.int32,
     tp_rank: tl.int32,  # SP/TP rank — local row r maps to global row r + tp_rank*total_rows
+    stride_row,
+    stride_col,
     TOPK: tl.constexpr,  # actual topk
     BLOCK_M: tl.constexpr,  # rows per program
     BLOCK_TOPK: tl.constexpr,  # next_power_of_2(TOPK), column block
@@ -54,17 +56,16 @@ def _mask_routing_padding_kernel(
     real_count = tl.load(real_token_count_ptr).to(tl.int32)
 
     # real_count is in the global (pre-SP-shard) frame; rows is local to this SP rank.
-    global_rows = rows + tp_rank * total_rows
+    global_rows = rows + tp_rank.to(tl.int64) * total_rows
     row_mask = (global_rows >= real_count) & (rows < total_rows)
 
     cols = tl.arange(0, BLOCK_TOPK)
     col_mask = cols < TOPK
 
-    offs = rows[:, None].to(tl.int64) * TOPK + cols[None, :].to(tl.int64)
+    offs = rows[:, None].to(tl.int64) * stride_row + cols[None, :].to(tl.int64) * stride_col
     mask = row_mask[:, None] & col_mask[None, :]
 
-    neg_one = tl.full((BLOCK_M, BLOCK_TOPK), -1, dtype=tl.int64)
-    tl.store(routing_map_ptr + offs, neg_one, mask=mask)
+    tl.store(routing_map_ptr + offs, -1, mask=mask)
 
 
 def mask_routing_padding(
@@ -88,7 +89,7 @@ def mask_routing_padding(
     assert routing_map.dtype.is_floating_point is False, "routing_map must be integer"
 
     total_rows, topk = routing_map.shape
-    if total_rows == 0:
+    if total_rows == 0 or topk == 0:
         return
 
     BLOCK_M = 8 if total_rows < 64 else 128
@@ -100,6 +101,8 @@ def mask_routing_padding(
         real_token_count_tensor,
         total_rows=total_rows,
         tp_rank=tp_rank,
+        stride_row=routing_map.stride(0),
+        stride_col=routing_map.stride(1),
         TOPK=topk,
         BLOCK_M=BLOCK_M,
         BLOCK_TOPK=BLOCK_TOPK,

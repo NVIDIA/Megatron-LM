@@ -544,6 +544,45 @@ class TestPermuteTokens:
 @pytest.mark.internal
 class TestSlotMap:
 
+    def test_strided_inputs_and_output(self):
+        from megatron.core.inference.moe import permute
+
+        hidden, probs, routes = _make_inputs(8, 128, 4, 3)
+        hidden, probs, routes = hidden[:, ::2], probs[:, 1::2], routes[:, :2]
+        valid = _vt(7)
+        for persistent in (False, True):
+            counts = permute.compute_local_tokens_per_expert(
+                routes, 0, 3, valid, persistent=persistent
+            )
+            torch.testing.assert_close(counts, _ref_tokens_per_expert(routes[:7], 0, 3))
+
+        h, p, _, _, slots = permute.permute_tokens(
+            hidden, probs, routes, 0, 3, valid, return_slot_map=True
+        )
+        expert = torch.nn.functional.pad(h, (0, 3))[:, :-3]
+        weights = torch.stack((p, torch.zeros_like(p)), dim=1)[:, 0]
+        base = torch.full((8, 128), -1.0, device="cuda")
+        expected = base.clone()
+        expected[:7, 1::2] = hidden[:7].float() * probs[:7].sum(dim=1, keepdim=True)
+        slots = torch.nn.functional.pad(slots, (1, 1), value=-1)[:, 1:-1]
+        permute.unpermute_tokens(expert, weights, slots, valid, out=base[:, 1::2])
+        torch.testing.assert_close(base, expected)
+
+    def test_mxfp8_strided_hidden(self):
+        from megatron.core.inference.moe.permute import permute_and_quantize_mxfp8
+
+        x, probs, routes = _make_inputs(8, 128, 4, 3)
+        x, probs, routes = x[:, 1::2], probs[:, :2], routes[:, ::2]
+
+        def logical_rows(h, p, r):
+            data, weights, _, _, slots = permute_and_quantize_mxfp8(
+                h, p, r, 0, 3, _vt(8), return_slot_map=True
+            )
+            return data.data.view(torch.uint8)[slots.long()], weights[slots.long()]
+
+        expected = logical_rows(x.contiguous(), probs.contiguous(), routes.contiguous())
+        torch.testing.assert_close(logical_rows(x, probs, routes), expected)
+
     @pytest.mark.parametrize("producer", ["permute_tokens", "permute_and_quantize_mxfp8"])
     def test_slot_map_indexes_each_local_pair(self, producer):
         """slot_map[t, k] is the permuted row of (t, k) for local experts and -1 otherwise."""
