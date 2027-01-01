@@ -866,3 +866,24 @@ def test_canonical_grouped_experts_reject_unsupported_storage(
             module=module,
             pg_collection=canonical_expert_process_groups,
         )
+
+
+def test_rejects_expert_tensor_parallelism(canonical_expert_process_groups):
+    """Expert TP fails before sharding: its expert shards cannot be checkpointed correctly yet."""
+    config = TransformerConfig(
+        num_layers=1,
+        hidden_size=256,
+        num_attention_heads=4,
+        num_moe_experts=2,
+        expert_tensor_parallel_size=2,
+        add_bias_linear=False,
+    )
+    ddp_config = DistributedDataParallelConfig(use_megatron_fsdp=True, megatron_fsdp_version=2)
+    module = torch.nn.Linear(256, 256, device="cuda")
+    with pytest.raises(ValueError, match="expert_tensor_parallel_size=2"):
+        FullyShardedDataParallel(
+            config=config,
+            ddp_config=ddp_config,
+            module=module,
+            pg_collection=canonical_expert_process_groups,
+        )
