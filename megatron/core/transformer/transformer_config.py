@@ -4104,7 +4104,10 @@ class TransformerConfig(ModelParallelConfig):
                     "mhc_recompute_layer_num must be a positive integer when "
                     "'mhc' is in recompute_modules."
                 )
-            if self.fine_grained_activation_offloading:
+            if (
+                self.fine_grained_activation_offloading
+                and not self.mhc_recompute_attn_cuda_graph_split
+            ):
                 raise NotImplementedError(
                     "'mhc' in recompute_modules + fine_grained_activation_offloading is "
                     "not yet supported. The mHC recompute hook currently fires before "
@@ -5103,10 +5106,21 @@ class TransformerConfig(ModelParallelConfig):
                     "set mhc_recompute_attn_cuda_graph_split=True to capture only the input "
                     "layernorm and self-attention of each mHC attention sublayer."
                 )
-            if self.fine_grained_activation_offloading or self.cpu_offloading:
-                raise NotImplementedError(
-                    "mHC CUDA graphs do not yet support activation offloading."
-                )
+            if self.cpu_offloading:
+                raise NotImplementedError("mHC CUDA graphs do not yet support CPU offloading.")
+            if self.fine_grained_activation_offloading:
+                # The attention graph split captures only the input layernorm and
+                # self-attention, so the attention offload groups start and commit inside the
+                # graph; groups around the eager mHC aggregate and MLP are not supported.
+                graph_offload_modules = {"core_attn", "attn_proj", "qkv_linear"}
+                if not self.mhc_recompute_attn_cuda_graph_split or (
+                    set(self.offload_modules or []) - graph_offload_modules
+                ):
+                    raise NotImplementedError(
+                        "mHC CUDA graphs support fine-grained activation offloading only with "
+                        "mhc_recompute_attn_cuda_graph_split and offload_modules within "
+                        f"{sorted(graph_offload_modules)}; got {self.offload_modules}."
+                    )
             if self.overlap_moe_expert_parallel_comm:
                 raise NotImplementedError("mHC CUDA graphs do not yet support EP A2A overlap.")
             if (

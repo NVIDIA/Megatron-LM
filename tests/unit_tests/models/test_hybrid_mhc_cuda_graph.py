@@ -16,6 +16,9 @@ import pytest
 import torch
 
 from megatron.core import parallel_state
+from megatron.core.activation_policy.offload.fine_grained_activation_offload import (
+    FineGrainedActivationOffloadingInterface as off_interface,
+)
 from megatron.core.distributed import DistributedDataParallel, DistributedDataParallelConfig
 from megatron.core.extensions.te_cuda_graphs import set_te_cuda_graph_current_microbatch
 from megatron.core.fusions import fused_mhc_kernels
@@ -286,6 +289,7 @@ class TestMHCTEGraphs:
     def teardown_method(self):
         if self.helper is not None and self.helper.graphs_created():
             self.helper.delete_cuda_graphs()
+        off_interface.reset_instance()
         destroy_num_microbatches_calculator()
         Utils.destroy_model_parallel()
 
@@ -363,6 +367,20 @@ class TestMHCTEGraphs:
     )
     def test_attention_graph_split_with_mhc_recompute(self, kind, fused, monkeypatch):
         self._run(kind, [CudaGraphModule.attn], fused, monkeypatch, **_ATTENTION_GRAPH_SPLIT)
+
+    @pytest.mark.parametrize("kind", ["gpt", "hybrid", "hybrid_moe_mtp"])
+    def test_attention_graph_split_with_attention_offload(self, kind, monkeypatch):
+        off_interface.reset_instance()
+        self._run(
+            kind,
+            [CudaGraphModule.attn],
+            False,
+            monkeypatch,
+            fine_grained_activation_offloading=True,
+            offload_modules=["core_attn", "attn_proj", "qkv_linear"],
+            min_offloaded_tensor_size=1,
+            **_ATTENTION_GRAPH_SPLIT,
+        )
 
     @pytest.mark.parametrize("kind", ["gpt_moe", "hybrid_moe_mtp"])
     def test_attention_graph_split_boundary(self, kind):
@@ -449,7 +467,13 @@ class TestMHCTEGraphs:
         reference_overrides = {
             name: value
             for name, value in overrides.items()
-            if name != "mhc_recompute_attn_cuda_graph_split"
+            if name
+            not in (
+                "mhc_recompute_attn_cuda_graph_split",
+                "fine_grained_activation_offloading",
+                "offload_modules",
+                "min_offloaded_tensor_size",
+            )
         }
         expected_backend_calls = _expected_mhc_backend_calls(fused)
         backend_calls = _record_mhc_backend_calls(monkeypatch)
@@ -498,6 +522,8 @@ class TestMHCTEGraphs:
                     input_ids=ids, position_ids=positions, attention_mask=None, decoder_input=hidden
                 )
                 output.float().square().mean().backward()
+                if model.config.fine_grained_activation_offloading:
+                    off_interface.reset()
             finally:
                 for handle in handles:
                     handle.remove()
@@ -687,6 +713,34 @@ def test_mhc_attention_graph_split_config_admits_selective_mhc_recompute():
 def test_mhc_attention_graph_split_config_requirements(overrides, error):
     with pytest.raises(ValueError, match=error):
         _split_config(**overrides)
+
+
+@pytest.mark.launch_on_gb200
+@pytest.mark.parametrize("kind", ["hybrid", "hybrid_moe_mtp"])
+def test_hybrid_wrapper_reports_attention_offload_in_graph(kind):
+    """TE capture reads the offload flag from the wrapper, so it must forward the inner one."""
+    Utils.initialize_model_parallel(1, 1)
+    try:
+        model_parallel_cuda_manual_seed(123, te_rng_tracker=True, force_reset_rng=True)
+        config = _config(
+            kind,
+            [CudaGraphModule.attn],
+            fine_grained_activation_offloading=True,
+            offload_modules=["core_attn", "attn_proj"],
+            **_ATTENTION_GRAPH_SPLIT,
+        )
+        model = _model(kind, config, ProcessGroupCollection.use_mpu_process_groups())
+        wrappers = [
+            layer for layer in model.decoder.layers if isinstance(layer, HyperConnectionHybridLayer)
+        ]
+        attention = [layer for layer in wrappers if layer._is_attention_graph_split()]
+        assert attention
+        assert all(layer.offload_module_in_cuda_graph for layer in attention)
+        assert not any(
+            layer.offload_module_in_cuda_graph for layer in wrappers if layer not in attention
+        )
+    finally:
+        Utils.destroy_model_parallel()
 
 
 @pytest.mark.launch_on_gb200

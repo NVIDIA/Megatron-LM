@@ -96,6 +96,11 @@ class TECudaGraphHyperConnectionHybridLayerMixin(TECudaGraphMixin):
             and not isinstance(self.inner_layer.self_attention, IdentityOp)
         )
 
+    @property
+    def offload_module_in_cuda_graph(self) -> bool:
+        """Forward the inner attention layer's TE graph offload flag under the attention split."""
+        return self._is_attention_graph_split() and self.inner_layer.offload_module_in_cuda_graph
+
     def _packed_sequences(self) -> bool:
         return self.config.sequence_packing_scheduler is not None
 
