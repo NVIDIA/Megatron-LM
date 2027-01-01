@@ -652,7 +652,7 @@ def _weight_lifetimes(order: ExecutionOrder) -> dict[FsdpModule, set[int]]:
                 budget -= successor.num_parameter_elements
             for unit in live:
                 uses[unit].add(i)
-        live.difference_update(order.released_after(i))
+        live.difference_update(order.weight_releases.get(i, ()))
     return uses
 
 
