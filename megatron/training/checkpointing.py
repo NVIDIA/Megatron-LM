@@ -3690,6 +3690,7 @@ def load_checkpoint(
         if restore_training_state:
             sharded_state_dict['optimizer'] = optimizer.state_dict(is_loading=True)
             sharded_state_dict['opt_param_scheduler'] = opt_param_scheduler.state_dict()
+            _adapt_dcp_scheduler_load_template(sharded_state_dict, dcp_state_dict_metadata)
         load_kwargs['sharded_state_dict'] = sharded_state_dict
     elif load_format == 'fsdp_dtensor':
         reader = FileSystemReader(get_load_checkpoint_path(load_dir, checkpoint))
@@ -3777,6 +3778,7 @@ def load_checkpoint(
         finally:
             for param_group, lr in optimizer_lrs:
                 param_group['lr'] = lr
+        _adapt_dcp_scheduler_load_template(state_dict, state_dict_metadata)
         state_dict['_model'] = model
         load_kwargs['sharded_state_dict'] = state_dict
 
@@ -4286,6 +4288,14 @@ def _select_rng_state(
     if dp_group is None:
         dp_group = mpu.get_data_parallel_group()
     return rng_state_list[get_pg_rank(dp_group)]
+
+
+def _adapt_dcp_scheduler_load_template(
+    state_dict: dict, state_dict_metadata: dict[str, Any]
+) -> None:
+    """Omit init_lr from strict DCP requests for checkpoints predating that field."""
+    if state_dict_metadata and "opt_param_scheduler.init_lr" not in state_dict_metadata:
+        state_dict.get("opt_param_scheduler", {}).pop("init_lr", None)
 
 
 def _fsdp_rng_state_load_template(

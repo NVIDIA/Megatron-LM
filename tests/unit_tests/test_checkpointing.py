@@ -1556,6 +1556,20 @@ def test_load_checkpoint_stream_ckpt_dequant_refuses_optimizer(create_ckpt_load_
         )
 
 
+@pytest.mark.parametrize("legacy", [True, False])
+def test_dcp_scheduler_warmup_load_template(tmp_path, legacy):
+    dcp = torch.distributed.checkpoint
+    saved = {"num_steps": 5}
+    if not legacy:
+        saved["init_lr"] = 0.02
+    dcp.save({"opt_param_scheduler": saved}, checkpoint_id=str(tmp_path), no_dist=True)
+    metadata = dcp.FileSystemReader(str(tmp_path)).read_metadata().state_dict_metadata
+    target = {"opt_param_scheduler": {"num_steps": 0, "init_lr": 0.0}}
+    checkpointing._adapt_dcp_scheduler_load_template(target, metadata)
+    dcp.load(target, checkpoint_id=str(tmp_path), no_dist=True)
+    assert target["opt_param_scheduler"] == saved
+
+
 @pytest.mark.parametrize("ckpt_format", ["torch"])
 def test_load_checkpoint_override_opt_param_scheduler(
     init_model_parallel, create_ckpt_load_args, tmp_path_dist_ckpt, ckpt_format, run_config
