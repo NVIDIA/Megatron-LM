@@ -773,10 +773,8 @@ def _build_document_index(
     """
 
     if not separate_final_epoch or num_epochs == 1:
-        document_index = numpy.mgrid[0:num_epochs, 0 : len(documents)][1]
-        document_index[:] = documents
-        document_index = document_index.reshape(-1)
-        document_index = document_index.astype(numpy.int32)
+        document_index: numpy.ndarray = numpy.empty(num_epochs * len(documents), dtype=numpy.int32)
+        document_index.reshape(num_epochs, len(documents))[:] = documents
         numpy_random_state.shuffle(document_index)
         return document_index
 
