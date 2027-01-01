@@ -45,6 +45,52 @@ def process_group_collection(distributed_setup, outer_dp_size):
     destroy_model_parallel()
 
 
+@pytest.mark.parametrize("outer_dp_size", [1])
+@pytest.mark.parametrize(
+    "offload,full_iteration,optimizer_graph",
+    [(True, True, False), (True, False, True), (False, True, True)],
+    ids=["reject_full_iteration", "reject_optimizer_graph", "resident_with_both_graphs"],
+)
+def test_optimizer_state_offload_graph_compatibility(
+    process_group_collection, offload, full_iteration, optimizer_graph
+):
+    """Only resident optimizer state can be used with either captured step."""
+    config = TransformerConfig(
+        num_layers=1,
+        hidden_size=16,
+        num_attention_heads=4,
+        bf16=True,
+        params_dtype=torch.bfloat16,
+        cuda_graph_impl="full_iteration" if full_iteration else "none",
+    )
+    model = FullyShardedDataParallel(
+        config=config,
+        ddp_config=DistributedDataParallelConfig(
+            use_megatron_fsdp=True,
+            megatron_fsdp_version=2,
+            data_parallel_sharding_strategy="optim_grads_params",
+            megatron_fsdp_main_grads_dtype=torch.float32,
+            megatron_fsdp_offload_optimizer_state=offload,
+        ),
+        module=TransformerBlock(config=config, spec=get_gpt_layer_local_spec()).to(
+            device="cuda", dtype=config.params_dtype
+        ),
+        pg_collection=process_group_collection,
+    )
+    optimizer_config = OptimizerConfig(
+        lr=1e-3,
+        bf16=True,
+        params_dtype=torch.bfloat16,
+        optimizer_cuda_graph=optimizer_graph,
+        clip_grad=0.0,
+    )
+    if offload:
+        with pytest.raises(ValueError, match="megatron_fsdp_offload_optimizer_state.*CUDA graphs"):
+            get_megatron_optimizer(optimizer_config, [model])
+    else:
+        assert isinstance(get_megatron_optimizer(optimizer_config, [model]), FullyShardedOptimizer)
+
+
 @pytest.mark.parametrize(
     "outer_dp_size,inner_strategy,outer_strategy,overlap",
     [
