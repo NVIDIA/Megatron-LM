@@ -3,6 +3,7 @@
 import torch
 
 from .barrier import symm_mem_sync
+from .collectives import symm_mem_byte_offset
 from .kernel_config import SYMM_MEM_KERNEL_CONFIG
 from .multimem_asm import add_v8_bf16_from_u32, asm_rsqrt, ld_128, st_128
 from .utils import sync_threads
@@ -120,6 +121,7 @@ def _multimem_reduce_scatter_residual_add_kernel(
     multicast_ptr,  # points to symmetric memory buffer
     signal_pad_ptrs,
     num_tokens,
+    byte_offset,  # offset of the input tensor in the symmetric memory buffer
     eps,
     HIDDEN_SIZE: tl.constexpr,
     BLOCK_SIZE: tl.constexpr,
@@ -159,7 +161,9 @@ def _multimem_reduce_scatter_residual_add_kernel(
             #                                       that fall past the end of the row
             mask = thread_offset + tid < numel_per_token
             multicast_ptrs = (
-                multicast_ptr.to(tl.pointer_type(tl.uint64)) + (RANK * numel_per_rank + offsets) * 2
+                multicast_ptr.to(tl.pointer_type(tl.uint64))
+                + byte_offset // 8
+                + (RANK * numel_per_rank + offsets) * 2
             )
             res_out_ptrs = residual_output_ptr.to(tl.pointer_type(tl.uint64)) + offsets * 2
             res_in_ptrs = residual_input_ptr.to(tl.pointer_type(tl.uint64)) + offsets * 2
@@ -187,7 +191,9 @@ def _multimem_reduce_scatter_residual_add_kernel(
             mask = thread_offset + tid < numel_per_token
 
             multicast_ptrs = (
-                multicast_ptr.to(tl.pointer_type(tl.uint64)) + (RANK * numel_per_rank + offsets) * 2
+                multicast_ptr.to(tl.pointer_type(tl.uint64))
+                + byte_offset // 8
+                + (RANK * numel_per_rank + offsets) * 2
             )
             res_out_ptrs = residual_output_ptr.to(tl.pointer_type(tl.uint64)) + offsets * 2
 
@@ -223,7 +229,8 @@ def fused_multimem_rs_add_norm_ag(
     Calls a multicast reduce-scatter + residual add + rms norm + all-gather
     triton kernel. Writes out the output of the residual add to residual_output_tensor.
     The output of the full kernel is written in-place to the symmetric memory buffer.
-    input_tensor must be a symmetric memory buffer.
+    input_tensor must be a contiguous, 16-byte aligned view into the symmetric memory
+    buffer; the kernel reads it and writes the all-gathered result at its location.
     Args:
         residual_output_tensor: torch.Tensor to write the output of the residual add.
         input_tensor: torch.Tensor, symmetric memory buffer to read the input from.
@@ -268,6 +275,8 @@ def fused_multimem_rs_add_norm_ag(
         num_blocks = min(triton.cdiv(num_threads, MAX_BLOCK_SIZE), MAX_NUM_BLOCKS)
     SYMM_MEM_KERNEL_CONFIG.check_num_blocks(num_blocks)
 
+    byte_offset = symm_mem_byte_offset(input_tensor, symm_mem_hdl, name="input_tensor")
+
     hsize = input_tensor.size(-1)
     _multimem_reduce_scatter_residual_add_kernel[(num_blocks, 1, 1)](
         residual_output_tensor.data_ptr(),
@@ -276,6 +285,7 @@ def fused_multimem_rs_add_norm_ag(
         symm_mem_hdl.multicast_ptr,
         symm_mem_hdl.signal_pad_ptrs_dev,
         input_tensor.numel() // hsize,
+        byte_offset,
         eps=eps,
         HIDDEN_SIZE=hsize,
         BLOCK_SIZE=block_size,

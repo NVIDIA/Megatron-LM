@@ -32,7 +32,10 @@ def ep_world():
 
 @needs_cuda
 @pytest.mark.skipif(Utils.world_size < 2, reason="needs >= 2 GPUs")
-def test_nvls_pairwise_reduce_scatter_equals_ep1(ep_world):
+# A nonzero offset places the partials behind other bytes in the symmetric buffer: every
+# rank's partials must still be read from their own offset in each peer buffer.
+@pytest.mark.parametrize("offset", [0, 4096 + 16])
+def test_nvls_pairwise_reduce_scatter_equals_ep1(ep_world, offset):
     from megatron.core.inference.communication.torch_symm_triton.utils import is_device_nvls_capable
     from megatron.core.inference.moe import batch_invariant as inf_bi
     from megatron.core.inference.symmetric_memory import SymmetricMemoryManager
@@ -46,9 +49,13 @@ def test_nvls_pairwise_reduce_scatter_equals_ep1(ep_world):
     tokens, hidden = idx.shape[0], vals.shape[-1]
     counts = [tokens // ep - 1] * (ep - 1) + [tokens - (tokens // ep - 1) * (ep - 1)]
     buf = SymmetricMemoryManager.get_buffer(
-        "test_ep_inv", process_group=group, size_mb=-(-tokens * hidden * 4 // (1 << 20))
+        "test_ep_inv", process_group=group, size_mb=-(-(offset + tokens * hidden * 4) // (1 << 20))
     )
-    rsv = buf.maybe_get_tensor([tokens, hidden], dtype=torch.float32)
+    packed = buf.maybe_get_tensors([(offset, torch.uint8), (tokens * hidden, torch.float32)])
+    (front, _), (raw, raw_offset) = packed["tensors"]
+    assert raw_offset == offset
+    front.fill_(0x7F)  # a huge fp32 value, read only if the offset is ignored
+    rsv = {"tensor": raw.view(torch.float32).view(tokens, hidden), "handle": packed["handle"]}
     inv, (t, k) = _rank_inverse_map(idx, rank, experts // ep)
     valid = torch.tensor([tokens], dtype=torch.int32, device="cuda")
     y = vals[t, k].to(torch.bfloat16).contiguous()
