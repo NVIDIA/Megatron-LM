@@ -127,7 +127,9 @@ def test_shared_experts_stay_fp8_even_with_fp4_like_shapes():
     assert state[name].dtype == torch.float8_e4m3fn and state[name].shape == (32, 64)
 
 
-def test_engram_tables_use_per_row_tiles():
+def test_engram_tables_use_per_row_tiles(monkeypatch):
+    # Exercise full chunks and a final single row.
+    monkeypatch.setattr(checkpoint_io, "ENGRAM_CHUNK_BYTES", 3 * 64 * 4)
     torch.manual_seed(2)
     name = "layers.1.engram.embed.weight"
     # Rows of very different magnitude: a square-block scale would not fit them.
