@@ -99,6 +99,25 @@ def test_nemotron_v3_reasoning_parser_without_override_matches_deepseek_r1(text)
     assert NemotronV3ReasoningParser.parse(text) == DeepSeekR1ReasoningParser.parse(text)
 
 
+@pytest.mark.parametrize(
+    "text,chat_template_kwargs",
+    [
+        ("reason", {"force_nonempty_content": True}),
+        ("reason</think>", {"force_nonempty_content": True}),
+        ("<think>reason", {"enable_thinking": False}),
+    ],
+)
+def test_nemotron_v3_partial_parse_keeps_reasoning_an_answer_may_follow(text, chat_template_kwargs):
+    """Mid-stream, an answer may still follow `</think>`, so the reasoning stays
+    reasoning; the final parse still returns it as content."""
+    parse = NemotronV3ReasoningParser.parse
+    assert parse(text, chat_template_kwargs=chat_template_kwargs, finished=False) == (
+        "",
+        {"reasoning": "reason"},
+    )
+    assert parse(text, chat_template_kwargs=chat_template_kwargs) == ("reason", {})
+
+
 def test_parser_mapping_registers_nemotron_v3_reasoning():
     """Super and Ultra share identical reasoning-extraction logic upstream, so
     both models are served by a single consolidated parser and registry key."""
