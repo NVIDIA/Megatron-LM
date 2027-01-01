@@ -45,6 +45,10 @@ class InferenceShardSpec:
         # Resolve expt_tp's default (tp) on this frozen instance.
         if self.expt_tp is None:
             object.__setattr__(self, "expt_tp", self.tp)
+        for key in VALID_INT_KEYS:
+            value = getattr(self, key)
+            if value < 1:
+                raise ValueError(f"{key} must be positive, got {value}")
         # Expert decomposition must tile cleanly within the shard.
         if self.world_size % (self.expt_tp * self.ep * self.pp) != 0:
             raise ValueError(
@@ -141,7 +145,7 @@ def spec_declares_disaggregation(spec_str: str | None) -> bool:
     if not spec_str:
         return False
     return any(
-        kv.strip().startswith("role=")
+        "=" in kv and kv.partition("=")[0].strip() == "role"
         for shard in spec_str.replace("+", ";").split(";")
         for kv in shard.split(",")
     )
@@ -165,7 +169,7 @@ def parse_inference_shards_spec(spec_str: str, world_size: int) -> List[Inferenc
             mismatch with ``world_size``. Idle ranks are rejected to keep the
             partition explicit — any world-collective consumer must be able to
             enumerate every rank's shard membership from the parsed list alone.
-        ValueError: on an expert-grid mismatch within a shard (raised by
+        ValueError: on a nonpositive parallel size or an expert-grid mismatch (raised by
             :class:`InferenceShardSpec`).
     """
     parsed: List[InferenceShardSpec] = []

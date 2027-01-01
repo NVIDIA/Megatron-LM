@@ -18,6 +18,7 @@ from megatron.core.inference.shards_spec import (
     normalize_shard_specs,
     parse_inference_shards_spec,
     resolve_inference_shard,
+    spec_declares_disaggregation,
 )
 from megatron.core.process_groups_config import ProcessGroupCollection
 from megatron.core.tensor_parallel.random import model_parallel_cuda_manual_seed
@@ -285,6 +286,28 @@ def test_parse_defaults_and_dp_and_role():
         "expt_tp": 2,
         "role": "prefill",
     }
+
+
+@pytest.mark.parametrize("separator", ["+", ";"])
+def test_disaggregation_probe_matches_parser_with_spaced_keys(separator):
+    layout = f"tp=2, role = prefill{separator}tp=1, dp=2, role = decode"
+    specs = parse_inference_shards_spec(layout, world_size=4)
+    assert [spec.role for spec in specs] == ["prefill", "decode"]
+    assert spec_declares_disaggregation(layout)
+    assert not spec_declares_disaggregation(f"tp=2{separator}tp=1, dp=2")
+
+
+@pytest.mark.parametrize("field", ["tp", "pp", "dp", "ep", "expt_tp"])
+@pytest.mark.parametrize("value", [0, -1])
+def test_shard_rejects_nonpositive_parallel_sizes(field, value):
+    with pytest.raises(ValueError, match=field):
+        InferenceShardSpec(**{field: value})
+
+
+def test_rejects_negative_shard_even_when_total_matches_world_size():
+    # Otherwise rank 0 would be assigned to the second shard with rank_offset=-1.
+    with pytest.raises(ValueError, match="dp"):
+        resolve_inference_shard("dp=-1,role=prefill+tp=3,role=decode", world_size=2, rank=0)
 
 
 def test_parse_partitions_world_with_dp():
