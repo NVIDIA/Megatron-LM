@@ -3,6 +3,7 @@
 import logging
 import os
 import sys
+from unittest.mock import Mock, patch
 
 import pytest
 import torch
@@ -13,7 +14,10 @@ from megatron.core import parallel_state
 from megatron.core.hyper_comm_grid import HyperCommGrid
 from megatron.core.model_parallel_config import ModelParallelConfig
 from megatron.core.models.mimo.model.base import MimoModel
-from megatron.core.pipeline_parallel.multimodule_communicator import MultiModulePipelineCommunicator
+from megatron.core.pipeline_parallel.multimodule_communicator import (
+    MultiModulePipelineCommunicator,
+    RankModuleInfo,
+)
 from tests.unit_tests.pipeline_parallel.test_bridge_communicator import (
     _avg_params,
     _create_transformer_block,
@@ -36,6 +40,70 @@ def test_unknown_bridge_comm_dtype_source_is_rejected():
             topology={'llm': []},
             config=ModelParallelConfig(pipeline_dtype=torch.float32),
             bridge_comm_dtypes={'unknown_encoder': torch.bfloat16},
+        )
+
+
+@patch.object(dist, "get_rank", lambda: 0)
+def _receive_fanout_grads(method, **bridges_by_module):
+    communicator = MultiModulePipelineCommunicator({}, {}, ModelParallelConfig())
+    communicator.rank_module_map = {
+        name: RankModuleInfo(
+            pp_rank=0,
+            pp_size=1,
+            p2p_communicator=None,
+            bridge_comms_as_src_module=bridges,
+            bridge_comms_as_dest_module=[],
+        )
+        for name, bridges in bridges_by_module.items()
+    }
+    if method == "recv_backward":
+        return communicator.recv_backward()["encoder"]
+    outputs = {name: torch.ones(2, 3) for name in bridges_by_module}
+    return communicator.send_forward_recv_backward(outputs)["encoder"]
+
+
+@pytest.mark.parametrize("method", ["recv_backward", "send_forward_recv_backward"])
+@pytest.mark.parametrize(
+    "values, expected",
+    [([2, 3], 5), ([2, None], 2), ([None, 3], 3), ([None, None], None), ([2], 2)],
+)
+def test_fanout_backward(method, values, expected):
+    """Combine outgoing gradients without modifying bridge buffers or copying a lone tensor."""
+    grads = [torch.full((2, 3), float(v)) if v is not None else None for v in values]
+    bridges = [Mock(**{f"{method}.return_value": grad}) for grad in grads]
+    actual = _receive_fanout_grads(method, encoder=bridges)
+    if expected is None:
+        assert actual is None
+    else:
+        torch.testing.assert_close(actual, torch.full((2, 3), float(expected)))
+    tensors = [grad for grad in grads if grad is not None]
+    if len(tensors) == 1:
+        assert actual is tensors[0]
+    for grad, value in zip(grads, values):
+        if grad is not None:
+            torch.testing.assert_close(grad, torch.full_like(grad, value))
+
+
+@pytest.mark.parametrize("method", ["recv_backward", "send_forward_recv_backward"])
+def test_fanout_backward_rejects_broadcasting(method):
+    """Finish all exchanges before reporting a broadcastable shape mismatch."""
+    bridges = [Mock(**{f"{method}.return_value": torch.ones(n, 3)}) for n in (2, 1, 2, 2)]
+    with pytest.raises(ValueError, match="Mismatched gradient shapes.*encoder"):
+        _receive_fanout_grads(method, encoder=bridges[:3], other=bridges[3:])
+    for bridge in bridges:
+        getattr(bridge, method).assert_called_once()
+
+
+def test_fanout_rejects_shared_receiver_rank(monkeypatch):
+    """Two heads on one receiver would send the same source-keyed gradient twice."""
+    monkeypatch.setenv("WORLD_SIZE", "2")
+    encoder = HyperCommGrid([1, 1, 1], ["tp", "pp", "dp"])
+    heads = HyperCommGrid([1, 1, 1], ["tp", "pp", "dp"], rank_offset=1)
+    with pytest.raises(ValueError, match="rank 1.*encoder"):
+        MultiModulePipelineCommunicator(
+            {"encoder": encoder, "head_a": heads, "head_b": heads},
+            topology={"encoder": ["head_a", "head_b"], "head_a": [], "head_b": []},
+            config=ModelParallelConfig(),
         )
 
 
@@ -182,6 +250,108 @@ class TestMultiModulePipelineCommunicator:
             assert merge_gradient is not None
             assert merge_gradient.dtype is torch.bfloat16
             torch.testing.assert_close(merge_gradient, 2 * received_activation.detach())
+
+    def test_frozen_fanout_with_colocated_heads(self):
+        """Both heads can train on the same activation without sending a gradient back."""
+        encoder = create_hypercomm_grid(offset=0, dp=4)
+        heads = create_hypercomm_grid(offset=4, dp=4)
+        communicator = MultiModulePipelineCommunicator(
+            {"encoder": encoder, "head_a": heads, "head_b": heads},
+            topology={"encoder": ["head_a", "head_b"], "head_a": [], "head_b": []},
+            config=ModelParallelConfig(pipeline_dtype=torch.float32),
+            bridge_requires_backward={"encoder": False},
+        )
+        if communicator.is_pp_first_stage:
+            first = torch.ones(1, 1, 1, device="cuda")
+            communicator.send_forward({"encoder": first})
+            for value in (2, 3):
+                grads = communicator.send_forward_recv_backward({"encoder": first * value})
+                assert grads["encoder"] is None
+            assert communicator.recv_backward()["encoder"] is None
+        else:
+            weights = [torch.ones((), device="cuda", requires_grad=True) for _ in range(2)]
+            inputs = communicator.recv_forward()
+            for step in range(3):
+                sum(weight * inputs["encoder"].sum() for weight in weights).backward()
+                if step < 2:
+                    inputs = communicator.send_backward_recv_forward({"encoder": None})
+            communicator.send_backward({"encoder": None})
+            for weight in weights:
+                assert weight.grad.item() == 6
+
+    @pytest.mark.parametrize(
+        "sample_shape, dtype", [((3, 4), torch.float32), ((4,), torch.bfloat16)]
+    )
+    def test_fanout_backward_1f1b(self, sample_shape, dtype):
+        """Restore each rank's unequal row counts in steady state and cooldown."""
+        grids = {
+            "encoder": create_hypercomm_grid(offset=0, tp=1, dp=2),
+            "head_a": create_hypercomm_grid(offset=2, tp=2, dp=1),
+            "head_b": create_hypercomm_grid(offset=4, tp=2, dp=2),
+        }
+        communicator = MultiModulePipelineCommunicator(
+            grids,
+            topology={"encoder": ["head_a", "head_b"], "head_a": [], "head_b": []},
+            config=ModelParallelConfig(pipeline_dtype=torch.float32),
+            module_output_ndim={"encoder": 1 + len(sample_shape)},
+            bridge_comm_dtypes={"encoder": dtype},
+        )
+        if communicator.is_pp_first_stage:
+            rank = dist.get_rank()
+            # Keep two different splits in flight so the backward pass must use FIFO order.
+            rows = (2, 4) if rank == 0 else (4, 2)
+            first = torch.full((rows[0], *sample_shape), rank + 1, device="cuda", dtype=dtype)
+            second = torch.full((rows[1], *sample_shape), rank + 3, device="cuda", dtype=dtype)
+            third = first + 4
+            communicator.send_forward({"encoder": first})
+            communicator.send_forward({"encoder": second})
+            steady = communicator.send_forward_recv_backward({"encoder": third})["encoder"]
+            cooldown = [communicator.recv_backward()["encoder"] for _ in range(2)]
+
+            torch.testing.assert_close(steady, first * 5, rtol=0, atol=0)
+            torch.testing.assert_close(cooldown[0], second * 5, rtol=0, atol=0)
+            torch.testing.assert_close(cooldown[1], third * 5, rtol=0, atol=0)
+        else:
+            head = next(iter(communicator.rank_module_map))
+            scale = {"head_a": 2, "head_b": 3}[head]
+
+            first = communicator.recv_forward()["encoder"]
+            second = communicator.recv_forward()["encoder"]
+            third = communicator.send_backward_recv_forward({"encoder": first.detach() * scale})
+            communicator.send_backward({"encoder": second.detach() * scale})
+            communicator.send_backward({"encoder": third["encoder"].detach() * scale})
+
+    def test_three_way_fanout_encoder_gradient(self):
+        """Compare the encoder weight gradient with all three losses on a single GPU."""
+        scales = {"head_a": 1, "head_b": 2, "head_c": 4}
+        grids = {
+            name: create_hypercomm_grid(offset=2 * i, dp=2)
+            for i, name in enumerate(["encoder", *scales])
+        }
+        communicator = MultiModulePipelineCommunicator(
+            grids,
+            topology={"encoder": list(scales), **{head: [] for head in scales}},
+            config=ModelParallelConfig(pipeline_dtype=torch.float32),
+        )
+
+        if communicator.is_pp_first_stage:
+            encoder = torch.nn.Linear(2, 2, bias=False, device="cuda")
+            torch.nn.init.ones_(encoder.weight)
+            inputs = torch.tensor([[[1.0, 2.0]]], device="cuda") + dist.get_rank()
+            output = encoder(inputs)
+            communicator.send_forward({"encoder": output})
+            output.backward(communicator.recv_backward()["encoder"])
+
+            reference = encoder(inputs)
+            loss = sum(scale * reference.square().sum() for scale in scales.values())
+            (expected,) = torch.autograd.grad(loss, encoder.weight)
+            torch.testing.assert_close(encoder.weight.grad, expected, rtol=0, atol=0)
+        else:
+            head = next(iter(communicator.rank_module_map))
+            activation = communicator.recv_forward()["encoder"].detach().requires_grad_(True)
+            loss = scales[head] * activation.square().sum()
+            (grad,) = torch.autograd.grad(loss, activation)
+            communicator.send_backward({"encoder": grad})
 
     def test_compute_total_pipeline_stages(self):
         """Test compute_total_pipeline_stages for overall chain and until specific ranks."""
