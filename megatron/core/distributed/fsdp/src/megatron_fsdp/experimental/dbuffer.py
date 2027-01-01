@@ -209,7 +209,7 @@ class DBuffer:
         return self._static_storage is not None
 
     @property
-    def in_use_by_peer(self) -> bool:
+    def has_storage_conflict(self) -> bool:
         """Whether allocating this view would overwrite another gather."""
         storage = self._static_storage
         return (
@@ -235,7 +235,7 @@ class DBuffer:
         """Restore the local buffer's backing storage to its logical size."""
         storage = self._static_storage
         if storage is not None:
-            if self.in_use_by_peer:
+            if self.has_storage_conflict:
                 raise RuntimeError("Static gather storage is still in use by another unit.")
             storage.active = self.local_buffer
             return
