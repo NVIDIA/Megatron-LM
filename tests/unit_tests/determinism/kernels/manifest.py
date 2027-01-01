@@ -1803,6 +1803,13 @@ KERNELS: Tuple[KernelEntry, ...] = (
         "adds in chunk order. No atomics; launch configurations depend on the shapes only.",
     ),
     KernelEntry(
+        name="deepseek_v41_indexer",
+        sources=("megatron/bridge/models/deepseek/deepseek_v41/modeling/indexer_kernels.py",),
+        tests=(K + "test_deepseek_v41_attention_rows.py",),
+        kind="triton",
+        notes="Head reductions and candidate scores are independent per query and key.",
+    ),
+    KernelEntry(
         name="deepseek_v41_fused_kernel_dispatch",
         sources=("megatron/bridge/models/deepseek/deepseek_v41/modeling/kernels.py",),
         kind="dispatch",

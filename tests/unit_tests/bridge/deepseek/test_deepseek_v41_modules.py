@@ -160,9 +160,7 @@ class _LocalStack(torch.nn.Module):
         for block in range(reference.depth(config)):
             prefix = f"layers.{block}."
             if str(block) in self.engrams:
-                streams = layout.sequence(
-                    self.engrams[str(block)](layout.documents(streams), token_ids)
-                )
+                streams = self.engrams[str(block)](streams, token_ids, layout)
             streams, pre_mix = self.attention_hc[block](
                 streams,
                 pre_mix,
@@ -290,6 +288,8 @@ _PACKED = {
     # Documents of 11, 6 and 17 positions, the last two ending in a padded position, then 2
     # positions of padding.
     "thd": ([0, 11, 17, 34], [0, 11, 16, 32], 36),
+    # The static graph row contains padding and a document split across CP ranks.
+    "graph-thd": ([0, 6, 28, 36], [0, 5, 27, 35], 36),
     # With two ranks, the second one holds one-token documents only: nothing to compress.
     "thd-single-tokens": ([0, 8, *range(9, 17)], [0, 8, *range(9, 17)], 16),
 }
@@ -297,7 +297,14 @@ _PACKED = {
 
 @pytest.mark.parametrize(
     "case,size",
-    [("plain", 2), ("plain", 3), ("thd", 2), ("thd", 3), ("thd-single-tokens", 2)],
+    [
+        ("plain", 2),
+        ("plain", 3),
+        ("thd", 2),
+        ("thd", 3),
+        ("thd-single-tokens", 2),
+        ("graph-thd", 2),
+    ],
     ids=lambda value: str(value),
 )
 def test_context_parallel_ranks_reproduce_the_whole_sequence(case, size):
@@ -348,6 +355,7 @@ def test_context_parallel_ranks_reproduce_the_whole_sequence(case, size):
             torch.zeros(length, batch, 1),
             params,
             link=link,
+            graph_alignment=2 if case == "graph-thd" else None,
             reach=max(config.csa_window_size, config.engram_max_ngram_size) - 1,
             alignment=math.lcm(*(ratio for ratio in config.csa_compress_ratios if ratio)),
         )

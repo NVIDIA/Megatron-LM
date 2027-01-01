@@ -11,6 +11,7 @@ import torch
 
 from megatron.bridge.models import AutoBridge
 from megatron.bridge.models.common.recipes.common import _pretrain_common
+from megatron.bridge.models.deepseek.deepseek_v41.packed_step import packed_forward_step
 from megatron.core import num_microbatches_calculator, rerun_state_machine
 from megatron.core.datasets.gpt_dataset import GPTDatasetConfig, MockGPTDataset
 from megatron.core.full_cuda_graph import FullCudaGraphWrapper, StaticBufferLoader
@@ -142,7 +143,13 @@ def _train(tmp_path, monkeypatch, name, steps, configure, data, start_from=None)
         callbacks.register("on_train_start", before_training)
         callbacks.register("on_train_step_end", after_step)
         try:
-            pretrain(cfg, forward_step, callbacks=callbacks)
+            step = (
+                packed_forward_step
+                if transformer.sequence_packing_scheduler
+                and transformer.cuda_graph_impl == "full_iteration"
+                else forward_step
+            )
+            pretrain(cfg, step, callbacks=callbacks)
             assert len(logged) == steps
             assert all(math.isfinite(step["lm loss"]) and step["lm loss"] > 0 for step in logged)
             trained = {
@@ -237,7 +244,8 @@ def test_trains_on_scheduler_packed_documents(tmp_path_dist_ckpt, monkeypatch, s
 
 
 @pytest.mark.launch_on_gb200
-def test_replays_training_steps_from_a_cuda_graph(tmp_path_dist_ckpt, monkeypatch):
+@pytest.mark.parametrize("packed", [False, True])
+def test_replays_training_steps_from_a_cuda_graph(tmp_path_dist_ckpt, monkeypatch, packed):
     """A full-iteration CUDA graph trains the model as the eager training loop does.
 
     The loop runs the first step eagerly, captures the second and replays it for the third
@@ -261,6 +269,12 @@ def test_replays_training_steps_from_a_cuda_graph(tmp_path_dist_ckpt, monkeypatc
         # As with the megakernel: the Engram tables add their row gradients to the gradient
         # buffers themselves.
         transformer.gradient_accumulation_fusion = True
+        if packed:
+            transformer.sequence_packing_scheduler = "dp_balanced"
+            transformer.max_seqlen_per_dp_cp_rank = TOKENS_PER_RANK
+            transformer.max_seq_length_per_sample = tokens
+            if graph:
+                transformer.cuda_graph_thd_max_packed_sequences = 2
         if graph:
             transformer.cuda_graph_impl = "full_iteration"
             transformer.cuda_graph_warmup_steps = 1
@@ -268,6 +282,21 @@ def test_replays_training_steps_from_a_cuda_graph(tmp_path_dist_ckpt, monkeypatc
             cfg.rng.te_rng_tracker = True
 
     def data(tokens):
+        if packed:
+            docs = dict(
+                mode="distribution",
+                type="lognormal",
+                format="thd",
+                min_seq_len=tokens // 2,
+                max_seq_len=tokens // 2,
+                mean_seq_len=tokens // 2,
+                lognormal_sigma=1.1,
+            )
+            return DataConfig(
+                dataset=_dataset(tokens, varlen_mock_dataset_config_json=json.dumps(docs)),
+                dataset_type=MockVarlenDataset,
+                dataloader=DataloaderConfig(num_workers=0),
+            )
         return DataConfig(
             dataset=_dataset(tokens),
             dataset_type=MockGPTDataset,

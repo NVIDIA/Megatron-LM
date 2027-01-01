@@ -16,7 +16,7 @@ import contextlib
 import pytest
 import torch
 
-from megatron.bridge.models.deepseek.deepseek_v41.modeling import engram
+from megatron.bridge.models.deepseek.deepseek_v41.modeling import engram, ops
 from tests.unit_tests.determinism.kernels.harness import (
     CONTENTION_TOKENS,
     assert_replays_bit_exact,
@@ -73,6 +73,24 @@ def test_engram_table_lookup_replay():
             what="DeepSeek-V4.1 Engram table lookup",
         )
     assert set(grads) == {f"in.{name}" for name in weights}
+
+
+def test_packed_engram_rows_restart_at_document_boundaries():
+    """Adjacent packed documents use the same rows as two independent lookups."""
+    seeded()
+    tokens = torch.randint(0, 512, (2, CONTENTION_TOKENS // 2), device="cuda")
+    multipliers = tokens.new_tensor([101, 103, 107, 109])
+    primes = tokens.new_tensor(TABLE_SIZES).view(3, 2)
+    positions = torch.arange(tokens.size(1), device="cuda").repeat(1, 2)
+
+    def packed(ids):
+        return ops.ngram_hash_rows(
+            ids.flatten(0, 1).unsqueeze(0), multipliers, primes, 0, positions_in_document=positions
+        )
+
+    expected = ops.ngram_hash_rows(tokens, multipliers, primes, 0)
+    assert torch.equal(packed(tokens).view_as(expected), expected)
+    assert_replays_bit_exact(packed, (tokens,), backward=False, what="V4.1 packed Engram rows")
 
 
 def test_engram_shard_serving_replay():

@@ -203,35 +203,35 @@ def rotate_tail_(
 
 
 class _GroupedProjection(torch.autograd.Function):
-    """One matrix product per group, read from and written to the groups where they lie."""
+    """Strided batched GEMMs read and write the token-major layout directly."""
 
     @staticmethod
     def forward(ctx: Any, x: Tensor, weight: Tensor) -> Tensor:
         """``[rows, groups, dim]`` and ``[groups, rank, dim]`` to ``[rows, groups, rank]``."""
         ctx.save_for_backward(x, weight)
-        return torch.stack(
-            [torch.mm(x[:, group], weight[group].t()) for group in range(weight.size(0))], dim=1
-        )
+        y = x.new_empty(x.size(0), x.size(1), weight.size(1))
+        torch.bmm(x.transpose(0, 1), weight.transpose(1, 2), out=y.transpose(0, 1))
+        return y
 
     @staticmethod
     def backward(ctx: Any, grad: Tensor) -> tuple[Tensor | None, Tensor | None]:
         """Gradients of the rows and of the weight, group by group."""
         x, weight = ctx.saved_tensors
-        groups = range(weight.size(0))
+        grad = grad.transpose(0, 1)
         grad_x = grad_weight = None
         if ctx.needs_input_grad[0]:
-            grad_x = torch.stack([torch.mm(grad[:, g], weight[g]) for g in groups], dim=1)
+            grad_x = torch.empty_like(x)
+            torch.bmm(grad, weight, out=grad_x.transpose(0, 1))
         if ctx.needs_input_grad[1]:
-            grad_weight = torch.stack([torch.mm(grad[:, g].t(), x[:, g]) for g in groups])
+            grad_weight = torch.bmm(grad.transpose(1, 2), x.transpose(0, 1))
         return grad_x, grad_weight
 
 
 def grouped_projection(x: Tensor, weight: Tensor) -> Tensor:
     """Project every group of channels with its own matrix.
 
-    A batched matrix product wants the groups in the leading dimension, which costs a
-    transposed copy of ``x`` and, in backward, of its gradient. The products here read each
-    group of ``x`` in place.
+    The groups are the batch dimension of each GEMM. Transposed views of the
+    inputs and destinations avoid copying the groups into separate matrices.
 
     Args:
         x: ``[..., groups, dim]``.
@@ -340,10 +340,8 @@ def stable_topk(scores: Tensor, k: int) -> tuple[Tensor, Tensor]:
     return torch.cat(values, dim=-2), torch.cat(indices, dim=-2)
 
 
-def select_candidate_blocks(
-    scores: Tensor, visible_lengths: Tensor, topk_blocks: int, block_size: int
-) -> Tensor:
-    """Keep the ``topk_blocks`` best-scoring blocks of ``block_size`` positions for every query.
+def candidate_block_scores(scores: Tensor, visible_lengths: Tensor, block_size: int) -> Tensor:
+    """Reduce each query's scores to one value per block.
 
     A block scores as its best position. The block that holds a query's newest position is always
     kept, since it may be only partly filled. Blocks a query cannot reach are never kept.
@@ -352,22 +350,36 @@ def select_candidate_blocks(
         scores: ``[..., sequence, positions]`` with unreachable positions at ``-inf``.
         visible_lengths: ``[sequence, 1]`` from :func:`visible_compressed_lengths`, or
             ``[batch, sequence, 1]``.
-        topk_blocks: Number of blocks to keep per query.
         block_size: Positions per block.
 
     Returns:
-        Boolean mask shaped like ``scores``.
+        One score per block. The newest visible block gets the largest finite value.
     """
     width = scores.size(-1)
     blocks = F.pad(scores, (0, -width % block_size), value=-torch.inf)
     blocks = blocks.unflatten(-1, (-1, block_size)).amax(dim=-1)
     num_blocks = blocks.size(-1)
     newest = (visible_lengths - 1) // block_size
-    blocks = blocks.masked_fill(torch.arange(num_blocks, device=scores.device) == newest, torch.inf)
-    values, indices = stable_topk(blocks, min(topk_blocks, num_blocks))
-    keep = torch.zeros_like(blocks, dtype=torch.bool)
-    keep.scatter_(-1, indices, values > -torch.inf)
-    return keep.repeat_interleave(block_size, dim=-1)[..., :width]
+    return blocks.masked_fill_(
+        torch.arange(num_blocks, device=scores.device) == newest, torch.finfo(scores.dtype).max
+    )
+
+
+def select_candidate_blocks(
+    scores: Tensor, visible_lengths: Tensor, topk_blocks: int, block_size: int
+) -> Tensor:
+    """Return the best block IDs in ascending order, padded with -1."""
+    blocks = candidate_block_scores(scores, visible_lengths, block_size)
+    lengths = (visible_lengths + block_size - 1) // block_size
+    return select_topk_positions(blocks, lengths, topk_blocks, 0)
+
+
+def candidate_mask(indices: Tensor, block_size: int, positions: int) -> Tensor:
+    """Expand block IDs only for the PyTorch path that supervises dense scores."""
+    blocks = -(-positions // block_size)
+    mask = torch.zeros(*indices.shape[:-1], blocks + 1, dtype=torch.bool, device=indices.device)
+    mask.scatter_(-1, indices.masked_fill(indices < 0, blocks), True)
+    return mask[..., :blocks].repeat_interleave(block_size, dim=-1)[..., :positions]
 
 
 def select_topk_positions(
@@ -419,6 +431,7 @@ def indexer_supervision_loss(
     window: int,
     scale: float,
     valid: Tensor | None = None,
+    positions_in_document: Tensor | None = None,
 ) -> Tensor:
     """KL divergence from the attention's distribution over compressed keys to the indexer's.
 
@@ -437,6 +450,7 @@ def indexer_supervision_loss(
         attn_sink: ``[heads]`` sink logits.
         window: Sliding-window length.
         scale: Multiplier of the attention logits.
+        positions_in_document: Per-token offsets for aligned packed graph inputs.
         valid: ``[batch, sequence]`` bool of the real tokens; None counts every token.
 
     Returns:
@@ -459,15 +473,23 @@ def indexer_supervision_loss(
         ids = window_indices(seq_len, window, query.device)[start:stop]
         to_window = torch.einsum("bshd,bswd->bshw", q, window_kv[:, ids.clamp(min=0)]) * scale
         to_window = to_window.masked_fill((ids < 0).view(1, stop - start, 1, -1), -torch.inf)
+        if positions_in_document is not None:
+            first = (
+                torch.arange(start, stop, device=query.device)
+                - positions_in_document[:, start:stop]
+            )
+            to_window = to_window.masked_fill(
+                ids[None, :, None, :] < first[..., None, None], -torch.inf
+            )
         denominator = torch.cat(
             [to_keys, to_window, sink.expand(batch, stop - start, heads, 1)], dim=-1
         ).logsumexp(dim=-1, keepdim=True)
-        target = (to_keys - denominator).exp().sum(dim=2)
-        target = target / target.sum(dim=-1, keepdim=True).clamp_min(
-            torch.finfo(torch.float32).tiny
-        )
-        # A query with nothing to supervise contributes zero; keep its row finite for autograd.
+        # Keep the relative mass of different heads even when the sink dominates.
         some = mask.any(dim=-1, keepdim=True)
+        centered = denominator - denominator.amin(dim=2, keepdim=True)
+        log_mass = (to_keys - centered).logsumexp(dim=2)
+        target = log_mass.masked_fill(~some, 0.0).softmax(dim=-1).masked_fill(~mask, 0.0)
+        # A query with nothing to supervise contributes zero; keep its row finite for autograd.
         student = scores[:, start:stop].float().masked_fill(~mask & some, -torch.inf)
         student = student.log_softmax(dim=-1)
         terms = target * (target.clamp_min(1e-10).log() - student)
@@ -543,7 +565,12 @@ def sparse_attention(
 
 
 def ngram_hash_rows(
-    compressed_ids: Tensor, multipliers: Tensor, primes: Tensor, pad_id: int
+    compressed_ids: Tensor,
+    multipliers: Tensor,
+    primes: Tensor,
+    pad_id: int,
+    *,
+    positions_in_document: Tensor | None = None,
 ) -> Tensor:
     """Hash the n-grams ending at every position into rows of their own tables.
 
@@ -558,6 +585,7 @@ def ngram_hash_rows(
         multipliers: ``[max_ngram_size]`` int64 hash multipliers of one Engram layer.
         primes: ``[max_ngram_size - 1, heads]`` int64 table sizes of that layer.
         pad_id: Compressed ID that stands in for a blocked lookback.
+        positions_in_document: Per-token positions if a row holds several documents.
 
     Returns:
         ``[batch, sequence, (max_ngram_size - 1) * heads]`` int64 rows, each inside its table.
@@ -569,6 +597,8 @@ def ngram_hash_rows(
     for shift in range(multipliers.numel()):
         source = compressed_ids.gather(1, (positions - shift).clamp_min(0))
         blocked = blocked | (positions < shift) | (source == ENGRAM_DEAD_TOKEN)
+        if positions_in_document is not None:
+            blocked = blocked | (positions_in_document < shift)
         tokens.append(torch.where(blocked, pad_id, source))
     products = torch.stack(tokens, dim=-1) * multipliers
     rolling, rows = products[..., 0], []

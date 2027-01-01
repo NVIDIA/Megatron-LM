@@ -19,8 +19,8 @@ result with all ranks. Gradients return along the same routes.
 
 Ordinary inputs give every row the same stretch of an equally long document, so their layout
 follows from the shapes alone and nothing is read back from the device: a forward pass over
-them can be captured in a CUDA graph. Where packed documents sit is data, and decides the
-shapes of the layers; they cannot be captured.
+them can be captured in a CUDA graph. Aligned packs can also keep a single
+row in a graph. Their document boundaries then mask windows, keys and n-grams on device.
 
 This module is torch-only.
 """
@@ -244,12 +244,15 @@ class DocumentLayout:
         link: Any | None = None,
         reach: int = 0,
         alignment: int = 1,
+        graph_alignment: int | None = None,
     ) -> None:
         self.link = link if link is not None and link.size > 1 else None
         size, rank = (self.link.size, self.link.rank) if self.link is not None else (1, 0)
         length, batch = hidden_states.shape[:2]
         device = hidden_states.device
-        self.packed = packed_seq_params is not None and packed_seq_params.qkv_format == "thd"
+        thd = packed_seq_params is not None and packed_seq_params.qkv_format == "thd"
+        self.packed = thd and graph_alignment is None
+        self.document_starts: Tensor | None = None
         self._plain = not self.packed and self.link is None
         self._local_shape = (length, batch)
         self._wire = reach + alignment - 1 if self.link is not None else 0
@@ -260,6 +263,11 @@ class DocumentLayout:
             )
         first, total = rank * length, size * length
         self._groups: dict[int, _CompressedGroups] = {}
+        # Tensors derived only from this microbatch's positions. A new forward
+        # owns a new layout, including when two microbatches have the same shape.
+        self.rotations: dict[tuple, Tensor] = {}
+        self.windows: dict[int, Tensor] = {}
+        self.packed_indices: tuple | None = None
 
         if not self.packed:
             # Every row is the same stretch of an equally long document. The methods below
@@ -271,6 +279,8 @@ class DocumentLayout:
             self._starts = torch.full((batch,), start, dtype=torch.long, device=device)
             self._real = (columns >= self._halo).expand(self.shape)
             self.token_positions = (start + columns).expand(self.shape) if start else None
+            if thd and graph_alignment is not None:
+                self._packed_graph(packed_seq_params, graph_alignment, columns, start, total)
             return
 
         steps = torch.arange(length, device=device)
@@ -282,6 +292,7 @@ class DocumentLayout:
                 "documents sit decides the shapes of the layers. Capture ordinary "
                 "[sequence, batch] inputs."
             )
+        assert packed_seq_params is not None
         real_ends = packed_seq_params.cu_seqlens_q
         bounds = packed_seq_params.cu_seqlens_q_padded
         bounds = real_ends if bounds is None else bounds
@@ -332,6 +343,36 @@ class DocumentLayout:
         self.token_positions = (
             starts.unsqueeze(1) + torch.arange(self.shape[1], device=device) if start else None
         )
+
+    def _packed_graph(
+        self, params: Any, alignment: int, columns: Tensor, start: int, total: int
+    ) -> None:
+        """Keep the physical row intact. Aligned starts reset all compression groups
+        and candidate blocks without a data-dependent gather or a host shape read.
+        """
+        if self.shape[0] != 1 or self._local_shape[0] % alignment:
+            raise ValueError("Packed graph replay needs one aligned token row per CP rank.")
+        logical = params.cu_seqlens_q.reshape(-1)
+        bounds = params.cu_seqlens_q_padded
+        bounds = logical if bounds is None else bounds.reshape(-1)
+        if bounds.numel() < 2 or logical.shape != bounds.shape:
+            raise ValueError("A packed graph needs one logical and physical span per document.")
+        lengths = logical.diff()
+        valid = (
+            (bounds[0] == 0)
+            & (logical[0] == 0)
+            & (bounds[-1] == total)
+            & (bounds % alignment == 0).all()
+            & (lengths >= 0).all()
+            & (lengths <= bounds.diff()).all()
+        )
+        torch._assert_async(valid, "Invalid or unaligned DeepSeek-V4.1 packed graph boundaries")
+        physical = columns + start
+        document = torch.bucketize(physical, bounds[1:], right=True).clamp_max(lengths.numel() - 1)
+        self.document_starts = bounds[document].long().unsqueeze(0)
+        self.token_positions = physical - self.document_starts
+        self._real = self._real & (self.token_positions < lengths[document])
+        self._plain = False
 
     def documents(self, hidden_states: Tensor) -> Tensor:
         """``[sequence, batch, ...]`` to ``[rows, length, ...]``; halos and padding are zero."""

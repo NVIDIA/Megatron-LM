@@ -61,3 +61,30 @@ def test_sparse_attention_replay():
             what="DeepSeek-V4.1 sparse attention rows",
         )
     assert set(grads) == {"in.query", "in.kv"}
+
+
+def test_indexer_score_and_teacher_replay():
+    """Candidate scores and compressed teacher probabilities across repeated calls."""
+    pytest.importorskip("triton")
+    from megatron.bridge.models.deepseek.deepseek_v41.modeling import indexer_kernels
+
+    seeded()
+    rows = 128
+    query = torch.randn(rows, HEADS, DIM, dtype=torch.bfloat16, device="cuda")
+    keys = torch.randn(rows, DIM, dtype=query.dtype, device="cuda")
+    lse = torch.randn(rows, HEADS, device="cuda") + 50
+    ids = torch.arange(rows, device="cuda").repeat(1, rows, 1)
+    weights = torch.randn(1, rows, 32, dtype=query.dtype, device="cuda")
+    lengths = torch.full((1, rows, 1), rows, device="cuda")
+    assert_replays_bit_exact(
+        lambda q, k: indexer_kernels.selected_teacher(q, k, lse, ids, DIM**-0.5),
+        (query, keys),
+        backward=False,
+        what="V4.1 compressed teacher",
+    )
+    assert_replays_bit_exact(
+        lambda q, k: indexer_kernels.score_blocks(q, k, weights, None, None, ids, lengths, 1),
+        (query.view(1, rows, 32, 128), keys[:, :128].contiguous().unsqueeze(0)),
+        backward=False,
+        what="V4.1 candidate scores",
+    )

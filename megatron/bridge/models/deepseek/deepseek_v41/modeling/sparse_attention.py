@@ -96,7 +96,7 @@ class CSA2State:
     """``[batch, sequence, slots]`` selection of the last index source."""
 
     candidates: Tensor | None = None
-    """``[batch, sequence, positions]`` candidate mask of the candidate source."""
+    """``[batch, sequence, blocks]`` sorted block IDs of the candidate source, padded with -1."""
 
     compress_ratio: int = 0
     """Compression ratio of the published keys/values."""
@@ -140,8 +140,7 @@ class IndexerSupervision:
     """What an index source's loss needs once the layer's attention has run."""
 
     scores: Tensor
-    """``[batch, sequence, positions]`` indexer scores; they carry the gradient unless the
-    loss runs on the fused kernels."""
+    """Scores over all positions for PyTorch or only the selected slots for the fused loss."""
 
     target_set: Tensor | None = None
     """``[batch, sequence, positions]`` bool of the positions each query is trained on."""
@@ -267,6 +266,15 @@ class V41Indexer(nn.Module):
             and self.n_heads in kernels.INDEX_HEADS
             and (self.loss_coeff <= 0 or self.fused_loss)
         )
+        precision = getattr(config, "dsa_indexer_precision", "bf16")
+        if precision not in ("bf16", "mxfp8"):
+            raise ValueError("dsa_indexer_precision must be 'bf16' or 'mxfp8'.")
+        self.mxfp8 = precision == "mxfp8"
+        if self.mxfp8 and not self.fused_selection:
+            raise ValueError(
+                "MXFP8 selection requires cuDNN, 32 or 64 indexer heads of width 128, "
+                "and sparse supervision or a frozen indexer."
+            )
         self.linear_wq_b = linear(
             config.q_lora_rank, self.n_heads * self.head_dim, init_method, config
         )
@@ -346,10 +354,48 @@ class V41Indexer(nn.Module):
                 self.head_dim**-0.5 * self.n_heads**-0.5
             )
             visible = state.visible_lengths(seq_len, ratio, x.device)
-            impl = kernels if self.fused_selection else ops
-            # The fused loss differentiates the selected scores itself.
+            first_key = None
+            if state.layout is not None and state.layout.document_starts is not None:
+                # Graph packs keep all compressed groups in one physical table.
+                first_key = (state.layout.document_starts // ratio).unsqueeze(-1)
+                visible = torch.where(visible > 0, visible + first_key, 0)
+            if self.role.uses_candidates and state.candidates is None:
+                raise ValueError("The CSA2 candidate source must run before its consumers.")
+            if self.fused_selection:
+                local, blocks, prediction = kernels.select_indexer_keys(
+                    query,
+                    state.index_keys,
+                    head_weights,
+                    visible,
+                    self.topk,
+                    candidates=state.candidates if self.role.uses_candidates else None,
+                    block_size=self.candidate_block_size,
+                    publish_blocks=(
+                        self.candidate_topk_blocks if self.role.is_candidate_source else 0
+                    ),
+                    first_key=first_key,
+                    mxfp8=self.mxfp8,
+                    supervised=supervised,
+                )
+                if blocks is not None:
+                    state.candidates = blocks
+                selected = torch.where(local < 0, -1, local + offset)
+                if not supervised:
+                    return selected, None
+                return selected, IndexerSupervision(
+                    prediction,
+                    selected=local,
+                    index_query=query,
+                    index_keys=state.index_keys,
+                    head_weights=head_weights,
+                )
+
             with torch.set_grad_enabled(supervised and not self.fused_loss):
-                scores = impl.indexer_scores(query, state.index_keys, head_weights, visible)
+                scores = ops.indexer_scores(query, state.index_keys, head_weights, visible)
+                if first_key is not None:
+                    scores.masked_fill_(
+                        torch.arange(positions, device=x.device) < first_key, -torch.inf
+                    )
 
         with torch.no_grad():
             ranking = scores.detach()
@@ -358,16 +404,16 @@ class V41Indexer(nn.Module):
                     ranking, visible, self.candidate_topk_blocks, self.candidate_block_size
                 )
             elif self.role.uses_candidates:
-                if state.candidates is None:
-                    raise ValueError("The CSA2 candidate source must run before its consumers.")
-                ranking = ranking.masked_fill(~state.candidates, -torch.inf)
-            selected = impl.select_topk_positions(ranking, visible, self.topk, offset)
+                keep = ops.candidate_mask(state.candidates, self.candidate_block_size, positions)
+                ranking = ranking.masked_fill(~keep, -torch.inf)
+            selected = ops.select_topk_positions(ranking, visible, self.topk, offset)
             if not supervised:
                 return selected, None
             if self.fused_loss:
+                local = torch.where(selected < 0, -1, selected - offset)
                 return selected, IndexerSupervision(
-                    ranking,
-                    selected=torch.where(selected < 0, -1, selected - offset),
+                    scores.gather(-1, local.clamp_min(0)),
+                    selected=local,
                     index_query=query,
                     index_keys=state.index_keys,
                     head_weights=head_weights,
@@ -482,6 +528,7 @@ class V41SelfAttention(nn.Module):
             rope = dict(base=config.attention_rotary_base)
         # FP32 whatever the model's dtype, so not a buffer: a cast of the module would round
         # it. The first forward pass moves it to the device of its input.
+        self._rotation_key = (self.rope_dim, *rope.items())
         self._angular_frequencies = ops.rope_angular_frequencies(self.rope_dim, **rope)
 
         hidden, eps = config.hidden_size, config.layernorm_epsilon
@@ -517,13 +564,15 @@ class V41SelfAttention(nn.Module):
             ``[batch, sequence, hidden]``.
         """
         batch, seq_len, _ = x.shape
-        if self._angular_frequencies.device != x.device:
+        layout = state.layout
+        rotations = layout.rotations if layout is not None else {}
+        if self._rotation_key not in rotations:
+            positions = state.token_positions()
+            if positions is None:
+                positions = torch.arange(seq_len, device=x.device)
             self._angular_frequencies = self._angular_frequencies.to(x.device)
-        # Rows that start inside their documents have one set of rotations per row.
-        positions = state.token_positions()
-        if positions is None:
-            positions = torch.arange(seq_len, device=x.device)
-        freqs = ops.rope_rotations(self._angular_frequencies, positions)
+            rotations[self._rotation_key] = ops.rope_rotations(self._angular_frequencies, positions)
+        freqs = rotations[self._rotation_key]
 
         query_latent = self.q_layernorm(project(self.linear_q_down_proj, x))
         up_projection = None
@@ -539,20 +588,30 @@ class V41SelfAttention(nn.Module):
 
         kv = self.kv_layernorm(project(self.linear_kv_proj, x))
         kv = ops.rotate_tail(kv, freqs, self.rope_dim)
-        indices = ops.window_indices(seq_len, self.window, x.device).expand(batch, -1, -1)
-        window_kv, compressed, supervision = kv, None, None
+        windows = layout.windows if layout is not None else {}
+        if self.window not in windows:
+            window = ops.window_indices(seq_len, self.window, x.device).expand(batch, -1, -1)
+            if layout is not None and layout.document_starts is not None:
+                first = torch.arange(seq_len, device=x.device) - layout.token_positions
+                window = window.masked_fill(window < first.unsqueeze(-1), -1)
+            windows[self.window] = window
+        indices = windows[self.window]
+        window_kv, compressed, supervision, selected = kv, None, None, None
         if self.role.compress_ratio:
             compressed, selected, supervision = self.core_attention.compressed_inputs(
                 x, query_latent, freqs, state, offset=seq_len
             )
             kv = torch.cat([kv, compressed], dim=1)
-            indices = torch.cat([indices, selected], dim=-1)
 
         sink, lse = self.core_attention(), None
         # The output loses the query's rotation again, so every position's is in one frame.
         if self.fused:
-            output, lse = kernels.sparse_attention(query, kv, sink, indices, self.scale, freqs)
+            output, lse = kernels.sparse_attention(
+                query, kv, sink, indices, self.scale, freqs, selected=selected, layout=layout
+            )
         else:
+            if selected is not None:
+                indices = torch.cat([indices, selected], dim=-1)
             output = ops.sparse_attention(query, kv, sink, indices, self.scale)
             output = ops.rotate_tail(output, freqs, self.rope_dim, inverse=True)
         if supervision is not None:
@@ -608,6 +667,7 @@ class V41SelfAttention(nn.Module):
                 self.window,
                 self.scale,
                 state.valid_tokens,
+                state.token_positions(),
             )
         if not self.per_token_loss:
             tokens = (

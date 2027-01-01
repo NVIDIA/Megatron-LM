@@ -44,7 +44,9 @@ def _random_state(layout, hidden, dtype, *, ratio=2, with_candidates=True, with_
         for token in range(length):
             keep = torch.randperm(blocks.size(-1))[: torch.randint(0, CAPACITY + 1, ()).item()]
             blocks[document, token, keep] = True
-    candidates = blocks.repeat_interleave(BLOCK, dim=-1)[..., :positions]
+    ids = torch.arange(blocks.size(-1)).expand_as(blocks)
+    candidates = ids.masked_fill(~blocks, blocks.size(-1)).sort().values[..., :CAPACITY]
+    candidates.masked_fill_(candidates == blocks.size(-1), -1)
     topk = torch.randint(-1, length + positions, (documents, length, 3))
     return v41_state.V41State(
         # Values that BF16 cannot hold, to show the collapse weights travel in full FP32.
@@ -97,12 +99,7 @@ def test_a_stage_boundary_returns_the_state_bit_for_bit(packed, dtype, with_cand
     for name in ("compressed_kv", "index_keys"):
         assert torch.equal(getattr(got, name), _real_positions(layout, getattr(state, name)))
     if with_candidates:
-        mask = state.candidates
-        padded = torch.zeros(*layout.shape, mask.size(-1), dtype=torch.bool)
-        padded[:] = mask
-        assert torch.equal(
-            _real_rows(layout, got.candidates.float()), _real_rows(layout, padded.float())
-        )
+        assert torch.equal(got.candidates, _real_rows(layout, state.candidates + 1) - 1)
     else:
         assert got.candidates.size(-1) == 0
 
