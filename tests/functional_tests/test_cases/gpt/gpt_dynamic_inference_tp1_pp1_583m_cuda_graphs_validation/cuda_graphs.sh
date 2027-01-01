@@ -11,6 +11,8 @@ export CUDA_DEVICE_MAX_CONNECTIONS=1
 export NVTE_ALLOW_NONDETERMINISTIC_ALGO=0
 export NCCL_ALGO=Ring
 export CUBLAS_WORKSPACE_CONFIG=:4096:8
+# Trusted CI checkpoint contains legacy pickled Transformer Engine extra state.
+export NVTE_ALLOW_UNSAFE_PICKLE_EXTRA_STATE=1
 
 # Required variables.
 : ${CHECKPOINT_DIR:?"CHECKPOINT_DIR is not set."}
@@ -27,8 +29,6 @@ export CUBLAS_WORKSPACE_CONFIG=:4096:8
 
 # Dynamic context.
 : ${BUFFER_SIZE_GB=50.}
-: ${BUFFER_OVERFLOW_FACTOR=1.}
-: ${BUFFER_GUARANTEED_FRACTION=0.05}
 
 # Cuda graphs.
 : ${NUM_CUDA_GRAPHS=16}
@@ -74,8 +74,6 @@ ARGS=" \
   \
   --inference-dynamic-batching \
   --inference-dynamic-batching-buffer-size-gb ${BUFFER_SIZE_GB} \
-  --inference-dynamic-batching-buffer-overflow-factor ${BUFFER_OVERFLOW_FACTOR} \
-  --inference-dynamic-batching-buffer-guaranteed-fraction ${BUFFER_GUARANTEED_FRACTION} \
   \
   --num-tokens-to-prompt ${NUM_TOKENS_TO_PROMPT} \
   --num-tokens-to-generate ${NUM_TOKENS_TO_GENERATE} \
