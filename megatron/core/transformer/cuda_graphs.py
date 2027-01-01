@@ -7,17 +7,17 @@ import logging
 import math
 import os
 import time
-from collections import defaultdict
-from collections.abc import Iterator
+from collections import OrderedDict, defaultdict
+from collections.abc import Callable, Hashable, Iterator, Mapping
 from contextlib import contextmanager, nullcontext
 from copy import deepcopy
 from dataclasses import dataclass, is_dataclass
 from enum import Enum
-from functools import partial
+from functools import partial, wraps
 from itertools import chain, zip_longest
 from math import ceil
-from typing import Any, Dict, List
-from weakref import WeakKeyDictionary, WeakSet
+from typing import Any, Dict, List, Self, TypeVar
+from weakref import ReferenceType, WeakKeyDictionary, WeakSet, ref
 
 import torch
 from torch.utils._pytree import tree_flatten as tree_flatten_pyt
@@ -938,8 +938,8 @@ def register_capture_constant(tensor: torch.Tensor) -> None:
         constants = _CudagraphGlobalRecord.unowned_capture_constants
         if not constants:
             logger.warning(
-                "CUDA graph captured outside capture_constants(); cached positional "
-                "embeddings it reads are retained for the process lifetime."
+                "CUDA graph captured outside capture_constants(); cached constants "
+                "it reads are retained for the process lifetime."
             )
     constants[id(tensor)] = tensor
 
@@ -947,6 +947,225 @@ def register_capture_constant(tensor: torch.Tensor) -> None:
 def release_capture_constants(owner_graph: torch.cuda.CUDAGraph) -> None:
     """Release an owner's constants after all of its graphs have been destroyed."""
     _CudagraphGlobalRecord.capture_constants.pop(owner_graph, None)
+
+
+DEFAULT_CONSTANT_TENSOR_CACHE_CAPACITY = 32
+_CacheValue = TypeVar("_CacheValue")
+_REGISTERED_CONSTANT_TENSOR_CACHES: WeakSet["ConstantTensorCache"] = WeakSet()
+
+
+def _register_capture_constants(value: Any) -> None:
+    if isinstance(value, torch.Tensor):
+        register_capture_constant(value)
+        return
+    for leaf in tree_flatten_pyt(value)[0]:
+        if isinstance(leaf, torch.Tensor):
+            register_capture_constant(leaf)
+        elif is_dataclass(leaf) and not isinstance(leaf, type):
+            for field in dataclasses.fields(leaf):
+                _register_capture_constants(getattr(leaf, field.name))
+
+
+def _key_spec_cls(key: Hashable) -> type | None:
+    return key.spec.cls if isinstance(key, ConstantTensorKey) else None
+
+
+def clear_all_constant_tensor_caches() -> None:
+    """Clear all registered CUDA-graph-safe constant caches while retaining live graph constants."""
+    for cache in list(_REGISTERED_CONSTANT_TENSOR_CACHES):
+        cache.clear()
+
+
+@dataclass(frozen=True)
+class ConstantTensorSpec:
+    """Immutable configuration fingerprint shared across identically configured module instances."""
+
+    cls: type
+    params: tuple[tuple[str, Hashable], ...]
+
+    @classmethod
+    def create(cls, spec_cls: type, params: Mapping[str, Hashable]) -> "ConstantTensorSpec":
+        """Build an immutable, order-independent cache spec from config parameters."""
+        return cls(spec_cls, tuple(sorted(params.items())))
+
+
+@dataclass(frozen=True)
+class ConstantTensorKey:
+    """Unified lookup key for CUDA-graph-safe constant tensor caches.
+
+    One ``ConstantTensorSpec`` can be associated with multiple ``ConstantTensorKey`` entries
+    (for example different sequence lengths, dtypes, or payload kinds).
+    """
+
+    spec: ConstantTensorSpec
+    params: tuple[tuple[str, Hashable], ...]
+
+    @classmethod
+    def create(cls, spec: ConstantTensorSpec, params: Mapping[str, Hashable]) -> Self:
+        """Build an immutable, order-independent cache key from runtime lookup parameters."""
+        return cls(spec, tuple(sorted(params.items())))
+
+
+class ConstantTensorCache:
+    """Shared, CUDA-graph-safe LRU cache for reusable constant GPU tensors.
+
+    Guarantees across CUDA graph capture and RL train/rollout transitions:
+      - Computes misses under ``torch.inference_mode(False)`` and ``torch.no_grad()`` so
+        constants created during rollout can still be saved for backward in training.
+      - Never inserts allocations made during stream capture into the ordinary cache,
+        preventing graph-private mempool tensors from escaping to other graphs or eager code.
+      - Registers every returned tensor with ``register_capture_constant()`` so live CUDA
+        graphs retain their inputs across ``clear()`` / ``clear_all_constant_tensor_caches()``
+        and LRU eviction until graph teardown.
+      - Supports optional config-shared scoping via ``ConstantTensorSpec`` with automatic GC
+        eviction when the last live instance sharing a spec is collected. Callers registering
+        a spec assume its backing configuration and constant tensors are immutable after init;
+        call ``clear(spec_cls=...)`` or ``evict_spec(spec)`` if modified externally.
+    """
+
+    def __init__(self, capacity: int = DEFAULT_CONSTANT_TENSOR_CACHE_CAPACITY) -> None:
+        self.capacity = capacity
+        self.entries: OrderedDict[Hashable, Any] = OrderedDict()
+        self._spec_to_instance_refs: dict[ConstantTensorSpec, set[ReferenceType[object]]] = {}
+        _REGISTERED_CONSTANT_TENSOR_CACHES.add(self)
+
+    def _track_spec_instance(
+        self, instance: object, spec: ConstantTensorSpec
+    ) -> ConstantTensorSpec:
+        instance_refs = self._spec_to_instance_refs.setdefault(spec, set())
+        if ref(instance) in instance_refs:
+            return spec
+
+        def _on_instance_gc(expired_ref: ReferenceType[object]) -> None:
+            refs = self._spec_to_instance_refs.get(spec)
+            if refs is None:
+                return
+            refs.discard(expired_ref)
+            if not refs:
+                self._spec_to_instance_refs.pop(spec, None)
+                self.evict_spec(spec)
+
+        instance_refs.add(ref(instance, _on_instance_gc))
+        return spec
+
+    def register_spec(self, instance: object, spec: ConstantTensorSpec) -> ConstantTensorSpec:
+        """Attach ``spec`` to ``instance`` and evict entries when the last instance dies.
+
+        Idempotent for repeated calls on the same ``(instance, spec)`` pair, so deserialized
+        or deep-copied modules can lazily re-register on first use.
+        """
+        setattr(instance, "_const_cache_spec", spec)
+        return self._track_spec_instance(instance, spec)
+
+    def get_instance_spec(self, instance: object) -> ConstantTensorSpec:
+        """Return ``instance``'s registered class-level ``ConstantTensorSpec``,
+        or an instance-level spec if that object does not register a class-level spec.
+
+        For example, RotaryEmbedding and YarnRotaryEmbedding both register a spec in their
+        __init__ method, but _Gemma4ProportionalRotaryEmbedding does not.
+        """
+        spec = getattr(instance, "_const_cache_spec", None)
+        if isinstance(spec, ConstantTensorSpec) and spec.cls is type(instance):
+            return self._track_spec_instance(instance, spec)
+        fallback_spec = ConstantTensorSpec.create(type(instance), {"_instance_id": id(instance)})
+        return self._track_spec_instance(instance, fallback_spec)
+
+    def evict_spec(self, spec: ConstantTensorSpec) -> None:
+        """Remove all ordinary cache entries associated with ``spec``."""
+        for key in list(self.entries):
+            if isinstance(key, ConstantTensorKey) and key.spec == spec:
+                self.entries.pop(key, None)
+
+    def entries_for(self, spec_cls: type) -> list[Hashable]:
+        """Return cached keys currently associated with ``spec_cls``."""
+        return [key for key in self.entries if _key_spec_cls(key) is spec_cls]
+
+    def clear(self, spec_cls: type | None = None) -> None:
+        """Clear ordinary cached entries (all, or only those associated with ``spec_cls``).
+
+        Live CUDA graphs retain their registered capture constants until teardown.
+        """
+        if spec_cls is None:
+            self.entries.clear()
+            return
+        for key in list(self.entries):
+            if _key_spec_cls(key) is spec_cls:
+                self.entries.pop(key, None)
+
+    def parameters(self) -> dict[str, int | bool]:
+        """Return legacy LRU parameters for compatibility with ``functools.lru_cache``."""
+        return {"maxsize": self.capacity, "typed": False}
+
+    def peek(self, key: Hashable) -> Any | None:
+        """Return a cached value without modifying LRU order, or ``None`` if absent."""
+        return self.entries.get(key)
+
+    def pop(self, key: Hashable, default: Any = None) -> Any:
+        """Remove and return a cached value if present, otherwise return ``default``."""
+        return self.entries.pop(key, default)
+
+    def __getitem__(self, key: Hashable) -> Any:
+        return self.entries[key]
+
+    def __contains__(self, key: Hashable) -> bool:
+        return key in self.entries
+
+    def __len__(self) -> int:
+        return len(self.entries)
+
+    def get(self, key: Hashable, *, compute_fn: Callable[[], _CacheValue]) -> _CacheValue:
+        """Look up or compute a cached constant payload with LRU eviction and CUDA-graph safety."""
+        capturing = torch.cuda.is_current_stream_capturing()
+
+        if key in self.entries:
+            value = self.entries[key]
+            self.entries.move_to_end(key)
+        else:
+            # Constants may be populated in inference mode (e.g. RL rollout) and later
+            # read during training backward; inference tensors cannot be saved for backward.
+            with torch.inference_mode(False), torch.no_grad():
+                value = compute_fn()
+
+            # Capture allocations belong to a graph's pool and must not escape into
+            # the ordinary cache, where they could outlive that graph or be reused by another.
+            if not capturing:
+                self.entries[key] = value
+                self.entries.move_to_end(key)
+                if len(self.entries) > self.capacity:
+                    self.entries.popitem(last=False)
+
+        if capturing:
+            _register_capture_constants(value)
+        return value
+
+
+_CONSTANT_TENSOR_CACHE = ConstantTensorCache()
+
+
+def get_constant_tensor_cache() -> ConstantTensorCache:
+    """Return the shared CUDA-graph-managed constant tensor cache."""
+    return _CONSTANT_TENSOR_CACHE
+
+
+def constant_tensor_cache(
+    maxsize: int = DEFAULT_CONSTANT_TENSOR_CACHE_CAPACITY,
+) -> Callable[[Callable[..., _CacheValue]], Callable[..., _CacheValue]]:
+    """CUDA-graph-safe drop-in decorator for ``@lru_cache`` on constant GPU tensor builders."""
+
+    def _decorator(func: Callable[..., _CacheValue]) -> Callable[..., _CacheValue]:
+        cache = ConstantTensorCache(capacity=maxsize)
+
+        @wraps(func)
+        def _wrapped(*args: Any, **kwargs: Any) -> _CacheValue:
+            key = (args, tuple(sorted(kwargs.items()))) if kwargs else args
+            return cache.get(key, compute_fn=lambda: func(*args, **kwargs))
+
+        setattr(_wrapped, "cache_clear", cache.clear)
+        setattr(_wrapped, "cache_parameters", cache.parameters)
+        setattr(_wrapped, "_cache", cache)
+        return _wrapped
+
+    return _decorator
 
 
 def delete_cuda_graphs():
