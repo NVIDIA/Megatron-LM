@@ -52,6 +52,7 @@ class YarnRotaryEmbedding(RotaryEmbedding):
 
     # Use a separated cache rather than reusing base RotaryEmbedding for
     # a separated capacity counting
+    CACHE_CAPACITY_FOR_NON_CG_EMBS = 64
     _embedding_cache: ClassVar[OrderedDict[_RotaryCacheKey, tuple[Tensor, float]]] = OrderedDict()
 
     def __init__(
