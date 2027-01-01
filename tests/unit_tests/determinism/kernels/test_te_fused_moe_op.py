@@ -64,6 +64,10 @@ def test_te_fused_moe_op_replay(routing_preprocessed, monkeypatch):
                 contention=True,
                 what="TE MoE routing, NCCL EP dispatch, grouped MLP, and combine",
             )
+        # BF16 training does not track microbatches. Neither routing path should
+        # consume the linear wrappers' initial cache flags during replay.
+        assert layer.experts.linear_fc1.is_first_microbatch is True
+        assert layer.experts.linear_fc2.is_first_microbatch is True
         assert "in[0]" in gradients
         for name, parameter in layer.named_parameters():
             if parameter.requires_grad:

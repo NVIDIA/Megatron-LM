@@ -355,6 +355,43 @@ def test_fused_grouped_swiglu_ops_reject_input_modifying_hooks(monkeypatch):
         ops(hidden_states, tokens_per_expert, torch.ones(2), tokens_per_expert)
 
 
+def test_fused_shared_expert_cache_markers(monkeypatch):
+    """Shared experts own independent FC flags and preserve them across evaluation."""
+    from megatron.core.extensions import transformer_engine as te_extension
+
+    _patch_fake_shared_expert_te(monkeypatch)
+    monkeypatch.setattr(te_extension, "_TE_SEQUENTIAL_SUPPORTS_FIRST_MICROBATCH", True)
+    expert = _fake_shared_expert()
+    for linear in (expert.linear_fc1, expert.linear_fc2):
+        linear.config = expert.config
+        linear.disable_parameter_transpose_cache = False
+        linear.is_first_microbatch = False
+
+    calls = []
+
+    def record(self, hidden, *args, is_first_microbatch=None, op_kwargs=None):
+        calls.append((is_first_microbatch, op_kwargs))
+        return hidden
+
+    monkeypatch.setattr(_FakeTESequential, "forward", record)
+    hidden = torch.randn(128, 2, 4)
+    expert.set_is_first_microbatch()
+    expert.eval()
+    expert._fused_grouped_swiglu_no_comm(hidden)
+    expert.train()
+    expert._fused_grouped_swiglu_no_comm(hidden)
+    expert._fused_grouped_swiglu_no_comm(hidden)
+    expert.set_is_first_microbatch()
+    expert.linear_fc1.is_repeated_layer = True
+    expert._fused_grouped_swiglu_no_comm(hidden)
+    assert calls == [
+        (None, None),
+        (True, None),
+        (False, None),
+        (True, {0: {"is_first_microbatch": None}}),
+    ]
+
+
 def test_fused_grouped_swiglu_no_comm_flattens_and_caches_fused_ops(monkeypatch):
     _patch_fake_shared_expert_te(monkeypatch)
     shared_expert = _fake_shared_expert()
