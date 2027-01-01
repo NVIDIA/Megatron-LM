@@ -477,6 +477,47 @@ def test_mxfp8_quantize_replays(transpose):
     assert_replays_bit_exact(fn, (x,), backward=False, contention=True, what="mxfp8_quantize")
 
 
+@pytest.mark.launch_on_gb200
+@torch.no_grad()
+def test_mxfp8_direct_output_replays(monkeypatch):
+    """The direct BF16 output matches the functional GEMM and preserves its slab."""
+    from megatron.core.inference.quantization import utils
+    from megatron.core.inference.quantization.mxfp8_tensor import MXFP8Tensor
+
+    if (
+        torch.cuda.get_device_capability()[0] != 10
+        or not utils.HAVE_TORCH_SCALED_MM
+        or utils._SCALED_MM_OUT is None
+    ):
+        pytest.skip("requires Blackwell and the CUDA scaled_mm_v2 output overload")
+
+    seeded()
+    x = MXFP8Tensor.from_bf16(
+        torch.randn(12, 256, device="cuda", dtype=torch.bfloat16), backend="triton"
+    )
+    weight = MXFP8Tensor.from_bf16(
+        torch.randn(128, 256, device="cuda", dtype=torch.bfloat16), backend="triton"
+    )
+    expected = utils.mm_mxfp8(x, weight)
+
+    def unexpected_allocation(*args, **kwargs):
+        pytest.fail("eligible GEMM took the allocating functional path")
+
+    monkeypatch.setattr(utils, "torch_scaled_mm", unexpected_allocation)
+
+    def run():
+        slab = torch.full((14, 128), -1, device="cuda", dtype=torch.bfloat16)
+        out = slab[1:-1]
+        result = utils.mm_mxfp8(x, weight, out=out)
+        assert result.data_ptr() == out.data_ptr()
+        return slab
+
+    outputs, _ = assert_replays_bit_exact(run, (), backward=False, what="MXFP8 direct output")
+    slab = outputs["out"]
+    assert torch.equal(slab[1:-1], expected.squeeze(1))
+    assert (slab[[0, -1]] == -1).all()
+
+
 @pytest.mark.skipif(not hasattr(torch, "float8_e8m0fnu"), reason="needs torch float8 e8m0 dtype")
 def test_mxfp8_quantize_rows_replays():
     """Live-row MXFP8 quantization replays and matches the whole-buffer kernel on live rows."""

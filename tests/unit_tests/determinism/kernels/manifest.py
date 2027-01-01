@@ -1346,7 +1346,8 @@ KERNELS: Tuple[KernelEntry, ...] = (
         kind="dispatch",
         training_path=False,
         notes="MXFP8Tensor dispatches the Megatron quantize kernel (replayed: "
-        "test_mxfp8_quantize_replays) or FlashInfer mxfp8_quantize / mm_mxfp8 / fused MoE, which need "
+        "test_mxfp8_quantize_replays). test_mxfp8_direct_output_replays covers the torch "
+        "MXFP8 GEMM into a BF16 slab on Blackwell. FlashInfer mxfp8_quantize / mm_mxfp8 / fused MoE need "
         "flashinfer on Blackwell. The clamped CUTLASS BF16/MXFP8 adapters are replayed "
         "by test_flashinfer_clamped_relu2_replays with top-k=1, including CUDA graphs; "
         "the default atomic top-k finalize and routed backend are not covered by that test.",

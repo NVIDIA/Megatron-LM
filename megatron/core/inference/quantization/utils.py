@@ -37,6 +37,11 @@ try:
 except ImportError:
     HAVE_TORCH_SCALED_MM = False
 
+# The functional API doesn't expose out=, and some torch builds lack the CUDA overload.
+_SCALED_MM_OUT = getattr(getattr(torch.ops.aten, "_scaled_mm_v2", None), "out", None)
+if _SCALED_MM_OUT is not None and not _SCALED_MM_OUT.has_kernel_for_dispatch_key("CUDA"):
+    _SCALED_MM_OUT = None
+
 
 def _verify_te_to_mcore_mxfp8_conversion(te_dequantized, fi_quantized: MXFP8Tensor) -> None:
     # Sanity check: compare the first logical block (32 values)
@@ -324,8 +329,54 @@ def _mm_mxfp8_flashinfer(x_mxfp8: MXFP8Tensor, weight: MXFP8Tensor, out=None):
     )
 
 
+def _can_use_mxfp8_out(x: MXFP8Tensor, weight: MXFP8Tensor, out: torch.Tensor) -> bool:
+    """Check that GEMM can write directly without resizing or overwriting an input."""
+    if (
+        torch.compiler.is_compiling()
+        or torch.is_grad_enabled()
+        or type(out) is not torch.Tensor
+        or not out.is_cuda
+        or out.dtype != torch.bfloat16
+        or out.shape != (x.data.size(0), weight.data.size(0))
+        or not out.is_contiguous()
+        or out.is_neg()
+        or out.numel() == 0
+        or out.data_ptr() % 16
+    ):
+        return False
+
+    # A caller can supply a view of the same byte buffer used for data or scales.
+    start = out.data_ptr()
+    end = start + out.nbytes
+    for src in (x.data, weight.data, x.scale, weight.scale):
+        if src.device != out.device or not src.is_contiguous():
+            return False
+        ptr = src.data_ptr()
+        if ptr < end and start < ptr + src.nbytes:
+            return False
+    return True
+
+
 def _mm_mxfp8_torch(x_mxfp8: MXFP8Tensor, weight: MXFP8Tensor, out=None):
-    """MXFP8 matmul via torch.nn.functional.scaled_mm."""
+    """Compute a scaled GEMM, reusing the caller's output buffer when possible."""
+    if out is not None and _SCALED_MM_OUT is not None and _can_use_mxfp8_out(x_mxfp8, weight, out):
+        # Mirror F.scaled_mm's singleton scale lists and default accumulation mode.
+        recipe = [ScalingType.BlockWise1x32.value]
+        swizzle = [SwizzleType.SWIZZLE_32_4_4.value]
+        return _SCALED_MM_OUT(
+            x_mxfp8.data,
+            weight.data.t(),
+            [x_mxfp8.scale_2d()],
+            recipe,
+            swizzle,
+            [weight.scale],
+            recipe,
+            swizzle,
+            None,
+            torch.bfloat16,
+            out=out,
+        )
+
     result = torch_scaled_mm(
         x_mxfp8.data,
         weight.data.t(),
