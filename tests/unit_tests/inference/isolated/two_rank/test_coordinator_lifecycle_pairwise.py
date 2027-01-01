@@ -184,6 +184,7 @@ async def _check_epoch_change(h, monkeypatch, prompt, params, direct, synchronou
     # earlier scenario set, so only the update below stamps this scenario's request.
     await h.pause()
     h.engine.reset()
+    await h.barrier()
     await h.unpause()
     h.engine.use_synchronous_zmq_collectives = synchronous
     calls, operation = [], h.engine.world_zmq_communicator.all_reduce_max

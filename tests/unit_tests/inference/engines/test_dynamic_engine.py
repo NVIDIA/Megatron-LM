@@ -16,6 +16,7 @@ from collections import Counter, OrderedDict, deque
 from contextlib import nullcontext
 from dataclasses import dataclass, field, replace
 from functools import partial
+from types import SimpleNamespace
 from typing import Dict, List, Optional, Tuple
 from unittest import mock
 
@@ -115,6 +116,10 @@ from tests.unit_tests.inference.engines.ssm_test_helpers import (
     hybrid_mixer_kwargs,
     hybrid_stack_spec_for,
     skip_if_sequence_packing_not_available,
+)
+from tests.unit_tests.inference.engines.test_async_zmq_communicator import (
+    _close_group,
+    _make_announce_group,
 )
 from tests.unit_tests.test_utilities import Utils, clear_nvte_env_vars
 
@@ -1150,6 +1155,275 @@ def test_vision_cache_accounts_for_retained_cuda_storage_once():
     )
 
     assert engine._vision_cache_entry_nbytes(entry) == backing.untyped_storage().nbytes()
+
+
+@pytest.mark.parametrize("announce", [True, False])
+def test_ep_consensus_passes_announce_to_the_reduction(announce):
+    engine = DynamicInferenceEngine.__new__(DynamicInferenceEngine)
+    engine.tp_ep_world_size = 2
+    engine.use_synchronous_zmq_collectives = False
+    calls = []
+
+    async def all_reduce_max(*values, **kwargs):
+        calls.append(kwargs)
+        return values
+
+    engine.expert_parallel_zmq_communicator = SimpleNamespace(all_reduce_max=all_reduce_max)
+
+    assert asyncio.run(engine._ep_establish_consensus(1, False, announce=announce)) == (1, False)
+    assert calls == [{"async_op": True, "announce": announce}]
+
+
+class _IdleRank:
+    """An engine shell with one real incoming socket, for `_wait_while_idle`."""
+
+    def __init__(self, context, *, communicator=None, is_mp_coordinator=True):
+        zmq = dynamic_engine_coordinator.zmq
+        self.incoming = context.socket(zmq.PULL)
+        port = self.incoming.bind_to_random_port("tcp://127.0.0.1")
+        self.sender = context.socket(zmq.PUSH)
+        self.sender.connect(f"tcp://127.0.0.1:{port}")
+
+        engine = self.engine = DynamicInferenceEngine.__new__(DynamicInferenceEngine)
+        engine.is_mp_coordinator = is_mp_coordinator
+        engine.socket_for_receiving_requests = self.incoming if is_mp_coordinator else None
+        engine.model_parallel_subscriber_socket = None if is_mp_coordinator else self.incoming
+        engine.tp_ep_world_size = 1 if communicator is None else communicator.world_size
+        engine.expert_parallel_zmq_communicator = communicator
+
+    async def idle(self, timeout):
+        loop = asyncio.get_running_loop()
+        start = loop.time()
+        await self.engine._wait_while_idle(timeout)
+        return loop.time() - start
+
+    def close(self):
+        self.incoming.close(linger=0)
+        self.sender.close(linger=0)
+
+
+@pytest.mark.parametrize("already_queued", [False, True])
+def test_idle_wait_ends_on_an_incoming_message(already_queued):
+    """A request ends the wait at once, also when it was queued before the wait began."""
+    context = dynamic_engine_coordinator.zmq.Context()
+    rank = _IdleRank(context)
+
+    async def scenario():
+        if already_queued:
+            rank.sender.send(b"request")
+            await asyncio.sleep(0.05)
+            assert rank.incoming.getsockopt(dynamic_engine_coordinator.zmq.EVENTS)
+        else:
+            asyncio.get_running_loop().call_later(0.02, rank.sender.send, b"request")
+        return await rank.idle(5.0)
+
+    try:
+        assert asyncio.run(scenario()) < 2.0
+    finally:
+        rank.close()
+        context.term()
+
+
+def test_idle_wait_of_a_model_parallel_follower_ends_on_its_coordinator_broadcast():
+    context = dynamic_engine_coordinator.zmq.Context()
+    rank = _IdleRank(context, is_mp_coordinator=False)
+
+    async def scenario():
+        asyncio.get_running_loop().call_later(0.02, rank.sender.send, b"broadcast")
+        return await rank.idle(5.0)
+
+    try:
+        assert asyncio.run(scenario()) < 2.0
+    finally:
+        rank.close()
+        context.term()
+
+
+def test_idle_wait_times_out_without_a_message():
+    context = dynamic_engine_coordinator.zmq.Context()
+    rank = _IdleRank(context)
+    try:
+        assert asyncio.run(rank.idle(0.05)) >= 0.045
+    finally:
+        rank.close()
+        context.term()
+
+
+@pytest.mark.parametrize("requested_rank", [0, 2])
+def test_request_to_one_rank_brings_its_ep_group_into_the_round(requested_rank):
+    """Three idle ranks on real sockets: a request to one of them starts a round for all."""
+    context = dynamic_engine_coordinator.zmq.Context()
+    ranks = []
+
+    async def idle_then_reduce(rank, index):
+        waited = await rank.idle(5.0)
+        work = int(index == requested_rank)
+        reduced = await rank.engine.expert_parallel_zmq_communicator.all_reduce_max(
+            work, announce=(work > 0)
+        )
+        return waited, reduced
+
+    async def scenario():
+        comms = await _make_announce_group(context, 3)
+        ranks.extend(_IdleRank(context, communicator=comm) for comm in comms)
+        tasks = [asyncio.ensure_future(idle_then_reduce(r, i)) for i, r in enumerate(ranks)]
+        await asyncio.sleep(0.05)
+        ranks[requested_rank].sender.send(b"request")
+        try:
+            return await asyncio.wait_for(asyncio.gather(*tasks), 4.0)
+        finally:
+            for rank in ranks:
+                rank.close()
+            _close_group(context, comms)
+
+    results = asyncio.run(scenario())
+    assert all(waited < 2.0 for waited, _ in results)
+    assert [reduced for _, reduced in results] == [1, 1, 1]
+
+
+def test_staged_reply_does_not_hide_a_request_from_the_idle_wait():
+    """A request that arrives while a staged reply is built still ends the idle wait."""
+    zmq = dynamic_engine_coordinator.zmq
+    context = zmq.Context()
+    router = context.socket(zmq.ROUTER)
+    port = router.bind_to_random_port("tcp://127.0.0.1")
+    dealer = context.socket(zmq.DEALER)
+    dealer.connect(f"tcp://127.0.0.1:{port}")
+    dealer.send(b"")
+    identity, _ = router.recv_multipart()
+
+    engine = DynamicInferenceEngine.__new__(DynamicInferenceEngine)
+    engine.is_mp_coordinator = True
+    engine.socket_for_receiving_requests = dealer
+    engine.tp_ep_world_size = 1
+
+    def serialize_while_a_request_arrives(request, stage_result):
+        router.send_multipart([identity, b"request"])
+        time.sleep(0.05)
+        return {"request_id": request.uid}
+
+    engine._serialize_finished_request = serialize_while_a_request_arrives
+    stager = SimpleNamespace(stage=lambda *args, **kwargs: None)
+    request = SimpleNamespace(uid=1, offload_params=None)
+
+    async def scenario():
+        loop = asyncio.get_running_loop()
+        start = loop.time()
+        waiting = asyncio.ensure_future(engine._wait_while_idle(5.0))
+        await asyncio.sleep(0.05)
+        await engine._stage_and_reply(stager, request, None, None)
+        await waiting
+        return loop.time() - start
+
+    try:
+        assert asyncio.run(scenario()) < 2.0
+    finally:
+        dealer.close(linger=0)
+        router.close(linger=0)
+        context.term()
+
+
+class _ScriptedCoordinatorLoopEngine(DynamicInferenceEngine):
+    """Runs the real coordinator loop over a script of (messages received, local work) pairs."""
+
+    has_admittable_kv_import = False
+    pending_kv_import_count = 0
+    pending_kv_push_count = 0
+
+    def __init__(self, script, *, peer_work=0):
+        self.rank = 0
+        self.state = EngineState.RUNNING
+        self.tp_ep_world_size = 2
+        self.ep_consensus_interval = 1
+        self._ep_consensus_loop_counter = 0
+        self._last_ep_consensus = (0, False)
+        self.gc_mode = None
+        self.waiting_request_ids = deque()
+        self.context = SimpleNamespace(get_active_request_count=lambda: 0)
+        self._script = list(script)
+        self._peer_work = peer_work
+        self.schedule_calls = 0
+        self.announce_flags = []
+        self.idle_timeouts = []
+        self.steps = 0
+
+    def schedule_requests(self):
+        self.schedule_calls += 1
+        if not self._script:
+            self.state = EngineState.STOPPING
+            return 0
+        received, work = self._script.pop(0)
+        self.waiting_request_ids = deque(range(work))
+        return received
+
+    async def _ep_establish_consensus(self, local_work, signal_consensus, announce=False):
+        self.announce_flags.append(announce)
+        return max(local_work, self._peer_work), False
+
+    async def _wait_while_idle(self, timeout):
+        self.idle_timeouts.append(timeout)
+        await asyncio.sleep(0)
+
+    async def async_step(self, *, verbose=False):
+        self.steps += 1
+        self.waiting_request_ids = deque()
+
+    async def shutdown(self):
+        pass
+
+    def run(self):
+        loop = DynamicInferenceEngine.run_engine_with_coordinator.__wrapped__
+        asyncio.run(asyncio.wait_for(loop(self), 10.0))
+
+
+def test_idle_group_round_is_announced_when_messages_or_work_arrive():
+    """A rank that received a message pulls its idle peers in, with or without work for them."""
+    engine = _ScriptedCoordinatorLoopEngine([(0, 0), (1, 0), (0, 0), (0, 1)])
+    engine.run()
+
+    assert engine.announce_flags == [False, True, False, True]
+    assert engine.idle_timeouts == [0.02, 0.02, 0.02]
+    assert engine.steps == 1
+
+
+def test_every_iteration_schedules_once_and_reaches_consensus_once():
+    """Model-parallel peers exchange one broadcast per iteration, so none may skip a round."""
+    engine = _ScriptedCoordinatorLoopEngine([(0, 0), (1, 0), (1, 0)])
+    engine.run()
+
+    assert len(engine.announce_flags) == 3
+    assert engine.schedule_calls == 4  # one more: the call that stops the scripted engine
+
+
+def test_only_an_idle_group_is_announced_to():
+    """Peers that are stepping already join every round."""
+    engine = _ScriptedCoordinatorLoopEngine([(1, 1), (1, 1)], peer_work=1)
+    engine.run()
+
+    assert engine.announce_flags == [True, False]
+    assert engine.steps == 2
+
+
+def test_idle_group_round_is_announced_while_a_kv_transfer_is_pending():
+    """A rank waiting on a KV transfer pulls its idle peers into each of its 1 ms rounds."""
+    engine = _ScriptedCoordinatorLoopEngine([(0, 0), (0, 0)])
+    engine.pending_kv_import_count = 1
+    engine.run()
+
+    assert engine.announce_flags == [True, True]
+    assert engine.idle_timeouts == [0.001, 0.001]
+
+
+@pytest.mark.parametrize("state", [EngineState.PAUSED, EngineState.SUSPENDED])
+def test_paused_and_suspended_engines_wait_for_their_next_signal(state):
+    """The PAUSED and SUSPENDED branches call the idle wait and take no part in consensus."""
+    engine = _ScriptedCoordinatorLoopEngine([(0, 0), (0, 0)])
+    engine.state = state
+    engine.run()
+
+    assert engine.idle_timeouts == [0.02, 0.02]
+    assert engine.announce_flags == []
+    assert engine.steps == 0
 
 
 def test_schedule_requests_skips_cached_media_payload_and_preprocessing():
