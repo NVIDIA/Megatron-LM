@@ -199,16 +199,16 @@ def _unpack_batch(batch: List[Dict[str, torch.Tensor]]) -> List[Dict[str, torch.
     original_seq_lens = []
     padded_seq_lens = []
     for sample in batch:
-        for sub_sample in range(sample["cu_seqlens"].shape[0] - 1):
-            sub_sample_dict = {}
-            start_idx = sample["cu_seqlens"][sub_sample]
-            end_idx = sample["cu_seqlens"][sub_sample + 1]
+        # SFTDataset pads cu_seqlens to pack_length + 1 entries. Read the boundaries once.
+        cu_seqlens = sample["cu_seqlens"].tolist()
+        for start_idx, end_idx in zip(cu_seqlens[:-1], cu_seqlens[1:]):
             if end_idx - start_idx == 0:
                 continue
+            sub_sample_dict = {}
             for key in ["tokens", "labels", "loss_mask", "position_ids"]:
                 sub_sample_dict[key] = sample[key][start_idx:end_idx]
             # Preserve the pre-packed sample's physical document layout when rerouting it.
-            seq_len = (end_idx - start_idx).item()
+            seq_len = end_idx - start_idx
             original_seq_lens.append(seq_len)
             padded_seq_lens.append(seq_len)
             batch_unpacked.append(sub_sample_dict)
