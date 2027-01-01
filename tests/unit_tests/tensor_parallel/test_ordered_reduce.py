@@ -653,8 +653,12 @@ def test_inference_scratch_covers_max_tokens_and_preserves_existing_graphs(
         )
         layer.weight.data.fill_(1)
         if fuse_tp:
-            layer._set_next_layer_norm_weights(
-                torch.ones(hidden, device="cuda", dtype=cfg.params_dtype)
+            # The fused kernel reads the norm weights and epsilon from the next layer.
+            layer._set_next_layer_norm_linear(
+                SimpleNamespace(
+                    layer_norm_weight=torch.ones(hidden, device="cuda", dtype=cfg.params_dtype),
+                    eps=cfg.layernorm_epsilon,
+                )
             )
 
         def forward(x):
