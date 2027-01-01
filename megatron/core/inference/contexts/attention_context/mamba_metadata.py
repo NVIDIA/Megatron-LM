@@ -27,6 +27,7 @@ class MambaMetadata:
         d_conv: int = 0,
         decode_indices_dtype: torch.dtype = torch.int64,
         gdp_num_householder: int = 0,
+        protect_async_imports: bool = False,
     ):
         """
         Initializes the Mamba metadata.
@@ -50,6 +51,8 @@ class MambaMetadata:
                 `(sequence, chunk-within-sequence)` pairs rather than by token
                 boundary, and additionally need a chunking of the Householder-
                 expanded stream, which no Mamba2 buffer describes.
+            protect_async_imports (bool): Fence reuse of decode slots by external transfers
+                when the CPU can retire a request before its last forward finishes.
         """
         self.max_requests = max_requests
         # Request-owned slots are [0, max_requests). The optional final entry is reused by
@@ -142,6 +145,9 @@ class MambaMetadata:
             self.max_requests, dtype=torch.int32, device='cpu'
         )
         self.mamba_state_free_slot_count = self.max_requests
+        self._slot_last_use: Optional[dict[int, torch.cuda.Event]] = (
+            {} if protect_async_imports else None
+        )
 
         # Intermediate-state extraction (prefix caching) lives on `PrefixCachedMambaMetadata`.
         self.intermediate_ssm_out: Optional[torch.Tensor] = None
@@ -700,7 +706,14 @@ class MambaMetadata:
         self.mamba_state_free_slot_count -= 1
         mamba_idx = self.mamba_state_free_slots[self.mamba_state_free_slot_count]
 
-        return int(mamba_idx)
+        # A handoff transfer writes the live slot outside the model stream. Wait for
+        # this slot's previous writer before exposing its address to the transport.
+        slot = int(mamba_idx)
+        if self._slot_last_use is not None:
+            event = self._slot_last_use.pop(slot, None)
+            if event is not None and not event.query():
+                event.synchronize()
+        return slot
 
     def detach_state_slot(self, request_idx: int) -> int:
         """Detach and return a request's live state slot without freeing it."""
@@ -749,7 +762,22 @@ class MambaMetadata:
         end = start + mamba_indices.numel()
         if end > self.max_requests:
             raise RuntimeError("Mamba state free-slot pool overflow")
-        self.mamba_state_free_slots[start:end] = mamba_indices.to(torch.int32)
+        if self._slot_last_use is not None:
+            # Overlapped decoding launches the successor forward before resolving
+            # terminal rows. One completion event covers all rows retired together.
+            done = torch.cuda.current_stream().record_event()
+            for slot in mamba_indices.tolist():
+                self._slot_last_use[slot] = done
+
+            # Allocate from the top of the stack as usual, but put this batch
+            # below older free slots to avoid waiting on the newest forward.
+            # Keep the order independent of event completion on each rank.
+            count = mamba_indices.numel()
+            slots = self.mamba_state_free_slots
+            slots[count:end] = slots[:start].clone()
+            slots[:count] = mamba_indices
+        else:
+            self.mamba_state_free_slots[start:end] = mamba_indices.to(torch.int32)
         self.mamba_state_free_slot_count = end
 
     def free_slots(self, request_indices: torch.Tensor) -> None:
