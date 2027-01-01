@@ -1,6 +1,6 @@
 # Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 
-"""Select all unit-test buckets on one CPU runner and publish the GPU matrix."""
+"""Select all unit-test buckets on one CPU runner and publish the job matrix."""
 
 import hashlib
 import json
@@ -55,7 +55,7 @@ def _label(entry: dict) -> str:
 
 
 def _has_tests(plan: dict) -> bool:
-    """Tell whether a plan's GPU job runs, as testmon_selector.py reports it.
+    """Tell whether a plan's job runs, as testmon_selector.py reports it.
 
     Args:
         plan: A CPU plan.
@@ -67,7 +67,7 @@ def _has_tests(plan: dict) -> bool:
 
 
 def _full_plan(plan: dict, reason: str) -> dict:
-    """Turn a shard's selection into a full plan, so that its GPU job is not skipped.
+    """Turn a shard's selection into a full plan, so that its job is not skipped.
 
     Args:
         plan: The shard's selected plan.
@@ -137,8 +137,8 @@ def combine_shard_plans(selections: list[tuple[dict | None, str]]) -> list[dict 
     shard has no usable baseline, or the shards restored different generations, every shard of
     the bucket gets a full plan.
 
-    The plans decide only which GPU jobs run, and give the coverage gate its evidence: no shard
-    of the bucket is skipped unless the combined selection is empty. Each GPU job then selects
+    The plans decide only which jobs run, and give the coverage gate its evidence: no shard
+    of the bucket is skipped unless the combined selection is empty. Each job then selects
     again from its own baseline over the whole bucket, where Testmon runs a case its baseline
     lacks as new, and runs the bucket shard in full without a usable baseline.
 
@@ -150,16 +150,16 @@ def combine_shard_plans(selections: list[tuple[dict | None, str]]) -> list[dict 
     Returns:
         The plans in the same order; unsharded plans and None are returned as they are.
     """
-    buckets: dict[tuple[str, str], list[tuple[dict, str]]] = {}
+
+    def key(plan: dict) -> tuple[str, str, str]:
+        return plan["platform"], plan["bucket"], plan.get("runner", "")
+
+    buckets: dict[tuple[str, str, str], list[tuple[dict, str]]] = {}
     for plan, restored in selections:
         if plan and plan.get("shard"):
-            buckets.setdefault((plan["platform"], plan["bucket"]), []).append((plan, restored))
+            buckets.setdefault(key(plan), []).append((plan, restored))
     return [
-        (
-            _combine_bucket_shards(plan, buckets[plan["platform"], plan["bucket"]])
-            if plan and plan.get("shard")
-            else plan
-        )
+        (_combine_bucket_shards(plan, buckets[key(plan)]) if plan and plan.get("shard") else plan)
         for plan, _ in selections
     ]
 
@@ -167,7 +167,7 @@ def combine_shard_plans(selections: list[tuple[dict | None, str]]) -> list[dict 
 def _publish(
     selections: list[tuple[dict, dict | None, str]], platform: str, generation: str, plan_path: str
 ) -> tuple[list[dict], list[str]]:
-    """Combine the shard plans, upload the selected plans and build the GPU matrix from them.
+    """Combine the shard plans, upload the selected plans and build the job matrix from them.
 
     Every selected plan is uploaded, an empty one too: the coverage gate takes it as evidence
     that a skipped job had nothing to run. A full plan is not uploaded.
@@ -180,7 +180,7 @@ def _publish(
         plan_path: File the selector wrote each plan to, uploaded from its directory.
 
     Returns:
-        The GPU matrix and the summary table rows.
+        The job matrix and the summary table rows.
     """
     matrix, rows = [], []
     plans = combine_shard_plans([(plan, restored) for _, plan, restored in selections])
@@ -196,6 +196,8 @@ def _publish(
         if plan["mode"] == "selected":
             shard = entry.get("shard", "")
             plan_name = f"{entry['bucket']}\n{shard}" if shard else entry["bucket"]
+            if entry.get("runner"):
+                plan_name += f"\n{entry['runner']}"
             bucket_hash = hashlib.sha256(plan_name.encode()).hexdigest()[:16]
             artifact = f"unit-test-plan-{platform}-{bucket_hash}-{generation}"
             Path(plan_path).write_text(json.dumps(plan, sort_keys=True, indent=2) + "\n")
@@ -217,9 +219,9 @@ def main() -> None:
     """Restore each baseline, run the existing selector, and upload the combined plans.
 
     Each shard of a sharded bucket (an entry with ``shard``) has its own baseline, plan and
-    GPU job; :func:`combine_shard_plans` decides the shards of a bucket together before any
-    is skipped. Unsharded buckets call the helpers without ``--shard``: a prepared checkout can
-    restore a Testmon baseline tree whose helpers predate the option.
+    job. :func:`combine_shard_plans` decides the shards of a bucket together before any
+    is skipped. Omit unset options because a prepared checkout can restore a Testmon
+    baseline tree whose helpers predate ``--shard`` or ``--runner``.
     """
     if os.environ["TARGET_BRANCH"] != "main":
         raise ValueError("Testmon selection requires main")
@@ -240,16 +242,19 @@ def main() -> None:
     summary = [
         "### Unit tests selection",
         "",
-        "| Bucket | Mode | GPU required |",
+        "| Bucket | Mode | Job required |",
         "| --- | --- | --- |",
     ]
 
     # Restore sequentially: the path is part of the existing cache version.
     for entry in json.loads(os.environ["BUCKETS"]):
         bucket = entry["bucket"]
-        shard = entry.get("shard", "")
         label = _label(entry)
-        shard_args = ["--shard", shard] if shard else []
+        bucket_args = ["--bucket", bucket]
+        if entry.get("shard"):
+            bucket_args.extend(["--shard", entry["shard"]])
+        if entry.get("runner"):
+            bucket_args.extend(["--runner", entry["runner"]])
         if bucket in testmon_disabled_buckets:
             selections.append((entry, None, ""))
             continue
@@ -258,9 +263,7 @@ def main() -> None:
             "testmon_cache.py",
             [
                 "identity",
-                "--bucket",
-                bucket,
-                *shard_args,
+                *bucket_args,
                 "--platform",
                 platform,
                 "--output",
@@ -299,9 +302,7 @@ def main() -> None:
                 "select",
                 "--cache-dir",
                 str(cache_dir),
-                "--bucket",
-                bucket,
-                *shard_args,
+                *bucket_args,
                 "--platform",
                 platform,
                 "--source-sha",
@@ -321,6 +322,7 @@ def main() -> None:
             or has_tests not in {"true", "false"}
             or (mode == "full" and has_tests != "true")
             or selection["mode"] != mode
+            or selection.get("runner", "") != entry.get("runner", "")
             or str(_has_tests(selection)).lower() != has_tests
         ):
             raise ValueError(f"Invalid Testmon selection result for {label}")

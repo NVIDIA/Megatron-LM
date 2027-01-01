@@ -968,6 +968,7 @@ def cpu_baseline(project, tmp_path):
         ("mandatory", "selected", ["test_other.py"]),
         ("missing-cache", "full", []),
         ("explicit-file", "selected", []),
+        ("cpu-runner", "selected", []),
     ],
 )
 def test_cpu_selection(cpu_baseline, change, mode, selected):
@@ -1003,11 +1004,14 @@ def test_cpu_selection(cpu_baseline, change, mode, selected):
         )
     elif change == "missing-cache":
         arguments["cache_dir"] = directory.with_name("missing-cache")
-    elif change == "explicit-file":
+    elif change in {"explicit-file", "cpu-runner"}:
         arguments["bucket"] = "tests/unit_tests/example/test_app.py"
         cache_module = sys.modules["testmon_cache"]
         identity = cache_module.cache_identity(
-            project, arguments["bucket"], arguments["recipe_platform"]
+            project,
+            arguments["bucket"],
+            arguments["recipe_platform"],
+            runner="cpu" if change == "cpu-runner" else "",
         )
         cache_module.finalize(directory, identity, "a" * 40, "123-1")
         arguments["matched_key"] = identity["cache_prefix"] + "123-1"
@@ -1022,6 +1026,7 @@ def test_cpu_selection(cpu_baseline, change, mode, selected):
         "--source-sha",
         arguments["source_sha"],
     ]
+    runner_args = ["--runner", "cpu"] if change == "cpu-runner" else []
     plan_path = project / "plan.json"
     result = subprocess.run(
         [
@@ -1029,6 +1034,7 @@ def test_cpu_selection(cpu_baseline, change, mode, selected):
             str(WRAPPER_PATH),
             "select",
             *common,
+            *runner_args,
             "--matched-key",
             arguments["matched_key"],
             "--pr-files-dir",
@@ -1050,12 +1056,16 @@ def test_cpu_selection(cpu_baseline, change, mode, selected):
         selected = [f"tests/unit_tests/example/{filename}" for filename in selected]
         assert plan["phases"] == {phase: selected for phase in before}
         assert plan["mandatory_files"] == (selected if change == "mandatory" else [])
+        prepare = [sys.executable, str(WRAPPER_PATH), "prepare", *common, "--plan", str(plan_path)]
+        if change == "cpu-runner":
+            assert plan["runner"] == "cpu"
+            # A default GPU launch cannot consume a plan selected from the CPU cache.
+            rejected = subprocess.run(
+                prepare, cwd=project, text=True, capture_output=True, timeout=30
+            )
+            assert rejected.returncode == 2 and "does not match" in rejected.stderr
         result = subprocess.run(
-            [sys.executable, str(WRAPPER_PATH), "prepare", *common, "--plan", str(plan_path)],
-            cwd=project,
-            text=True,
-            capture_output=True,
-            timeout=30,
+            [*prepare, *runner_args], cwd=project, text=True, capture_output=True, timeout=30
         )
         assert result.returncode == 0, result.stdout + result.stderr
         for phase in before:

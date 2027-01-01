@@ -71,6 +71,20 @@ def test_source_edits_preserve_identity(source_tree):
     assert cache.cache_identity(source_tree, BUCKET, "dgx_h100", IMAGE_ID) == before
 
 
+def test_cpu_baseline_cannot_be_restored_as_a_gpu_baseline_or_vice_versa(generation, source_tree):
+    directory, gpu = generation
+    cpu = cache.cache_identity(source_tree, BUCKET, "dgx_h100", IMAGE_ID, runner="cpu")
+    assert cpu["cache_prefix"] != gpu["cache_prefix"]
+    assert cpu["compatibility"] == {**gpu["compatibility"], "runner": "cpu", "world_size": 1}
+    # Even if a cache were restored under the other runner's key, its manifest must fail.
+    with pytest.raises(ValueError, match="compatibility"):
+        cache.validate_cache(directory, cpu, cpu["cache_prefix"] + "123-1")
+    cache.finalize(directory, cpu, "b" * 40, "123-1")
+    cache.validate_cache(directory, cpu, cpu["cache_prefix"] + "123-1")
+    with pytest.raises(ValueError, match="compatibility"):
+        cache.validate_cache(directory, gpu, gpu["cache_prefix"] + "123-1")
+
+
 @pytest.mark.parametrize(
     "changed", ["tests/test_utils/python_scripts/download_unit_tests_dataset.py"]
 )

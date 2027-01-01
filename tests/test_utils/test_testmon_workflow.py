@@ -20,13 +20,17 @@ def _bucket_entries(products: list[dict]) -> list[dict]:
     """Expand recipe products as .github/scripts/unit_test_buckets.jq does.
 
     Args:
-        products: Recipe products, each with ``test_case`` and an optional ``shards``.
+        products: Recipe products with optional runner and shard settings.
 
     Returns:
-        One ``{"bucket"}`` per test case, or one ``{"bucket", "shard": "K/N"}`` per shard.
+        One entry per test case or shard, including any CPU routing request.
     """
     return [
-        {"bucket": case, **({"shard": f"{number}/{count}"} if count > 1 else {})}
+        {
+            "bucket": case,
+            **({"shard": f"{number}/{count}"} if count > 1 else {}),
+            **({"runner": "cpu"} if product.get("runner") == "cpu" else {}),
+        }
         for product in products
         for count in (product.get("shards", 1),)
         for case in product["test_case"]
@@ -164,10 +168,12 @@ def test_producer_consumes_the_actual_build_matrix(
             [product for product in recipe["products"] if product.get("testmon") is not False]
         )
         assert [
-            {key: entry[key] for key in ("bucket", "shard") if key in entry} for entry in entries
+            {key: entry[key] for key in ("bucket", "shard", "runner") if key in entry}
+            for entry in entries
         ] == buckets
         assert all(
-            entry["runner"] == runner and entry["image"] == f"{registry}/megatron-lm:{sha}-{cloud}"
+            entry["gpu_runner"] == runner
+            and entry["image"] == f"{registry}/megatron-lm:{sha}-{cloud}"
             for entry in entries
         )
 
@@ -230,9 +236,60 @@ def _matrix(entry: dict) -> SimpleNamespace:
         entry: One matrix entry.
 
     Returns:
-        A namespace with ``bucket``, ``shard`` and ``platform``.
+        A namespace with defaults for optional matrix fields.
     """
-    return SimpleNamespace(**{"shard": None, "platform": None, **entry})
+    return SimpleNamespace(**{"shard": None, "platform": None, "runner": None, **entry})
+
+
+def test_cpu_suite_routing(tmp_path: Path, shell_environment: dict[str, str]) -> None:
+    """Route both preprocessing suites through the normal and recovery matrices."""
+    main = yaml.safe_load((ROOT / ".github/workflows/cicd-main.yml").read_text())
+    inputs = main["jobs"]["cicd-unit-tests-latest"]["with"]
+    assert inputs["cpu_runner"] == "${{ needs.configure.outputs.h100_build_runner }}"
+    parser = _step("cicd-main.yml", "cicd-parse-unit-tests", "parse-unit-tests")
+    result, outputs = _run(
+        parser["run"], tmp_path, {**shell_environment, "UNIT_TEST_DIR": "tests/unit_tests/data"}
+    )
+    assert result.returncode == 0, result.stderr
+    routes = {e["bucket"]: e.get("runner") for e in json.loads(outputs["unit-tests"])}
+    assert routes == {
+        "tests/unit_tests/data/**/*.py": None,
+        "tests/unit_tests/data/test_preprocess_parallelism.py": "cpu",
+        "tests/unit_tests/data/test_preprocess_multiprocessing.py": "cpu",
+    }
+    for file, job in [
+        ("_unit-tests.yml", "run"),
+        ("populate-build-cache.yml", "populate-testmon-cache"),
+    ]:
+        workflow = yaml.safe_load((ROOT / ".github/workflows" / file).read_text())
+        step = workflow["jobs"][job]["steps"][-1]
+        assert step["env"]["UNIT_TEST_RUNNER"] == "${{ matrix.runner || '' }}"
+    for runner, label in [("cpu", "nvidia-ci-aws-cpu"), (None, "gpu-label")]:
+        matrix = SimpleNamespace(runner=runner, gpu_runner="gpu-label")
+        assert (
+            _render(_runs_on("populate-build-cache.yml", "populate-testmon-cache"), matrix=matrix)
+            == label
+        )
+
+
+def test_cpu_route_applies_to_every_shard_and_rejects_runner_labels(
+    tmp_path: Path, shell_environment: dict[str, str]
+) -> None:
+    """Recipes can opt in to CPU execution but cannot specify a runner label."""
+    recipe = tmp_path / "tests/test_utils/recipes/h100/unit-tests.yaml"
+    parser = _step("cicd-main.yml", "cicd-parse-unit-tests", "parse-unit-tests")
+    product = {"test_case": ["a.py"], "shards": 2, "runner": "cpu"}
+    recipe.write_text(json.dumps({"products": [product]}))
+    result, outputs = _run(parser["run"], tmp_path, shell_environment)
+    assert result.returncode == 0, result.stderr
+    assert json.loads(outputs["unit-tests"]) == [
+        {"bucket": "a.py", "shard": shard, "runner": "cpu"} for shard in ("1/2", "2/2")
+    ]
+    product["runner"] = "arbitrary-label"
+    recipe.write_text(json.dumps({"products": [product]}))
+    result, _ = _run(parser["run"], tmp_path, shell_environment)
+    assert result.returncode != 0
+    assert "runner must be cpu or omitted" in result.stderr
 
 
 def test_sharded_products_run_as_one_uniquely_named_job_per_shard(tmp_path, shell_environment):
@@ -339,6 +396,26 @@ def test_recipe_job_names_are_unique(tmp_path, shell_environment, platform, shar
     }
 
 
+def test_cpu_suites_use_the_runners_docker_config(tmp_path):
+    """Normal and recovery jobs pass the image directly to the shared pull step."""
+    for workflow, job, image in [
+        ("_unit-tests.yml", "run", "${{ inputs.container-image }}"),
+        ("populate-build-cache.yml", "populate-testmon-cache", "${{ matrix.image }}"),
+    ]:
+        document = yaml.safe_load((ROOT / ".github/workflows" / workflow).read_text())
+        steps = document["jobs"][job]["steps"]
+        assert steps[-1]["with"]["container-image"] == image
+    action = yaml.safe_load((ROOT / ".github/actions/action.yml").read_text())
+    pull = next(step for step in action["runs"]["steps"] if step["name"] == "Pull container")
+    result, _ = _run(
+        'docker() { echo "$@" >> calls; }\n' + pull["run"],
+        tmp_path,
+        {"CONTAINER_IMAGE": "registry.example/megatron-lm:ci", "UNIT_TEST_RUNNER": "cpu"},
+    )
+    assert result.returncode == 0, result.stderr
+    assert (tmp_path / "calls").read_text().splitlines() == ["pull registry.example/megatron-lm:ci"]
+
+
 def test_action_hands_the_bucket_shard_to_the_container(tmp_path):
     """The action writes the shard for run_ci_test.sh and keys Testmon by it."""
     action = yaml.safe_load((ROOT / ".github/actions/action.yml").read_text())
@@ -399,18 +476,28 @@ def test_empty_selection_evidence_is_required_for_every_shard(tmp_path):
         else:
             assert result.returncode == 0, result.stdout + result.stderr
             assert outputs == {"has_coverage": "false"}
+    # A GPU plan cannot establish an empty selection for a CPU suite.
+    environment["H100_BUCKETS"] = json.dumps([{**e, "runner": "cpu"} for e in buckets])
+    result, _ = _run(coverage["run"], tmp_path, environment)
+    assert result.returncode != 0
+    assert "Invalid empty-selection evidence" in result.stderr
 
 
 PRE_SHARD_BUCKETS = ("tests/unit_tests/a/**/*.py", "tests/unit_tests/test_b.py")
 PRE_SHARD_CLI = {
     "testmon_cache.py": (
         '    identity_parser.add_argument("--shard", default="", help="Bucket shard <k>/<N>, if any")\n',
-        ", shard=args.shard\n",
+        '    identity_parser.add_argument("--runner", choices=("cpu",), default="")\n',
+        "                shard=args.shard,\n",
+        "                runner=args.runner,\n",
     ),
     "testmon_selector.py": (
         '        child.add_argument("--shard", default="", help="Bucket shard <k>/<N>, if any")\n',
+        '        child.add_argument("--runner", choices=("cpu",), default="")\n',
         "                shard=args.shard,\n",
+        "                runner=args.runner,\n",
         "        shard=args.shard,\n",
+        "        runner=args.runner,\n",
     ),
 }
 
@@ -420,7 +507,7 @@ def _pre_shard_tree(root: Path) -> Path:
 
     A prepared PR checkout (testmon-checkout) restores the PR's changes on the latest Testmon
     baseline, whose helpers can predate this workflow. The helpers here are the current ones
-    without their ``--shard`` options, so, like the pre-shard CLI, they reject ``--shard``;
+    without their ``--shard`` and ``--runner`` options, so they reject both;
     the tree also has no .github/scripts/unit_test_buckets.jq.
 
     Args:
@@ -442,7 +529,7 @@ def _pre_shard_tree(root: Path) -> Path:
         source = (ROOT / "tests/unit_tests" / script).read_text()
         for line in PRE_SHARD_CLI.get(script, ()):
             assert source.count(line) == 1, (script, line)
-            source = source.replace(line, "\n" if line.startswith(",") else "")
+            source = source.replace(line, "")
         (unit_tests / script).write_text(source)
     (unit_tests / "testmon_mandatory_tests.yaml").write_text("mappings: []\n")
     dataset = root / "tests/test_utils/python_scripts/download_unit_tests_dataset.py"
@@ -849,9 +936,9 @@ def test_prepared_checkout_is_restored_by_the_workflow_or_else_by_the_action(
         assert _expression(cache["restore-keys"], **context) == "key-"
 
 
-@pytest.mark.parametrize("tree", ["pre-shard", "current"])
-def test_action_helpers_get_the_shard_option_only_for_a_sharded_bucket(tmp_path, tree):
-    """The identity and plan steps run the restored tree's helpers, which may predate shards."""
+@pytest.mark.parametrize("tree", ["pre-shard", "current", "cpu"])
+def test_action_helpers_get_only_the_bucket_options_they_need(tmp_path, tree):
+    """Identity and plan steps may use helpers predating shards and CPU routing."""
     action = yaml.safe_load((ROOT / ".github/actions/action.yml").read_text())
     steps = {step["name"]: step for step in action["runs"]["steps"]}
     if tree == "pre-shard":
@@ -871,6 +958,7 @@ def test_action_helpers_get_the_shard_option_only_for_a_sharded_bucket(tmp_path,
             shutil.copyfile(ROOT / relative, root / relative)
         shard = "2/2"
     bucket = "tests/unit_tests/a/**/*.py"
+    runner = "cpu" if tree == "cpu" else ""
     runner_temp = tmp_path / "runner-temp"
     runner_temp.mkdir()
     plan = root / "assets_dir/testmon/plan.json"
@@ -883,6 +971,7 @@ def test_action_helpers_get_the_shard_option_only_for_a_sharded_bucket(tmp_path,
                 "bucket": bucket,
                 "platform": "dgx_h100",
                 **({"shard": shard} if shard else {}),
+                **({"runner": runner} if runner else {}),
                 "mode": "selected",
                 "phases": {"prod": [], "experimental": []},
                 "mandatory_files": [],
@@ -902,6 +991,7 @@ def test_action_helpers_get_the_shard_option_only_for_a_sharded_bucket(tmp_path,
         "TEST_PYTHON": sys.executable,
         "BUCKET": bucket,
         "BUCKET_SHARD": shard,
+        "UNIT_TEST_RUNNER": runner,
         "RECIPE_PLATFORM": "dgx_h100",
         "TARGET_BRANCH": "main",
         "SUITE_TAG": "latest",
@@ -921,13 +1011,14 @@ def test_action_helpers_get_the_shard_option_only_for_a_sharded_bucket(tmp_path,
         assert result.returncode == 0, name + ": " + result.stdout + result.stderr
     identity = json.loads((runner_temp / "unit-testmon-identity.json").read_text())
     assert identity["compatibility"].get("shard", "") == shard
+    assert identity["compatibility"].get("runner", "") == runner
     selected = root / "assets_dir/testmon/.testmon-work/prod/selected-tests"
     assert selected.read_text() == ""
 
 
-@pytest.mark.parametrize("tree", ["pre-shard", "current"])
+@pytest.mark.parametrize("tree", ["pre-shard", "current", "cpu"])
 def test_publisher_recomputes_the_key_with_the_landed_commits_helpers(tmp_path, tree):
-    """Republishing a commit from before bucket shards must not pass it --shard."""
+    """Pass shard and CPU options only when the landed baseline used them."""
     if shutil.which("jq") is None:
         pytest.skip("Workflow shell validation requires jq")
     if tree == "pre-shard":
@@ -951,6 +1042,8 @@ def test_publisher_recomputes_the_key_with_the_landed_commits_helpers(tmp_path, 
     spec.loader.exec_module(landed)
     bucket = "tests/unit_tests/a/**/*.py"
     arguments = {"shard": shard} if shard else {}
+    if tree == "cpu":
+        arguments["runner"] = "cpu"
     identity = landed.cache_identity(root, bucket, "dgx_h100", **arguments)
     manifest = root / "assets_dir/testmon/manifest.json"
     manifest.parent.mkdir(parents=True)
@@ -1050,10 +1143,11 @@ def test_producer_publishes_one_h100_testmon_baseline_for_aws_and_gcp_builds(
         )
         entries = [entry for entry in matrix if entry["platform"] == platform]
         assert [
-            {key: entry[key] for key in ("bucket", "shard") if key in entry} for entry in entries
+            {key: entry[key] for key in ("bucket", "shard", "runner") if key in entry}
+            for entry in entries
         ] == expected_buckets
         assert all(
-            entry["runner"] == runner
+            entry["gpu_runner"] == runner
             and entry["image"] == f"{registry}/megatron-lm:{source_sha}-{cloud}"
             for entry in entries
         )
@@ -1835,11 +1929,15 @@ def test_h100_jobs_run_on_the_runners_of_their_own_attempt(
         )
         == build_runner
     )
-    assert _render(
-        _runs_on("_unit-tests.yml", "run"),
-        inputs=SimpleNamespace(runner=outputs["h100_gpu_runs_on"]),
-        github=github,
-    ) == str(gpu_runner)
+    for request, expected in [(None, gpu_runner), ("cpu", build_runner)]:
+        assert _render(
+            _runs_on("_unit-tests.yml", "run"),
+            inputs=SimpleNamespace(
+                runner=outputs["h100_gpu_runs_on"], cpu_runner=outputs["h100_build_runner"]
+            ),
+            matrix=SimpleNamespace(runner=request),
+            github=github,
+        ) == str(expected)
     assert _render(
         _runs_on("cicd-main.yml", "cicd-integration-tests-latest-h100"),
         needs=SimpleNamespace(configure=configure),
@@ -2007,6 +2105,34 @@ def test_full_test_guards_override_selective_requests(
     summary = (tmp_path / "summary").read_text()
     assert f"| `unit_testmon_requested` | `{str(requested).lower()}` |" in summary
     assert "| `unit_testmon_eligible` | `false` |" in summary
+
+
+def test_cpu_runner_matches_gzip_only_for_testmon_caches(tmp_path: Path) -> None:
+    """Keep CPU caches compatible with the hosted selector and post-merge publisher."""
+    action = yaml.safe_load((ROOT / ".github/actions/action.yml").read_text())
+    steps = action["runs"]["steps"]
+    assert {
+        step["name"]
+        for step in steps
+        if step.get("env", {}).get("PATH") == "${{ steps.cache-compression.outputs.path }}"
+    } == {
+        "Restore unit Testmon baseline",
+        "Save unit Testmon baseline",
+        "Verify unit Testmon cache publication",
+    }
+    script = next(step["run"] for step in steps if step.get("id") == "cache-compression")
+    for runner in ("cpu", ""):
+        result, outputs = _run(
+            script, tmp_path, {"UNIT_TEST_RUNNER": runner, "RUNNER_TEMP": str(tmp_path)}
+        )
+        assert result.returncode == 0, result.stderr
+        if runner:
+            probe = subprocess.run(
+                ["zstd", "--quiet", "--version"], env={"PATH": outputs["path"]}, capture_output=True
+            )
+            assert probe.returncode != 0 and probe.stdout == probe.stderr == b""
+        else:
+            assert outputs["path"] == os.environ["PATH"]
 
 
 @pytest.mark.parametrize("has_tests", [False, True], ids=["empty", "selected"])
@@ -2199,6 +2325,8 @@ def test_grouped_cpu_selection(
         {"bucket": f"tests/unit_tests/{name}/**/*.py", "timeout": 40}
         for name in (["empty"] if scenario == "empty" else ["selected", "empty", "full"])
     ]
+    if scenario == "mixed":
+        buckets[0]["runner"] = "cpu"
     unit_tests = tmp_path / "tests/unit_tests"
     unit_tests.mkdir(parents=True)
     for script in (
@@ -2263,7 +2391,7 @@ for index, entry in enumerate(json.loads(os.environ['BUCKETS'])):
         database.parent.mkdir(parents=True)
         DB(str(database)).con.close()
         record_phase(directory, phase)
-    identity = cache_identity(Path.cwd(), entry['bucket'], 'dgx_h100')
+    identity = cache_identity(Path.cwd(), entry['bucket'], 'dgx_h100', runner=entry.get('runner', ''))
     finalize(directory, identity, 'b' * 40, '111-1')
 """,
         ],
@@ -2391,6 +2519,9 @@ for index, entry in enumerate(json.loads(os.environ['BUCKETS'])):
         [] if scenario == "empty" else [("full" if fallback else "preselected"), "full"]
     )
     assert all(entry["timeout"] == 40 for entry in matrix)
+    if scenario == "mixed":
+        assert matrix[0]["runner"] == "cpu"
+        assert "runner" not in matrix[1]
     assert bool(caplog.records) == (fallback and scenario != "pinned-miss")
     for upload in uploads:
         plan = upload["plan"]
@@ -2404,5 +2535,6 @@ for index, entry in enumerate(json.loads(os.environ['BUCKETS'])):
         assert bool(matches) == bool(expected)
         if matches:
             assert matches[0]["plan_artifact"] == upload["name"]
+            assert plan.get("runner") == matches[0].get("runner")
     assert any("/empty/" in upload["plan"]["bucket"] for upload in uploads)
     assert all(entry["plan_artifact"] == "" for entry in matrix if entry["mode"] == "full")

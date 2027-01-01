@@ -1046,6 +1046,7 @@ jobs:
     uses: ./.github/workflows/_unit-tests.yml
     with:
       buckets: ${{ needs.cicd-parse-unit-tests.outputs.unit-tests }}
+      cpu_runner: ${{ needs.configure.outputs.h100_build_runner }}
       runner: ${{ needs.configure.outputs.h100_gpu_runs_on }}
       container-image: ${{ format('{0}/megatron-lm:{1}-{2}', needs.configure.outputs.h100_registry, needs.configure.outputs.sha, needs.configure.outputs.h100_cloud) }}
       sha: ${{ needs.configure.outputs.sha }}
@@ -1710,7 +1711,7 @@ jobs:
               if os.environ["SELECTIVE"] != "true":
                   raise SystemExit("Missing unit-test coverage artifacts")
               expected = {
-                  (platform, entry["bucket"], entry.get("shard", ""))
+                  (platform, entry["bucket"], entry.get("shard", ""), entry.get("runner", ""))
                   for platform, variable in (
                       ("dgx_h100", "H100_BUCKETS"), ("dgx_gb200", "GB200_BUCKETS")
                   )
@@ -1719,7 +1720,7 @@ jobs:
               observed = set()
               for path in Path.cwd().glob("unit-test-plan-*/plan.json"):
                   plan = json.loads(path.read_text())
-                  identity = (plan["platform"], plan["bucket"], plan.get("shard", ""))
+                  identity = (plan["platform"], plan["bucket"], plan.get("shard", ""), plan.get("runner", ""))
                   if (
                       identity not in expected
                       or plan.get("schema") != 1

@@ -58,10 +58,7 @@ spec:
         export UNIT_TEST_PACK=0
     fi
 
-    # This file's tests are CPU-only and need one rank. At one rank, each phase runs each test
-    # once: a full or selected run splits them over eight one-GPU shards, and a Testmon
-    # baseline or select, which does not pack, runs them in one one-rank launch instead of
-    # on all eight ranks.
+    # Preserve the one-rank override for launchers that do not use the CPU runner.
     if [[ "$BUCKET" == "tests/unit_tests/data/test_preprocess_parallelism.py" ]]; then
         export GPUS_PER_NODE=1
     fi
@@ -143,14 +140,17 @@ products:
         scope: [unit-tests]
         n_repeat: [1]
         time_limit: [1800]
-  # Split out of the data job to run at one rank (GPUS_PER_NODE=1, see the script above).
   - test_case: [tests/unit_tests/data/test_preprocess_parallelism.py]
-    products:
+    runner: cpu
+    products: &preprocess_products
       - environment: [lts, dev]
         tag: [latest]
         scope: [unit-tests]
         n_repeat: [1]
         time_limit: [1800]
+  - test_case: [tests/unit_tests/data/test_preprocess_multiprocessing.py]
+    runner: cpu
+    products: *preprocess_products
   - test_case: [tests/unit_tests/data/**/*.py]
     products:
       - environment: [lts, dev]

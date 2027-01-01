@@ -493,17 +493,19 @@ def main(
 
     inline_script = run.Script(inline=workload.spec["script"])
 
+    cpu_unit_tests = scope == "unit-tests" and os.environ.get("UNIT_TEST_RUNNER") == "cpu"
     artifacts = []
     artifacts.append(f"{os.getcwd()}:/opt/megatron-lm")
     if data_dir:
         artifacts.append(f"{pathlib.Path(data_dir)}:/mnt/artifacts")
-    if hf_home:
+    # The shared HF cache is mounted only on GPU hosts.
+    if hf_home and not cpu_unit_tests:
         artifacts.append(f"{pathlib.Path(hf_home)}:/mnt/hf_home")
 
     executor = run.DockerExecutor(
         container_image=container_image,
-        num_gpus=-1,
-        runtime="nvidia",
+        num_gpus=0 if cpu_unit_tests else -1,
+        runtime="runc" if cpu_unit_tests else "nvidia",
         ipc_mode="host",
         shm_size="30g",
         env_vars={
@@ -523,6 +525,17 @@ def main(
         packager=run.Packager(),
         volumes=artifacts,
     )
+    if cpu_unit_tests:
+        # run_ci_test.sh uses GPUS_PER_NODE as the torchrun process count, even on CPU.
+        executor.env_vars.update(
+            {
+                "UNIT_TEST_RUNNER": "cpu",
+                "NVIDIA_VISIBLE_DEVICES": "void",
+                "CUDA_VISIBLE_DEVICES": "",
+                "GPUS_PER_NODE": "1",
+                "UNIT_TEST_PACK": "0",
+            }
+        )
 
     transformer_bucket = "tests/unit_tests/transformer/**/*.py"
     nonblocking_nccl_bucket = "tests/unit_tests/transformer/test_thd_correctness.py"

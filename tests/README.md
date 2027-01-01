@@ -1,5 +1,23 @@
 # Megatron-LM Tests
 
+## Running a unit-test suite on CPU
+
+Set `runner: cpu` alongside `test_case` on a product in the
+[H100 unit-test recipe](test_utils/recipes/h100/unit-tests.yaml). Omit the field to
+keep the platform's GPU runner. The workflow chooses the host label according to the
+cloud and contributor's permissions. Ephemeral PRs stay on their ephemeral runners.
+
+A CPU product runs the same CI image with no GPU access, one torchrun rank and no
+GPU packing. It keeps the normal markers, coverage and Testmon selection. CPU
+baselines have separate cache keys. The file must collect and run without CUDA
+and must exercise the same behavior at a world size of one. Check the test IDs,
+skips and outcomes before moving a suite. Keep GPU and distributed tests on their
+existing runners.
+
+To move a file out of a mixed directory, give it a separate product like
+`data/test_preprocess_multiprocessing.py`. The parent bucket excludes child products
+automatically. Keep the existing directory product on the default runner.
+
 ## A2A Overlap Test Isolation
 
 The two-chunk schedule tests in `unit_tests/a2a_overlap/test_schedule_chunk_1f1b.py`

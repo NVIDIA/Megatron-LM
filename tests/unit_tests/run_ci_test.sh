@@ -996,6 +996,7 @@ run_enforced_tests() {
         if ! uv run --no-sync python tests/unit_tests/testmon_selector.py prepare \
                 --plan "$UNIT_TESTMON_CACHE_DIR/plan.json" --cache-dir "$UNIT_TESTMON_CACHE_DIR" \
                 --bucket "$BUCKET" ${UNIT_TEST_BUCKET_SHARD:+--shard "$UNIT_TEST_BUCKET_SHARD"} \
+                ${UNIT_TEST_RUNNER:+--runner "$UNIT_TEST_RUNNER"} \
                 --platform "dgx_$PLATFORM" --source-sha "$(git rev-parse HEAD)"; then
             write_testmon_summary "CPU selection plan is unavailable or invalid"
             return 1

@@ -181,6 +181,7 @@ def _run_plan(argv: list[str]) -> int:
         child.add_argument("--cache-dir", type=Path, required=True)
         child.add_argument("--bucket", required=True)
         child.add_argument("--shard", default="", help="Bucket shard <k>/<N>, if any")
+        child.add_argument("--runner", choices=("cpu",), default="")
         child.add_argument("--platform", required=True)
         child.add_argument("--source-sha", required=True)
     args = parser.parse_args(argv)
@@ -193,6 +194,7 @@ def _run_plan(argv: list[str]) -> int:
                 args.platform,
                 args.source_sha,
                 shard=args.shard,
+                runner=args.runner,
             )
         except (OSError, RuntimeError, ValueError, TypeError, KeyError) as error:
             print(f"Unit Testmon plan unavailable: {error}", file=sys.stderr)
@@ -207,6 +209,7 @@ def _run_plan(argv: list[str]) -> int:
         args.matched_key,
         args.pr_files_dir,
         shard=args.shard,
+        runner=args.runner,
     )
     args.output.parent.mkdir(parents=True, exist_ok=True)
     args.output.write_text(json.dumps(plan, sort_keys=True, indent=2) + "\n")

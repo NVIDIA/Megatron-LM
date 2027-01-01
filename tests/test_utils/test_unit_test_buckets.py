@@ -1,6 +1,6 @@
 # Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 
-"""Dedicated runtime-CP tests must be scheduled once on both CI GPU platforms."""
+"""Dedicated unit-test buckets must own their test files exactly once."""
 
 import sys
 from pathlib import Path
@@ -55,3 +55,23 @@ def test_runtime_cp_bucket_has_exclusive_ownership(monkeypatch, capsys, platform
         len(value) == 1 and value[0].startswith("tests/unit_tests/context_parallel/runtime/")
         for value in owners.values()
     ), owners
+
+
+def test_cpu_preprocessing_suites_are_excluded_from_parent(monkeypatch, capsys):
+    """The CPU cases run in their own buckets and never again in data or the catch-all."""
+    monkeypatch.chdir(REPO_ROOT)
+    products = yaml.safe_load(Path("tests/test_utils/recipes/h100/unit-tests.yaml").read_text())[
+        "products"
+    ]
+    buckets = [name for product in products for name in product["test_case"]]
+    cpu_files = {
+        "tests/unit_tests/data/test_preprocess_parallelism.py",
+        "tests/unit_tests/data/test_preprocess_multiprocessing.py",
+    }
+    assert all(buckets.count(name) == 1 for name in cpu_files)
+    monkeypatch.setattr(find_test_cases, "get_test_cases", lambda path: buckets)
+    for parent in ("tests/unit_tests/**/*.py", "tests/unit_tests/data/**/*.py"):
+        monkeypatch.setattr(sys, "argv", ["find_test_cases.py", parent, "h100"])
+        find_test_cases.main()
+        ignored = {line.removeprefix("--ignore=") for line in capsys.readouterr().out.splitlines()}
+        assert cpu_files <= ignored
