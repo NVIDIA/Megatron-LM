@@ -5,7 +5,7 @@ import unittest
 
 import torch
 
-from megatron.core.ssm.ops.gdp.batch_invariant import (
+from megatron.core.ops.ssm.gdp.kernels.batch_invariant import (
     GDPCache,
     _run,
     append,

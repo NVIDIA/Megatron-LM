@@ -6,7 +6,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from megatron.core.ssm.mamba_mixer import MambaMixer, mamba_mixer_flops
+from megatron.core.ops.ssm.mamba2.mixer import MambaMixer, mamba_mixer_flops
 from megatron.core.transformer.experimental_attention_variant.absorbed_mla import (
     AbsorbedMLASelfAttention,
 )

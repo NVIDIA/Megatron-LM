@@ -12,8 +12,8 @@ from unittest.mock import patch
 import torch
 
 from megatron.core.dist_checkpointing import ShardedTensor
-from megatron.core.ssm import gated_delta_product as gdp_module
-from megatron.core.ssm.gated_delta_product import (
+from megatron.core.ops.ssm.gdp import mixer as gdp_module
+from megatron.core.ops.ssm.gdp.mixer import (
     GatedDeltaProductMixer,
     _get_in_proj_checkpoint_split_layout,
     _split_tensor_factory,
@@ -134,15 +134,12 @@ def test_gdp_checkpoint_threads_explicit_groups_to_all_wrappers():
 
     with (
         patch(
-            "megatron.core.ssm.gated_delta_product.make_sharded_tensors_for_checkpoint",
+            "megatron.core.ops.ssm.gdp.mixer.make_sharded_tensors_for_checkpoint",
             side_effect=checkpoint_wrap,
         ),
+        patch("megatron.core.ops.ssm.gdp.mixer.sharded_state_dict_default", side_effect=child_wrap),
         patch(
-            "megatron.core.ssm.gated_delta_product.sharded_state_dict_default",
-            side_effect=child_wrap,
-        ),
-        patch(
-            "megatron.core.ssm.gated_delta_product._split_tensor_factory",
+            "megatron.core.ops.ssm.gdp.mixer._split_tensor_factory",
             side_effect=lambda tensor, *args, **kwargs: tensor,
         ),
         patch(
@@ -252,7 +249,7 @@ def test_householder_components_reshard_tp2_to_tp1_in_semantic_order():
 
 def test_gtp_inproj_tp2_matches_non_gtp_chunks():
     """GTP shards at TP=2 must save the same chunks as the non-GTP split factory."""
-    from megatron.core.ssm.gated_delta_product import _gtp_split_tensor_factory
+    from megatron.core.ops.ssm.gdp.mixer import _gtp_split_tensor_factory
 
     tp_size, gtp_size = 2, 2
     sections, names = _get_in_proj_checkpoint_split_layout(10, 3, 2, 3)

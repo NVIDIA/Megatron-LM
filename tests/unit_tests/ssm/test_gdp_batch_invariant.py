@@ -6,11 +6,8 @@ import torch
 
 from megatron.core import parallel_state
 from megatron.core.inference.contexts import StaticInferenceContext
+from megatron.core.ops.ssm.gdp.mixer import GatedDeltaProductMixer, GatedDeltaProductMixerSubmodules
 from megatron.core.process_groups_config import ProcessGroupCollection
-from megatron.core.ssm.gated_delta_product import (
-    GatedDeltaProductMixer,
-    GatedDeltaProductMixerSubmodules,
-)
 from megatron.core.tensor_parallel.inference_layers import (
     InferenceLayerNormColumnParallelLinear,
     InferenceRowParallelLinear,
@@ -165,8 +162,8 @@ def test_one_token_static_prefill(monkeypatch):
 )
 def test_packed_training_workspace_bound(canonical_mixer, monkeypatch, layout):
     """Padding metadata must not expand every sequence to the whole pack length."""
+    from megatron.core.ops.ssm.gdp.kernels import batch_invariant_mixer
     from megatron.core.packed_seq_params import PackedSeqParams
-    from megatron.core.ssm.ops.gdp import batch_invariant_mixer
 
     mixer = canonical_mixer.train()
     if layout == "uneven":
@@ -279,8 +276,8 @@ def test_packed_training_and_serving(canonical_mixer):
 def test_packed_training_local_graph(canonical_mixer, monkeypatch):
     from dataclasses import replace
 
+    from megatron.core.ops.ssm.gdp.kernels import batch_invariant as gdp
     from megatron.core.packed_seq_params import PackedSeqParams
-    from megatron.core.ssm.ops.gdp import batch_invariant as gdp
     from megatron.core.tensor_parallel.random import initialize_rng_tracker
     from megatron.core.transformer.cuda_graphs import (
         CudaGraphManager,
@@ -638,7 +635,7 @@ def test_sequence_parallel_training(monkeypatch, tp_size, num_householder, block
 
 
 def test_qk_l2_norm_is_row_count_invariant_and_matches_fla_formula():
-    from megatron.core.ssm.ops.gdp.batch_invariant_mixer import _l2_norm
+    from megatron.core.ops.ssm.gdp.kernels.batch_invariant_mixer import _l2_norm
 
     torch.manual_seed(0)
     d = 128

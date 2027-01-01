@@ -16,11 +16,12 @@ from megatron.core.models.hybrid.hybrid_layer_specs import hybrid_stack_spec
 from megatron.core.models.hybrid.layers.hybrid_hyper_connection import HyperConnectionHybridLayer
 from megatron.core.models.hybrid.layers.utils import validate_custom_layer_output
 from megatron.core.models.hybrid.shortcut_block import ShortcutMoEBlock
+from megatron.core.ops.ssm.gated_delta.gdn import GatedDeltaNet
+from megatron.core.ops.ssm.gated_delta.gdn2 import GatedDeltaNet2
+from megatron.core.ops.ssm.gdp.mixer import GatedDeltaProductMixer
+from megatron.core.ops.ssm.mamba2.mixer import MambaMixer
 from megatron.core.process_groups_config import ProcessGroupCollection
-from megatron.core.ssm.gated_delta_net import GatedDeltaNet, GatedDeltaNet2
-from megatron.core.ssm.gated_delta_product import GatedDeltaProductMixer
 from megatron.core.ssm.mamba_layer import MambaLayer
-from megatron.core.ssm.mamba_mixer import MambaMixer
 from megatron.core.tensor_parallel.random import model_parallel_cuda_manual_seed
 from megatron.core.transformer.attention import CrossAttention, SelfAttention
 from megatron.core.transformer.identity_op import IdentityOp

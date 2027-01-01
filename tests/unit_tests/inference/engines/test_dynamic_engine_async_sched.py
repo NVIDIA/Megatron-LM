@@ -47,8 +47,8 @@ from megatron.core.inference.text_generation_controllers.text_generation_control
     DynamicBatchControllerStepResult,
     TextGenerationController,
 )
-from megatron.core.ssm.gated_delta_net import HAVE_FLA
-from megatron.core.ssm.mamba_mixer import _check_mamba_sequence_packing_support
+from megatron.core.ops.ssm.gated_delta.common import HAVE_FLA
+from megatron.core.ops.ssm.mamba2.mixer import _check_mamba_sequence_packing_support
 from megatron.core.transformer.cuda_graphs import CudaGraphManager, delete_cuda_graphs
 from megatron.core.transformer.enums import InferenceCudaGraphScope
 from megatron.core.transformer.moe.router_replay import RouterReplay

@@ -1324,7 +1324,7 @@ def test_custom_recipe_does_not_apply_grouped_padding_to_dense_projections(patte
     projections in BF16 and only quantizes routed experts.
     """
     if pattern == "M":
-        from megatron.core.ssm.mamba_mixer import HAVE_MAMBA_SSM
+        from megatron.core.ops.ssm.mamba2.mixer import HAVE_MAMBA_SSM
 
         if not HAVE_MAMBA_SSM:
             pytest.skip("mamba-ssm is not installed")

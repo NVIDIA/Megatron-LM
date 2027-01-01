@@ -25,8 +25,8 @@ from megatron.core.distributed.fsdp.src.megatron_fsdp.fully_shard import fully_s
 from megatron.core.models.hybrid.hybrid_layer_allocation import HybridLayerPattern
 from megatron.core.models.hybrid.hybrid_layer_specs import hybrid_stack_spec
 from megatron.core.models.hybrid.hybrid_model import HybridModel
+from megatron.core.ops.ssm.mamba2.mixer import HAVE_MAMBA_SSM
 from megatron.core.pipeline_parallel.utils import set_streams
-from megatron.core.ssm.mamba_mixer import HAVE_MAMBA_SSM
 from megatron.core.transformer import TransformerConfig
 from megatron.core.transformer.moe.moe_utils import MoEAuxLossAutoScaler
 from megatron.core.utils import is_causal_conv1d_min_version, is_te_min_version
