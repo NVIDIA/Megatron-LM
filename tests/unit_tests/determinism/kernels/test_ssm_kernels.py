@@ -722,23 +722,31 @@ def test_mixer_inference_param_caches_match_per_call_casts():
 
 
 @pytest.mark.single_rank
-def test_causal_conv1d_update_spec_decode_replays():
+@pytest.mark.parametrize(
+    "seq_len, dim, state_dtype",
+    [(4, 4096, torch.bfloat16), (3, 3648, torch.float32), (1, 7232, torch.float32)],
+    ids=["s4_bf16_state", "s3_fp32_state_partial_block", "s1_fp32_state_partial_block"],
+)
+def test_causal_conv1d_update_spec_decode_replays(seq_len, dim, state_dtype):
     """Speculative decode: several tokens per request, with the rollback snapshots.
 
     ``intermediate_conv_states`` receives the conv state after each draft token so
     that verification can roll a request back to its accepted prefix. GDP caches
-    ``d_conv`` positions per request (``state_len == width``), the branch that
-    writes the snapshot from the shifted registers rather than re-reading HBM --
-    the single-token test above covers the ``state_len > width`` branch.
+    ``d_conv`` positions per request (``state_len == width``), the branch that keeps
+    the window in registers for the whole launch and writes each snapshot from them
+    -- the single-token test above covers the ``state_len != width`` branch. The
+    FP32-state cases are the decode configuration (bf16 input, FP32 state and
+    snapshots) with a channel count that leaves the last channel block partial, for
+    one token and for a speculative step of three.
     """
     from megatron.core.ssm.ops.common.causal_conv1d_triton import causal_conv1d_update
 
     seeded()
-    batch, seq_len, dim, width = 256, 4, 4096, 4
+    batch, width = 256, 4
     slots = batch + 8
     x = torch.randn(batch, seq_len, dim, device="cuda", dtype=torch.bfloat16)
-    conv_state = torch.randn(slots, dim, width, device="cuda", dtype=torch.bfloat16)
-    intermediate = torch.zeros(slots, seq_len, dim, width, device="cuda", dtype=torch.bfloat16)
+    conv_state = torch.randn(slots, dim, width, device="cuda", dtype=state_dtype)
+    intermediate = torch.zeros(slots, seq_len, dim, width, device="cuda", dtype=state_dtype)
     weight = torch.randn(dim, width, device="cuda", dtype=torch.bfloat16)
     bias = torch.randn(dim, device="cuda", dtype=torch.bfloat16)
     # Dynamic batching hands out shuffled slots; -1 marks a padding request, whose
@@ -764,7 +772,7 @@ def test_causal_conv1d_update_spec_decode_replays():
         replays=4,
         backward=False,
         contention=True,
-        what="causal_conv1d_update (speculative decode)",
+        what=f"causal_conv1d_update (speculative decode, S={seq_len})",
     )
 
 
@@ -1123,13 +1131,15 @@ def test_fused_recurrent_gated_delta_rule_update_padding_replays():
 
 @pytest.mark.parametrize("S", [1, 4])
 @pytest.mark.parametrize("M", [1, 2, 3])
+# 10 heads leave masked lanes in the kernel's power-of-two head block.
+@pytest.mark.parametrize("H,G", [(16, 4), (10, 10)])
 @pytest.mark.single_rank
-def test_gdp_decode_prepare_replays(S, M):
+def test_gdp_decode_prepare_replays(S, M, H, G):
     """Replay all copy-index paths in plain and speculative decode."""
     from megatron.core.ssm.ops.gdp.prepare import gdp_decode_prepare
 
     seeded()
-    n, H, G, P, N = 256, 16, 4, 128, 128
+    n, P, N = 256, 128, 128
     x = torch.randn(n, S, M * H * P + M * G * N + G * N, device="cuda", dtype=torch.bfloat16)
     # `ba` reaches the kernel as a slice of the input projection, so only its last
     # dimension is contiguous and the token stride comes from the view, not the width.
@@ -1141,7 +1151,7 @@ def test_gdp_decode_prepare_replays(S, M):
         (x, ba, A_log, dt_bias),
         replays=4,
         backward=False,
-        what=f"gdp_decode_prepare (S={S}, M={M})",
+        what=f"gdp_decode_prepare (S={S}, M={M}, H={H}, G={G})",
     )
 
 

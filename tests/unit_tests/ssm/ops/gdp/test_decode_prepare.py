@@ -49,7 +49,9 @@ class TestGDPDecodePrepare:
     """Match the fused kernel against the eager sequence it replaces."""
 
     @pytest.mark.parametrize("num_householder", [1, 2, 3])
-    @pytest.mark.parametrize("num_heads,num_groups", [(8, 8), (8, 2), (4, 1)])
+    # (10, 10) and (6, 3): head counts that leave masked lanes in the kernel's
+    # power-of-two head block.
+    @pytest.mark.parametrize("num_heads,num_groups", [(8, 8), (8, 2), (4, 1), (10, 10), (6, 3)])
     @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
     # seq_len > 1 is a speculative-decoding step: one token plus its drafts.
     @pytest.mark.parametrize("seq_len", [1, 4])
