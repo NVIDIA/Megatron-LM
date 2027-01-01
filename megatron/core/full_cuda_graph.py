@@ -309,6 +309,16 @@ class StaticBufferLoader:
     def __init__(self):
         self.stream = torch.cuda.Stream()
 
+    @classmethod
+    def reset(cls, stage: str) -> None:
+        """Release one graph's inputs and staging state so warmup can use new shapes."""
+        cls.static_buffers[stage].clear()
+        cls.stacked_buffers[stage].clear()
+        cls.pinned_buffers[stage].clear()
+        cls.staging_done_event[stage] = None
+        cls.consumed_event[stage] = None
+        cls.input_storages[stage] = None
+
     @staticmethod
     def unwrap_inputs(inputs):
         """Return the input dict of one microbatch (see as_input_dict)."""
@@ -898,8 +908,7 @@ class FullCudaGraphWrapper:
                 cls.cuda_graph[graph_stage] = None
             cls.result[graph_stage] = None
             cls.curr_iteration[graph_stage] = 0
-            StaticBufferLoader.consumed_event[graph_stage] = None
-            StaticBufferLoader.input_storages[graph_stage] = None
+            StaticBufferLoader.reset(graph_stage)
             get_rerun_state_machine().clear_deferred_validations(graph_stage)
         if captured:
             symmetric_wgrad_pool.reset_completed_reuse_events()
@@ -920,6 +929,7 @@ def _release_full_cuda_graphs() -> None:
     for stage in FullCudaGraphWrapper.cuda_graph:
         FullCudaGraphWrapper.result[stage] = None
         FullCudaGraphWrapper.curr_iteration[stage] = 0
+        StaticBufferLoader.reset(stage)
 
 
 register_model_parallel_teardown(TeardownStage.RELEASE_CUDA_GRAPHS, _release_full_cuda_graphs)

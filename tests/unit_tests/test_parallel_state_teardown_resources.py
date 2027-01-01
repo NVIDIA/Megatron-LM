@@ -132,12 +132,52 @@ def test_virtual_expert_teardown_resolves_finalize_at_call_time(monkeypatch):
     finalize.assert_called_once_with()
 
 
-def test_full_cuda_graph_teardown_without_graph_skips_rerun_state_machine(monkeypatch):
+@pytest.fixture
+def static_loader(monkeypatch):
+    """Seed both stages' caches and keep the loader's allocation and copy paths on CPU."""
+    for name in ("Stream", "current_stream", "stream"):
+        monkeypatch.setattr(torch.cuda, name, getattr(torch.cpu, name))
+    monkeypatch.setattr(torch.Tensor, "cuda", torch.Tensor.cpu)
+    monkeypatch.setattr(FullCudaGraphWrapper, "curr_iteration", {"training": 3, "validation": 1})
+    monkeypatch.setattr(FullCudaGraphWrapper, "result", {"training": object(), "validation": None})
+    cls = full_cuda_graph.StaticBufferLoader
+    buffers = {stage: [{"tokens": torch.zeros(2, 8)}] for stage in ("training", "validation")}
+    monkeypatch.setattr(cls, "static_buffers", buffers)
+    for name in ("stacked_buffers", "pinned_buffers"):
+        monkeypatch.setattr(cls, name, {"training": {"tokens": object()}, "validation": {}})
+    for name in ("staging_done_event", "consumed_event", "input_storages"):
+        monkeypatch.setattr(cls, name, {"training": object(), "validation": None})
+    return cls()
+
+
+@pytest.mark.parametrize("shape", [(1, 8), (2, 4)], ids=["micro_batch_size", "seq_length"])
+def test_full_cuda_graph_reset_rebuilds_only_training_inputs(monkeypatch, static_loader, shape):
+    """A new training shape must neither broadcast into old inputs nor displace validation."""
+    validation_graph = Mock()
+    graphs = {"training": Mock(), "validation": validation_graph}
+    monkeypatch.setattr(FullCudaGraphWrapper, "cuda_graph", graphs)
+    monkeypatch.setattr(full_cuda_graph, "get_rerun_state_machine", Mock())
+    monkeypatch.setattr(full_cuda_graph, "symmetric_wgrad_pool", Mock())
+    monkeypatch.setattr(torch.cuda, "synchronize", Mock())
+    validation = static_loader.static_buffers["validation"][0]["tokens"]
+
+    FullCudaGraphWrapper.reset_cuda_graph("training")
+    tokens = torch.ones(shape)
+    batch = static_loader({"tokens": tokens}, "training", 0)
+
+    torch.testing.assert_close(batch["tokens"], tokens)
+    assert graphs["validation"] is validation_graph
+    assert static_loader.static_buffers["validation"][0]["tokens"] is validation
+    full_cuda_graph._release_full_cuda_graphs()
+    assert static_loader.static_buffers == {"training": [], "validation": []}
+
+
+def test_full_cuda_graph_teardown_without_graph_skips_rerun_state_machine(
+    monkeypatch, static_loader
+):
     get_rerun_state_machine = Mock()
     monkeypatch.setattr(full_cuda_graph, "get_rerun_state_machine", get_rerun_state_machine)
     monkeypatch.setattr(FullCudaGraphWrapper, "cuda_graph", {"training": None, "validation": None})
-    monkeypatch.setattr(FullCudaGraphWrapper, "curr_iteration", {"training": 3, "validation": 1})
-    monkeypatch.setattr(FullCudaGraphWrapper, "result", {"training": object(), "validation": None})
 
     full_cuda_graph._release_full_cuda_graphs()
 
@@ -146,6 +186,12 @@ def test_full_cuda_graph_teardown_without_graph_skips_rerun_state_machine(monkey
     get_rerun_state_machine.assert_not_called()
     assert FullCudaGraphWrapper.curr_iteration == {"training": 0, "validation": 0}
     assert FullCudaGraphWrapper.result == {"training": None, "validation": None}
+    assert static_loader.static_buffers == {"training": [], "validation": []}
+    assert static_loader.stacked_buffers == {"training": {}, "validation": {}}
+    assert static_loader.pinned_buffers == {"training": {}, "validation": {}}
+    assert static_loader.staging_done_event == {"training": None, "validation": None}
+    assert static_loader.consumed_event == {"training": None, "validation": None}
+    assert static_loader.input_storages == {"training": None, "validation": None}
 
 
 def test_gtp_pools_release_before_groups(recorded_teardown, monkeypatch):
