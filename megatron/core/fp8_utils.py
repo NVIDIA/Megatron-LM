@@ -208,6 +208,18 @@ def is_grouped_mxfp8tensor(tensor: torch.Tensor) -> bool:
     return recipe is not None and hasattr(recipe, "mxfp8") and recipe.mxfp8()
 
 
+def is_grouped_blockwise_float8tensor(tensor: torch.Tensor) -> bool:
+    """Check if a TE GroupedTensor stores blockwise FP8 member tensors."""
+    if not HAVE_TE_BLOCKWISE_FP8TENSOR:
+        return False
+    recipe = _get_grouped_quantized_recipe(tensor)
+    return (
+        recipe is not None
+        and hasattr(recipe, "float8_block_scaling")
+        and recipe.float8_block_scaling()
+    )
+
+
 def get_grouped_quantized_members(
     tensor: torch.Tensor, *, create_if_missing: bool = False
 ) -> List[torch.Tensor]:

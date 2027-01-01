@@ -177,7 +177,7 @@ def test_padded_layout_rejects_quantized_params_it_cannot_publish(kind, reuse_gr
     optimizer = SimpleNamespace(param_groups=[{"params": [_param((8, 8))]}])
     module = "megatron.core.optimizer.layer_wise_optimizer"
     with (
-        mock.patch(f"{module}._param_uses_quantized_storage", return_value=kind != "bf16"),
+        mock.patch(f"{module}.uses_quantized_storage", return_value=kind != "bf16"),
         mock.patch(f"{module}.is_mxfp8tensor", return_value=kind == "mxfp8"),
         mock.patch(f"{module}.is_blockwise_float8tensor", return_value=kind == "blockwise"),
         nullcontext() if error is None else pytest.raises(ValueError, match=error),

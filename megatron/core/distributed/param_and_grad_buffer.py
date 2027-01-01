@@ -20,25 +20,12 @@ from megatron.core.rerun_state_machine import get_rerun_state_machine
 from megatron.core.utils import log_single_rank
 
 from .._rank_utils import warn_single_rank
-from ..fp4_utils import (
-    get_nvfp4_rowwise_packed_shape,
-    is_grouped_nvfp4tensor,
-    is_nvfp4tensor,
-    modify_grouped_nvfp4_rowwise_storage,
-    modify_nvfp4_rowwise_storage,
-)
-from ..fp8_utils import (
-    copy_tensors_to_quantized_params,
-    is_float8tensor,
-    is_grouped_mxfp8tensor,
-    is_grouped_tensor,
-    is_grouped_tensor_with_quantized_storage,
-    is_mxfp8tensor,
-    modify_grouped_tensor_rowwise_storage,
-    modify_underlying_storage,
-    post_all_gather_processing,
-)
 from ..optimizer.param_layout import pad_bucket_end, pad_param_start
+from ..quantization.param_gather_formats import (
+    ParamGatherFormat,
+    check_param_formats,
+    infer_param_format,
+)
 from ..utils import is_torch_min_version
 from .distributed_data_parallel_config import DistributedDataParallelConfig
 from .param_gather import (
@@ -93,17 +80,6 @@ def _shard_range(numel: int, shard_rank: int, num_shards: int) -> Tuple[int, int
     return (shard_rank * shard_size, (shard_rank + 1) * shard_size)
 
 
-def _param_uses_quantized_storage(param: torch.nn.Parameter) -> bool:
-    """Return whether the parameter owns TE quantized storage instead of plain tensor storage."""
-    # In TE2, is_float8tensor() checks QuantizedTensor, so it includes plain MXFP8Tensor.
-    # Grouped quantized params are GroupedTensor wrappers, so check their backing storage.
-    return (
-        is_float8tensor(param)
-        or is_nvfp4tensor(param)
-        or is_grouped_tensor_with_quantized_storage(param)
-    )
-
-
 class _ParamAndGradBucket:
     """
     Bucket to keep track of a subset of the model's parameters and gradients.
@@ -122,6 +98,10 @@ class _ParamAndGradBucket:
             Used to derive bucket-local offsets for param_to_index.
         params_with_extra_main_grads: List of parameters in this bucket that require a
             separate higher-precision main_grad tensor for local gradient accumulation.
+        param_formats: How each parameter is stored in param_data.
+        packed_param_index_map: Mapping from param to (start, end, bucket_id) in the global
+            param_data. Equal to param_index_map unless a format packs its parameters.
+        packed_offset: Offset of this bucket's view in the global param_data.
     """
 
     def __init__(
@@ -135,6 +115,9 @@ class _ParamAndGradBucket:
         bucket_id: int,
         param_index_map: Dict[torch.nn.Parameter, tuple],
         params_with_extra_main_grads: List[torch.nn.Parameter],
+        param_formats: Dict[torch.nn.Parameter, ParamGatherFormat],
+        packed_param_index_map: Dict[torch.nn.Parameter, tuple],
+        packed_offset: int,
     ):
         self.params_list = params
         self.params = set(params)
@@ -154,6 +137,15 @@ class _ParamAndGradBucket:
             global_start, global_end, _ = param_index_map[param]
             self.param_to_index[param] = (global_start - offset, global_end - offset)
         self.params_with_extra_main_grads = params_with_extra_main_grads
+        self.param_formats = {param: param_formats[param] for param in params}
+        # Bucket-local offsets of each param's slot in param_data.
+        self.packed_param_to_index = {}
+        for param in params:
+            global_start, global_end, _ = packed_param_index_map[param]
+            self.packed_param_to_index[param] = (
+                global_start - packed_offset,
+                global_end - packed_offset,
+            )
 
         # Layer-wise optimizer attributes for async param gather.
         self.layerwise_params_list = None
@@ -162,7 +154,12 @@ class _ParamAndGradBucket:
         # Buffers are split by storage dtype, so a bucket holds either quantized params (plain
         # MXFP8 / blockwise FP8), which the variable-size LayerWise gather moves as BF16, or
         # plain ones.
-        self.layerwise_gather_quantized = bool(params) and _param_uses_quantized_storage(params[0])
+        self.layerwise_gather_quantized = bool(params) and self.param_formats[params[0]].quantized
+
+    def param_data_view(self, param: torch.nn.Parameter) -> torch.Tensor:
+        """The 1-D slot of ``param`` in this bucket's param_data."""
+        start, end = self.packed_param_to_index[param]
+        return self.param_data[start:end]
 
     def get_shard_range(
         self, shard_rank: int, num_shards: int, buffer_type: BufferType = BufferType.GRAD
@@ -192,7 +189,7 @@ class _ParamAndGradBucket:
         local_shard_start = local_rank * local_data_view.numel()
         local_shard_end = local_shard_start + local_data_view.numel()
         for param in self.params_list:
-            if not (is_mxfp8tensor(param) or is_grouped_mxfp8tensor(param)):
+            if not self.param_formats[param].gathers_high_precision_copy:
                 continue
 
             param_start, param_end = self.param_to_index[param]
@@ -363,6 +360,10 @@ class _ParamAndGradBucketGroup:
         # or bucket.grad_data.
         self.cached_param_buffer_shard_list = [None] * len(self.buckets)
         self.cached_grad_buffer_shard_list = [None] * len(self.buckets)
+        # Built on the first _post_param_sync, which runs on the forward pre-hook's critical
+        # path with overlap_param_gather, so later calls skip the per-parameter lookups.
+        self.cached_params_and_views_by_format = None
+        self.cached_buckets_to_zero_after_unpack = None
 
     def _local_shard_view(self, idx: int, buffer_type: BufferType) -> torch.Tensor:
         """This rank's shard of bucket ``idx``'s param_data or grad_data (cached view), as given
@@ -425,63 +426,48 @@ class _ParamAndGradBucketGroup:
                 bucket.grad_data.zero_()
             return
 
-        # Inference packing may redirect plain parameters into serving buffers.
-        # Copy only after all-gather: each optimizer rank updates just a shard.
-        for bucket in self.buckets:
-            for param in bucket.params:
-                if _param_uses_quantized_storage(param) or is_grouped_tensor(param):
-                    continue
-                start, end = bucket.param_to_index[param]
-                gathered_param = bucket.param_data[start:end].view_as(param)
-                if param.data_ptr() != gathered_param.data_ptr():
-                    param.data.copy_(gathered_param)
+        if self.cached_params_and_views_by_format is None:
+            self._cache_params_and_views_by_format()
 
-        if self.ddp_config.reuse_grad_buf_for_mxfp8_param_ag:
-            persistent_quantized_params = []
-            for bucket in self.buckets:
-                if not bucket.uses_mxfp8_grad_buf_ag:
-                    # Persistent param_data (NVFP4 or high precision): the all-gather wrote in
-                    # place, so only the regular post-processing is needed.
-                    persistent_quantized_params.extend(
-                        param for param in bucket.params if _param_uses_quantized_storage(param)
-                    )
-                    continue
-                has_non_quantized_weight = False
-                quantized_params = []
-                param_slices = []
-                flat_param_data = bucket.param_data.view(-1)
-                for param in bucket.params:
-                    # Non-quantized weights are already mapped to param.data. Skip
-                    # mixed buckets because zeroing bucket.param_data would also
-                    # clear those model weights.
-                    if not _param_uses_quantized_storage(param):
-                        has_non_quantized_weight = True
-                        break
-                    param_start, param_end = bucket.param_to_index[param]
-                    quantized_params.append(param)
-                    param_slices.append(flat_param_data[param_start:param_end])
-                # Cast the bucket in one call: these casts are small, so the per-param cost of
-                # issuing them is worth avoiding.
-                copy_tensors_to_quantized_params(quantized_params, param_slices)
-                if has_non_quantized_weight:
-                    continue
-                # All-gathered params are not needed after being copied to param.data.
-                # Zero out the param buffer (shared with grad buffer) for gradient accumulation.
-                # We cannot zero out the entire grad buffer because one grad buffer may
-                # correspond to multiple param buffers. If we zero out the entire grad buffer,
-                # it would clear the data of those param buffers that have not yet completed AG.
-                bucket.param_data.zero_()
-            if persistent_quantized_params:
-                post_all_gather_processing(persistent_quantized_params)
-            return
+        # Unpack the parameters of each format together, across this group's buckets.
+        for param_format, params, views in self.cached_params_and_views_by_format:
+            param_format.unpack(params, views)
 
-        quantized_params = []
+        for bucket in self.cached_buckets_to_zero_after_unpack:
+            # The gathered copies are not needed after unpack. Zero this bucket's
+            # param_data, which shares memory with grad_data, for gradient accumulation.
+            # We cannot zero out the entire grad buffer because one grad buffer may
+            # correspond to multiple param buffers. If we zero out the entire grad buffer,
+            # it would clear the data of those param buffers that have not yet completed AG.
+            bucket.param_data.zero_()
+
+    def _cache_params_and_views_by_format(self):
+        """Group this bucket group's parameters and param_data views by format.
+
+        The views stay valid for the whole run: param_data is never reassigned, and offloading
+        resizes its storage in place.
+        """
+        params_and_views_by_format = {}
         for bucket in self.buckets:
-            for param in bucket.params:
-                if _param_uses_quantized_storage(param):
-                    quantized_params.append(param)
-        if len(quantized_params) > 0:
-            post_all_gather_processing(quantized_params)
+            for param in bucket.params_list:
+                params, views = params_and_views_by_format.setdefault(
+                    bucket.param_formats[param], ([], [])
+                )
+                params.append(param)
+                views.append(bucket.param_data_view(param))
+        self.cached_params_and_views_by_format = [
+            (param_format, params, views)
+            for param_format, (params, views) in params_and_views_by_format.items()
+        ]
+        self.cached_buckets_to_zero_after_unpack = [
+            bucket
+            for bucket in self.buckets
+            if bucket.params_list
+            and all(
+                bucket.param_formats[param].gathers_high_precision_copy
+                for param in bucket.params_list
+            )
+        ]
 
     def check_grads(self, check_for_nan_or_inf, check_for_large):
         """
@@ -938,15 +924,16 @@ def group_params_for_buffers(
     """Group parameters by buffer identity for buffer allocation.
 
     Each distinct buffer is identified by a BufferKey with these dimensions:
-    - param_dtype: storage dtype (torch.uint8 for FP8/NVFP4 parameters, else param.dtype).
+    - param_dtype: the storage dtype of the parameter in param_data, from its format
+      (torch.uint8 for quantized parameters, else param.dtype).
     - grad_dtype: gradient reduction dtype (torch.float if grad_reduce_in_fp32, else param.dtype).
     - is_expert_parallel: whether the parameter uses the expert topology (param.allreduce == False),
       which requires a separate buffer for the expert data-parallel group. This is true for experts
       when expert-parallelism > 1, expert-tensor-parallelism != tensor-parallelism, or expert-GTP
       != GTP.
     - is_managed_by_layer_wise_optimizer: whether LayerWiseDistributedOptimizer owns the param.
-    - is_nvfp4: whether the parameter is NVFP4, which keeps NVFP4 params apart from other uint8
-      (e.g. MXFP8) params.
+    - is_nvfp4: whether the parameter's format packs it into fewer param_data elements (NVFP4),
+      which keeps those params apart from other uint8 (e.g. MXFP8) params.
 
     The param_indices track each parameter's position among same-dtype params (using
     the "fake" high-precision dtype for FP8/NVFP4 params), needed for loading non-native-fp8
@@ -968,9 +955,8 @@ def group_params_for_buffers(
     for param in params:
         assert param.requires_grad
 
-        param_dtype = param.dtype
-        if _param_uses_quantized_storage(param):
-            param_dtype = torch.uint8
+        param_format = infer_param_format(param)
+        param_dtype = param_format.param_storage_dtype(param)
         grad_dtype = torch.float if grad_reduce_in_fp32 else param.dtype
         is_expert_parallel = not getattr(param, 'allreduce', True)
         is_managed_by_layer_wise_optimizer = getattr(
@@ -982,7 +968,7 @@ def group_params_for_buffers(
             grad_dtype,
             is_expert_parallel,
             is_managed_by_layer_wise_optimizer,
-            is_nvfp4=is_nvfp4tensor(param) or is_grouped_nvfp4tensor(param),
+            is_nvfp4=param_format.packed,
         )
         param_list = key_to_params.get(key, [])
         param_list.append(param)
@@ -1153,12 +1139,16 @@ class _ParamAndGradBuffer:
         self.num_optimizer_shards = param_layout.num_optimizer_shards
         per_bucket_numel_unpadded = param_layout.per_bucket_numel_unpadded
 
-        # Check if this buffer contains NVFP4 params.
-        #
-        # NVFP4 uses a dual-buffer layout: the param buffer stores packed bytes (half the
-        # logical numel) while the grad buffer uses the full numel. This is because NVFP4
-        # packs two FP4 values into a single uint8 byte for storage/communication, but
-        # gradients are computed and reduced in BF16 at full element count.
+        # How each parameter is stored in param_data.
+        self.param_formats = {param: infer_param_format(param, ddp_config) for param in self.params}
+        check_param_formats(
+            params_with_names, [self.param_formats[param] for param in self.params], ddp_config
+        )
+
+        # A format may store a parameter in fewer param_data elements than its gradient takes in
+        # grad_data. NVFP4, for example, packs two FP4 values into a single uint8 byte for
+        # storage/communication, but gradients are computed and reduced in BF16 at full element
+        # count:
         #
         #   Logical view:  [v0, v1, v2, v3, ...]   numel = N
         #
@@ -1167,36 +1157,35 @@ class _ParamAndGradBuffer:
         #
         #   Grad buffer:  [g0, g1, g2, g3, ...]   numel = N
         #
-        # We therefore maintain two index maps:
-        #   - param_index_map:              offsets using full numel (from pre-computed layout).
-        #   - nvfp4_packed_param_index_map: offsets into the packed param buffer (numel // 2).
-        #
-        # The packed index map is derived from param_index_map by iterating through
-        # the already-computed layout and halving numel for NVFP4 tensors.
-        #
-        self.has_nvfp4_params = any(
-            is_nvfp4tensor(p) or is_grouped_nvfp4tensor(p) for p in self.params
+        # Such buffers keep two index maps:
+        #   - param_index_map:        offsets using full numel (from pre-computed layout).
+        #   - packed_param_index_map: offsets into param_data, derived from param_index_map by
+        #                             iterating through the already-computed layout with each
+        #                             format's param_data size.
+        # Without packed params, the packed_* names point at the primary layout.
+        self.has_packed_params = any(
+            param_format.packed for param_format in self.param_formats.values()
         )
-        self.nvfp4_packed_param_index_map = None
-        self.nvfp4_packed_bucket_indices = None
-        if self.has_nvfp4_params:
-            self._compute_nvfp4_packed_layout(params_with_names)
+        if self.has_packed_params:
+            self._compute_packed_layout(params_with_names)
+        else:
+            self.packed_param_index_map = self.param_index_map
+            self.packed_bucket_indices = self.bucket_indices
 
         # Next, create underlying storage for buffer (with numel elements that includes
         # padding as necessary).
         self.numel = self.bucket_indices[-1][1]
         self.numel_unpadded = sum(per_bucket_numel_unpadded)
-        if self.has_nvfp4_params:
-            self.nvfp4_packed_numel = self.nvfp4_packed_bucket_indices[-1][1]
-            # nvfp4_packed_numel_unpadded is already set by _compute_nvfp4_packed_layout.
+        self.packed_numel = self.packed_bucket_indices[-1][1]
+        if not self.has_packed_params:
+            self.packed_numel_unpadded = self.numel_unpadded
+        # packed_numel_unpadded is otherwise set by _compute_packed_layout.
 
         assert self.numel_unpadded <= self.numel
-        if self.has_nvfp4_params:
-            assert self.nvfp4_packed_numel_unpadded <= self.nvfp4_packed_numel
+        assert self.packed_numel_unpadded <= self.packed_numel
         if self.num_optimizer_shards is not None:
             assert self.numel % self.data_parallel_world_size == 0
-            if self.has_nvfp4_params:
-                assert self.nvfp4_packed_numel % self.data_parallel_world_size == 0
+            assert self.packed_numel % self.data_parallel_world_size == 0
         else:
             assert self.numel == self.numel_unpadded
 
@@ -1206,49 +1195,13 @@ class _ParamAndGradBuffer:
         self.nccl_mem_pool: Optional["torch.cuda.MemPool"] = None
         self.param_nccl_mem_pool: Optional["torch.cuda.MemPool"] = None
         self.nccl_grad_pool_is_separate: bool = self.nccl_ub and self.ddp_config.grad_buffer_offload
-        has_mxfp8_params = any(is_mxfp8tensor(p) or is_grouped_mxfp8tensor(p) for p in self.params)
-        if self.ddp_config.fp4_param_gather:
-            other_quantized = [
-                name
-                for param, name in params_with_names
-                if _param_uses_quantized_storage(param)
-                and not (
-                    is_nvfp4tensor(param)
-                    or is_grouped_nvfp4tensor(param)
-                    or is_mxfp8tensor(param)
-                    or is_grouped_mxfp8tensor(param)
-                )
-            ]
-            if other_quantized:
-                # The FP4 optimizer path re-quantizes NVFP4 params from their main params and
-                # stages MXFP8 params through the grad buffer; a param in another quantized
-                # format (e.g. tensorwise FP8 from a quant_recipe entry) would get its FP32
-                # main param copied straight into its uint8 storage.
-                raise ValueError(
-                    "With fp4_param_gather, quantized params must be NVFP4 or MXFP8; found other "
-                    f"quantized params: {other_quantized[:4]}. Use fp8_quantization_recipe mxfp8 "
-                    "for quant_recipe entries that set fp8_param in an FP4 model."
-                )
-        if (
-            self.ddp_config.fp4_param_gather
-            and has_mxfp8_params
-            and not self.ddp_config.reuse_grad_buf_for_mxfp8_param_ag
-        ):
-            # The FP4 optimizer path re-quantizes only the NVFP4 params from their main params,
-            # so MXFP8 params would never receive their updated values.
-            raise ValueError(
-                "MXFP8 params in an FP4 model (a quant_recipe entry with fp8_quantization_recipe "
-                "mxfp8 and fp8_param) with fp4_param_gather require "
-                "reuse_grad_buf_for_mxfp8_param_ag."
-            )
-        uses_shared_param_grad_buffer = self.num_optimizer_shards is not None and has_mxfp8_params
-        # Whether the param all-gather of this buffer reuses grad_data. In an FP4 model with MXFP8
-        # non-expert params (fp4_param_gather), only the buffers holding MXFP8 params do; NVFP4
-        # and high-precision buffers keep their persistent param_data.
-        self.uses_mxfp8_grad_buf_ag = self.ddp_config.reuse_grad_buf_for_mxfp8_param_ag and (
-            not self.ddp_config.fp4_param_gather or has_mxfp8_params
+        shares_grad_memory = any(
+            param_format.shares_grad_memory for param_format in self.param_formats.values()
         )
-        if self.uses_mxfp8_grad_buf_ag and self.has_nvfp4_params:
+        uses_shared_param_grad_buffer = self.num_optimizer_shards is not None and shares_grad_memory
+        if self.has_packed_params and any(
+            param_format.gathers_high_precision_copy for param_format in self.param_formats.values()
+        ):
             raise ValueError(
                 "A buffer cannot hold both MXFP8 and NVFP4 params with "
                 "reuse_grad_buf_for_mxfp8_param_ag."
@@ -1309,9 +1262,8 @@ class _ParamAndGradBuffer:
         else:
 
             def allocate_param_buffer() -> None:
-                numel = self.nvfp4_packed_numel if self.has_nvfp4_params else self.numel
                 self.param_data = torch.zeros(
-                    numel,
+                    self.packed_numel,
                     dtype=self.param_dtype,
                     device=torch.cuda.current_device(),
                     requires_grad=False,
@@ -1380,20 +1332,15 @@ class _ParamAndGradBuffer:
                 A new _ParamAndGradBucket instance.
             """
             bucket_start_index, bucket_end_index = self.bucket_indices[bucket_id]
-            if self.has_nvfp4_params:
-                nvfp4_packed_start_index, nvfp4_packed_end_index = self.nvfp4_packed_bucket_indices[
-                    bucket_id
-                ]
-            else:
-                nvfp4_packed_start_index, nvfp4_packed_end_index = None, None
+            packed_start_index, packed_end_index = self.packed_bucket_indices[bucket_id]
             return self._new_bucket(
                 bucket_params=bucket_params,
                 start_index=bucket_start_index,
                 end_index=bucket_end_index,
                 numel_unpadded=per_bucket_numel_unpadded[bucket_id],
                 bucket_id=bucket_id,
-                nvfp4_packed_start_index=nvfp4_packed_start_index,
-                nvfp4_packed_end_index=nvfp4_packed_end_index,
+                packed_start_index=packed_start_index,
+                packed_end_index=packed_end_index,
                 bucket_params_with_extra_main_grads=bucket_params_with_extra_main_grads,
             )
 
@@ -1403,132 +1350,23 @@ class _ParamAndGradBuffer:
         for param, param_name in params_with_names[::-1]:
             # Get parameter indices computed in previous loop.
             param_start_index, param_end_index, bucket_id = self.param_index_map[param]
-            nvfp4_packed_param_start_index = None
-            if self.has_nvfp4_params:
-                nvfp4_packed_param_start_index, _, _ = self.nvfp4_packed_param_index_map[param]
-            # This branch remaps the parameter storage into persistent DDP param_data buffer.
-            #
-            # Enter when:
-            # - `reuse_grad_buf_for_mxfp8_param_ag` is off: param AG has a persistent
-            #   param_data buffer instead of sharing storage with grad_data,
-            #   so every parameter must be backed by param_data.
-            # - param is not quantized: BF16/FP16/plain params still need persistent
-            #   param_data even when quantized params use grad_data as temporary AG storage.
-            #
-            # Skip only when both are true: AG reuses grad_data and the param is quantized.
-            # In that case AG writes into grad_data, then _post_param_sync copies the
-            # gathered values back into TE quantized storage.
-            #
-            # Remap cases below:
-            #   non-grouped TE NVFP4 tensor   -> remap packed rowwise bytes
-            #   non-grouped TE quantized      -> remap TE quantized storage
-            #   regular torch.Tensor param    -> replace param.data with param_data view
-            #   TE GroupedTensor + NVFP4      -> remap packed rowwise bytes
-            #   TE GroupedTensor + MXFP8      -> unsupported here; require grad-buffer AG reuse
-            #   TE GroupedTensor + BF16/FP16  -> remap grouped rowwise_data
-            if not self.uses_mxfp8_grad_buf_ag or not _param_uses_quantized_storage(param):
-                if self.param_data is not None:
-                    if not is_grouped_tensor(param):
-                        # Plain NVFP4: remap packed rowwise bytes only.
-                        if is_nvfp4tensor(param):
-                            packed_shape = get_nvfp4_rowwise_packed_shape(param.data.shape)
-                            rowwise_bytes_view = self._get(
-                                packed_shape,
-                                nvfp4_packed_param_start_index,
-                                buffer_type=BufferType.PARAM,
-                            )
-                            modify_nvfp4_rowwise_storage(param, rowwise_bytes_view)
-                        # In TE2, is_float8tensor() checks QuantizedTensor, including MXFP8.
-                        # NVFP4 is handled by the branch above.
-                        elif is_float8tensor(param):
-                            # NVFP4 packs two FP4 values per byte, so param_data uses
-                            # packed-byte offsets instead of logical element offsets.
-                            new_param_data = self._get(
-                                param.data.shape,
-                                (
-                                    nvfp4_packed_param_start_index
-                                    if self.has_nvfp4_params
-                                    else param_start_index
-                                ),
-                                buffer_type=BufferType.PARAM,
-                            )
-                            modify_underlying_storage(param, new_param_data)
-                        # Plain torch param: replace param.data with DDP buffer view.
-                        else:
-                            # NVFP4 packs two FP4 values per byte, so param_data uses
-                            # packed-byte offsets instead of logical element offsets.
-                            new_param_data = self._get(
-                                param.data.shape,
-                                (
-                                    nvfp4_packed_param_start_index
-                                    if self.has_nvfp4_params
-                                    else param_start_index
-                                ),
-                                buffer_type=BufferType.PARAM,
-                            )
-                            old_param_data = param.data
-                            param.data = new_param_data
-                            assert old_param_data._base is None
-                            # Copy tensor values (from initialization or checkpoint).
-                            param.data.detach().copy_(old_param_data)
-                            del old_param_data
-                    else:
-                        # GroupedTensor: preserve wrapper/metadata; remap backing storage only.
-                        # Grouped NVFP4: only rowwise bytes live in DDP param_data.
-                        if is_grouped_nvfp4tensor(param):
-                            packed_shape = get_nvfp4_rowwise_packed_shape(param.data.shape)
-                            rowwise_bytes_view = self._get(
-                                packed_shape,
-                                nvfp4_packed_param_start_index,
-                                buffer_type=BufferType.PARAM,
-                            )
-                            modify_grouped_nvfp4_rowwise_storage(param, rowwise_bytes_view)
-                            rowwise_data = getattr(param, "rowwise_data", None)
-                            if (
-                                rowwise_data is None
-                                or rowwise_data.data_ptr() != rowwise_bytes_view.view(-1).data_ptr()
-                            ):
-                                raise RuntimeError(
-                                    "Failed to remap grouped NVFP4 rowwise storage into DDP "
-                                    "param_data."
-                                )
-                        # Grouped MXFP8: do not remap grouped quantized storage into param_data.
-                        # Use grad-buffer AG reuse and copy gathered values back after AG.
-                        elif is_grouped_mxfp8tensor(param):
-                            raise RuntimeError(
-                                "Single grouped MXFP8 params require "
-                                "reuse_grad_buf_for_mxfp8_param_ag=True."
-                            )
-                        elif is_grouped_tensor_with_quantized_storage(param):
-                            raise RuntimeError(
-                                "Unsupported single grouped quantized parameter recipe."
-                            )
-                        # Grouped BF16/FP16: remap full rowwise_data.
-                        else:
-                            # NVFP4 packs two FP4 values per byte, so param_data uses
-                            # packed-byte offsets instead of logical element offsets.
-                            new_param_data = self._get(
-                                param.data.shape,
-                                (
-                                    nvfp4_packed_param_start_index
-                                    if self.has_nvfp4_params
-                                    else param_start_index
-                                ),
-                                buffer_type=BufferType.PARAM,
-                            )
-                            modify_grouped_tensor_rowwise_storage(param, new_param_data)
-                            rowwise_data = getattr(param, "rowwise_data", None)
-                            if (
-                                rowwise_data is None
-                                or rowwise_data.data_ptr() != new_param_data.view(-1).data_ptr()
-                            ):
-                                raise RuntimeError(
-                                    "Failed to remap high-precision TE GroupedTensor parameter "
-                                    "storage into DDP param_data."
-                                )
-                    # Hook to register the symmetric pool backing this param's data.
-                    if getattr(param, "needs_nccl_mem", False):
-                        param.register_ub_pool(self.param_nccl_mem_pool or self.nccl_mem_pool)
+            param_format = self.param_formats[param]
+            # Back the parameter with its slot in param_data. Skip parameters whose param_data
+            # holds a high-precision copy: the all-gather writes that copy into grad_data, and
+            # _post_param_sync quantizes it into the parameter's own storage.
+            if self.param_data is not None and not param_format.gathers_high_precision_copy:
+                packed_start_index, _, _ = self.packed_param_index_map[param]
+                param_format.attach(
+                    param,
+                    self._get(
+                        param_format.param_storage_shape(param),
+                        packed_start_index,
+                        buffer_type=BufferType.PARAM,
+                    ),
+                )
+                # Hook to register the symmetric pool backing this param's data.
+                if getattr(param, "needs_nccl_mem", False):
+                    param.register_ub_pool(self.param_nccl_mem_pool or self.nccl_mem_pool)
 
             # Grad buffer always uses full-numel offsets from param_index_map.
             param.main_grad = self._get(
@@ -1592,22 +1430,22 @@ class _ParamAndGradBuffer:
                     log_strs.append(f"\t{param_to_name[param]} ({param.main_grad.dtype=})")
             logger.info("\n".join(log_strs))
 
-    def _compute_nvfp4_packed_layout(self, params_with_names):
-        """Derive packed NVFP4 index map and bucket indices from the primary layout.
+    def _compute_packed_layout(self, params_with_names):
+        """Derive the param_data index map and bucket indices from the primary layout.
 
         The primary layout (self.param_index_map, self.bucket_indices) uses full numel
-        for all params. NVFP4 tensors pack two FP4 values into one byte, so the param
-        buffer needs a separate "packed" index map where NVFP4 params occupy half the
-        space. Non-NVFP4 params keep their full numel in the packed space.
+        for all params. A packed format stores its parameter in fewer elements, e.g., NVFP4
+        packs two FP4 values into one byte, so param_data needs a separate index map where
+        each param occupies the numel of its slot in param_data.
 
         The same padding rules used by the primary layout are applied here:
         - 64-element alignment at the start of each param.
         - Bucket-end padding for DP-divisibility (when using distributed optimizer).
 
         Sets:
-            self.nvfp4_packed_param_index_map: param -> (start, end, bucket_id)
-            self.nvfp4_packed_bucket_indices: list of (start, end) per bucket
-            self.nvfp4_packed_numel_unpadded: total unpadded elements across all buckets
+            self.packed_param_index_map: param -> (start, end, bucket_id)
+            self.packed_bucket_indices: list of (start, end) per bucket
+            self.packed_numel_unpadded: total unpadded elements across all buckets
         """
 
         def _pad_start_of_param(param_start_index: int) -> int:
@@ -1624,9 +1462,9 @@ class _ParamAndGradBuffer:
                 )
             return bucket_end_index
 
-        self.nvfp4_packed_param_index_map = {}
-        self.nvfp4_packed_bucket_indices = []
-        nvfp4_packed_per_bucket_numel_unpadded = []
+        self.packed_param_index_map = {}
+        self.packed_bucket_indices = []
+        packed_per_bucket_numel_unpadded = []
 
         packed_param_start = 0
         packed_bucket_start = 0
@@ -1634,50 +1472,37 @@ class _ParamAndGradBuffer:
 
         for param, _ in params_with_names[::-1]:
             _, _, bucket_id = self.param_index_map[param]
-            param_numel = param.data.nelement()
 
             packed_param_start = _pad_start_of_param(packed_param_start)
 
             # Finalize previous bucket if we've moved to a new one.
             if bucket_id != cur_bucket_id:
                 # Record unpadded numel, then pad the bucket end.
-                nvfp4_packed_per_bucket_numel_unpadded.append(
-                    packed_param_start - packed_bucket_start
-                )
+                packed_per_bucket_numel_unpadded.append(packed_param_start - packed_bucket_start)
                 packed_bucket_end = _pad_end_of_bucket(packed_param_start)
-                self.nvfp4_packed_bucket_indices.append((packed_bucket_start, packed_bucket_end))
+                self.packed_bucket_indices.append((packed_bucket_start, packed_bucket_end))
                 packed_bucket_start = packed_bucket_end
                 packed_param_start = packed_bucket_start
                 cur_bucket_id = bucket_id
 
-            # NVFP4 tensors use half the numel in the packed param buffer.
-            if is_nvfp4tensor(param) or is_grouped_nvfp4tensor(param):
-                assert (
-                    param_numel % 2 == 0
-                ), f"NVFP4 requires even numel for packing, got {param_numel}"
-                packed_numel = param_numel // 2
-            else:
-                packed_numel = param_numel
+            # E.g., NVFP4 tensors use half the numel in param_data.
+            packed_numel = self.param_formats[param].param_storage_numel(param)
 
             packed_param_end = packed_param_start + packed_numel
-            self.nvfp4_packed_param_index_map[param] = (
-                packed_param_start,
-                packed_param_end,
-                bucket_id,
-            )
+            self.packed_param_index_map[param] = (packed_param_start, packed_param_end, bucket_id)
             packed_param_start = packed_param_end
 
         # Finalize last bucket.
         if packed_param_start > packed_bucket_start:
-            nvfp4_packed_per_bucket_numel_unpadded.append(packed_param_start - packed_bucket_start)
+            packed_per_bucket_numel_unpadded.append(packed_param_start - packed_bucket_start)
             packed_bucket_end = _pad_end_of_bucket(packed_param_start)
-            self.nvfp4_packed_bucket_indices.append((packed_bucket_start, packed_bucket_end))
+            self.packed_bucket_indices.append((packed_bucket_start, packed_bucket_end))
 
-        assert len(self.nvfp4_packed_bucket_indices) == len(self.bucket_indices), (
-            f"Packed bucket count ({len(self.nvfp4_packed_bucket_indices)}) != "
+        assert len(self.packed_bucket_indices) == len(self.bucket_indices), (
+            f"Packed bucket count ({len(self.packed_bucket_indices)}) != "
             f"primary bucket count ({len(self.bucket_indices)})"
         )
-        self.nvfp4_packed_numel_unpadded = sum(nvfp4_packed_per_bucket_numel_unpadded)
+        self.packed_numel_unpadded = sum(packed_per_bucket_numel_unpadded)
 
     def scale_gradients(self, scaling_factor: torch.Tensor) -> None:
         """Scale the gradient data by `scaling_factor`."""
@@ -1759,8 +1584,7 @@ class _ParamAndGradBuffer:
         """
         end_index = start_index + shape.numel()
         if buffer_type == BufferType.PARAM:
-            numel = self.nvfp4_packed_numel if self.has_nvfp4_params else self.numel
-            assert end_index <= numel, "Requested tensor is out of param buffer range"
+            assert end_index <= self.packed_numel, "Requested tensor is out of param buffer range"
             assert self.param_data is not None
             buffer_tensor = self.param_data[start_index:end_index]
         elif buffer_type == BufferType.GRAD:
@@ -1779,15 +1603,15 @@ class _ParamAndGradBuffer:
         numel_unpadded: int,
         bucket_id: int,
         bucket_params_with_extra_main_grads: List[torch.Tensor],
-        nvfp4_packed_start_index: int = None,
-        nvfp4_packed_end_index: int = None,
+        packed_start_index: int,
+        packed_end_index: int,
     ) -> _ParamAndGradBucket:
         """
         Helper function that creates a new bucket. Also updates param->bucket mapping.
 
-        For NVFP4 buffers, nvfp4_packed_start_index and nvfp4_packed_end_index
-        are provided separately because the param buffer uses packed numel while
-        the grad buffer uses full numel.
+        packed_start_index and packed_end_index are provided separately because
+        a buffer with packed params uses packed numel in param_data while the grad buffer
+        uses full numel.
         """
 
         # Assert that indices are correctly padded (if needed), and that bucket
@@ -1797,27 +1621,17 @@ class _ParamAndGradBuffer:
             assert start_index % self.data_parallel_world_size == 0
             assert end_index % self.data_parallel_world_size == 0
         assert (start_index, end_index) == self.bucket_indices[bucket_id]
-        if nvfp4_packed_start_index is not None:
-            assert (
-                nvfp4_packed_start_index,
-                nvfp4_packed_end_index,
-            ) == self.nvfp4_packed_bucket_indices[bucket_id]
+        assert (packed_start_index, packed_end_index) == self.packed_bucket_indices[bucket_id]
 
         # Get appropriate view into global _ParamAndGradBuffer.
-        # For NVFP4, param buffer uses packed offsets; otherwise same as start/end.
+        # With packed params, param_data uses packed offsets; otherwise same as start/end.
         bucketed_param_data = None
         if self.param_data is not None:
-            if nvfp4_packed_start_index is not None:
-                assert nvfp4_packed_end_index is not None
-                bucketed_param_data = self._get(
-                    torch.Size([nvfp4_packed_end_index - nvfp4_packed_start_index]),
-                    nvfp4_packed_start_index,
-                    buffer_type=BufferType.PARAM,
-                )
-            else:
-                bucketed_param_data = self._get(
-                    torch.Size([end_index - start_index]), start_index, buffer_type=BufferType.PARAM
-                )
+            bucketed_param_data = self._get(
+                torch.Size([packed_end_index - packed_start_index]),
+                packed_start_index,
+                buffer_type=BufferType.PARAM,
+            )
         # Grad buffer always uses full-numel offsets.
         bucketed_grad_data = self._get(
             torch.Size([end_index - start_index]), start_index, buffer_type=BufferType.GRAD
@@ -1832,8 +1646,10 @@ class _ParamAndGradBuffer:
             bucket_id=bucket_id,
             param_index_map=self.param_index_map,
             params_with_extra_main_grads=bucket_params_with_extra_main_grads,
+            param_formats=self.param_formats,
+            packed_param_index_map=self.packed_param_index_map,
+            packed_offset=packed_start_index,
         )
-        bucket.uses_mxfp8_grad_buf_ag = self.uses_mxfp8_grad_buf_ag
         for bucket_param in bucket_params:
             assert bucket_param not in self.param_to_bucket
             self.param_to_bucket[bucket_param] = bucket
