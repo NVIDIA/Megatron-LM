@@ -1626,6 +1626,7 @@ def drain_embedding_wgrad_compute(
     # since we are pipelining the AllGather and GEMM,one buffer all gathers
     # the input while the other buffer reads from it for the GEMM. We use i
     # and (i+1) for indexing to enable this double buffering.
+    drain_idx = 0
     for i in range(len(embedding_activation_buffer)):
         input = embedding_activation_buffer.pop(0)
         if config.sequence_parallel:
