@@ -31,7 +31,7 @@ from megatron.bridge.models.qwen.qwen4_exp.modeling.gated_residual_math import (
 from megatron.bridge.models.qwen.qwen4_exp.modeling.norms import grouped_rmsnorm
 from megatron.core.transformer.module import MegatronModule
 from megatron.core.transformer.transformer_config import TransformerConfig
-from megatron.core.utils import nvtx_decorator
+from megatron.core.utils import make_viewless_tensor, nvtx_decorator
 
 
 def gated_residual_group_rmsnorm(x: Tensor, weight: Tensor, n: int, eps: float) -> Tensor:
@@ -174,7 +174,8 @@ class GatedResidualHyperConnection(MegatronModule):
         if bias is not None:
             out = out + bias
         update = inject.unsqueeze(-1) * out.unsqueeze(2)  # [s, b, n, C]
-        return (residual.view(s, b, n, -1) + update).view(s, b, nC).to(residual.dtype)
+        injected = (residual.view(s, b, n, -1) + update).view(s, b, nC).to(residual.dtype)
+        return make_viewless_tensor(injected, requires_grad=injected.requires_grad, keep_graph=True)
 
     @nvtx_decorator(message="GatedResidual::fused_h_res_h_post_bda")
     def fused_h_res_h_post_bda(

@@ -49,6 +49,9 @@ class Qwen4ExpTransformerConfig(TransformerConfig):
     qsa_indexer_budget: int | None = None
     qsa_indexer_compress_ratio: int | None = None
     qsa_force_sparse: bool = False
+    qsa_sparse_backend: str | None = None
+    qsa_triton_bwd_mode: str = "csr"
+    qsa_indexer_use_radix: bool = True
     ple_layer_ids: list[int] | None = None
     ple_embed_dim: int | None = None
     ple_conv_kernel_size: int = 4
@@ -111,14 +114,19 @@ class Qwen4ExpModelConfig(ModelConfigOverrideMixin, HybridModelConfig, ModelConf
             raise ValueError(
                 "Disable Core mHC expansion/contraction for the local Qwen4-Exp model."
             )
-        if self.pipeline_model_parallel_size != 1 or self.context_parallel_size != 1:
-            raise NotImplementedError("Qwen4-Exp currently requires PP=CP=1.")
+        if self.pipeline_model_parallel_size != 1:
+            raise NotImplementedError("Qwen4-Exp currently requires PP=1.")
+        if self.context_parallel_size > 1 and (
+            self.global_cp_layout != "zigzag" or self.attention_cp_layout != "zigzag"
+        ):
+            raise NotImplementedError(
+                "Qwen4-Exp context parallelism currently requires global_cp_layout='zigzag' "
+                "and attention_cp_layout='zigzag'."
+            )
         if self.virtual_pipeline_model_parallel_size is not None:
             raise NotImplementedError("Qwen4-Exp virtual pipeline stages are not supported.")
-        if self.cuda_graph_impl != "none" or self.recompute_granularity is not None:
-            raise NotImplementedError(
-                "Qwen4-Exp CUDA graphs and activation recomputation are not supported yet."
-            )
+        if self.cuda_graph_impl != "none":
+            raise NotImplementedError("Qwen4-Exp CUDA graphs are not supported yet.")
         if self.vision_recompute_granularity is not None:
             raise NotImplementedError("Qwen4-Exp vision recomputation is not supported yet.")
         if self.mhc_recompute_layer_num is not None:
@@ -164,6 +172,21 @@ class Qwen4ExpModelConfig(ModelConfigOverrideMixin, HybridModelConfig, ModelConf
                 raise ValueError("QSA budget must be divisible by its compression ratio.")
             if int(self.kv_channels * self.rotary_percent) > self.qsa_indexer_head_dim:
                 raise ValueError("The attention RoPE width must fit in the QSA indexer head.")
+        if self.qsa_sparse_backend not in (None, "flex", "triton", "dense_masked"):
+            raise ValueError(
+                "qsa_sparse_backend must be None, 'flex', 'triton', or 'dense_masked'."
+            )
+        if (
+            self.qsa_sparse_backend == "triton"
+            and self.qsa_indexer_compress_ratio is not None
+            and (self.qsa_indexer_compress_ratio & (self.qsa_indexer_compress_ratio - 1)) != 0
+        ):
+            raise ValueError(
+                "qsa_sparse_backend='triton' requires a power-of-2 qsa_indexer_compress_ratio, "
+                f"got {self.qsa_indexer_compress_ratio}."
+            )
+        if self.qsa_triton_bwd_mode not in ("csr", "atomic"):
+            raise ValueError("qsa_triton_bwd_mode must be 'csr' or 'atomic'.")
         if self.ple_layer_ids:
             if len(set(self.ple_layer_ids)) != len(self.ple_layer_ids):
                 raise ValueError(

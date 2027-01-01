@@ -17,7 +17,7 @@ import math
 import pytest
 import torch
 
-from megatron.bridge.models.qwen.qwen4_exp.modeling import norms, qsa
+from megatron.bridge.models.qwen.qwen4_exp.modeling import cp_utils, norms, qsa, qsa_kernels
 from megatron.bridge.models.qwen.qwen4_exp.modeling.qsa_selection import select_document_blocks
 from megatron.core.packed_seq_params import PackedSeqParams
 from tests.unit_tests.determinism.kernels.harness import (
@@ -185,3 +185,166 @@ def test_qsa_sparse_attention_replay(packed):
         what=f"QSA compiled FlexAttention packed={packed}",
     )
     assert set(grads) == {"in.query", "in.key", "in.value"}
+
+
+@pytest.mark.skipif(not qsa_kernels.HAVE_TRITON, reason="needs Triton")
+@pytest.mark.parametrize("packed", [False, True], ids=("batched", "packed"))
+def test_qsa_compact_selection_replay(packed):
+    """Triton BF16 indexer scorer and Radix Top-K compact block selection."""
+    seeded()
+    batch, seq, params = _layout(packed)
+    keys = torch.randn(batch * seq, INDEXER_DIM, device="cuda", dtype=torch.bfloat16)
+    queries = torch.randn(
+        batch * seq, INDEXER_HEADS, INDEXER_DIM, device="cuda", dtype=torch.bfloat16
+    )
+
+    def _pool_and_select_compact(k: torch.Tensor, q: torch.Tensor):
+        indexer = qsa.QSAIndexer.__new__(qsa.QSAIndexer)
+        torch.nn.Module.__init__(indexer)
+        indexer.compress_ratio = RATIO
+        indexer.block_topk = BUDGET // RATIO
+        doc_ids, positions, max_doc_len = qsa._sequence_layout(batch, seq, params, k.device)
+        doc_ids_f, positions_f = doc_ids.reshape(-1), positions.reshape(-1)
+        pooled, _, block_valid = indexer._pool_keys(
+            k, doc_ids_f, positions_f, max_doc_len, num_docs=None if packed else batch
+        )
+        compact, all_selected = qsa_kernels.select_document_blocks_compact(
+            q,
+            pooled,
+            block_valid,
+            doc_ids_f,
+            positions_f,
+            compress_ratio=RATIO,
+            block_topk=BUDGET // RATIO,
+            unpacked_sequence_length=None if packed else seq,
+            use_radix=True,
+        )
+        assert not all_selected
+        return compact.selected_blocks, compact.n_valid_blks
+
+    with _deterministic_mode():
+        outputs, _ = assert_replays_bit_exact(
+            _pool_and_select_compact,
+            {"k": keys, "q": queries},
+            backward=False,
+            contention=True,
+            what=f"QSA Triton compact selection packed={packed}",
+        )
+    assert set(outputs) == {"out[0]", "out[1]"}
+    assert int(outputs["out[1]"].max().item()) > 0
+
+
+@pytest.mark.skipif(not qsa_kernels.HAVE_TRITON, reason="needs Triton")
+@pytest.mark.parametrize("packed", [False, True], ids=("batched", "packed"))
+def test_qsa_triton_sparse_attention_replay(packed):
+    """Triton GQAK output and query, key and value gradients under deterministic mode."""
+    seeded()
+    batch, seq, params = _layout(packed)
+    keys = torch.randn(batch * seq, INDEXER_DIM, device="cuda", dtype=torch.bfloat16)
+    queries = torch.randn(
+        batch * seq, INDEXER_HEADS, INDEXER_DIM, device="cuda", dtype=torch.bfloat16
+    )
+    indexer = qsa.QSAIndexer.__new__(qsa.QSAIndexer)
+    torch.nn.Module.__init__(indexer)
+    indexer.compress_ratio = RATIO
+    indexer.block_topk = BUDGET // RATIO
+    doc_ids, positions, max_doc_len = qsa._sequence_layout(batch, seq, params, keys.device)
+    pooled, _, block_valid = indexer._pool_keys(
+        keys,
+        doc_ids.reshape(-1),
+        positions.reshape(-1),
+        max_doc_len,
+        num_docs=None if packed else batch,
+    )
+    compact, all_selected = qsa_kernels.select_document_blocks_compact(
+        queries,
+        pooled,
+        block_valid,
+        doc_ids.reshape(-1),
+        positions.reshape(-1),
+        compress_ratio=RATIO,
+        block_topk=BUDGET // RATIO,
+        unpacked_sequence_length=None if packed else seq,
+        use_radix=True,
+    )
+    assert not all_selected
+    selection = qsa.QSASelection(
+        doc_ids=doc_ids,
+        positions=positions,
+        selected_bits=torch.empty(0, dtype=torch.uint8, device="cuda"),
+        bits_per_row=0,
+        bits_per_row_t=torch.tensor(0, device="cuda", dtype=torch.int64),
+        compress_ratio=RATIO,
+        all_selected=all_selected,
+        compact=compact,
+    )
+
+    core = qsa.QSACoreAttention.__new__(qsa.QSACoreAttention)
+    torch.nn.Module.__init__(core)
+    core.config = type("Config", (), {"qsa_force_sparse": True, "qsa_triton_bwd_mode": "csr"})()
+    core.softmax_scale = 1.0 / math.sqrt(HEAD_DIM)
+    core.sparse_backend = "triton"
+    core.triton_bwd_mode = "csr"
+    core.set_selection(selection)
+    shape = (seq, HEADS, HEAD_DIM) if packed else (seq, batch, HEADS, HEAD_DIM)
+    kv_shape = shape[:-2] + (KV_HEADS, HEAD_DIM)
+    inputs = {
+        "query": torch.randn(shape, device="cuda", dtype=torch.bfloat16).requires_grad_(),
+        "key": torch.randn(kv_shape, device="cuda", dtype=torch.bfloat16).requires_grad_(),
+        "value": torch.randn(kv_shape, device="cuda", dtype=torch.bfloat16).requires_grad_(),
+    }
+    out_shape = (seq, HEADS * HEAD_DIM) if packed else (seq, batch, HEADS * HEAD_DIM)
+
+    def attention(query, key, value):
+        return core(query, key, value, None, packed_seq_params=params)
+
+    with _deterministic_mode():
+        _, grads = assert_replays_bit_exact(
+            attention,
+            inputs,
+            grad_outputs={"out": torch.randn(out_shape, device="cuda", dtype=torch.bfloat16)},
+            contention=True,
+            what=f"QSA Triton GQAK attention packed={packed}",
+        )
+    assert set(grads) == {"in.query", "in.key", "in.value"}
+
+
+@pytest.mark.skipif(not cp_utils.HAVE_TRITON, reason="needs Triton")
+def test_ple_halo_conv_replay():
+    """Triton PLE causal dilated conv forward and zero-atomic input/weight gradients."""
+    seeded()
+    s_out, batch, channels, kernel_size, dilation = CONTENTION_TOKENS, 1, STREAMS * HIDDEN, 4, 3
+    halo = (kernel_size - 1) * dilation
+    s_pool = s_out + halo
+    fwd_idx = torch.full((s_out, kernel_size), -1, dtype=torch.int32, device="cuda")
+    bwd_idx = torch.full((s_pool, kernel_size), -1, dtype=torch.int32, device="cuda")
+    t_ar = torch.arange(s_out, dtype=torch.int32, device="cuda")
+    for tap in range(kernel_size):
+        offset = (kernel_size - 1 - tap) * dilation
+        if offset == 0:
+            fwd_idx[:, tap] = t_ar
+            bwd_idx[:s_out, tap] = t_ar
+        else:
+            src = torch.where(t_ar >= offset, t_ar - offset, s_out + (offset - 1 - t_ar))
+            fwd_idx[:, tap] = src
+            bwd_idx[src.long(), tap] = t_ar
+
+    x_pool = torch.randn(
+        s_pool, batch, channels, device="cuda", dtype=torch.bfloat16
+    ).requires_grad_()
+    weight = torch.randn(
+        channels, kernel_size, device="cuda", dtype=torch.bfloat16
+    ).requires_grad_()
+
+    _, grads = assert_replays_bit_exact(
+        lambda x_pool, weight: cp_utils.FusedPLEHaloConv.apply(
+            x_pool, weight, fwd_idx, bwd_idx, kernel_size
+        ),
+        {"x_pool": x_pool, "weight": weight},
+        grad_outputs={
+            "out": torch.randn(s_out, batch, channels, device="cuda", dtype=torch.bfloat16)
+        },
+        contention=True,
+        what="Qwen4-Exp PLE Triton halo conv",
+    )
+    assert set(grads) == {"in.x_pool", "in.weight"}
