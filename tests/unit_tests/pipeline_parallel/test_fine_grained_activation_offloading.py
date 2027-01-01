@@ -696,9 +696,15 @@ def test_identical_saved_views_preserve_detached_and_trainable_gradient_consumer
             chunk._offloaded_group_index = 1
             with torch.autograd.graph.saved_tensors_hooks(chunk.tensor_push, chunk.tensor_pop):
                 outputs = (x @ left, x.detach() @ right)
+            x_tags = {tag for tag, tensor in group._tensors.items() if tensor.is_set_to(x)}
+            assert len(x_tags) == 2
             chunk._groups_to_offload = [group]
+            chunk.d2h_stream.wait_stream(torch.cuda.current_stream())
             chunk.bulk_offload("core_attn", [])
-            assert sum(isinstance(value, tuple) for value in group._tensors.values()) == 1
+            # The two saves of x share a backup; left needs its own for the gradient of x.
+            assert sum(isinstance(value, tuple) for value in group._tensors.values()) == 2
+            ((alias, primary),) = group._aliases.items()
+            assert {alias, primary} == x_tags
             chunk.bulk_reload_group()
             torch.cuda.current_stream().wait_stream(chunk.h2d_stream)
         else:
@@ -800,7 +806,7 @@ def test_bulk_offload_group_does_not_analyze_logical_view_overlap():
     # duplicate-byte accounting is exact only when the storage is copied in full.
     group = OffloadTensorGroup("core_attn")
     group.push_tensor((1, 0), base[:512])
-    group.push_tensor((1, 1), base[:512])
+    group.push_tensor((1, 1), base[256:768])
 
     chunk = _make_warmup_chunk([group])
     chunk.bulk_offload_group(group)
