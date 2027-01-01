@@ -1082,7 +1082,9 @@ def test_alltoall_combine_postprocess_releases_router_probs():
     the rest of backward). The combined output is unchanged.
     """
     dispatcher = object.__new__(MoEAlltoAllTokenDispatcher)
-    dispatcher.config = SimpleNamespace(moe_permute_fusion=False, moe_ep_invariant_combine=False)
+    dispatcher.config = SimpleNamespace(
+        moe_permute_fusion=False, moe_ep_invariant_combine=False, moe_combine_in_fp32=False
+    )
     dispatcher.drop_and_pad = False
     dispatcher.batch_invariant_inverse_permutation_mapping = None
     dispatcher.shared_experts = None
@@ -1106,6 +1108,85 @@ def test_alltoall_combine_postprocess_releases_router_probs():
     torch.testing.assert_close(output, expected)
     assert dispatcher.probs is None
     assert probs_ref() is None, "the router probs (and their graph) are still referenced"
+
+
+def test_moe_combine_in_fp32_config_validation():
+    """Validate TransformerConfig constraints for moe_combine_in_fp32."""
+    base = dict(
+        num_layers=1,
+        hidden_size=32,
+        num_attention_heads=4,
+        num_moe_experts=4,
+        moe_router_dtype="fp32",
+        moe_token_dispatcher_type="alltoall",
+        moe_permute_fusion=False,
+        moe_combine_in_fp32=True,
+    )
+    assert TransformerConfig(**base).moe_combine_in_fp32 is True
+    for overrides, err in [
+        ({"moe_router_dtype": None}, "moe_router_dtype='fp32'"),
+        ({"moe_router_dtype": "fp64"}, "moe_router_dtype='fp32'"),
+        ({"moe_token_dispatcher_type": "allgather"}, "moe_token_dispatcher_type='alltoall'"),
+        ({"moe_token_dispatcher_type": "flex"}, "moe_token_dispatcher_type='alltoall'"),
+        ({"moe_permute_fusion": True}, "moe_permute_fusion"),
+        ({"moe_apply_probs_on_input": True}, "moe_apply_probs_on_input"),
+        ({"use_transformer_engine_op_fuser": True}, "use_transformer_engine_op_fuser"),
+        ({"moe_training_matches_inference": True}, "moe_training_matches_inference"),
+    ]:
+        with pytest.raises(ValueError, match=err):
+            TransformerConfig(**{**base, **overrides})
+
+
+def test_alltoall_combine_postprocess_moe_combine_in_fp32():
+    """combine_postprocess accumulates FP32-weighted BF16 outputs in FP32 and releases probs."""
+    dispatcher = object.__new__(MoEAlltoAllTokenDispatcher)
+    dispatcher.config = SimpleNamespace(
+        moe_permute_fusion=False, moe_ep_invariant_combine=False, moe_combine_in_fp32=True
+    )
+    dispatcher.drop_and_pad = False
+    dispatcher.batch_invariant_inverse_permutation_mapping = None
+    dispatcher.shared_experts = None
+    dispatcher.hidden_shape = torch.Size([2, 1, 4])
+    dispatcher.hidden_shape_before_permute = torch.Size([2, 4])
+    dispatcher.routing_map = torch.ones(2, 3, dtype=torch.bool)
+    dispatcher.reversed_local_input_permutation_mapping = torch.tensor([0, 1, 0, 1, 0, 1])
+
+    # In BF16, 1024.0 + 0.25 - 1024.0 collapses to 0.0; FP32 preserves the residual.
+    permuted_data = torch.tensor(
+        [
+            [1024.0, 2.0, -3.0, 0.5],
+            [512.0, -1.5, 4.0, 0.25],
+            [0.25, 0.5, 1.25, -0.75],
+            [0.125, 3.0, -0.5, 2.0],
+            [-1024.0, 1.0, 2.0, 1.5],
+            [-512.0, 2.5, -1.0, 0.75],
+        ],
+        dtype=torch.bfloat16,
+    )
+    probs_data = torch.tensor([[1 / 3, 0.5, 1 / 3], [0.25, 0.6, 0.15]], dtype=torch.float32)
+    permuted = permuted_data.clone().requires_grad_(True)
+    probs = probs_data.clone().requires_grad_(True)
+    dispatcher.probs = probs
+
+    output = dispatcher.combine_postprocess(permuted)
+    ref_permuted = permuted_data.clone().requires_grad_(True)
+    ref_probs = probs_data.clone().requires_grad_(True)
+    ref_sum = torch.zeros(2, 4, dtype=torch.float32).index_add(
+        0,
+        dispatcher.reversed_local_input_permutation_mapping,
+        ref_permuted.float() * ref_probs.T.reshape(-1, 1),
+    )
+    expected = ref_sum.to(torch.bfloat16).view(2, 1, 4)
+
+    assert output.dtype == torch.bfloat16
+    assert torch.equal(output, expected)
+    assert output[0, 0, 0].item() == pytest.approx(0.125)
+    assert dispatcher.probs is None
+
+    output.float().sum().backward()
+    expected.float().sum().backward()
+    torch.testing.assert_close(permuted.grad, ref_permuted.grad)
+    torch.testing.assert_close(probs.grad, ref_probs.grad)
 
 
 def test_hybridep_dropless_excludes_padding_rows(monkeypatch):
