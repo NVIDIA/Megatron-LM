@@ -1339,7 +1339,17 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
                     continue
 
                 tensors[k] = self.optimizer.get_unscaled_state(sharded_model_param, k)
-            tensors["param"] = tensors.pop("master_param")
+            if (
+                not isinstance(self.optimizer, HybridDeviceOptimizer)
+                and sharded_model_param is not None
+                and sharded_model_param.dtype == torch.float32
+            ):
+                # Native FP32 parameters are updated in place by precision-aware FusedAdam,
+                # leaving any separate ``master_param`` state stale. Export the live shard.
+                tensors.pop("master_param", None)
+                tensors["param"] = sharded_model_param
+            else:
+                tensors["param"] = tensors.pop("master_param", sharded_model_param)
         else:
             main_param = self.optimizer.param_groups[group_index]["params"][group_order]
             optim_state = self.optimizer.state[main_param]
@@ -1460,7 +1470,28 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
                     continue
 
                 if k == "param":
-                    self.optimizer.set_scaled_state(sharded_model_param, "master_param", v)
+                    if (
+                        sharded_model_param is not None
+                        and sharded_model_param.dtype == torch.float32
+                    ):
+                        with torch.no_grad():
+                            sharded_model_param.copy_(v)
+                        if (
+                            hasattr(self.optimizer, "set_scaled_state")
+                            and sharded_model_param in self.optimizer.state
+                            and "master_param" in self.optimizer.state[sharded_model_param]
+                        ):
+                            master_v = (
+                                v.detach().clone()
+                                if v.device == sharded_model_param.device
+                                and v.data_ptr() == sharded_model_param.data_ptr()
+                                else v
+                            )
+                            self.optimizer.set_scaled_state(
+                                sharded_model_param, "master_param", master_v
+                            )
+                    else:
+                        self.optimizer.set_scaled_state(sharded_model_param, "master_param", v)
                 else:
                     self.optimizer.set_scaled_state(sharded_model_param, k, v)
         else:
