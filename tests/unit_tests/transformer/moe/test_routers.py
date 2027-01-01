@@ -975,6 +975,41 @@ class TestTop2Router:
         assert self.sequential_mlp.router.weight.grad.abs().sum() > 0
 
     @pytest.mark.internal
+    @pytest.mark.parametrize("is_mtp, repeated", [(True, True), (True, False), (False, True)])
+    @pytest.mark.parametrize("per_token", [False, True])
+    def test_repeated_mtp_z_loss_gradient(self, monkeypatch, is_mtp, repeated, per_token):
+        """Only a shared MTP router should average the z-loss gradient over depths."""
+        tracker = MoEMetricsTracker()
+        monkeypatch.setattr(
+            "megatron.core.transformer.moe.moe_logging._MOE_METRICS_TRACKER", tracker
+        )
+        monkeypatch.setattr(MoEAuxLossAutoScaler, "main_loss_backward_scale", None)
+        config = self.transformer_config
+        config.moe_z_loss_coeff = 0.01
+        config.mtp_use_repeated_layer = repeated
+        config.mtp_num_layers = 3
+        router = self.router
+        router.is_mtp_layer = is_mtp
+        router.set_layer_number(1)
+        router.calculate_per_token_loss = per_token
+
+        logits = torch.randn(6, config.num_moe_experts, device="cuda", requires_grad=True)
+        padding = torch.arange(6, device="cuda") >= 4
+        output = router.apply_z_loss(logits, padding_mask=padding)
+        output.sum().backward()
+
+        divisor = config.mtp_num_layers if is_mtp and repeated else 1
+        z = logits.detach()[:4].logsumexp(dim=-1)
+        expected = z.square().mean() / divisor
+        torch.testing.assert_close(tracker.metrics["z_loss"].values.sum(), expected)
+        grad = torch.ones_like(logits)
+        scale = config.moe_z_loss_coeff / divisor
+        if not per_token:
+            scale /= z.numel()
+        grad[:4] += 2 * scale * z[:, None] * logits.detach()[:4].softmax(dim=-1)
+        torch.testing.assert_close(logits.grad, grad)
+
+    @pytest.mark.internal
     @pytest.mark.parametrize("loss_type", ["aux_loss", "seq_aux_loss", "global_aux_loss"])
     @pytest.mark.parametrize("fused", [False, True])
     @pytest.mark.parametrize("with_history", [False, True])
