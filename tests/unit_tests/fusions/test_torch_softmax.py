@@ -1,9 +1,11 @@
 # Copyright (c) 2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 
+import math
+
 import pytest
 import torch
 
-from megatron.core.fusions.fused_softmax import FusedScaleMaskSoftmax
+from megatron.core.fusions.fused_softmax import FusedScaleMaskSoftmax, SoftmaxOne
 from megatron.core.transformer import TransformerConfig
 from megatron.core.transformer.enums import AttnMaskType
 from megatron.core.transformer.utils import attention_mask_func, get_default_causal_mask
@@ -249,3 +251,119 @@ class TestFusedScaleMaskSoftmaxComprehensive:
 
         assert x.grad is not None
         assert x.grad.shape == x.shape
+
+
+class TestSoftmaxOneCPU:
+    """CPU unit tests covering default float offset, logit-space math, and arbitrary dim."""
+
+    def test_default_float_offset_matches_evan_miller_off_by_one(self):
+        # Two zero logits with default logit-space offset 0.0 add exp(0)=1 to denominator -> 1/3.
+        x = torch.zeros(1, 2, 4, 2, dtype=torch.float32)
+        out = SoftmaxOne()(x)
+        assert out.shape == x.shape
+        assert out.dtype == x.dtype
+        torch.testing.assert_close(out, torch.full_like(x, 1.0 / 3.0))
+
+        torch.manual_seed(0)
+        logits = torch.randn(2, 3, 5, 4, dtype=torch.float32)
+        expected = torch.exp(logits) / (1.0 + torch.exp(logits).sum(dim=-1, keepdim=True))
+        torch.testing.assert_close(SoftmaxOne()(logits), expected)
+
+    def test_custom_float_and_scalar_tensor_offsets_with_grad(self):
+        torch.manual_seed(1)
+        x = torch.randn(2, 3, 4, dtype=torch.float32, requires_grad=True)
+        scalar_offset = torch.nn.Parameter(torch.tensor(math.log(2.5), dtype=torch.float32))
+        out = SoftmaxOne(dim=-1, denominator_offset=scalar_offset)(x)
+        expected = torch.exp(x) / (2.5 + torch.exp(x).sum(dim=-1, keepdim=True))
+        torch.testing.assert_close(out, expected)
+
+        out.sum().backward()
+        assert x.grad is not None and x.grad.shape == x.shape
+        assert scalar_offset.grad is not None and torch.isfinite(scalar_offset.grad).all()
+
+        # Plain Python float offset matching log(c) adds c to denominator.
+        out_float = SoftmaxOne(dim=1, denominator_offset=math.log(2.0))(x.detach())
+        expected_dim1 = torch.exp(x.detach()) / (
+            2.0 + torch.exp(x.detach()).sum(dim=1, keepdim=True)
+        )
+        torch.testing.assert_close(out_float, expected_dim1)
+
+    @pytest.mark.parametrize("dim", [0, 2, 3, -1, -2])
+    def test_4d_per_head_tensor_offset_respects_dim_and_grad(self, dim):
+        torch.manual_seed(2)
+        b, np_, sq, sk = 2, 4, 3, 5
+        x = torch.randn(b, np_, sq, sk, dtype=torch.float32, requires_grad=True)
+        offset = torch.nn.Parameter(torch.randn(np_, dtype=torch.float32))
+
+        out = SoftmaxOne(dim=dim, denominator_offset=offset)(x)
+        assert out.shape == x.shape
+
+        norm_dim = dim if dim >= 0 else dim + x.ndim
+        sink_shape = [b, np_, sq, sk]
+        sink_shape[norm_dim] = 1
+        sink = offset.to(dtype=x.dtype).reshape(1, np_, 1, 1).expand(sink_shape)
+        expected = torch.softmax(torch.cat([x, sink], dim=norm_dim), dim=norm_dim).narrow(
+            norm_dim, 0, x.size(norm_dim)
+        )
+        torch.testing.assert_close(out, expected)
+
+        weights = torch.randn_like(out)
+        (out * weights).sum().backward()
+        assert x.grad is not None and x.grad.shape == x.shape
+        assert offset.grad is not None and offset.grad.shape == (np_,)
+
+        # Confirm dim=2 does not silently collapse to dim=-1 on non-symmetric input.
+        if dim == 2:
+            out_last = SoftmaxOne(dim=-1, denominator_offset=offset.detach())(x.detach())
+            assert not torch.allclose(out.detach(), out_last)
+
+    def test_dim1_scalar_and_per_head_validation(self):
+        torch.manual_seed(3)
+        x = torch.randn(2, 4, 3, 5, dtype=torch.float32)
+        out_scalar = SoftmaxOne(dim=1, denominator_offset=0.0)(x)
+        expected_scalar = torch.exp(x) / (1.0 + torch.exp(x).sum(dim=1, keepdim=True))
+        torch.testing.assert_close(out_scalar, expected_scalar)
+
+        out_bcast = SoftmaxOne(dim=1, denominator_offset=torch.tensor([0.5]))(x)
+        expected_bcast = torch.exp(x) / (math.exp(0.5) + torch.exp(x).sum(dim=1, keepdim=True))
+        torch.testing.assert_close(out_bcast, expected_bcast)
+
+        with pytest.raises(ValueError):
+            SoftmaxOne(dim=1, denominator_offset=torch.zeros(4))(x)
+
+    def test_fused_scale_mask_softmax_cpu_with_learnable_offset(self):
+        softmax = FusedScaleMaskSoftmax(
+            input_in_fp16=False,
+            input_in_bf16=False,
+            attn_mask_type=AttnMaskType.causal,
+            scaled_masked_softmax_fusion=False,
+            mask_func=attention_mask_func,
+            softmax_in_fp32=True,
+            scale=None,
+        )
+        # Decode-step shape (sq == 1) avoids CUDA-only default causal mask helper on CPU.
+        x = torch.tensor([[[[1.0, 2.0, 3.0]]]])
+        offset = torch.nn.Parameter(torch.tensor([0.0]))
+        out = softmax(x, None, offset)
+        qk = torch.cat([x, offset.reshape(1, -1, 1, 1).expand(1, 1, 1, 1)], dim=-1)
+        expected = torch.softmax(qk, dim=-1)[..., :-1]
+        torch.testing.assert_close(out, expected)
+
+    def test_dtype_preservation_masked_rows_and_validation(self):
+        x_bf16 = torch.zeros(1, 2, 3, 4, dtype=torch.bfloat16)
+        out_bf16 = SoftmaxOne()(x_bf16)
+        assert out_bf16.dtype == torch.bfloat16
+
+        # All -inf rows attend with 0 weight to keys and 1 to the finite sink -> finite zeros.
+        x_masked = torch.full((1, 2, 2, 3), float("-inf"), dtype=torch.float32)
+        out_masked = SoftmaxOne()(x_masked)
+        assert torch.equal(out_masked, torch.zeros_like(x_masked))
+
+        with pytest.raises(ValueError):
+            SoftmaxOne()(torch.tensor(1.0))
+
+        with pytest.raises(IndexError):
+            SoftmaxOne(dim=3)(torch.zeros(2, 2))
+
+        with pytest.raises(ValueError):
+            SoftmaxOne(denominator_offset=torch.zeros(3))(torch.zeros(1, 2, 4, 2))
