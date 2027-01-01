@@ -472,6 +472,149 @@ def test_force_all_reduce_uses_correct_collective(force_all_reduce: bool):
     Utils.destroy_model_parallel()
 
 
+@pytest.mark.parametrize("force_all_reduce", [False, True])
+def test_ddp_start_grad_sync_respects_force_all_reduce(force_all_reduce: bool):
+    """DDP.start_grad_sync must forward model.force_all_reduce to each bucket group."""
+    Utils.initialize_model_parallel()
+    try:
+        model, _, _ = get_model_and_buffers(
+            input_dim=100,
+            output_dim=100,
+            num_layers=2,
+            bias=True,
+            shared_embedding=False,
+            bucket_size=None,
+            use_distributed_optimizer=True,
+            overlap_grad_reduce=False,
+            average_in_collective=False,
+        )
+        model.force_all_reduce = force_all_reduce
+        with (
+            mock.patch('torch.distributed.all_reduce', return_value=None) as mock_all_reduce,
+            mock.patch(
+                'megatron.core.distributed.param_and_grad_buffer.dist_reduce_scatter_func',
+                return_value=None,
+            ) as mock_reduce_scatter,
+        ):
+            model.start_grad_sync()
+
+        if force_all_reduce:
+            assert mock_all_reduce.called
+            assert not mock_reduce_scatter.called
+        else:
+            assert mock_reduce_scatter.called
+            assert not mock_all_reduce.called
+    finally:
+        Utils.destroy_model_parallel()
+
+
+def test_schedule_force_all_reduce_with_overlap_grad_reduce():
+    """Schedule force_all_reduce=True must all-reduce across repeated steps when overlap is on,
+    and restore chunk.force_all_reduce afterwards (including on forward_only and exceptions)."""
+    from megatron.core.distributed import finalize_model_grads
+    from megatron.core.enums import ModelType
+    from megatron.core.pipeline_parallel.schedules import (
+        _force_all_reduce_in_ddp,
+        forward_backward_no_pipelining,
+    )
+    from megatron.core.transformer.module import MegatronModule
+
+    Utils.initialize_model_parallel()
+    try:
+        config = TransformerConfig(
+            num_layers=1, hidden_size=8, num_attention_heads=1, use_cpu_initialization=False
+        )
+
+        class _Net(MegatronModule):
+            def __init__(self):
+                super().__init__(config)
+                self.model_type = ModelType.encoder_or_decoder
+                self.linear = torch.nn.Linear(8, 8).cuda()
+
+            def set_input_tensor(self, input_tensor):
+                pass
+
+            def forward(self, x):
+                return self.linear(x)
+
+        model = DistributedDataParallel(
+            config,
+            DistributedDataParallelConfig(
+                use_distributed_optimizer=True, overlap_grad_reduce=True
+            ),
+            _Net(),
+        )
+        config.no_sync_func = model.no_sync
+        config.finalize_model_grads_func = finalize_model_grads
+
+        def forward_step(data_iterator, m):
+            out = m(torch.randn(4, 8, device="cuda"))
+            return out, lambda o: (o.square().mean(), {})
+
+        collectives = []
+
+        def record_ar(*args, **kwargs):
+            collectives.append("all_reduce")
+            return mock.MagicMock()
+
+        def record_rs(*args, **kwargs):
+            collectives.append("reduce_scatter")
+            return mock.MagicMock()
+
+        with (
+            mock.patch('torch.distributed.all_reduce', side_effect=record_ar),
+            mock.patch(
+                'megatron.core.distributed.param_and_grad_buffer.dist_reduce_scatter_func',
+                side_effect=record_rs,
+            ),
+            mock.patch.object(
+                param_and_grad_buffer,
+                '_coalescing_manager',
+                side_effect=lambda *a, **kw: contextlib.nullcontext(mock.MagicMock()),
+            ),
+        ):
+            for flag, expected in [
+                (True, "all_reduce"),
+                (True, "all_reduce"),
+                (False, "reduce_scatter"),
+                (False, "reduce_scatter"),
+            ]:
+                model.zero_grad_buffer()
+                collectives.clear()
+                forward_backward_no_pipelining(
+                    forward_step_func=forward_step,
+                    data_iterator=None,
+                    model=[model],
+                    num_microbatches=1,
+                    seq_length=4,
+                    micro_batch_size=1,
+                    force_all_reduce=flag,
+                )
+                assert collectives == [expected]
+                assert model.force_all_reduce is False
+
+        # Verify forward_only=True does not mutate chunks and exceptions restore previous values.
+        seen_flags = []
+
+        @_force_all_reduce_in_ddp
+        def dummy_schedule(*, model, forward_only=False, force_all_reduce=False):
+            seen_flags.append([c.force_all_reduce for c in model])
+            if not forward_only:
+                raise RuntimeError("boom")
+
+        c0, c1 = SimpleNamespace(force_all_reduce=False), SimpleNamespace(force_all_reduce=True)
+        dummy_schedule(model=[c0, c1], forward_only=True, force_all_reduce=True)
+        assert seen_flags[-1] == [False, True]
+        assert (c0.force_all_reduce, c1.force_all_reduce) == (False, True)
+
+        with pytest.raises(RuntimeError, match="boom"):
+            dummy_schedule(model=[c0, c1], forward_only=False, force_all_reduce=True)
+        assert seen_flags[-1] == [True, True]
+        assert (c0.force_all_reduce, c1.force_all_reduce) == (False, True)
+    finally:
+        Utils.destroy_model_parallel()
+
+
 def test_start_param_sync_dp_size_1():
     """When dp_size == 1 (e.g., expt_dp_size == 1), start_param_sync should set
     param_gather_dispatched=True and return immediately without launching any
