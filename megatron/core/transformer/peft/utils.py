@@ -29,12 +29,19 @@ import torch.nn as nn
 from torch._utils import _flatten_dense_tensors, _unflatten_dense_tensors
 
 from megatron.core.distributed import finalize_model_grads
+
+# megatron.core.extensions.transformer_engine substitutes MagicMock
+# placeholders when transformer_engine is unavailable instead of raising
+# ImportError, so a direct import of those TE symbols still succeeds without
+# TE. Use the authoritative HAVE_TE flag and only import the real symbols when
+# TE is available (same detection contract as in #3763 for #3764).
+from megatron.core.extensions.transformer_engine import HAVE_TE
 from megatron.core.process_groups_config import ProcessGroupCollection
 from megatron.core.tensor_parallel import ColumnParallelLinear, RowParallelLinear
 from megatron.core.transformer.moe.router import TopKRouter
 from megatron.core.utils import get_pg_size
 
-try:
+if HAVE_TE:
     from megatron.core.extensions.transformer_engine import (
         TEColumnParallelGroupedLinear,
         TEColumnParallelLinear,
@@ -43,10 +50,7 @@ try:
         TERowParallelGroupedLinear,
         TERowParallelLinear,
     )
-
-    HAVE_TE = True
-except ImportError:
-    HAVE_TE = False
+else:
     TEColumnParallelLinear = TELayerNormColumnParallelLinear = TEColumnParallelGroupedLinear = ()
     TERowParallelLinear = TERowParallelGroupedLinear = TELinear = ()
 
