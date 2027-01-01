@@ -8,7 +8,7 @@ import pytest
 import torch
 from transformer_engine.pytorch import is_mxfp8_available
 
-from megatron.core.distributed import DistributedDataParallelConfig
+from megatron.core.distributed import DistributedDataParallelConfig, finalize_model_grads
 from megatron.core.distributed.fsdp.fsdp_unit_collector import FsdpUnitCollector
 from megatron.core.distributed.fsdp.mcore_fsdp_adapter import FullyShardedDataParallel
 from megatron.core.distributed.fsdp.src.megatron_fsdp.experimental.uneven_dtensor import (
@@ -317,6 +317,7 @@ def test_mhc_attention_graph_matches_eager(process_group_collection, mxfp8, requ
             losses = run_forward_backward_on_microbatches(
                 model, forward, num_microbatches=2, loss_scale=0.5
             )
+            finalize_model_grads([model], pg_collection=pg)
             grads = [p.grad.to_local().clone() for p in model.parameters()]
             assert optimizer.step()[0]
             return losses, grads, [p.to_local().detach().clone() for p in model.parameters()]
