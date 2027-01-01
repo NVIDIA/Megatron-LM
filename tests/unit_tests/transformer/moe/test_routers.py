@@ -62,6 +62,20 @@ HAVE_DENSE_ROUTER_FUSION = (
 )
 
 
+@pytest.mark.parametrize("dense_output", [False, True])
+def test_group_limited_routing_empty_tokens(dense_output):
+    """A rank with no tokens still needs the requested routing layout."""
+    logits = torch.empty(0, 64, requires_grad=True)
+    probs, routes = topk_routing_with_score_function(
+        logits, 8, num_groups=8, group_topk=4, score_function="sigmoid", dense_output=dense_output
+    )
+
+    assert probs.shape == routes.shape == (0, 8 if dense_output else 64)
+    assert routes.dtype == (torch.long if dense_output else torch.bool)
+    probs.sum().backward()
+    assert logits.grad.shape == logits.shape
+
+
 @pytest.mark.parametrize(
     "backend,routing_map_mode,num_experts,capacity_factor,expected_dtype",
     [
