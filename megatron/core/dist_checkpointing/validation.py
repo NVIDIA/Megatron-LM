@@ -131,6 +131,7 @@ def validate_integrity_and_strict_load(
     local_metadata: Optional[_LocalMetadata] = None,
     global_metadata: Optional[_GlobalMetadata] = None,
     ckpt_sharded_metadata: Optional["CkptShardedMetadata"] = None,
+    process_group: Optional[torch.distributed.ProcessGroup] = None,
 ) -> Tuple[ShardedStateDict, Set[str], Set[str]]:
     """Validates sharding integrity and potential mismatches with the checkpoint.
 
@@ -155,6 +156,7 @@ def validate_integrity_and_strict_load(
         ckpt_sharded_metadata (CkptShardedMetadata, optional): sharded metadata
             from the checkpoint. Defaults to None, which only makes sense
             for the `StrictHandling.ASSUME_OK_UNEXPECTED` strict value.
+        process_group: checkpoint group whose sharding is validated. Defaults to WORLD.
 
     Returns:
         Tuple[ShardedStateDict, Set[str], Set[str]]: tuple of: sharded state dict
@@ -197,7 +199,7 @@ def validate_integrity_and_strict_load(
             raise CheckpointingException(
                 "Cannot check sharding intergrity without global_metadata (None)."
             )
-        validate_sharding_integrity(global_metadata)
+        validate_sharding_integrity(global_metadata, process_group=process_group)
 
     return sharded_state_dict, missing_keys, unexpected_keys
 
@@ -328,23 +330,25 @@ def maybe_report_missing_and_unexpected_keys(
         logger.warning(error_msg)
 
 
-def _validate_common_state_dict(common_state_dict: CommonStateDict) -> None:
-    """Validate consistancy across ranks for the common state dict
-
-    We save the common state dict only on rank 0. We validate to make sure that the common dict is consistent across ranks before saving.
+def _validate_common_state_dict(
+    common_state_dict: CommonStateDict,
+    process_group: Optional[torch.distributed.ProcessGroup] = None,
+) -> None:
+    """Compare each rank's common state dict with the copy saved by group rank 0.
 
     Args:
-        common_state_dict: The common state dict present in all ransk
+        common_state_dict: The common state dict on this rank.
+        process_group: checkpoint group to compare. Defaults to WORLD.
     """
     if not torch.distributed.is_initialized():
         return
 
     # Broadcast the common state dict from rank 0 to all other ranks
     # Each rank will do a comparison with its local rank vs the broadcasted state dict from rank 0
-    rank = torch.distributed.get_rank()
+    rank = torch.distributed.get_rank(group=process_group)
 
     object_list = [common_state_dict] if rank == 0 else [None]
-    torch.distributed.broadcast_object_list(object_list, src=0)
+    torch.distributed.broadcast_object_list(object_list, group_src=0, group=process_group)
     rank0_state_dict = object_list[0]
 
     # Skip comparing rank 0 with itself
@@ -363,18 +367,21 @@ def _validate_common_state_dict(common_state_dict: CommonStateDict) -> None:
 
 
 def validate_sharding_integrity(
-    global_metadata: _GlobalMetadata, common_state_dict: CommonStateDict = None
+    global_metadata: _GlobalMetadata,
+    common_state_dict: CommonStateDict = None,
+    process_group: Optional[torch.distributed.ProcessGroup] = None,
 ) -> None:
     """Validate if the ShardedTensors and ShardedObjects from multiple processes define correct sharding.
 
     Local ShardedTensors and ShardedObject metadata is exchanged with `torch.distributed.all_gather_object`
-    and then process with global rank 0 checks if main replicas of the shards:
+    and then checkpoint group rank 0 checks if main replicas of the shards:
     - cover the whole global tensors
     - don't overlap
 
     Args:
         global_metadata (_GlobalMetadata): ShardedTensor and ShardedObject objects from all ranks.
-        common_state_dict (CommonStateDict): The common state dict stored by rank 0
+        common_state_dict (CommonStateDict): The common state dict stored by group rank 0.
+        process_group: group that supplied the metadata. Defaults to WORLD.
 
     Returns:
         None
@@ -384,9 +391,9 @@ def validate_sharding_integrity(
     """
 
     if common_state_dict is not None:
-        _validate_common_state_dict(common_state_dict)
+        _validate_common_state_dict(common_state_dict, process_group=process_group)
 
-    if torch.distributed.get_rank() != 0:
+    if torch.distributed.get_rank(group=process_group) != 0:
         return
 
     key_shardings = defaultdict(list)
@@ -560,24 +567,30 @@ def _write_integrity_manifest(checkpoint_dir: str, manifest: Dict[str, str]) -> 
     logger.info("Saved integrity manifest with %d file(s) to %s", len(manifest), integrity_path)
 
 
-def save_integrity_manifest(checkpoint_dir: str) -> None:
+def save_integrity_manifest(
+    checkpoint_dir: str, process_group: Optional[torch.distributed.ProcessGroup] = None
+) -> None:
     """Hash every file in `checkpoint_dir` and write an integrity manifest.
 
     The manifest lists each filename (relative to `checkpoint_dir`)
     together with its SHA-256 digest. The manifest file itself is excluded
     from the listing.
 
-    Collective when `torch.distributed` is initialized with more than one rank:
-    it must then be called on all ranks. Rank 0 lists the files, every rank hashes
-    a round-robin slice of them, and rank 0 writes the merged manifest. Otherwise
-    it runs in a single process. All ranks raise if any file could not be hashed.
+    All ranks in the checkpoint group must participate. Group rank 0 lists
+    the files and writes the merged manifest. Each rank hashes a round-robin
+    slice of the files. All ranks in the group raise if any file could not be hashed.
 
     Args:
         checkpoint_dir: directory that contains the checkpoint files.
+        process_group: checkpoint group. Defaults to WORLD when distributed is initialized.
     """
-    distributed = torch.distributed.is_initialized() and torch.distributed.get_world_size() > 1
-    rank = torch.distributed.get_rank() if distributed else 0
-    world_size = torch.distributed.get_world_size() if distributed else 1
+    world_size = (
+        torch.distributed.get_world_size(group=process_group)
+        if torch.distributed.is_initialized()
+        else 1
+    )
+    distributed = world_size > 1
+    rank = torch.distributed.get_rank(group=process_group) if distributed else 0
 
     names_payload: List = [None]
     if rank == 0:
@@ -586,7 +599,7 @@ def save_integrity_manifest(checkpoint_dir: str) -> None:
         except Exception as exc:  # always reach the broadcast, or other ranks hang
             names_payload = [f'{exc!r}']
     if distributed:
-        torch.distributed.broadcast_object_list(names_payload, src=0)
+        torch.distributed.broadcast_object_list(names_payload, group_src=0, group=process_group)
     if isinstance(names_payload[0], str):
         raise CheckpointingException(
             f'Failed to list {checkpoint_dir} for integrity manifest: {names_payload[0]}'
@@ -595,7 +608,7 @@ def save_integrity_manifest(checkpoint_dir: str) -> None:
     local = _hash_files(checkpoint_dir, names_payload[0][rank::world_size])
     gathered = [None] * world_size
     if distributed:
-        torch.distributed.all_gather_object(gathered, local)
+        torch.distributed.all_gather_object(gathered, local, group=process_group)
     else:
         gathered = [local]
 
@@ -686,19 +699,28 @@ def _raise_on_mismatches(checkpoint_dir: str, mismatches: List[str]) -> None:
         )
 
 
-def verify_integrity_manifest(checkpoint_dir: str) -> None:
+def verify_integrity_manifest(
+    checkpoint_dir: str, process_group: Optional[torch.distributed.ProcessGroup] = None
+) -> None:
     """Verify checkpoint files against their recorded SHA-256 hashes.
+
+    All ranks in the checkpoint group must participate.
+
     Args:
         checkpoint_dir: checkpoint directory to verify.
+        process_group: checkpoint group. Defaults to WORLD when distributed is initialized.
     Raises:
         CheckpointingException: if ``integrity.json`` is absent or any file's
             hash no longer matches the stored value.
     """
-    if torch.distributed.is_initialized() and torch.distributed.get_world_size() > 1:
-        rank = torch.distributed.get_rank()
-        world_size = torch.distributed.get_world_size()
-        # Rank 0 reads/validates the manifest and shares it; every rank then hashes a
-        # round-robin slice of the files, so the work is spread across the whole job.
+    world_size = (
+        torch.distributed.get_world_size(group=process_group)
+        if torch.distributed.is_initialized()
+        else 1
+    )
+    if world_size > 1:
+        rank = torch.distributed.get_rank(group=process_group)
+        # Group rank 0 shares the manifest so the group can split the hashing work.
         payload: List = [None]
         if rank == 0:
             try:
@@ -707,14 +729,14 @@ def verify_integrity_manifest(checkpoint_dir: str) -> None:
                 logger.exception("Integrity manifest verification failed on rank 0")
                 msg = str(exc) if isinstance(exc, CheckpointingException) else repr(exc)
                 payload = [{'error': msg}]
-        torch.distributed.broadcast_object_list(payload, src=0)
+        torch.distributed.broadcast_object_list(payload, group_src=0, group=process_group)
         if 'error' in payload[0]:
             raise CheckpointingException(payload[0]['error'])
         manifest = payload[0]['files']
         names = sorted(manifest)[rank::world_size]
         local = _check_manifest_files(checkpoint_dir, {n: manifest[n] for n in names})
         gathered = [None] * world_size
-        torch.distributed.all_gather_object(gathered, local)
+        torch.distributed.all_gather_object(gathered, local, group=process_group)
         _raise_on_mismatches(checkpoint_dir, sorted(m for part in gathered for m in part))
         logger.info(
             "Checkpoint integrity verified: %d file(s) OK in %s", len(manifest), checkpoint_dir
