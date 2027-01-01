@@ -1353,6 +1353,41 @@ class TestAutoMappingWithPermute:
             expected_shape = (4, 2, 3)  # dims=(2, 0, 1) applied to (2, 3, 4)
             assert transposed_tensor.shape == expected_shape
 
+    def test_non_involution_permutation_megatron_to_hf(
+        self, mock_distributed_env, transformer_config
+    ):
+        """Test that export applies the inverse of permute_dims."""
+        mock_distributed_env()
+        mapping = AutoMapping("transpose.weight", "hf.weight", permute_dims=(2, 0, 1))
+        megatron_weight = torch.arange(24, dtype=torch.float32).reshape(4, 2, 3)
+        megatron_module = MockModule(transformer_config, weight_shape=(4, 2, 3))
+
+        with patch.object(mapping, "_mapping") as mock_delegate:
+            mock_delegate.megatron_to_hf.return_value = {"transpose.weight": megatron_weight}
+            result = mapping.megatron_to_hf(megatron_weight, megatron_module)
+
+        expected = megatron_weight.permute(1, 2, 0).contiguous()
+        assert result["hf.weight"].shape == (2, 3, 4)
+        assert torch.equal(result["hf.weight"], expected)
+
+    def test_non_involution_permutation_megatron_to_hf_quant(
+        self, mock_distributed_env, transformer_config
+    ):
+        """Test that quantized export also applies the inverse permutation."""
+        mock_distributed_env()
+        mapping = AutoMapping("transpose.weight", "hf.weight", permute_dims=(2, 0, 1))
+        megatron_weight = torch.arange(24, dtype=torch.float32).reshape(4, 2, 3)
+
+        with patch.object(mapping, "_mapping") as mock_delegate:
+            mock_delegate.megatron_to_hf_quant.return_value = {"hf.weight": megatron_weight}
+            result = mapping.megatron_to_hf_quant(
+                megatron_weight, None, lambda _: False, lambda *args: args
+            )
+
+        expected = megatron_weight.permute(1, 2, 0).contiguous()
+        assert result["hf.weight"].shape == (2, 3, 4)
+        assert torch.equal(result["hf.weight"], expected)
+
     def test_transpose_tp_distribution(self, mock_distributed_env, transformer_config):
         """Test AutoMapping with permute_dims and tensor parallelism."""
         mock_mpu, mock_dist = mock_distributed_env(tp_size=2, tp_rank=0)
