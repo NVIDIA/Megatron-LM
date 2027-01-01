@@ -251,6 +251,37 @@ class NoopScheduleNode:
         return outgrads
 
 
+class StructuredScheduleOutput:
+    """A local final-stage result, flattened only for the postprocess/loss handoff."""
+
+    def __init__(self, value, convert_tensor):
+        leaves, self._spec = torch.utils._pytree.tree_flatten(value)
+        tensors = []
+        template = []
+        for leaf in leaves:
+            if isinstance(leaf, torch.Tensor):
+                template.append((True, len(tensors)))
+                tensors.append(convert_tensor(leaf))
+            elif leaf is None or type(leaf) in (bool, int, float, str):
+                template.append((False, leaf))
+            else:
+                raise TypeError(f"Unsupported output_processor leaf type: {type(leaf).__name__}")
+        if not tensors:
+            raise ValueError("Structured output_processor results must contain at least one tensor")
+        self.tensors = tuple(tensors)
+        self._template = tuple(template)
+
+    def unpack_fn(self, loss_func):
+        """Reconstruct one argument for the loss without retaining producer tensors."""
+        template, spec = self._template, self._spec
+
+        def apply(*tensors):
+            leaves = [tensors[value] if is_tensor else value for is_tensor, value in template]
+            return loss_func(torch.utils._pytree.tree_unflatten(leaves, spec))
+
+        return apply
+
+
 class ScheduleNode:
     """Base node for fine-grained scheduling.
 
@@ -293,6 +324,7 @@ class ScheduleNode:
         self.ncclep_zero_copy = ncclep_zero_copy
         self.inputs = None
         self._output_edges = None
+        self._structured_outputs = None
         # When True, the forward runs under torch.no_grad() so no autograd graph is
         # retained; the layer-level full recompute path replays it with grad at backward.
         self.forward_no_grad = False
@@ -351,6 +383,14 @@ class ScheduleNode:
             with grad_ctx:
                 data = self.forward_func(*data)
 
+            if isinstance(data, StructuredScheduleOutput):
+                # Keep these roots until this microbatch's postprocess backward; a
+                # processor may produce Python autograd nodes or aliased output storage.
+                self._structured_outputs = tuple(
+                    tensor if tensor.requires_grad else None for tensor in data.tensors
+                )
+                return data
+
             if not isinstance(data, tuple):
                 data = make_viewless(data)
             else:
@@ -390,12 +430,15 @@ class ScheduleNode:
         if isinstance(self.stream, Callable):
             self.stream = self.stream()
         with self.stream_acquire_context(f"{self.name} backward"):
-            output_edges = self._output_edges
+            structured = self._structured_outputs is not None
+            output_edges = self._structured_outputs if structured else self._output_edges
             assert len(output_edges) == len(
                 output_grads
             ), f"{len(output_edges)} outputs is not equal to {len(output_grads)} output gradients"
             backward_pairs = tuple(
-                (edge, grad) for edge, grad in zip(output_edges, output_grads) if edge is not None
+                (edge, grad)
+                for edge, grad in zip(output_edges, output_grads)
+                if edge is not None and (not structured or grad is not None)
             )
             backward_edges = tuple(edge for edge, _ in backward_pairs)
             backward_grads = tuple(grad for _, grad in backward_pairs)
@@ -448,6 +491,7 @@ class ScheduleNode:
         """Clear the state of the node"""
         self.inputs = None
         self._output_edges = None
+        self._structured_outputs = None
         del self.forward_func
         del self.backward_func
 
