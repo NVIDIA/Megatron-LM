@@ -116,3 +116,78 @@ def test_scale_gradients_on_padded_default_layout(grad_reduce_in_fp32):
         assert torch.count_nonzero(buffer.grad_data[~in_a_view]) == 0
     finally:
         Utils.destroy_model_parallel()
+
+
+@pytest.mark.parametrize("grad_reduce_in_fp32", [False, True])
+def test_overlap_grad_scaling_multi_bucket_bit_exact_replay(grad_reduce_in_fp32):
+    """Multi-bucket bit-exact replay of comm-stream gradient prescaling with concurrent work."""
+    Utils.initialize_model_parallel()
+    try:
+
+        class _MultiLayerMLP(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.layers = torch.nn.ModuleList(
+                    [torch.nn.Linear(64, 64, bias=True) for _ in range(6)]
+                )
+
+            def forward(self, x):
+                for layer in self.layers:
+                    x = layer(x)
+                return x
+
+        common_kwargs = dict(
+            grad_reduce_in_fp32=grad_reduce_in_fp32,
+            use_distributed_optimizer=True,
+            overlap_grad_reduce=True,
+            bucket_size=4500,
+            average_in_collective=False,
+        )
+        ref_cfg = DistributedDataParallelConfig(**common_kwargs, overlap_grad_scaling=False)
+        opt_cfg = DistributedDataParallelConfig(**common_kwargs, overlap_grad_scaling=True)
+        ref_cfg.finalize()
+        opt_cfg.finalize()
+
+        torch.manual_seed(123)
+        ref_module = _MultiLayerMLP().cuda().bfloat16()
+        torch.manual_seed(123)
+        opt_module = _MultiLayerMLP().cuda().bfloat16()
+
+        tcfg = TransformerConfig(num_attention_heads=1, num_layers=1)
+        ref_ddp = DistributedDataParallel(tcfg, ddp_config=ref_cfg, module=ref_module)
+        opt_ddp = DistributedDataParallel(tcfg, ddp_config=opt_cfg, module=opt_module)
+
+        assert len(opt_ddp.bucket_groups) >= 3
+        for buf in ref_ddp.buffers + opt_ddp.buffers:
+            for bucket in buf.buckets:
+                bucket.gradient_scaling_factor = 0.125
+
+        torch.manual_seed(999)
+        inputs = [torch.randn(8, 64, device="cuda", dtype=torch.bfloat16) for _ in range(3)]
+        side_a = torch.randn(512, 512, device="cuda", dtype=torch.bfloat16)
+        side_b = torch.randn(512, 512, device="cuda", dtype=torch.bfloat16)
+
+        first_opt_grads = None
+        for step_x in inputs:
+            ref_ddp.zero_grad_buffer()
+            ref_ddp(step_x).sum().backward()
+            ref_ddp.finish_grad_sync()
+
+            # Replay the same step twice under overlap_grad_scaling with extra compute work
+            # to verify both parity against baseline and run-to-run bit-exact determinism.
+            for repeat in range(2):
+                opt_ddp.zero_grad_buffer()
+                out = opt_ddp(step_x).sum()
+                out.backward()
+                _ = side_a @ side_b  # concurrent compute-stream activity during comm-stream scale
+                opt_ddp.finish_grad_sync()
+
+                for ref_buf, opt_buf in zip(ref_ddp.buffers, opt_ddp.buffers):
+                    assert torch.equal(ref_buf.grad_data, opt_buf.grad_data)
+                if repeat == 0:
+                    first_opt_grads = [b.grad_data.clone() for b in opt_ddp.buffers]
+                else:
+                    for prev_g, opt_buf in zip(first_opt_grads, opt_ddp.buffers):
+                        assert torch.equal(prev_g, opt_buf.grad_data)
+    finally:
+        Utils.destroy_model_parallel()
