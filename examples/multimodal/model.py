@@ -21,6 +21,7 @@ from megatron.core.models.multimodal.llava_model import LLaVAModel
 from megatron.core.models.vision.clip_vit_model import get_num_image_embeddings
 from megatron.core.process_groups_config import ProcessGroupCollection
 from megatron.core.transformer.spec_utils import import_module
+from megatron.core.utils import get_pg_rank
 from megatron.training import get_args, get_tokenizer, print_rank_0
 from megatron.training.global_vars import get_run_config
 from megatron.training.models import LLaVAModelConfig
@@ -152,7 +153,7 @@ def model_provider(
                 normalization=language_config.normalization,
                 qk_l2_norm=language_config.qk_l2_norm,
                 vp_stage=vp_stage,
-                pp_rank=pg_collection.pp.rank() if pg_collection is not None else None,
+                pp_rank=get_pg_rank(pg_collection.pp) if pg_collection is not None else None,
             )
         else:
             language_transformer_layer_spec = get_layer_spec_te(
