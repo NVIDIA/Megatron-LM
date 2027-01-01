@@ -780,7 +780,11 @@ class LayerWiseDistributedOptimizer(ChainedOptimizer):
                         else GraphedGradCopyFloat16Optimizer
                     )
                 optimizers[i] = wrapper(
-                    opt, config, None, init_state_fn_list[i] if init_state_fn_list else None
+                    opt,
+                    config,
+                    None,
+                    init_state_fn_list[i] if init_state_fn_list else None,
+                    pg_collection=self.pg_collection,
                 )
                 # Whole-param layouts publish quantized params as Q(bf16(master)) (see
                 # allgather_params); the step's master-to-model copy matches that.
