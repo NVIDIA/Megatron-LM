@@ -245,6 +245,7 @@ KERNELS: Tuple[KernelEntry, ...] = (
             K + "test_fused_activations.py",
             K + "test_runtime_cp_attention.py",
             K + "test_fused_triton_kernels.py",
+            "tests/unit_tests/transformer/test_nvshmem_cp_backend_config.py",
         ),
         kind="dispatch",
         notes="Attention._apply_output_gate is replayed in test_fused_activations.py. "
@@ -256,7 +257,17 @@ KERNELS: Tuple[KernelEntry, ...] = (
         "dispatch (FA2 and FA4 prefill/decode) is replayed there with a config-driven "
         "softmax_scale, at KV lengths past FA4's split-KV threshold (split only on SM100/SM110). "
         "Local and TE CrossAttention Q/KV projections replay with sequence parallelism over "
-        "explicit TP groups distinct from the MPU groups, including input/parameter gradients.",
+        "explicit TP groups distinct from the MPU groups, including input/parameter gradients. "
+        "The opt-in NVSHMEM path has a CPU interface check for the two-stage core/output split.",
+    ),
+    KernelEntry(
+        name="nvshmem_cp_attention_dispatch",
+        sources=("megatron/core/transformer/nvshmem_cp_fa_owner.py",),
+        kind="dispatch",
+        notes="Calls FlashAttention-4 two-section attention and Transformer Engine NVSHMEM "
+        "owner-gradient return at CP4.",
+        exempt_reason="Bit-exact replay needs four GPUs plus patched FlashAttention and "
+        "Transformer Engine builds that are absent from the standard CI image.",
     ),
     KernelEntry(
         name="fused_vocab_parallel_cross_entropy",

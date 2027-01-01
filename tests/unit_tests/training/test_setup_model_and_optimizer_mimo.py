@@ -93,3 +93,62 @@ def test_setup_shares_process_groups_and_only_initializes_constrained_muon(
             weight.fill_(0.01)
         with pytest.raises(ValueError, match="finite, non-zero norm"):
             initializer(model, process_groups)
+
+
+@pytest.mark.parametrize("optimizer_name", ["adam", "muon_h"])
+def test_nvshmem_preallocation_follows_model_initializer(run_config, optimizer_name):
+    """Keep the upstream model initializer before collective NVSHMEM preallocation."""
+    run_config.optimizer.optimizer = optimizer_name
+    run_config.model.transformer.context_parallel_attention_backend = "nvshmem"
+    run_config.model.transformer.max_seq_length_per_sample = 4096
+    model = [torch.nn.Linear(4, 3, bias=False, device="cpu")]
+    events = []
+
+    def build_model(**kwargs):
+        events.append("build")
+        assert ("model_initializer" in kwargs) == (optimizer_name == "muon_h")
+        return model
+
+    def preallocate(actual_model, *, seq_length, micro_batch_size):
+        events.append("preallocate")
+        assert actual_model is model
+        assert seq_length == 4096
+        assert micro_batch_size == run_config.train.micro_batch_size
+        return 1
+
+    builder = mock.Mock()
+    builder.build_distributed_models.side_effect = build_model
+    with (
+        mock.patch("megatron.training.training.get_args", return_value=None),
+        mock.patch("megatron.training.training.get_timers"),
+        mock.patch("megatron.training.training.get_one_logger", return_value=None),
+        mock.patch("megatron.training.training.get_num_microbatches", return_value=1),
+        mock.patch("megatron.training.training.print_rank_0"),
+        mock.patch("megatron.training.training.is_gtp_remat_active", return_value=False),
+        mock.patch("megatron.training.utils.start_memory_history_recording"),
+        mock.patch.object(run_config.model, "get_builder_cls", return_value=lambda cfg: builder),
+        mock.patch("megatron.training.training.unwrap_model", return_value=model),
+        mock.patch(
+            "megatron.core.transformer.nvshmem_cp_attention.configure_nvshmem_cp_backend",
+            side_effect=lambda: events.append("configure"),
+        ),
+        mock.patch(
+            "megatron.core.transformer.nvshmem_cp_attention.validate_nvshmem_cp_microbatch_contract",
+            side_effect=lambda count: events.append("validate"),
+        ),
+        mock.patch(
+            "megatron.core.transformer.nvshmem_cp_attention.eager_initialize_nvshmem_cp_backend_if_enabled",
+            side_effect=lambda: events.append("initialize") or True,
+        ),
+        mock.patch(
+            "megatron.core.transformer.nvshmem_cp_attention.eager_allocate_nvshmem_cp_workspaces_if_enabled",
+            side_effect=preallocate,
+        ),
+        mock.patch(
+            "megatron.training.training.get_megatron_optimizer", side_effect=_OptimizerFactoryCalled
+        ),
+        pytest.raises(_OptimizerFactoryCalled),
+    ):
+        setup_model_and_optimizer(None, cfg_container=run_config)
+
+    assert events == ["configure", "validate", "initialize", "build", "preallocate"]

@@ -2619,6 +2619,19 @@ def setup_model_and_optimizer(
     build_optimizer = cfg.builds_optimizer()
     wrap_with_ddp = build_optimizer
 
+    if cfg.model.transformer.context_parallel_attention_backend == 'nvshmem':
+        from megatron.core.transformer.nvshmem_cp_attention import (
+            configure_nvshmem_cp_backend,
+            eager_initialize_nvshmem_cp_backend_if_enabled,
+            validate_nvshmem_cp_microbatch_contract,
+        )
+
+        configure_nvshmem_cp_backend()
+        validate_nvshmem_cp_microbatch_contract(get_num_microbatches())
+        if eager_initialize_nvshmem_cp_backend_if_enabled():
+            print_rank_0("Initialized experimental NVSHMEM CP backend before model construction")
+
+
     # A typed model config owns inputs without replacing an explicit application callback.
     use_model_builder = (
         model_provider_func is None and cfg_container is not None and isinstance(cfg.model, ModelConfig)
@@ -2747,6 +2760,19 @@ def setup_model_and_optimizer(
             eps=cfg.optimizer.muon_h_eps,
         )
     model = _build_model_wrapper(wrap_with_ddp, model_initializer=model_initializer)
+    if cfg.model.transformer.context_parallel_attention_backend == 'nvshmem':
+        from megatron.core.transformer.nvshmem_cp_attention import (
+            eager_allocate_nvshmem_cp_workspaces_if_enabled,
+        )
+
+        workspace_count = eager_allocate_nvshmem_cp_workspaces_if_enabled(
+            model,
+            seq_length=cfg.model.transformer.max_seq_length_per_sample,
+            micro_batch_size=cfg.train.micro_batch_size,
+        )
+        print_rank_0(
+            f"Collectively preallocated {workspace_count} experimental NVSHMEM CP workspaces"
+        )
     unwrapped_model = unwrap_model(model)
     primary_chunk = unwrapped_model[0]
     if isinstance(primary_chunk, HybridModel) and primary_chunk.hybrid_layer_config_list is not None:

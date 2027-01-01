@@ -166,6 +166,9 @@ navigation:
       - page: "Generating Documentation"
         path: ./developer/generate_docs.md
         slug: generate-docs
+      - page: "Experimental NVSHMEM CP backend"
+        path: ./developer/experimental_nvshmem_cp_backend.md
+        slug: experimental-nvshmem-cp-backend
 
   - section: "API Reference"
     skip-slug: true
