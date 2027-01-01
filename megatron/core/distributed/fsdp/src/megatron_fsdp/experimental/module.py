@@ -47,44 +47,52 @@ from .placement import BlockAtomic, RowAtomic, ShardLayout
 from .schedule_policy import SchedulePolicy
 
 
-class _WeightSlot:
-    """At most one module can use a shared set of gathered weights."""
+class SharedWeightBuffer:
+    """Bind sequential, resharded units to fixed gather addresses until close()."""
 
-    owner: FsdpModule | None = None
-
-
-@contextmanager
-def share_weight_buffer(modules: Sequence[FsdpModule]) -> Iterator[None]:
-    """Share fixed gather addresses across sequential units. Enter and exit resharded."""
-    slot = _WeightSlot()
-    planes: dict[tuple[torch.dtype, bool, int], list[DBuffer]] = defaultdict(list)
-    original: dict[DBuffer, torch.Tensor] = {}
-    try:
-        for module in modules:
+    def __init__(self, modules: Sequence[FsdpModule]) -> None:
+        self.owner: FsdpModule | None = None
+        self._modules = list(modules)
+        self._original: dict[DBuffer, torch.Tensor] = {}
+        planes: dict[tuple[torch.dtype, bool, int], list[DBuffer]] = defaultdict(list)
+        gathering = set()
+        for module in self._modules:
             for group in module.parameter_groups:
-                group.retain_unsharded_storage = True
-                gathered = group.gathered_weight_planes()
-                if gathered:
-                    module._weight_slot = slot
-                for index, plane in enumerate(gathered):
-                    original[plane] = plane.local_buffer
+                for index, plane in enumerate(group.gathered_weight_planes()):
+                    gathering.add(module)
                     planes[group.dtype, group.requires_grad, index].append(plane)
+
+        # Allocate all planes before changing any live bindings.
+        bindings = []
         for views in planes.values():
-            largest = max((original[plane] for plane in views), key=torch.Tensor.numel)
+            largest = max((plane.local_buffer for plane in views), key=torch.Tensor.numel)
             with torch.cuda.stream(modules[0].context.allgather_stream):
                 shared = torch.empty_like(largest)
             for plane in views:
-                plane.local_buffer = shared[: plane.local_buffer.numel()]
-        yield
-    finally:
+                bindings.append((plane, shared[: plane.local_buffer.numel()]))
+
+        for plane, view in bindings:
+            self._original[plane] = plane.local_buffer
+            plane.local_buffer = view
+        for module in gathering:
+            module._shared_weight_buffer = self
+        for module in self._modules:
+            for group in module.parameter_groups:
+                group.retain_unsharded_storage = True
+
+    def close(self) -> None:
+        """Restore ordinary gather allocation after the last use of the shared weights."""
         # Drop Parameter aliases before restoring the original gather buffers.
-        for module in modules:
-            module._weight_slot = None
+        for module in self._modules:
+            module._shared_weight_buffer = None
             for group in module.parameter_groups:
                 group.retain_unsharded_storage = False
             module.reshard()
-        for plane, buffer in original.items():
+        for plane, buffer in self._original.items():
             plane.local_buffer = buffer
+        self.owner = None
+        self._modules.clear()
+        self._original.clear()
 
 
 class FsdpModule:
@@ -127,7 +135,7 @@ class FsdpModule:
         self._phase = Phase.RESTING
         self._schedule_policy = schedule_policy
         self._post_accumulate_grad_hooks = []
-        self._weight_slot: _WeightSlot | None = None
+        self._shared_weight_buffer: SharedWeightBuffer | None = None
         owned_parameters = _collect_owned_parameters(self)
         if grad_scale <= 0:
             raise ValueError(f"grad_scale must be positive, got {grad_scale}.")
@@ -370,13 +378,13 @@ class FsdpModule:
                 raise ValueError(
                     f"Unsharding requires a FORWARD, BACKWARD, or None phase, got {phase!r}."
                 )
-            slot = self._weight_slot
-            if slot is not None:
-                if slot.owner is not None and slot.owner is not self:
+            buffer = self._shared_weight_buffer
+            if buffer is not None:
+                if buffer.owner is not None and buffer.owner is not self:
                     if wait:
-                        raise RuntimeError(f"{slot.owner.name} still owns the gather buffer.")
+                        raise RuntimeError(f"{buffer.owner.name} still owns the gather buffer.")
                     return  # A speculative prefetch can wait until the module runs.
-                slot.owner = self
+                buffer.owner = self
             # Recomputation that does not re-enter this module's pre_forward reads MXFP8 rowwise
             # planes in backward, so gather them together with columnwise ones. Other dtype
             # weights serve both phases already.
@@ -490,9 +498,9 @@ class FsdpModule:
             for group in groups_to_release:
                 group.release_unsharded_storage(rowwise_only=rowwise_only)
         # The stream wait above orders the next occupant's gather after this compute.
-        slot = self._weight_slot
-        if not rowwise_only and slot is not None and slot.owner is self:
-            slot.owner = None
+        buffer = self._shared_weight_buffer
+        if not rowwise_only and buffer is not None and buffer.owner is self:
+            buffer.owner = None
 
     def pre_backward(self) -> None:
         """Prepare full parameters and prefetch the next FsdpModule in backward order."""
