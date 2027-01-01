@@ -83,55 +83,64 @@ def _mb(num_bytes: int) -> str:
 
 
 @pytest.mark.parametrize("budget, live", [(0, 1), (None, 2), (65, 3)])
-@torch.no_grad()
 def test_shared_gather_address(distributed_setup, budget, live):
     """Keep the current layer and all prefetched weights distinct, then reuse storage."""
     if distributed_setup.world_size < 2:
         pytest.skip("Gathering requires at least two ranks.")
     device = distributed_setup.device
     mesh = init_device_mesh(device.type, (distributed_setup.world_size,))
-    x = torch.eye(8, device=device, dtype=torch.bfloat16)
-    layers = [nn.Linear(8, 8, bias=False, device=device, dtype=x.dtype) for _ in range(4)]
-    weights = [nn.init.constant_(layer.weight, i) for i, layer in enumerate(layers)]
+    layers = [nn.Linear(8, 8, bias=False, device=device, dtype=torch.bfloat16) for _ in range(4)]
+    weights = [nn.init.constant_(layer.weight, i / 8) for i, layer in enumerate(layers, 1)]
     policy = SchedulePolicy(forward_prefetch_size=budget, backward_prefetch_size=budget)
     with fully_shard_context(FsdpContext(device=device)):
         for layer in layers:
             fully_shard(layer, mesh, _default_placements(), schedule_policy=policy)
 
+    model = nn.Sequential(*layers)
+
+    def step():
+        x = torch.ones(1, 8, device=device, dtype=torch.bfloat16, requires_grad=True)
+        y = model(x)
+        torch.testing.assert_close(y, torch.full_like(x, 24))
+        y.sum().backward()
+        torch.testing.assert_close(x.grad, torch.full_like(x, 24))
+
+    step()
     bind_static_weight_buffers(layers)
-    for i, layer in enumerate(layers):
-        torch.testing.assert_close(layer(x), torch.full_like(x, i))
+    step()
     addresses = [weight.data_ptr() for weight in weights]
     assert len(set(addresses[:live])) == live
     assert addresses[live] == addresses[0] != 0
     bind_static_weight_buffers(layers)
-    torch.testing.assert_close(layers[0](x), torch.zeros_like(x))
-    assert weights[0].data_ptr() == addresses[0]
+    step()
+    assert [weight.data_ptr() for weight in weights] == addresses
 
 
 def test_static_prefetch_out_of_order(distributed_setup):
-    """A full intervening budget permits sharing, even if the two users run consecutively."""
+    """In a, c, a, b both neighbors of a must be distinct from it, but can share."""
     if distributed_setup.world_size < 2:
         pytest.skip("Gathering requires at least two ranks.")
     device = distributed_setup.device
     mesh = init_device_mesh(device.type, (distributed_setup.world_size,))
     a, b, c = [nn.Linear(8, n, bias=False, device=device) for n in (8, 16, 8)]
     first, middle, last = [
-        nn.init.constant_(layer.weight, i) for i, layer in enumerate((a, b, c), 1)
+        nn.init.constant_(layer.weight, i / 8) for i, layer in enumerate((a, b, c), 1)
     ]
-    policy = SchedulePolicy(forward_prefetch_size=128, backward_prefetch_size=128)
     with fully_shard_context(FsdpContext(device=device)):
         for layer in (a, b, c):
-            fully_shard(layer, mesh, _default_placements(), schedule_policy=policy)
-    bind_static_weight_buffers([a, b, c])
-    # The second pass prefetches in execution order rather than binding order.
-    for _ in range(2):
-        x = torch.eye(8, device=device, requires_grad=True)
-        y = b(c(a(x)))
-        torch.testing.assert_close(y, torch.full_like(y, 384))
+            fully_shard(layer, mesh, _default_placements())
+
+    def step():
+        x = torch.ones(1, 8, device=device, requires_grad=True)
+        y = b(a(c(a(x))))
+        torch.testing.assert_close(y, torch.full_like(y, 6))
         y.sum().backward()
-        torch.testing.assert_close(x.grad, torch.full_like(x, 6144))
-    assert first.data_ptr() == last.data_ptr() != middle.data_ptr()
+        torch.testing.assert_close(x.grad, torch.full_like(x, 12))
+
+    step()
+    bind_static_weight_buffers([a, b, c])
+    step()
+    assert first.data_ptr() != middle.data_ptr() == last.data_ptr()
 
 
 def test_shared_layer_releases_storage(distributed_setup):

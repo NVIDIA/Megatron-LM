@@ -108,21 +108,15 @@ def _pad_columnwise_scale(scale: torch.Tensor) -> torch.Tensor:
     return F.pad(scale, (0, shape[1] - scale.shape[1], 0, shape[0] - scale.shape[0]))
 
 
-def _refresh_scale(compact, installed, pad, cache):
-    """Static scales must survive even when TE drops a plane from the Parameter."""
-    if cache is not None:
-        installed = cache.get(pad)
-    if (
-        installed is None
-        or installed.shape == compact.shape
-        or not installed.untyped_storage().nbytes()
-    ):
-        installed = pad(compact)
-        if cache is not None and installed is not compact:
-            cache[pad] = installed
-    else:
-        installed[: compact.shape[0], : compact.shape[1]].copy_(compact)
-    return installed
+def _refresh_scale(compact, pad, cache):
+    """Unpadded scales already alias the gather. Refresh only padded copies."""
+    if cache is None:
+        return pad(compact)
+    if pad not in cache:
+        cache[pad] = pad(compact)
+    elif cache[pad].shape != compact.shape:
+        cache[pad][: compact.shape[0], : compact.shape[1]].copy_(compact)
+    return cache[pad]
 
 
 def update_mxfp8_tensor(
@@ -159,7 +153,7 @@ def update_mxfp8_tensor(
     if src._rowwise_data is not None:
         if rowwise:
             dst._rowwise_scale_inv = _refresh_scale(
-                src._rowwise_scale_inv, rowwise_planes[1], _pad_rowwise_scale, scale_cache
+                src._rowwise_scale_inv, _pad_rowwise_scale, scale_cache
             )
         else:
             # Allocated but not newly gathered: the other phase installed these planes.
@@ -168,7 +162,7 @@ def update_mxfp8_tensor(
     if src._columnwise_data is not None:
         if columnwise:
             dst._columnwise_scale_inv = _refresh_scale(
-                src._columnwise_scale_inv, columnwise_planes[1], _pad_columnwise_scale, scale_cache
+                src._columnwise_scale_inv, _pad_columnwise_scale, scale_cache
             )
         else:
             # Allocated but not newly gathered: the other phase installed these planes.
@@ -191,8 +185,6 @@ class QuantizedDBuffer:
     columnwise_data: DBuffer
     rowwise_scale: DBuffer
     columnwise_scale: DBuffer
-
-    _scale_caches: list[dict] | None = None
 
     def __init__(
         self,
@@ -372,14 +364,6 @@ class QuantizedDBuffer:
     def is_symmetric_memory(self) -> bool:
         """Whether every plane is backed by symmetric memory."""
         return all(plane.is_symmetric_memory for plane in self.planes)
-
-    def scale_cache(self, index: int) -> dict | None:
-        """Keep padded GEMM scales alive across logical releases of static planes."""
-        if not self.rowwise_data.is_static:
-            return None
-        if self._scale_caches is None:
-            self._scale_caches = [{} for _ in self.rowwise_data.layout.tensor_shapes]
-        return self._scale_caches[index]
 
     def release_scales(self, weight: MXFP8Tensor, *, rowwise_only: bool) -> None:
         """Free dynamic padded copies, never storage referenced by a captured GEMM."""

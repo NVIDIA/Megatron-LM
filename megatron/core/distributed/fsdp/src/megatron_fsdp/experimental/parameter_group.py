@@ -148,6 +148,7 @@ class FsdpParameterGroup:
     # Replicated compute-weight view: shares persistent model_weight storage when local,
     # otherwise owns temporary storage populated by all-gather.
     _unsharded_model_weight: DBuffer | QuantizedDBuffer
+    _scale_caches: list[dict] | None = None
     # BF16 shares one event across phases; sharded MXFP8 has independent rowwise
     # (forward) and columnwise (backward) events. Releasing storage clears its event.
     _unshard_events: dict[Phase, torch.cuda.Event]
@@ -587,12 +588,14 @@ class FsdpParameterGroup:
                     fsdp_parameter.unsharded,
                     rowwise=rowwise,
                     columnwise=columnwise,
-                    scale_cache=unsharded_model_weight.scale_cache(index),
+                    scale_cache=self._scale_caches[index] if self._scale_caches else None,
                 )
 
-    def gathered_weight_planes(self) -> tuple[DBuffer, ...]:
-        """Only temporary gather destinations need shared storage."""
+    def prepare_static_weights(self) -> tuple[DBuffer, ...]:
+        """Keep TE scales fixed even for replicated weights; share only gather destinations."""
         weight = self._unsharded_model_weight
+        if not isinstance(weight, DBuffer) and self._scale_caches is None:
+            self._scale_caches = [{} for _ in self.fsdp_parameters]
         if weight.is_alias_of(self.model_weight):
             return ()
         return (weight,) if isinstance(weight, DBuffer) else weight.planes

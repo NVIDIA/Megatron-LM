@@ -17,7 +17,7 @@
 # Postpone annotations so FsdpModule can refer to itself in method signatures.
 from __future__ import annotations
 
-from collections import defaultdict, deque
+from collections import defaultdict
 from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager
 from functools import cached_property
@@ -53,7 +53,6 @@ class FsdpModule:
     _parameter_groups: tuple[FsdpParameterGroup, ...]
     _context: FsdpContext
     _schedule_policy: SchedulePolicy
-    _static_weight_planes: tuple[DBuffer, ...] | None = None
     # Called once per backward, after every owned trainable gradient completes.
     _post_accumulate_grad_hooks: list[Callable[[FsdpModule], None]]
     # Recorded after preallocating and zeroing fused partial_grad buffers.
@@ -353,11 +352,7 @@ class FsdpModule:
             for event in order.remaining():
                 phase = _weight_prefetch_phase(event.kind)
                 if phase is not None:
-                    module = cast(FsdpModule, event.module)
-                    planes = module._static_weight_planes
-                    if planes and any(p.has_storage_conflict for p in planes):
-                        return
-                    yield module, phase
+                    yield cast(FsdpModule, event.module), phase
 
         successors = weight_successors()
         if prefetch_size is None:
@@ -426,6 +421,8 @@ class FsdpModule:
 
     def release_unsharded_storage(self) -> None:
         """Free full parameter storage after compute without changing bindings."""
+        if self.context.is_recording_execution_order:
+            self.context.execution_order.record_weight_release(cast(nn.Module, self))
         with self._nvtx_range("release_unsharded_storage"):
             self._release_unsharded_storage()
 
@@ -629,45 +626,72 @@ class FsdpModule:
             torch.cuda.nvtx.range_pop()
 
 
+def _weight_lifetimes(order: ExecutionOrder) -> dict[FsdpModule, set[int]]:
+    """Hook positions where each weight is live, including speculative gathers."""
+    trace = [(cast(FsdpModule, e.module), _weight_prefetch_phase(e.kind)) for e in order]
+    live: set[FsdpModule] = set()
+    uses: dict[FsdpModule, set[int]] = defaultdict(set)
+    for i, (module, phase) in enumerate(trace):
+        if phase is not None:
+            live.add(module)
+            policy = module._schedule_policy
+            budget = (
+                policy.forward_prefetch_size
+                if phase is Phase.FORWARD
+                else policy.backward_prefetch_size
+            )
+            for j in range(i + 1, len(trace)):
+                if budget is not None and budget <= 0:
+                    break
+                successor, kind = trace[j]
+                if kind is None:
+                    continue
+                live.add(successor)
+                if budget is None:
+                    break
+                budget -= successor.num_parameter_elements
+            for unit in live:
+                uses[unit].add(i)
+        live.difference_update(order.released_after(i))
+    return uses
+
+
 def bind_static_weight_buffers(modules: Sequence[FsdpModule]) -> None:
-    """Give sequential, resharded units fixed gather addresses before their first capture."""
-    modules = [m for m in modules if m._static_weight_planes is None]
+    """Bind fixed gather addresses after warmup, sharing only disjoint lifetimes."""
     if not modules:
         return
+    context = modules[0].context
+    if context.is_recording_execution_order:
+        raise RuntimeError("Run a training step before binding static weight buffers.")
 
-    # None prefetches one successor. A positive budget always gathers a whole layer.
-    budget = max(
-        1 if size is None else size
-        for m in modules
-        for size in (
-            m._schedule_policy.forward_prefetch_size,
-            m._schedule_policy.backward_prefetch_size,
-        )
+    pending: dict[tuple[torch.dtype, bool, int], list[tuple[FsdpModule, DBuffer]]] = defaultdict(
+        list
     )
-    # Reuse the oldest allocation once the layers strictly between its two users
-    # cover the budget. This also works in reverse, including a final oversized gather.
-    Pool = dict[tuple[torch.dtype, bool, int], list[DBuffer]]
-    pools: deque[tuple[int, Pool]] = deque()
-    offset = 0
     for module in modules:
-        if pools and pools[0][0] <= offset:
-            _, pool = pools.popleft()
-        else:
-            pool = defaultdict(list)
         for group in module.parameter_groups:
-            for index, plane in enumerate(group.gathered_weight_planes()):
-                pool[group.dtype, group.requires_grad, index].append(plane)
-        offset += module.num_parameter_elements
-        pools.append((offset + budget, pool))
+            for index, plane in enumerate(group.prepare_static_weights()):
+                if not plane.is_static:
+                    pending[group.dtype, group.requires_grad, index].append((module, plane))
+    if not pending:
+        return
 
-    with torch.cuda.stream(modules[0].context.allgather_stream):
-        for _, pool in pools:
-            for planes in pool.values():
-                DBuffer.share_storage(planes)
-    for module in modules:
-        module._static_weight_planes = tuple(
-            p for group in module.parameter_groups for p in group.gathered_weight_planes()
-        )
+    uses = _weight_lifetimes(context.execution_order)
+    with torch.cuda.stream(context.allgather_stream):
+        for views in pending.values():
+            pools: list[tuple[set[int], list[DBuffer]]] = []
+            for module, plane in views:
+                times = uses[module]
+                if not times:
+                    raise ValueError("Static weight buffers require a recorded use of each module.")
+                for busy, buffers in pools:
+                    if busy.isdisjoint(times):
+                        busy.update(times)
+                        buffers.append(plane)
+                        break
+                else:
+                    pools.append((times.copy(), [plane]))
+            for _, buffers in pools:
+                DBuffer.share_storage(buffers)
 
 
 def _weight_prefetch_phase(kind: ExecutionEvent.Kind) -> Phase | None:
