@@ -43,7 +43,11 @@ class MHAMetadata(MetadataBase):
         self._gpu_view = gpu_view
 
     def set_state_data(
-        self, padded_active_request_count: int, max_seqlen_q: int, max_seqlen_k: int
+        self,
+        padded_active_request_count: int,
+        max_seqlen_q: int,
+        max_seqlen_k: int,
+        min_seqlen_k: int | None = None,
     ) -> None:
         """Build ``state_data`` slices into the bound GPU buffers.
 
@@ -63,6 +67,7 @@ class MHAMetadata(MetadataBase):
             "block_table": v.mha_block_table[:n, :],
             "max_seqlen_q": max_seqlen_q,
             "max_seqlen_k": max_seqlen_k,
+            "min_seqlen_k": min_seqlen_k,
         }
 
     def reset(self):

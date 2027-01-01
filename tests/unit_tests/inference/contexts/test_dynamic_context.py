@@ -30,7 +30,7 @@ from megatron.core.inference.sampling_params import SamplingParams
 from megatron.core.inference.symmetric_memory import SymmetricMemoryManager
 from megatron.core.models.hybrid.hybrid_layer_allocation import Symbols
 from megatron.core.tensor_parallel.random import model_parallel_cuda_manual_seed
-from megatron.core.transformer.enums import AttnBackend
+from megatron.core.transformer.enums import AttnBackend, InferenceCudaGraphScope
 from megatron.core.transformer.moe.token_dispatcher_inference import (
     InferenceAllGatherDispatcherBase,
     NVLSAllGatherVDispatcher,
@@ -465,6 +465,117 @@ class TestDynamicContext:
         assert dispatched_probs is probs
         torch.testing.assert_close(dispatcher.routing_map[:3], original_routes[:3])
         assert torch.all(dispatcher.routing_map[3:] == -1)
+
+    @pytest.mark.single_rank
+    @pytest.mark.internal
+    def test_hd512_prefill_kv_bounds_follow_the_current_batch(self):
+        """Only unpadded eager prefills may advertise the minimum to FA4."""
+        ctx = self._get_dynamic_context(
+            params_dtype=torch.bfloat16,
+            num_layers=1,
+            kv_channels=512,
+            num_attention_heads=1,
+            max_sequence_length=256,
+            buffer_size_gb=0.01,
+            block_size_tokens=16,
+            max_tokens=128,
+            max_requests=8,
+        )
+        for request_id, length in enumerate([9, 5, 12, 7, 3]):
+            ctx.add_request(
+                DynamicInferenceRequest(
+                    request_id=request_id,
+                    prompt_tokens=torch.arange(length, device="cpu"),
+                    sampling_params=SamplingParams(num_tokens_to_generate=4, termination_id=-1),
+                )
+            )
+            ctx.initialize_attention_state()
+            assert ctx.min_seqlen_k == (5 if request_id == 3 else None)
+            assert ctx.cu_kv_lengths()[2] == (9 if request_id < 2 else 12)
+            if request_id == 3:
+                ctx.cuda_graph_batch_dimensions_list = [
+                    InferenceBatchDimensions(
+                        token_count=64, prefill_req_count=4, decode_req_count=0
+                    )
+                ]
+                ctx.initialize_attention_state()
+                assert ctx.using_cuda_graph_this_step()
+                assert ctx.min_seqlen_k is None
+                ctx.cuda_graph_batch_dimensions_list = []
+
+    @pytest.mark.internal
+    def test_hd512_long_kv_graph_requires_warmup_and_every_request(self):
+        """Alternating histories of the same shape must not share a split schedule."""
+        if torch.cuda.get_device_capability() != (10, 0):
+            pytest.skip("requires SM100")
+        ctx = DynamicInferenceContext(
+            model_config=TransformerConfig(
+                params_dtype=torch.bfloat16,
+                num_layers=1,
+                hidden_size=1024,
+                kv_channels=512,
+                num_attention_heads=8,
+                num_query_groups=1,
+                flash_attention_version=4,
+                cuda_graph_impl="local",
+                inference_cuda_graph_scope=InferenceCudaGraphScope.block,
+            ),
+            inference_config=InferenceConfig(
+                max_sequence_length=8448,
+                max_tokens=16384,
+                max_requests=4,
+                buffer_size_gb=0.15,
+                block_size_tokens=128,
+                num_cuda_graphs=8,
+                cuda_graph_max_tokens=64,
+                cuda_graph_long_kv_token_counts=(64,),
+                enable_chunked_prefill=True,
+            ),
+        )
+        dims = InferenceBatchDimensions(token_count=64, prefill_req_count=4, decode_req_count=0)
+        assert dims in ctx.cuda_graph_batch_dimensions_list
+        ctx.cuda_graph_batch_dimensions_list = [dims]
+
+        def stage(prefixes):
+            ctx.reset()
+            for i in range(len(prefixes)):
+                ctx.add_request(
+                    DynamicInferenceRequest(
+                        request_id=i,
+                        prompt_tokens=torch.arange(16),
+                        sampling_params=SamplingParams(num_tokens_to_generate=2, termination_id=-1),
+                    )
+                )
+            # Exercise the CPU length calculation independently of prefix caching.
+            ctx.request_kv_length_offsets[: len(prefixes)] = torch.tensor(prefixes)
+            ctx.initialize_attention_state()
+            assert ctx.padded_batch_dimensions == dims
+            return ctx.min_seqlen_k
+
+        assert stage([8176] * 4) is None
+        ctx.reset()
+        ctx.initialize_attention_state(construct_graph_dimensions=dims)
+        assert ctx.min_seqlen_k is None
+
+        def capture():
+            assert ctx.min_seqlen_k == 8192
+            cu_k, lengths, _ = ctx.cu_kv_lengths()
+            assert lengths.tolist() == [8192] * 4
+            assert cu_k.tolist() == [8192 * i for i in range(5)]
+
+        with pytest.raises(RuntimeError, match="capture failed"):
+            ctx.capture_long_kv_graph(mock.Mock(side_effect=RuntimeError("capture failed")))
+        assert ctx.min_seqlen_k is None
+        assert ctx.cu_kv_lengths()[1].tolist() == [16] * 4
+        assert stage([8176] * 4) is None
+        ctx.reset()
+        ctx.initialize_attention_state(construct_graph_dimensions=dims)
+        ctx.capture_long_kv_graph(capture)
+        assert ctx.min_seqlen_k is None
+        assert stage([8176] * 4) == 8192
+        assert stage([8176, 8175, 8200, 8200]) is None
+        assert stage([8200] * 3) is None
+        assert stage([8200] * 4) == 8192
 
     @pytest.mark.internal
     def test_prefill_batch_never_advertises_max_seqlen_q_of_one(self):

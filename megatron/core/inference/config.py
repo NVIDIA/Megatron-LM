@@ -624,6 +624,14 @@ class InferenceConfig:
     The number of mixed prefill graphs to capture if mixed prefill/decode graphs are enabled.
     """
 
+    cuda_graph_long_kv_token_counts: Tuple[int, ...] = ()
+    """
+    Padded query token counts for which to capture a second prefill graph tuned for
+    KV lengths of at least 8192. Opt in only for frequently reused long-context
+    batches: each additional graph costs capture time and may grow the graph pool.
+    Supports single-rank BF16 FA4 block graphs with head dimension 512 on SM100.
+    """
+
     cuda_graph_sizing_distribution: CudaGraphSizingDistribution = CudaGraphSizingDistribution.HYBRID
     """
     How CUDA graph token counts are spaced. HYBRID (default) applies EXPONENTIAL to prefill and

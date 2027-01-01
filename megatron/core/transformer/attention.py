@@ -1186,6 +1186,7 @@ class Attention(MegatronModule, TwoStageAttentionLayer, ABC):
         block_table,
         is_decode_only,
         softmax_offset: Optional[Tensor] = None,
+        min_seqlen_k: Optional[int] = None,
     ) -> Tensor:
         """Flash attention kernel for mixed decode and prefill samples.
 
@@ -1200,6 +1201,7 @@ class Attention(MegatronModule, TwoStageAttentionLayer, ABC):
             seqlens_k (Tensor): key sequence lengths.
             block_table (Tensor): KV cache block ids for all samples.
             is_decode_only (bool): True if batch is decode only.
+            min_seqlen_k (Optional[int]): Host lower bound for FA4 prefill scheduling.
             softmax_offset (Optional[Tensor]): Per-head sink (off-by-one or
                 learnable) logit. Shape ``[num_attention_heads_per_partition]``.
                 When provided, the flash-attention output is post-corrected
@@ -1240,6 +1242,7 @@ class Attention(MegatronModule, TwoStageAttentionLayer, ABC):
             softcap = self.config.attn_logit_softcapping
             softcap_kwargs = {} if softcap is None else {"softcap": softcap}
             if use_fa4:
+                num_splits = self._fa4_num_splits(q.device)
                 output_total, softmax_lse = flash_attn4_varlen_func(
                     q,
                     k,
@@ -1247,12 +1250,13 @@ class Attention(MegatronModule, TwoStageAttentionLayer, ABC):
                     cu_seqlens_q=cu_seqlens_q,
                     max_seqlen_q=max_seqlen_q,
                     max_seqlen_k=max_seqlen_k,
+                    min_seqlen_k=min_seqlen_k if num_splits == 0 else None,
                     seqused_k=seqlens_k,
                     page_table=block_table,
                     softmax_scale=softmax_scale,
                     causal=True,
                     window_size=window_size,
-                    num_splits=self._fa4_num_splits(q.device),
+                    num_splits=num_splits,
                     return_lse=need_lse,
                     **softcap_kwargs,
                 )
@@ -1893,6 +1897,7 @@ class Attention(MegatronModule, TwoStageAttentionLayer, ABC):
                         block_table,
                         inference_context.is_decode_only(),
                         softmax_offset=self._get_inference_softmax_offset(),
+                        min_seqlen_k=getattr(inference_context, "min_seqlen_k", None),
                     )
                     core_attn_out = rearrange(core_attn_out, 's b h d -> s b (h d)')
 

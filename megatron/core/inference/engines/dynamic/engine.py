@@ -733,6 +733,13 @@ class DynamicInferenceEngine(
                         mtp_commit_seen_batch_sizes.add(n)
                         controller._mtp_dummy_commit_graphed_forward(context, unwrapped, n)
 
+                # The decoder graph specializes the FA4 split count at capture.
+                # Sampling uses the same output shape for both variants.
+                if context.config.cuda_graph_long_kv_token_counts:
+                    context.capture_long_kv_graph(
+                        lambda: controller._dynamic_step_forward_logits(input_ids, position_ids)
+                    )
+
                 context.reset()
 
             # Per-iteration memory accounting, scoped to the CUDA-graph mempool.
