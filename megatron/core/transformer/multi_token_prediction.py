@@ -1154,6 +1154,14 @@ def _accepts_return_argmax(compute_language_model_loss: Callable) -> bool:
         return False
 
 
+def _mtp_teacher_windows(tensor: Tensor, num_layers: int) -> tuple[Tensor, ...]:
+    """Share one zero-extended teacher across all depths of an unpartitioned sequence."""
+    # Depth d reads [d, d + sequence_length). Row zero is never a teacher target.
+    length = tensor.size(0)
+    padded = torch.nn.functional.pad(tensor[1:], (0, 0, 0, 0, 0, num_layers))
+    return tuple(padded[i : i + length] for i in range(num_layers))
+
+
 def _roll_mtp_teacher(tensor, cp_group, packed_seq_params, cp_layout):
     """Align projected teacher logits with the next MTP depth's target positions."""
     shifted, _ = roll_tensor(
@@ -1276,6 +1284,7 @@ def process_mtp_loss(
             zero_mtp_loss = sum(state.float().sum() * 0.0 for state in hidden_states_list[1:])
             hidden_states = hidden_states + zero_mtp_loss.to(hidden_states.dtype)
         return hidden_states
+    teacher_windows = None
     if kd_enabled:
         # Project before shifting: sequence-parallel projection gathers sequence rows.
         # The first chunk uses the MTP CP layout, unlike an optional main_hidden_states.
@@ -1297,6 +1306,16 @@ def process_mtp_loss(
             teacher_normalizer = vocab_parallel_log_normalizer(
                 teacher_logits, config.mtp_kd_logit_temperature, tp_group
             )
+
+            if cp_size == 1 and packed_seq_params is None:
+                # KL saves the teacher for backward. Avoid retaining a vocabulary-sized
+                # copy for each depth; use the projected length even with sequence parallelism.
+                teacher_windows = list(
+                    zip(
+                        _mtp_teacher_windows(teacher_logits, config.mtp_num_layers),
+                        _mtp_teacher_windows(teacher_normalizer, config.mtp_num_layers),
+                    )
+                )
 
     cumulative_mtp_input_mask = None
     rolled_num_tokens = original_num_tokens
@@ -1441,7 +1460,9 @@ def process_mtp_loss(
                 # no-mask fast path for all non-multimodal MTP callers.
                 num_tokens = rolled_num_tokens
 
-        if kd_enabled:
+        if teacher_windows is not None:
+            teacher_logits, teacher_normalizer = teacher_windows[mtp_layer_number]
+        elif kd_enabled:
             teacher_logits = _roll_mtp_teacher(
                 teacher_logits, cp_group, packed_seq_params, config.attention_cp_layout
             )
