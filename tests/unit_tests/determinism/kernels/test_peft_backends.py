@@ -8,9 +8,11 @@ import pytest
 import torch
 
 from megatron.core.process_groups_config import ProcessGroupCollection
+from megatron.core.tensor_parallel import ColumnParallelLinear
 from megatron.core.tensor_parallel.random import model_parallel_cuda_manual_seed
 from megatron.core.transformer.peft.adapters import ParallelLinearAdapter
 from megatron.core.transformer.peft.expert_adapters import GroupedExpertLinearAdapter
+from megatron.core.transformer.peft.lora import LoRALinear
 from megatron.core.transformer.transformer_config import TransformerConfig
 from tests.unit_tests.determinism.kernels.harness import assert_module_replays_bit_exact, seeded
 from tests.unit_tests.test_utilities import Utils
@@ -65,7 +67,7 @@ def test_te_output_head_adapter_gather_replay(monkeypatch, sequence_parallel_ove
         Utils.destroy_model_parallel()
 
 
-@pytest.mark.parametrize("backend", ["ordinary", "input_regather", "row_a2a"])
+@pytest.mark.parametrize("backend", ["ordinary", "input_regather", "row_a2a", "gather_output"])
 def test_parallel_lora_replay(backend):
     if Utils.world_size < 2:
         pytest.skip("Requires two tensor-parallel ranks")
@@ -87,7 +89,7 @@ def test_parallel_lora_replay(backend):
         )
         # Exercise adapter-local isolation from the embedding's deferred-gradient
         # policy without building the pipeline's embedding/output stages.
-        config.defer_embedding_wgrad_compute = True
+        config.defer_embedding_wgrad_compute = backend != "gather_output"
         adapter = ParallelLinearAdapter(
             64,
             64,
@@ -112,6 +114,17 @@ def test_parallel_lora_replay(backend):
         )
         if backend == "input_regather":
             assert adapter._sequence_parallel_input_regather_eligibility(x) == (True, None)
+        if backend == "gather_output":
+            base = ColumnParallelLinear(
+                64,
+                64,
+                config=config,
+                init_method=config.init_method,
+                bias=False,
+                gather_output=True,
+                tp_group=groups.tp,
+            ).requires_grad_(False)
+            adapter = LoRALinear(base, adapter, pg_collection=groups)
         assert_module_replays_bit_exact(adapter, (x,), contention=True, what=backend)
     finally:
         Utils.destroy_model_parallel()
