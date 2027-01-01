@@ -353,12 +353,11 @@ def build_data_parallel_buffer_index(
         if item.numel() < chunk_size_factor:
             fragment_items.append((item_id, item))
         else:
-            item[1:].numel()
             regular_items.append((item_id, item))
 
     # Sort the fragments so that items with larger sizes come first.
     # When filling the remaining space, prioritize placing the larger fragments first.
-    sorted(fragment_items, key=lambda id_item: -id_item[1].numel())
+    fragment_items.sort(key=lambda id_item: -id_item[1].numel())
 
     # For all bucket parameters, add information on the parameter to the item index map,
     # and add the size of the parameter to the bucket.
@@ -1838,7 +1837,7 @@ def _get_parameter_groups(
         for m in module.modules():
             # Skip nested FSDP module, i.e. FSDP modules already have their
             # sub-module parameters registered.
-            if any(is_submodule(module, fsdp_module) for fsdp_module in fsdp_modules):
+            if any(is_submodule(m, fsdp_module) for fsdp_module in fsdp_modules):
                 continue
             # If the sub-module is a FSDP unit module, add its parameter (names)
             # to the list of FSDP units.
