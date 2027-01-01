@@ -43,7 +43,9 @@ from torch.utils.checkpoint import checkpoint
 from megatron.core import config as mcore_config
 from megatron.core.fusions import fused_mhc_kernels
 from megatron.core.fusions.fused_float_upcast import upcast_storage_range_to_fp32
+from megatron.core.fusions.fused_grad_scale import scale_inplace_with_fp32_precision
 from megatron.core.fusions.fused_indices_converter import fused_indices_to_multihot
+from megatron.core.fusions.fused_mixed_add import add_inplace_mixed_dtype
 from megatron.core.fusions.fused_moe_residual_add import fused_moe_residual_add
 from megatron.core.fusions.fused_mtp_acceptance_counts import (
     fused_mtp_acceptance_counts,
@@ -437,6 +439,66 @@ def test_upcast_storage_range_replays_and_matches_torch(dtype, start, end):
         what="upcast_storage_range_to_fp32",
     )
     assert bytes_equal(outputs["out"], buffer[start:end].float())
+
+
+# --- Gradient scaling with FP32 factor precision ---------------------------------------------
+
+
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16, torch.float32])
+def test_scale_inplace_with_fp32_precision_replays_and_matches_torch(dtype):
+    seeded()
+    src = torch.randn(300_013, device="cuda", dtype=dtype)
+    scale = torch.tensor(1.0 / (3 * 2**25 - 13), device="cuda", dtype=torch.float32)
+
+    def _run(x, s):
+        y = x.clone()
+        scale_inplace_with_fp32_precision(y, s)
+        return y
+
+    outputs, _ = assert_replays_bit_exact(
+        _run,
+        (src, scale),
+        replays=3,
+        backward=False,
+        contention=True,
+        what="scale_inplace_with_fp32_precision",
+    )
+    assert bytes_equal(outputs["out"], (src.float() * scale).to(dtype))
+
+
+# --- Mixed-dtype in-place addition (BF16/FP16 += FP32) ---------------------------------------
+
+
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
+def test_add_inplace_mixed_dtype_replays_and_matches_torch(dtype):
+    seeded()
+    dst_buf = torch.randn(200_000, device="cuda", dtype=dtype)
+    src_buf = torch.randn(200_000, device="cuda", dtype=torch.float32)
+    disjoint_dst = torch.randn(33_333, device="cuda", dtype=dtype)
+    disjoint_src = torch.randn(33_333, device="cuda", dtype=torch.float32)
+
+    def _run(db, sb, dd, ds):
+        db_c = db.clone()
+        dd_c = dd.clone()
+        add_inplace_mixed_dtype(
+            [db_c[:80_000], db_c[80_000:180_000], dd_c], [sb[:80_000], sb[80_000:180_000], ds]
+        )
+        return db_c, dd_c
+
+    outputs, _ = assert_replays_bit_exact(
+        _run,
+        (dst_buf, src_buf, disjoint_dst, disjoint_src),
+        replays=3,
+        backward=False,
+        contention=True,
+        what="add_inplace_mixed_dtype",
+    )
+    ref_buf = dst_buf.clone()
+    ref_buf[:180_000].add_(src_buf[:180_000])
+    ref_disjoint = disjoint_dst.clone()
+    ref_disjoint.add_(disjoint_src)
+    assert bytes_equal(outputs["out[0]"], ref_buf)
+    assert bytes_equal(outputs["out[1]"], ref_disjoint)
 
 
 # --- MoE output residual add ---------------------------------------------------------------

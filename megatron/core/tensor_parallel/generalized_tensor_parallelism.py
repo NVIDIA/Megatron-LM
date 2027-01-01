@@ -37,6 +37,7 @@ import torch
 from packaging.version import Version
 
 from megatron.core.activation_policy.recompute.checkpointing import is_activation_recomputing
+from megatron.core.fusions.fused_mixed_add import add_inplace_mixed_dtype
 from megatron.core.parallel_state import TeardownStage, register_model_parallel_teardown
 from megatron.core.tensor_parallel.gtp_cuda_graphs import (
     allocate_graph_wgrad_rings,
@@ -2568,15 +2569,8 @@ class GTPShardedParam(torch.nn.Parameter):
                 self._wgrad_rs_handle = None
                 if finalize_grad:
                     cache = get_global_GTP_cache()
-                    # Batch routed-expert adds into a single _foreach_add_ launch.
-                    if len(self._weights) == 1:
-                        w = self._weights[0]
-                        w.main_grad.add_(cache.get(w._rs_ticket))
-                    else:
-                        torch._foreach_add_(
-                            [w.main_grad for w in self._weights],
-                            [cache.get(w._rs_ticket) for w in self._weights],
-                        )
+                    wgrads = [cache.get(w._rs_ticket) for w in self._weights]
+                    add_inplace_mixed_dtype([w.main_grad for w in self._weights], wgrads)
                     for w in self._weights:
                         cache.release(w._rs_ticket)
                     # Fire grad-ready AFTER all adds (separate loop so a bucket-completing
@@ -2849,10 +2843,7 @@ class GTPShardedParam(torch.nn.Parameter):
             )
             self._record_wgrad_ring_slots_ready()
             nvtx_range_push(f"{nvtx_label}.gtp_wgrad_accum")
-            if len(weights) == 1:
-                weights[0].main_grad.add_(wgrads[0])
-            else:
-                torch._foreach_add_([p.main_grad for p in weights], wgrads)
+            add_inplace_mixed_dtype([p.main_grad for p in weights], wgrads)
             nvtx_range_pop(f"{nvtx_label}.gtp_wgrad_accum")
             result = [self._handle_megatron_grad_accum(p) for p in weights]
             # The sync RS is complete: hand the inputs to the shared release path.
@@ -2930,10 +2921,7 @@ class GTPShardedParam(torch.nn.Parameter):
         wgrads = [cache.get(w._rs_ticket) for w in weights]
         nvtx_range_push(f"{self._debug_name}.gtp_wgrad_accum_deferred")
         # Only batch with _foreach_add_ when finalizing multiple (routed) weights.
-        if len(weights) == 1:
-            weights[0].main_grad.add_(wgrads[0])
-        else:
-            torch._foreach_add_([w.main_grad for w in weights], wgrads)
+        add_inplace_mixed_dtype([w.main_grad for w in weights], wgrads)
         nvtx_range_pop(f"{self._debug_name}.gtp_wgrad_accum_deferred")
         for w in weights:
             self._handle_megatron_grad_accum(w)
@@ -3368,10 +3356,10 @@ def wait_async_comms(
             if need_fallback_accumulation:
                 cache = get_global_GTP_cache()
                 param.rs_event.wait()
+                wgrads = [cache.get(w._rs_ticket) for w in param._weights]
+                add_inplace_mixed_dtype([w.main_grad for w in param._weights], wgrads)
                 for w in param._weights:
                     w._set_rs_state(GTPWeightState.NONE)
-                    wgrad_rs = cache.get(w._rs_ticket)
-                    w.main_grad.add_(wgrad_rs)
                     cache.release(w._rs_ticket)
                     if hasattr(w, "grad_added_to_main_grad"):
                         w.grad_added_to_main_grad = True

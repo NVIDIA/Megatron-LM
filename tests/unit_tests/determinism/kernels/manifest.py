@@ -374,6 +374,22 @@ KERNELS: Tuple[KernelEntry, ...] = (
         "Tensor.float().",
     ),
     KernelEntry(
+        name="fused_grad_scale",
+        sources=("megatron/core/fusions/fused_grad_scale.py",),
+        tests=(K + "test_fused_triton_kernels.py",),
+        kind="triton",
+        notes="Elementwise in-place scaling with FP32 multiply precision and unique stores; "
+        "bit-identical to (tensor.float() * scale).to(tensor.dtype).",
+    ),
+    KernelEntry(
+        name="fused_mixed_add",
+        sources=("megatron/core/fusions/fused_mixed_add.py",),
+        tests=(K + "test_fused_triton_kernels.py",),
+        kind="triton",
+        notes="Elementwise in-place BF16/FP16 += FP32 addition with unique stores; bit-identical "
+        "to dst.add_(src).",
+    ),
+    KernelEntry(
         name="fused_embedding_wgrad",
         sources=("megatron/core/fusions/fused_embedding_wgrad.py",),
         tests=(K + "test_tensor_parallel_kernels.py",),
