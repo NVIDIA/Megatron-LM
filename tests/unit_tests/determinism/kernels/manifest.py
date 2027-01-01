@@ -489,6 +489,13 @@ KERNELS: Tuple[KernelEntry, ...] = (
         "torch.use_deterministic_algorithms(True).",
     ),
     KernelEntry(
+        name="sparse_logprobs",
+        sources=("megatron/core/ops/loss/sparse_logprobs.py",),
+        tests=(K + "test_sparse_logprobs.py",),
+        kind="torch-op",
+        notes="Blockwise partition sums and scatter-add gradients for cached teacher top-k KL.",
+    ),
+    KernelEntry(
         name="vocab_parallel_cross_entropy",
         sources=("megatron/core/ops/loss/cross_entropy.py",),
         tests=(K + "test_tensor_parallel_kernels.py",),
