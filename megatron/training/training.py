@@ -3738,7 +3738,7 @@ def _get_indexer_logging_layer_counts(model_config) -> tuple[int, int | None]:
 def training_log(
     loss_dict,
     total_loss_dict,
-    learning_rate: float | None,
+    learning_rate: float | torch.Tensor | None,
     iteration,
     loss_scale,
     report_memory_flag,
@@ -5303,6 +5303,12 @@ def train(
         # The data hook may replace the iterator each iteration; the dataloader path keeps it.
         train_data_iterator = next_train_iterator(iteration, train_data_iterator)
 
+        # train_step advances the scheduler after the optimizer update.
+        if optimizer is not None:
+            learning_rate = get_canonical_lr_for_logging(optimizer.param_groups)
+        else:
+            learning_rate = None
+
         if run_train_loop_without_updates:
             # Rollout-only: the data hook collected this iteration's rollouts; no optimizer step.
             loss_dict = {}
@@ -5546,10 +5552,6 @@ def train(
                     params_norm = calc_params_l2_norm(
                         model, pg_collection=params_norm_pg_collection
                     )
-            if optimizer is not None:
-                learning_rate = get_canonical_lr_for_logging(optimizer.param_groups)
-            else:
-                learning_rate = None
             # Per-iteration logging (throughput calc, tensorboard/wandb writes) --
             # uninstrumented per-iteration overhead outside the train_step span.
             with _otel_managed_span('step', 'megatron.train.log', is_goodput_span=True):

@@ -69,8 +69,8 @@ class ParamGroupOverride(TypedDict, total=False):
     optimizer: str
 
 
-def get_canonical_lr_for_logging(param_groups: list[dict]) -> float | None:
-    """Return the lr of the first ``default_config=True`` param group.
+def get_canonical_lr_for_logging(param_groups: list[dict]) -> float | torch.Tensor | None:
+    """Snapshot the default learning rate, preferring non-indexer groups.
 
     All ``default_config`` groups share the same LR schedule, so the first one
     is representative.  This includes empty rank-alignment stub groups, which
@@ -80,17 +80,23 @@ def get_canonical_lr_for_logging(param_groups: list[dict]) -> float | None:
         param_groups (list[dict]): parameter groups from the optimizer.
 
     Returns:
-        float | None: the canonical learning rate, or None if no
+        The canonical learning rate, or None if no
             ``default_config=True`` group is found.
     """
+
+    def snapshot(group: dict) -> float | torch.Tensor | None:
+        # The scheduler updates tensor LRs in place. Avoid a host sync before the step.
+        lr = group.get('lr')
+        return lr.detach().clone() if isinstance(lr, torch.Tensor) else lr
+
     for param_group in param_groups:
         if param_group.get('default_config', False) and not param_group.get(
             'is_dsa_indexer', False
         ):
-            return param_group.get('lr')
+            return snapshot(param_group)
     for param_group in param_groups:
         if param_group.get('default_config', False):
-            return param_group.get('lr')
+            return snapshot(param_group)
     return None
 
 
