@@ -1,7 +1,9 @@
 # Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 
+import json
+import os
 import signal
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import List, Literal, Optional
 
 
@@ -346,7 +348,7 @@ class SchedulerConfig:
 
 @dataclass(kw_only=True)
 class LoggerConfig:
-    """Configuration settings for logging, including TensorBoard and WandB."""
+    """Configuration settings for TensorBoard, W&B, MLflow and Comet logging."""
 
     dump_param_to_param_group_map: str | None = None
     """Optional checkpoint path for dumping the parameter-to-optimizer-group mapping."""
@@ -438,10 +440,10 @@ class LoggerConfig:
     """Enable world size logging to tensorboard."""
 
     wandb_project: str | None = None
-    """The wandb project name. Ignore wandb by default."""
+    """W&B project name. Setting it enables W&B; unset disables W&B (WANDB_PROJECT is ignored)."""
 
     wandb_exp_name: str | None = None
-    """The wandb experiment name."""
+    """W&B run name; also derives the run id. Required with wandb_project (WANDB_NAME is ignored)."""
 
     wandb_save_dir: str | None = None
     """Path to save the wandb results locally."""
@@ -450,10 +452,53 @@ class LoggerConfig:
     """The wandb entity name. It is useful when there are multiple sub-projects in a project."""
 
     wandb_run_id: str | None = None
-    """The wandb run id, which is what a relaunch resumes. Defaults to the experiment
-    name with any character wandb rejects in a run id replaced by '-'. Set it explicitly
-    when two runs would otherwise derive the same id, or to resume a run whose
-    experiment name has since changed."""
+    """The wandb run id, which is what a relaunch resumes. Falls back to WANDB_RUN_ID,
+    then the experiment name with any character wandb rejects in a run id replaced by '-'.
+    Set it explicitly when two runs would otherwise derive the same id, or to resume a
+    run whose experiment name has since changed."""
+
+    wandb_resume: Literal["allow", "must", "never", "auto"] | None = None
+    """W&B resume policy. Falls back to WANDB_RESUME, then allow."""
+
+    mlflow_experiment: str | None = None
+    """MLflow experiment name. Setting it (or mlflow_experiment_id) enables MLflow; MLFLOW_EXPERIMENT_NAME is ignored."""
+
+    mlflow_experiment_id: str | None = None
+    """Existing experiment ID. Setting it (or mlflow_experiment) enables MLflow;
+    MLFLOW_EXPERIMENT_ID is ignored."""
+
+    mlflow_run_name: str | None = None
+    """Display name for the MLflow run. Falls back to MLFLOW_RUN_NAME once MLflow is enabled."""
+
+    mlflow_tracking_uri: str | None = None
+    """MLflow tracking URI. Unset uses the SDK's environment/configuration."""
+
+    mlflow_run_id: str | None = None
+    """Existing MLflow run ID to resume; otherwise start a new run."""
+
+    mlflow_tags: dict[str, str] | None = field(
+        default=None, metadata={"argparse_meta": {"type": json.loads}}
+    )
+    """MLflow run tags; pass a JSON object on the CLI."""
+
+    mlflow_description: str | None = None
+    """Description for a new MLflow run."""
+
+    comet_project: str | None = None
+    """Comet project name. Unset disables Comet logging; use COMET_API_KEY for credentials."""
+
+    comet_experiment_name: str | None = None
+    """Display name for the Comet experiment."""
+
+    comet_workspace: str | None = None
+    """Comet workspace. Unset uses the SDK's environment/configuration."""
+
+    comet_tags: list[str] | None = None
+    """Tags added to the Comet experiment."""
+
+    log_system_metrics: bool = True
+    """Log hardware metrics (GPU, CPU, memory, disk, network) to MLflow and Comet, as W&B
+    already does on its own. MLflow additionally needs ``psutil`` (and ``pynvml`` for GPUs)."""
 
     logging_level: int | None = None
     """Set default logging level"""
@@ -536,6 +581,43 @@ class LoggerConfig:
     Equivalent to MEGATRON_OTEL_SPAN_GROUPS env var.
     """
 
+    def _environment_defaults(self) -> dict[str, str | None]:
+        """Read effective settings without changing the recipe or importing tracking SDKs.
+
+        Environment variables never enable a backend or choose what a run is called: W&B
+        needs an explicit ``wandb_project`` and ``wandb_exp_name``, MLflow an explicit
+        ``mlflow_experiment`` or ``mlflow_experiment_id``, and Comet a ``comet_project``.
+        (``WANDB_PROJECT`` often lives in a shell profile, and ``WANDB_NAME`` used to set only
+        W&B's display name.) Once a backend is enabled, the variables below only fill in
+        secondary settings that were left unset.
+        """
+        wandb_enabled = bool(self.wandb_project)
+        mlflow_enabled = bool(self.mlflow_experiment or self.mlflow_experiment_id)
+        candidates = []
+        if wandb_enabled:
+            candidates += [
+                ("wandb_entity", "WANDB_ENTITY"),
+                ("wandb_run_id", "WANDB_RUN_ID"),
+                ("wandb_save_dir", "WANDB_DIR"),
+                ("wandb_resume", "WANDB_RESUME"),
+            ]
+        if mlflow_enabled:
+            candidates.append(("mlflow_run_name", "MLFLOW_RUN_NAME"))
+        settings = {}
+        for name, variable in candidates:
+            value = getattr(self, name)
+            settings[name] = value if value is not None else os.environ.get(variable) or None
+        return settings
+
+    def resolved(self) -> "LoggerConfig":
+        """Return a copy with environment defaults applied, leaving this config unchanged.
+
+        Environment variables are never written back into the config: explicitly set
+        values always win over the environment, so copying a stray variable into the
+        config would pin it for every later use of that config (saved, reloaded or reused).
+        """
+        return replace(self, **self._environment_defaults())
+
     def validate_shortcut_fusion_metrics(self) -> None:
         """A fused layer defers its residual write until the next read."""
         residual_metrics = {"layer-residual-accumulator-l2", "layer-residual-contribution-l2"}
@@ -548,8 +630,32 @@ class LoggerConfig:
 
     def validate(self) -> None:
         """Check logging requirements shared by CLI and native configurations."""
+        settings = self.resolved()
+        mlflow_enabled = self.mlflow_experiment or self.mlflow_experiment_id
         if self.log_memory_interval is not None:
             assert self.log_memory_interval % self.log_interval == 0
+        if settings.wandb_resume not in (None, "allow", "must", "never", "auto"):
+            raise ValueError(
+                "logger.wandb_resume / WANDB_RESUME must be allow, must, never, or auto."
+            )
+        if self.wandb_project and not self.wandb_exp_name:
+            raise ValueError("Set logger.wandb_exp_name when enabling W&B logging.")
+        if mlflow_enabled and not settings.mlflow_run_name:
+            raise ValueError("Set logger.mlflow_run_name when enabling MLflow logging.")
+        if self.comet_project and not self.comet_experiment_name:
+            raise ValueError("Set logger.comet_experiment_name when enabling Comet logging.")
+        if self.mlflow_run_id and not mlflow_enabled:
+            raise ValueError(
+                "Set logger.mlflow_experiment or mlflow_experiment_id when resuming an MLflow run."
+            )
+        if self.mlflow_tags is not None and (
+            not isinstance(self.mlflow_tags, dict)
+            or any(
+                not isinstance(k, str) or not isinstance(v, str)
+                for k, v in self.mlflow_tags.items()
+            )
+        ):
+            raise ValueError("logger.mlflow_tags must be a mapping of strings to strings.")
 
 
 @dataclass(kw_only=True)

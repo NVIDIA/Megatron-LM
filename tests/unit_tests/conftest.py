@@ -112,6 +112,24 @@ def experimental(request):
     config.ENABLE_EXPERIMENTAL = request.config.getoption("--experimental") is True
 
 
+EXPERIMENT_TRACKER_ENV_PREFIXES = ("WANDB_", "MLFLOW_", "COMET_")
+
+
+@pytest.fixture(autouse=True)
+def isolate_experiment_trackers(monkeypatch):
+    """Keep a developer's or CI's tracker environment out of every test.
+
+    Experiment logging is configured from the environment (for example WANDB_RESUME and
+    MLFLOW_RUN_NAME), and SDKs read credentials and endpoints from it, so a stray variable
+    could change a test's result or send its metrics to a real tracking server. Tests
+    that need a variable set it themselves. W&B is also forced offline as a backstop.
+    """
+    for name in list(os.environ):
+        if name.startswith(EXPERIMENT_TRACKER_ENV_PREFIXES):
+            monkeypatch.delenv(name)
+    monkeypatch.setenv("WANDB_MODE", "disabled")
+
+
 @pytest.fixture
 def grouped_mlp_fusions(monkeypatch):
     """Register supported TE grouped-MLP fusions with test-local state."""

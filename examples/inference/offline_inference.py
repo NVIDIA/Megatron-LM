@@ -52,7 +52,7 @@ from megatron.inference.utils import (
 )
 from megatron.training import initialize_megatron
 from megatron.training.arguments import parse_and_validate_args
-from megatron.training.global_vars import get_tokenizer, set_run_config
+from megatron.training.global_vars import finish_experiment_logging, get_tokenizer, set_run_config
 
 
 def add_offline_inference_args(parser: ArgumentParser) -> ArgumentParser:
@@ -317,6 +317,9 @@ def main():
 
     if os.environ.get("NSIGHT_PREFIX"):
         torch.cuda.cudart().cudaProfilerStop()
+
+    # Mark the experiment runs as successfully finished; abnormal exits keep the atexit fallback.
+    finish_experiment_logging()
 
 
 if __name__ == "__main__":

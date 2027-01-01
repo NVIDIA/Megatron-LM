@@ -67,7 +67,12 @@ from megatron.core.utils import (
 )
 from megatron.training.argument_utils import checkpoint_config_from_args, project_checkpoint_policy
 from megatron.training.config import CheckpointConfig, PretrainConfigContainer, TokenizerConfig
-from megatron.training.global_vars import get_run_config, get_tokenizer, get_train_state
+from megatron.training.global_vars import (
+    get_experiment_writer,
+    get_run_config,
+    get_tokenizer,
+    get_train_state,
+)
 from megatron.training.utils.checkpoint_utils import (
     file_exists,
     get_checkpoint_train_state_filename,
@@ -1298,7 +1303,9 @@ def save_checkpoint(
             )
             if ckpt_type == CheckpointType.LOCAL:
                 # Local checkpoints have no YAML sidecar; persist the full run config here.
-                state_dict['run_config'] = get_run_config().to_dict(checkpoint=save_policy)
+                state_dict['run_config'] = get_run_config().to_dict(
+                    provenance=True, checkpoint=save_policy
+                )
                 try:
                     from megatron.core.dist_checkpointing.tensor_aware_state_dict import (
                         MCoreTensorAwareStateDict,
@@ -1449,7 +1456,7 @@ def save_checkpoint(
                         raise
                     warn_rank_0(f'WARNING: {e} Skipping save of run_config.yaml to checkpoint.')
                 else:
-                    run_config.to_yaml(run_config_filename, checkpoint=save_policy)
+                    run_config.to_yaml(run_config_filename, provenance=True, checkpoint=save_policy)
 
                 train_state_local_filename = get_checkpoint_train_state_filename(checkpoint_name)
                 train_state_global_filename = get_checkpoint_train_state_filename(save_dir, prefix=_TRACKER_PREFIX)
@@ -1532,6 +1539,20 @@ def save_checkpoint(
         else:
             onelogger_finalize_fn()
 
+    experiment_writer = get_experiment_writer()
+    experiment_finalize_fn = None
+    if experiment_writer is not None and not skip_weight_ckpt and not non_persistent_ckpt:
+        checkpoint_dir = get_checkpoint_name(
+            save_dir, iteration, release=release, return_base_dir=True
+        )
+
+        def experiment_finalize_fn():
+            experiment_writer.checkpoint_saved(checkpoint_dir, iteration)
+
+        if checkpoint.async_save:
+            assert async_save_request is not None
+            async_save_request.add_finalize_fn(experiment_finalize_fn)
+
     if checkpoint.async_save:
         # Schedule logits flush AFTER the checkpoint request so the persistent
         # worker processes checkpoint preload first (unblocking the main
@@ -1602,6 +1623,9 @@ def save_checkpoint(
 
         if on_saved is not None:
             on_saved()
+
+        if experiment_finalize_fn is not None:
+            experiment_finalize_fn()
 
 
 def save_tokenizer_assets(
@@ -3241,6 +3265,9 @@ def load_checkpoint(
                 override_ckpt_iteration = progress_iteration
 
     # Finetuning directories
+    # An explicit ``load_dir`` (a distillation teacher, an RL reference model, ...) loads some
+    # other model; only the run's own resume is the checkpoint its experiment records.
+    loads_run_checkpoint = load_dir is _UNSET
     requested_load_dir = checkpoint.load if load_dir is _UNSET else load_dir
     load_dir, loading_pretrained_checkpoint = resolve_checkpoint_load_dir(
         checkpoint, load_dir=requested_load_dir
@@ -4244,6 +4271,10 @@ def load_checkpoint(
 
     if has_nvidia_modelopt:
         print_distributed_quant_summary(model, msg='After loading checkpoint')
+
+    experiment_writer = get_experiment_writer()
+    if experiment_writer is not None and loads_run_checkpoint:
+        experiment_writer.checkpoint_loaded(checkpoint_name, load_dir)
 
     return iteration, num_floating_point_operations_so_far
 

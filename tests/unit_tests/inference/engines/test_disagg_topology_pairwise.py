@@ -155,17 +155,23 @@ def admit_model_group(engine, failed=False):
     # All participants have locally waited for the real transfer before entering
     # this point. Synchronize reports, not a polling CUDA collective.
     dist.barrier(group=engine.pg_collection.mp)
+    final = (101, failed, True)
     notifications = []
     if tracker.is_coordinator:
         deadline = time.monotonic() + 10
-        while (not notifications or tracker._reports) and time.monotonic() < deadline:
+        while final not in notifications and time.monotonic() < deadline:
             notifications.extend(tracker.drain_completed())
-        assert notifications == [(101, failed, True)]
-        assert not tracker._reports
     src_rank = dist.get_process_group_ranks(engine.pg_collection.mp)[0]
     payload = [notifications]
     dist.broadcast_object_list(payload, src=src_rank, group=engine.pg_collection.mp)
-    for request_id, failed, source_safe in payload[0]:
+    notifications = payload[0]
+    assert not tracker._reports
+    # A failure can arrive before the other peer confirms its buffers are safe.
+    if failed:
+        assert notifications in ([final], [(101, True, False), final])
+    else:
+        assert notifications == [final]
+    for request_id, failed, source_safe in notifications:
         engine._record_handoff_completion_notification(request_id, failed, source_safe)
     assert engine._admit_pending_kv_imports() == int(not failed)
     assert not engine._pending_kv_imports
