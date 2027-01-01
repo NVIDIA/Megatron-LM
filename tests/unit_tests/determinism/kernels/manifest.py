@@ -130,6 +130,17 @@ KERNELS: Tuple[KernelEntry, ...] = (
         notes="TE FP8, grouped GEMM, fused LoRA, TP2 input regather and row A2A forward/backward.",
     ),
     KernelEntry(
+        name="multi_lora_packed_projection",
+        sources=(
+            "megatron/core/transformer/peft/multi_lora.py",
+            "megatron/core/transformer/peft/multi_lora_routing.py",
+        ),
+        tests=(K + "test_peft_backends.py",),
+        kind="dispatch",
+        notes="Packed LoRA projection grouped GEMM and empty-slot fallback. Routing "
+        "scatters unique integer indices to invert a permutation.",
+    ),
+    KernelEntry(
         name="peft_shared_outer",
         sources=("megatron/core/transformer/peft/shared_outer.py",),
         tests=(K + "test_peft_shared_outer.py",),

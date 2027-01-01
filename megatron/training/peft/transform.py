@@ -31,7 +31,7 @@ from megatron.core.transformer.peft.utils import (
 )
 from megatron.core.transformer.peft.wrappers import AdapterWrapper
 
-from .config import LoRAConfig
+from .config import LoRAConfig, MultiLoRAConfig
 from .utils import matches, selected_components
 
 
@@ -39,6 +39,8 @@ def _wrap(module, path, components, config, pg_collection):
     if isinstance(module, TopKRouter):
         raise NotImplementedError("Router LoRA is not yet supported")
     if isinstance(module, nn.Linear):
+        if isinstance(config, MultiLoRAConfig):
+            raise NotImplementedError("MultiLoRA targets Megatron parallel linears")
         adapter = LinearAdapter(
             module,
             dim=config.dim,
@@ -85,14 +87,55 @@ def _wrap(module, path, components, config, pg_collection):
                 "Grouped expert LoRA does not support Transformer Engine MLP fusion; "
                 "disable transformer.use_transformer_engine_op_fuser"
             )
-        if (
-            module.config.moe_expert_rank_capacity_factor is not None
-            and (not config.share_expert_adapters or config.experts_shared_outer_loras)
+        if module.config.moe_expert_rank_capacity_factor is not None and (
+            not config.share_expert_adapters or config.experts_shared_outer_loras
         ):
             raise NotImplementedError(
                 "Per-expert and shared-outer LoRA do not support static expert rank capacity; "
                 "unset moe_expert_rank_capacity_factor"
             )
+    if isinstance(config, MultiLoRAConfig):
+        from megatron.core.transformer.peft.multi_lora import (
+            MultiLoRAGroupedExpertLinear,
+            MultiLoRALinear,
+        )
+
+        if (
+            use_fuser
+            or module.config.moe_shared_expert_overlap
+            or module.config.pipeline_model_parallel_size != 1
+            or module.config.fp8
+            or module.config.fp4
+            or module.config.init_model_with_meta_device
+            or path.rsplit(".", 1)[-1] == "output_layer"
+        ):
+            raise NotImplementedError(
+                "MultiLoRA requires PP=1, materialized native-precision "
+                "linears, and unfused MLPs; output heads are unsupported"
+            )
+        if expert and not is_grouped_expert_linear(path):
+            raise NotImplementedError("MultiLoRA on routed experts requires grouped expert linears")
+        wrapper = MultiLoRAGroupedExpertLinear if expert else MultiLoRALinear
+        layer = wrapper(
+            module,
+            config.n_adapters,
+            config.dim,
+            config.alpha,
+            path,
+            pg_collection,
+            column_init_method=config.lora_A_init_method,
+            row_init_method=config.lora_B_init_method,
+            **({"num_local_experts": module.num_gemms} if expert else {}),
+        )
+        with torch.no_grad():
+            for idx in range(config.n_adapters):
+                if config.slot_ranks is not None:
+                    rank = config.slot_ranks[idx]
+                    layer.rank_values[idx] = rank
+                    layer._apply_rank_mask(idx, rank)
+                if config.slot_alphas is not None:
+                    layer.alpha_values[idx] = config.slot_alphas[idx]
+        return layer
     attrs = get_adapter_attributes_from_linear(
         module, is_expert=expert, pg_collection=pg_collection
     )
@@ -254,6 +297,10 @@ def _set_in_proj_splits(chunk):
             and isinstance(adapter, ParallelLinearAdapter)
         ):
             adapter.in_proj_split = (tuple(sections), tuple(names))
+        elif sections is not None and names is not None and isinstance(adapter, ModuleDict):
+            for slot_name, slot in adapter.items():
+                if slot_name.isdigit() and isinstance(slot, ParallelLinearAdapter):
+                    slot.in_proj_split = (tuple(sections), tuple(names))
 
 
 def apply_lora(model, config: LoRAConfig, *, pg_collection, training=True):
@@ -320,6 +367,10 @@ def apply_lora(model, config: LoRAConfig, *, pg_collection, training=True):
                 pg_collection=pg_collection,
                 ep_group=pg_collection.ep,
             )
+    if isinstance(config, MultiLoRAConfig):
+        from megatron.core.transformer.peft.multi_lora_routing import install_moe_slot_routing
+
+        install_moe_slot_routing(chunks)
     if training:
         from .utils import enable_recompute_input_grad
 
