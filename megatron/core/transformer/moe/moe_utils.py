@@ -1,4 +1,4 @@
-# Copyright (c) 2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 
 import inspect
 import math
@@ -218,7 +218,10 @@ def z_loss_func(
         z_loss_values = z_loss_values * valid_mask
         # Compute mean over valid tokens only
         num_valid_tokens = valid_mask.sum()
-        z_loss = z_loss_values.sum() / torch.clamp(num_valid_tokens, min=1.0) * z_loss_coeff
+        # The sum can overflow FP16 even when the mean is finite.
+        sum_dtype = torch.float32 if z_loss_values.dtype == torch.float16 else z_loss_values.dtype
+        z_loss_sum = z_loss_values.sum(dtype=sum_dtype)
+        z_loss = z_loss_sum / torch.clamp(num_valid_tokens, min=1.0) * z_loss_coeff
     else:
         z_loss = torch.mean(z_loss_values) * z_loss_coeff
     return z_loss

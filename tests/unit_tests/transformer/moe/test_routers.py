@@ -1,4 +1,4 @@
-# Copyright (c) 2023, NVIDIA CORPORATION. All rights reserved.
+# Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 
 import dataclasses
 from contextlib import nullcontext
@@ -224,6 +224,21 @@ def test_static_aux_loss_keeps_tp_cp_group():
     assert groups.metric_reduce_group is static_tp_cp
     assert groups.metric_avg_group is None
     assert groups.metric_needs_dp_avg is True
+
+
+def test_masked_z_loss_fp16_accumulation():
+    """The sum of 4096 finite log(64)^2 terms overflows FP16, but their mean is finite."""
+    logits = torch.zeros(4097, 64, dtype=torch.float16, requires_grad=True)
+    padding_mask = torch.zeros(4097, dtype=torch.bool)
+    padding_mask[-1] = True
+
+    loss = moe_utils.z_loss_func(logits, z_loss_coeff=1.0, padding_mask=padding_mask)
+    expected = moe_utils.z_loss_func(logits[:-1].float(), z_loss_coeff=1.0)
+    torch.testing.assert_close(loss, expected, rtol=2e-3, atol=0)
+
+    loss.backward()
+    assert torch.isfinite(logits.grad).all()
+    assert logits.grad[-1].count_nonzero() == 0
 
 
 def test_token_count_reduction_composes_runtime_cp_and_tp(monkeypatch):
