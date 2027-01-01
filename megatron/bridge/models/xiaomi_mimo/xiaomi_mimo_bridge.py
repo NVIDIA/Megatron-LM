@@ -43,7 +43,7 @@ class XiaomiMiMoQKVMapping(ColumnParallelMapping):
         """Direct MXFP8 transport cannot preserve the interleaved QKV row layout."""
         raise ValueError(f"{global_param_name}: interleaved QKV requires normal Bridge export.")
 
-    def resolve(self, captures):
+    def resolve(self, captures, *, from_hf: bool = False):
         megatron, hf = self._resolve_names(captures)
         return type(self)(
             megatron, hf, heads=self.heads, groups=self.groups, qk_dim=self.qk_dim, v_dim=self.v_dim

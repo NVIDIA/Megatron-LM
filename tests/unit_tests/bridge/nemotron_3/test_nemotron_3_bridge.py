@@ -26,6 +26,7 @@ import torch
 from transformers.configuration_utils import PretrainedConfig
 
 from megatron.bridge.conversion.auto_bridge import _drop_readonly_config_properties
+from megatron.bridge.conversion.mapping_registry import MegatronMappingRegistry
 from megatron.bridge.conversion.model_bridge import MegatronModelBridge
 from megatron.bridge.conversion.param_mapping import AutoMapping, QKVMapping
 from megatron.bridge.conversion.quant_mapping import AmaxFanoutMapping, AmaxMapping
@@ -1021,12 +1022,61 @@ class TestMTPFlatteningMapping:
             mtp_layers_per_block=2,
             inner_override=0,
         )
-        # Both patterns have 1 wildcard, so hf_wc == megatron_wc → treat_as_hf=False
-        # This will take the Megatron path with inner_override
+        # Both patterns have 1 wildcard, so hf_wc == megatron_wc and the
+        # wildcard-count heuristic cannot disambiguate direction. Without an
+        # explicit hint the Megatron direction is kept for backward
+        # compatibility; registry lookups pass from_hf=True instead.
         result = m.resolve(("4",))  # outer=4, inner_override=0
         assert isinstance(result, AutoMapping)
         # flat = 4*2 + 0 = 8
         assert result.hf_param == "mtp.layers.8.eh_proj.weight"
+
+    def test_resolve_from_hf_outer_only_inner_override(self):
+        """Test HF-direction resolve for outer-only params (eh_proj etc.)."""
+        m = _MTPFlatteningMapping(
+            megatron_param="mtp.layers.*.eh_proj.weight",
+            hf_param="mtp.layers.*.eh_proj.weight",
+            mtp_layers_per_block=2,
+            inner_override=0,
+        )
+        # HF lookup: flat=4 → outer=2, inner=0 (inner_override).
+        result = m.resolve(("4",), from_hf=True)
+        assert isinstance(result, AutoMapping)
+        assert result.megatron_param == "mtp.layers.2.eh_proj.weight"
+        assert result.hf_param == "mtp.layers.4.eh_proj.weight"
+
+    def test_resolve_from_hf_final_layernorm(self):
+        """Test HF-direction resolve for final_layernorm (last-inner override)."""
+        m = _MTPFlatteningMapping(
+            megatron_param="mtp.layers.*.final_layernorm.weight",
+            hf_param="mtp.layers.*.final_layernorm.weight",
+            mtp_layers_per_block=4,
+            inner_override=3,
+        )
+        # HF lookup: flat=5 → outer=1.
+        result = m.resolve(("5",), from_hf=True)
+        assert isinstance(result, AutoMapping)
+        assert result.megatron_param == "mtp.layers.1.final_layernorm.weight"
+        assert result.hf_param == "mtp.layers.5.final_layernorm.weight"
+
+    def test_registry_outer_only_round_trip(self):
+        """Registry lookups must resolve both directions of an outer-only mapping."""
+        registry = MegatronMappingRegistry(
+            _MTPFlatteningMapping(
+                megatron_param="mtp.layers.*.eh_proj.weight",
+                hf_param="mtp.layers.*.eh_proj.weight",
+                mtp_layers_per_block=2,
+                inner_override=0,
+            )
+        )
+        # HF → Megatron: flattened index 4 lives in outer block 2.
+        hf_resolved = registry.hf_to_megatron_lookup("mtp.layers.4.eh_proj.weight")
+        assert hf_resolved is not None
+        assert hf_resolved.megatron_param == "mtp.layers.2.eh_proj.weight"
+        # Megatron → HF: outer block 2 flattens to index 4.
+        mg_resolved = registry.megatron_to_hf_lookup("mtp.layers.2.eh_proj.weight")
+        assert mg_resolved is not None
+        assert mg_resolved.hf_param == "mtp.layers.4.eh_proj.weight"
 
     def test_resolve_megatron_with_expert_captures(self):
         """Test resolve with extra captures (e.g., expert index)."""
@@ -1132,6 +1182,24 @@ class TestMTPFlatteningQKVMapping:
         assert isinstance(result, QKVMapping)
         assert result.megatron_param == "mtp.layers.1.mtp_model_layer.layers.1.weight"
         assert result.hf_param["q"] == "mtp.layers.3.q.weight"
+
+    def test_resolve_from_hf_explicit_hint(self):
+        """An explicit from_hf hint resolves the same as the count heuristic."""
+        m = _MTPFlatteningQKVMapping(
+            megatron_param="mtp.layers.*.mtp_model_layer.layers.*.self_attention.linear_qkv.weight",
+            q="mtp.layers.*.mixer.q_proj.weight",
+            k="mtp.layers.*.mixer.k_proj.weight",
+            v="mtp.layers.*.mixer.v_proj.weight",
+            mtp_layers_per_block=2,
+        )
+        hinted = m.resolve(("4",), from_hf=True)
+        inferred = m.resolve(("4",))
+        assert hinted.megatron_param == inferred.megatron_param
+        assert (
+            hinted.megatron_param
+            == "mtp.layers.2.mtp_model_layer.layers.0.self_attention.linear_qkv.weight"
+        )
+        assert hinted.hf_param["q"] == "mtp.layers.4.mixer.q_proj.weight"
 
     def test_resolve_without_captures_raises(self):
         m = _MTPFlatteningQKVMapping(

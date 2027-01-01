@@ -106,7 +106,7 @@ class _TiedReplicatedMapping(ReplicatedMapping):
             self.hf_param["encoder"]: megatron_weights,
         }
 
-    def resolve(self, captures):
+    def resolve(self, captures, *, from_hf: bool = False):
         megatron_param, hf_param = self._resolve_names(captures)
         return type(self)(megatron_param, hf_param["decoder"], hf_param["encoder"])
 

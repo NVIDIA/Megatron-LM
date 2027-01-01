@@ -251,10 +251,18 @@ class MegatronMappingRegistry:
         return mapping
 
     def resolve_mapping(
-        self, mapping: MegatronParamMapping, captures: tuple[str, ...]
+        self, mapping: MegatronParamMapping, captures: tuple[str, ...], *, from_hf: bool = False
     ) -> MegatronParamMapping:
-        """Resolve a mapping while preserving this registry's process groups and export policy."""
-        resolved = mapping.resolve(captures)
+        """Resolve a mapping while preserving this registry's process groups and export policy.
+
+        Args:
+            mapping: The mapping to resolve.
+            captures: Captured wildcard values from the matched pattern.
+            from_hf: True when the captures were matched against the mapping's
+                HF pattern (reverse lookup), so direction-aware mappings can
+                disambiguate HF from Megatron capture semantics.
+        """
+        resolved = mapping.resolve(captures, from_hf=from_hf)
         # Mappings with their own resolve() rebuild themselves from names alone.
         resolved.export_if_missing_from_source = mapping.export_if_missing_from_source
         return self._prepare_mapping(resolved)
@@ -322,7 +330,9 @@ class MegatronMappingRegistry:
                     match = pattern.match(hf_param_name)
                     if match:
                         return self.resolve_mapping(
-                            mapping, self._captures_for_resolve(mapping.hf_param, match)
+                            mapping,
+                            self._captures_for_resolve(mapping.hf_param, match),
+                            from_hf=True,
                         )
             else:
                 # Dict destination - check each pattern
@@ -338,7 +348,7 @@ class MegatronMappingRegistry:
                         match = pattern.match(hf_param_name)
                         if match:
                             captures = self._captures_for_resolve(mapping.hf_param[key], match)
-                            return self.resolve_mapping(mapping, captures)
+                            return self.resolve_mapping(mapping, captures, from_hf=True)
         return None
 
     def exports_if_missing_from_source(self, hf_param_name: str) -> bool:

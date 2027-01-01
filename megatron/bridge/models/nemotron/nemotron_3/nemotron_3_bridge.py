@@ -106,10 +106,15 @@ class _MTPFlatteningMapping(MegatronParamMapping[torch.Tensor]):
             else 0
         )
 
-    def resolve(self, captures: Tuple[str, ...]) -> MegatronParamMapping:
+    def resolve(self, captures: Tuple[str, ...], *, from_hf: bool = False) -> MegatronParamMapping:
         # We primarily expect captures from Megatron pattern matching.
         # If called from HF reverse lookup, captures length will typically match hf wildcards.
-        treat_as_hf = (len(captures) == self._hf_wc) and (self._hf_wc != self._megatron_wc)
+        # Outer-only params (eh_proj/enorm/hnorm/final_layernorm) have one
+        # wildcard on each side, so the counts cannot disambiguate the
+        # direction; rely on the explicit from_hf hint from the registry there.
+        treat_as_hf = from_hf or (
+            len(captures) == self._hf_wc and self._hf_wc != self._megatron_wc
+        )
 
         if treat_as_hf:
             # captures: (flat_layer_idx, [maybe more like expert idx...])
@@ -187,11 +192,13 @@ class _MTPFlatteningQKVMapping(MegatronParamMapping[Dict[str, torch.Tensor]]):
             q
         )  # q/k/v share pattern structure here
 
-    def resolve(self, captures: Tuple[str, ...]) -> MegatronParamMapping:
+    def resolve(self, captures: Tuple[str, ...], *, from_hf: bool = False) -> MegatronParamMapping:
         # Reverse lookup starts from one flattened HF layer index. Reconstruct
         # Megatron's outer MTP depth and inner hybrid-layer index before
         # returning the concrete QKV mapping.
-        treat_as_hf = (len(captures) == self._hf_wc) and (self._hf_wc != self._megatron_wc)
+        treat_as_hf = from_hf or (
+            len(captures) == self._hf_wc and self._hf_wc != self._megatron_wc
+        )
         if treat_as_hf:
             flat = int(captures[0])
             outer = flat // self._mtp_layers_per_block
