@@ -89,6 +89,13 @@ class FsdpUnitCollector:
                 self._partially_recomputed_units.add(unit)
         return self._units
 
+    def needs_all_weight_planes_in_forward(self, unit: nn.Module) -> bool:
+        """Check the forward requirements of the modules this unit owns."""
+        return any(
+            getattr(module, "needs_all_weight_planes_in_forward", False)
+            for module in self._owned_modules(unit)
+        )
+
     def is_partially_recomputed(self, unit: nn.Module) -> bool:
         """Whether activation recomputation reruns part of this unit's forward without calling
         the unit.
