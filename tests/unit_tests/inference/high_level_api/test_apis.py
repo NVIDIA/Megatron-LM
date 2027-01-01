@@ -16,6 +16,7 @@ from megatron.core.inference.apis.async_llm import MegatronAsyncLLM
 from megatron.core.inference.apis.llm import MegatronLLM
 from megatron.core.inference.apis.serve_config import ServeConfig
 from megatron.core.inference.config import InferenceConfig
+from megatron.core.utils import trace_async_exceptions
 
 
 @pytest.fixture
@@ -361,3 +362,54 @@ class TestNormalizePrompts:
     def test_unsupported_inputs_raise_typeerror(self, bad_input):
         with pytest.raises(TypeError):
             self._normalize(bad_input)
+
+
+@pytest.mark.filterwarnings("ignore::pytest.PytestUnhandledThreadExceptionWarning")
+class TestEngineLoopFailure:
+    """A failed engine loop kills the runtime thread (``trace_async_exceptions`` calls
+    ``sys.exit(1)`` on it). ``generate()`` and ``serve(blocking=True)`` must then raise
+    instead of blocking forever, so a server process can exit."""
+
+    @pytest.mark.parametrize("cls", [MegatronLLM, MegatronAsyncLLM], ids=["sync", "async"])
+    @pytest.mark.parametrize("call", ["generate", "serve"])
+    def test_call_raises_after_engine_loop_failure(self, cls, call):
+        llm = _make_worker_instance(cls)
+        llm._is_primary_rank = call == "generate"
+        llm._loop_manager = base_mod._EventLoopManager()
+        llm._loop_manager.start()
+        # The engine is gone, so the coordinator never answers a request.
+        llm._coord_runtime = MagicMock()
+        llm._coord_runtime.client.add_request_with_id.side_effect = lambda *_args, **_kwargs: (
+            0,
+            asyncio.get_running_loop().create_future(),
+        )
+
+        @trace_async_exceptions
+        async def engine_loop():  # stands in for run_engine_with_coordinator
+            await asyncio.sleep(0.5)
+            raise RuntimeError("engine step failed")
+
+        async def start_engine_loop():
+            llm._engine.engine_loop_task = asyncio.get_running_loop().create_task(engine_loop())
+
+        llm._loop_manager.run_sync(start_engine_loop())
+
+        outcome = {}
+
+        def caller():
+            try:
+                if call == "generate":
+                    result = llm.generate("hello")
+                else:
+                    result = llm.serve(ServeConfig(), blocking=True)
+                if asyncio.iscoroutine(result):
+                    asyncio.run(result)
+            except Exception as e:
+                outcome["error"] = e
+
+        thread = threading.Thread(target=caller, daemon=True)
+        thread.start()
+        thread.join(timeout=30)
+        assert not thread.is_alive(), f"{call}() still blocked 30 s after the engine loop failed"
+        assert "runtime loop stopped" in str(outcome.get("error"))
+        llm._loop_manager.stop()

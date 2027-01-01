@@ -1,11 +1,13 @@
 # Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 
 import asyncio
+import concurrent.futures
 import threading
 
 import pytest
 
 from megatron.core.inference.apis._llm_base import _EventLoopManager
+from megatron.core.utils import trace_async_exceptions
 
 
 class TestEventLoopManager:
@@ -97,3 +99,56 @@ class TestEventLoopManager:
             assert asyncio.run(foreign_caller()) == 42
         finally:
             mgr.stop()
+
+
+@trace_async_exceptions
+async def _failing_engine_loop():
+    """Stands in for ``run_engine_with_coordinator`` when an engine step raises."""
+    await asyncio.sleep(0.1)
+    raise RuntimeError("engine step failed")
+
+
+@pytest.mark.filterwarnings("ignore::pytest.PytestUnhandledThreadExceptionWarning")
+class TestEngineLoopFailure:
+    """``trace_async_exceptions`` ends a failed engine loop with ``sys.exit(1)``. On the
+    runtime thread that kills only the thread, so the loop never runs again: calls must
+    fail instead of blocking forever."""
+
+    def test_waiting_call_raises(self):
+        mgr = _EventLoopManager()
+        mgr.start()
+        waiting = mgr.submit(asyncio.sleep(3600))
+        mgr.submit(_failing_engine_loop())
+
+        with pytest.raises(RuntimeError, match="runtime loop stopped") as excinfo:
+            try:
+                waiting.result(timeout=30)
+            except concurrent.futures.TimeoutError:
+                pytest.fail("a waiting call was still blocked 30 s after the engine loop failed")
+        # The engine loop's error stays in the chain: SystemExit, then what it handled.
+        assert isinstance(excinfo.value.__cause__, SystemExit)
+        assert str(excinfo.value.__cause__.__context__) == "engine step failed"
+        mgr.stop()
+
+    def test_new_call_raises(self):
+        mgr = _EventLoopManager()
+        mgr.start()
+        mgr.submit(_failing_engine_loop())
+        mgr._thread.join(timeout=30)
+        assert not mgr._thread.is_alive()
+
+        outcome = {}
+
+        def call():
+            try:
+                mgr.run_sync(asyncio.sleep(0))
+            except Exception as e:
+                outcome["error"] = e
+
+        caller = threading.Thread(target=call, daemon=True)
+        caller.start()
+        caller.join(timeout=30)
+        assert not caller.is_alive(), "run_sync still blocked 30 s after the engine loop failed"
+        assert isinstance(outcome.get("error"), RuntimeError)
+        assert "runtime loop stopped" in str(outcome["error"])
+        mgr.stop()
