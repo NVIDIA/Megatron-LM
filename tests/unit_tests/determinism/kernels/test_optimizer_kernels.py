@@ -133,6 +133,54 @@ class TestGradNormAndClip:
             what="FullyShardedOptimizer.get_grad_norm",
         )
 
+    def test_fully_sharded_count_zeros_replays(self):
+        """Replay Megatron-FSDP v2 zero-gradient counting with a shared parameter excluded."""
+
+        class _OwnedAndSharedModule(torch.nn.Module):
+            def __init__(self) -> None:
+                super().__init__()
+                self.owned = torch.nn.Linear(64, 64, bias=False, device="cuda")
+                self.shared = torch.nn.Linear(64, 64, bias=False, device="cuda")
+                self.shared.weight.shared = True
+
+            def forward(self, x: torch.Tensor) -> torch.Tensor:
+                return self.owned(x).sum() + self.shared(x).sum()
+
+        seeded()
+        config = TransformerConfig(num_layers=1, hidden_size=64, num_attention_heads=1)
+        ddp_config = DistributedDataParallelConfig(
+            use_megatron_fsdp=True,
+            megatron_fsdp_version=2,
+            data_parallel_sharding_strategy="optim_grads_params",
+        )
+        pg_collection = ProcessGroupCollection.use_mpu_process_groups()
+        model = FullyShardedDataParallel(
+            config=config,
+            ddp_config=ddp_config,
+            module=_OwnedAndSharedModule(),
+            pg_collection=pg_collection,
+        )
+        optimizer = get_megatron_optimizer(
+            OptimizerConfig(optimizer="sgd", lr=0.1), [model], pg_collection=pg_collection
+        )
+        x = torch.zeros(4, 64, device="cuda")
+        x[:, :32] = 1.0
+        model(x).backward()
+        model.finish_grad_sync()
+
+        def count_zeros_tensor() -> torch.Tensor:
+            return torch.tensor(optimizer.count_zeros(), device="cuda", dtype=torch.float64)
+
+        assert count_zeros_tensor().item() == 64 * 32
+        assert_replays_bit_exact(
+            count_zeros_tensor,
+            (),
+            replays=8,
+            backward=False,
+            contention=True,
+            what="FullyShardedOptimizer.count_zeros",
+        )
+
     def test_clip_grad_by_total_norm_replays(self):
         seeded()
         grads = _grads()
