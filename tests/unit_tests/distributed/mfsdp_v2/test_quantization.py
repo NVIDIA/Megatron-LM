@@ -20,6 +20,7 @@ from megatron.core.distributed.fsdp.src.megatron_fsdp.experimental import (
     GradientFinalizationMode,
     Placements,
     SchedulePolicy,
+    bind_static_weight_buffers,
     fully_shard,
     fully_shard_context,
     fully_shard_optimizer,
@@ -297,7 +298,10 @@ def test_mxfp8_mlp_training_matches_reference(
 
 @pytest.mark.launch_on_gb200
 @requires_mxfp8
-def test_mxfp8_unshard_gathers_rowwise_for_forward_and_columnwise_for_backward(distributed_setup):
+@pytest.mark.parametrize("static", [False, True])
+def test_mxfp8_unshard_gathers_rowwise_for_forward_and_columnwise_for_backward(
+    distributed_setup, static
+):
     """Forward unshards and prefetches only rowwise planes; backward only columnwise ones.
 
     fc1 and fc2 are separate FsdpModules, so each phase checks both a module unsharded
@@ -350,6 +354,8 @@ def test_mxfp8_unshard_gathers_rowwise_for_forward_and_columnwise_for_backward(d
 
     # The first step records the execution order and doesn't prefetch, so check the replay.
     step()
+    if static:
+        bind_static_weight_buffers([model.fc1, model.fc2])
     model.fc1.register_forward_pre_hook(check_forward)
     model.fc2.register_full_backward_pre_hook(check_backward)
     step()
@@ -393,7 +399,10 @@ def test_mxfp8_activation_recompute_matches_no_recompute(
 @pytest.mark.launch_on_gb200
 @requires_mxfp8
 @pytest.mark.parametrize("use_reentrant", [False, True], ids=["non_reentrant", "reentrant"])
-def test_mxfp8_recorded_order_prefetches_rowwise_for_recompute(distributed_setup, use_reentrant):
+@pytest.mark.parametrize("static", [False, True])
+def test_mxfp8_recorded_order_prefetches_rowwise_for_recompute(
+    distributed_setup, use_reentrant, static
+):
     """Checks a recorded order prefetches rowwise planes before each recomputation.
 
     Backward prefetch gathers only columnwise planes, so without recorded recomputation
@@ -422,6 +431,8 @@ def test_mxfp8_recorded_order_prefetches_rowwise_for_recompute(distributed_setup
 
     # The first step records the execution order.
     train_step()
+    if static:
+        bind_static_weight_buffers([model.fc1, model.fc2])
 
     def check_rowwise_prefetched(module, _args):
         if is_in_backward():

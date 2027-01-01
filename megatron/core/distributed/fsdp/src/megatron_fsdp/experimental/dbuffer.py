@@ -85,6 +85,14 @@ def _validate_layout(layout: GlobalLayout, placements: Iterable[Placement]) -> N
             layout.validate_for_row_atomic(block_size=block_size)
 
 
+@dataclasses.dataclass
+class _StaticStorage:
+    """The allocation persists; only the active view changes between gathers."""
+
+    data: torch.Tensor
+    active: torch.Tensor | None = None
+
+
 class DBuffer:
     """A distributed buffer holding a group of logical tensors.
 
@@ -102,6 +110,7 @@ class DBuffer:
     layout: GlobalLayout
     offset: int
     local_buffer: torch.Tensor
+    _static_storage: _StaticStorage | None = None
 
     def __init__(
         self,
@@ -185,17 +194,41 @@ class DBuffer:
             self.local_buffer
         )
 
+    @staticmethod
+    def share_storage(buffers: Sequence["DBuffer"]) -> None:
+        """Bind released buffers to fixed views of one allocation."""
+        largest = max((b.local_buffer for b in buffers), key=torch.Tensor.numel)
+        storage = _StaticStorage(torch.empty_like(largest))
+        for buffer in buffers:
+            buffer._static_storage = storage
+            buffer.local_buffer = storage.data[: buffer.local_buffer.numel()]
+
+    @property
+    def is_static(self) -> bool:
+        """Whether releasing this buffer keeps its address fixed."""
+        return self._static_storage is not None
+
     @property
     def is_allocated(self) -> bool:
-        """Whether the local buffer has backing storage.
+        """Whether this buffer currently has use of its storage.
 
         ``release_storage()`` clears this and ``reallocate_storage()`` restores it.
         Empty local buffers are always allocated.
         """
-        return self.local_buffer.numel() == 0 or self.local_buffer.untyped_storage().nbytes() > 0
+        if self.local_buffer.numel() == 0:
+            return True
+        if self._static_storage is not None:
+            return self._static_storage.active is self.local_buffer
+        return self.local_buffer.untyped_storage().nbytes() > 0
 
     def reallocate_storage(self) -> None:
         """Restore the local buffer's backing storage to its logical size."""
+        storage = self._static_storage
+        if storage is not None:
+            if storage.active is not None and storage.active is not self.local_buffer:
+                raise RuntimeError("Static gather storage is still in use by another unit.")
+            storage.active = self.local_buffer
+            return
         # The allocator may hand back a different address than release_storage() freed.
         # Tensors sharing this Storage read its pointer on each access, so views into the
         # buffer -- including ones autograd saved -- follow it to the new allocation.
@@ -203,6 +236,11 @@ class DBuffer:
 
     def release_storage(self) -> None:
         """Release local buffer storage without replacing the Storage object."""
+        storage = self._static_storage
+        if storage is not None:
+            if storage.active is self.local_buffer:
+                storage.active = None
+            return
         # Autograd may save views that share this Storage object. Resizing the
         # existing Storage releases the allocation while preserving those aliases
         # for a later reallocate_storage().
