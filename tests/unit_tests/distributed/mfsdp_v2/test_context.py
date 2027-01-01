@@ -19,6 +19,7 @@ from torch.distributed.tensor import Partial, Replicate, Shard
 from megatron.core.distributed.fsdp.src.megatron_fsdp.experimental import (
     FsdpContext,
     GradientFinalizationMode,
+    PartialGradPrefetch,
     Placements,
     RuntimePolicy,
     SchedulePolicy,
@@ -167,6 +168,39 @@ def test_recorded_execution_order(distributed_setup):
         )
         grad = parameter.grad.to_local()
         torch.testing.assert_close(grad, torch.full_like(grad, 12.0))
+
+
+@pytest.mark.parametrize("prefetch", list(PartialGradPrefetch), ids=lambda p: p.name)
+def test_prefetch_partial_grads_policy(distributed_setup, prefetch):
+    """Replay allocates non-fused inputs ahead only with PartialGradPrefetch.ALL."""
+    if distributed_setup.world_size < 2:
+        pytest.skip("Requires an inner reduce-scatter.")
+    device = distributed_setup.device
+    mesh = init_device_mesh(device.type, (distributed_setup.world_size,))
+    model = nn.Sequential(nn.Linear(16, 16, bias=False), nn.Linear(16, 16, bias=False)).to(device)
+    with fully_shard_context(FsdpContext(device=device)):
+        for layer in model:
+            fully_shard(
+                layer,
+                mesh=mesh,
+                placements=_default_placements(),
+                schedule_policy=SchedulePolicy(prefetch_partial_grads=prefetch),
+            )
+
+    inputs = torch.ones(2, 16, device=device)
+    model(inputs).sum().backward()
+
+    def check_prefetched(_parameter):
+        prefetched = model[0].parameter_groups[0].partial_grad is not None
+        assert prefetched == (prefetch is PartialGradPrefetch.ALL)
+
+    # Registered after FSDP's hook, so it runs once model[1] has queued its reduction, which is
+    # when the lookahead allocates model[0]'s input. model[0] hasn't packed its gradients yet.
+    model[1].parameter_groups[0].fsdp_parameters[0].unsharded.register_post_accumulate_grad_hook(
+        check_prefetched
+    )
+    model.zero_grad(set_to_none=True)
+    model(inputs).sum().backward()
 
 
 def test_repeated_evaluation_between_training_steps(distributed_setup):

@@ -302,10 +302,7 @@ def test_fused_wgrad_accumulates_across_backward_calls(distributed_setup):
 def test_fused_wgrad_buffer_is_allocated_one_module_ahead(
     distributed_setup, backward_prefetch_size
 ):
-    """Each backward allocates only the next module's buffer, whatever the prefetch budget.
-
-    A buffer is dropped once its reduce-scatter is launched, so at most two are alive.
-    """
+    """Each reduction allocates only the next module's buffer, whatever the prefetch budget."""
     if distributed_setup.world_size < 2:
         pytest.skip("On one rank no DP-inner reduction is needed, so there is no fused buffer.")
     device = distributed_setup.device
@@ -323,20 +320,21 @@ def test_fused_wgrad_buffer_is_allocated_one_module_ahead(
         (group,) = layer.parameter_groups
         groups.append(group)
 
-    def check_buffers(expected_layers):
-        def pre_hook(_module, _grad_output):
+    def check_buffers(expected_allocated, expected_not_allocated):
+        def hook(_module):
             live_layers = {i for i, group in enumerate(groups) if group.partial_grad is not None}
-            assert live_layers == expected_layers
+            assert expected_allocated <= live_layers
+            assert not live_layers & expected_not_allocated
 
-        return pre_hook
+        return hook
 
     # The first step records the execution order; lookahead runs from the second.
     model(torch.randn(4, 16, device=device)).sum().backward()
 
-    # Backward runs 2 -> 1 -> 0. Each layer prepares the next layer's buffer.
-    model[2].register_full_backward_pre_hook(check_buffers({2, 1}))
-    model[1].register_full_backward_pre_hook(check_buffers({1, 0}))
-    model[0].register_full_backward_pre_hook(check_buffers({0}))
+    # Backward runs 2 -> 1 -> 0. Registered after FSDP's hook, so each check sees what that
+    # layer's reduction allocated.
+    model[2].register_post_accumulate_grad_hook(check_buffers({1}, {0}))
+    model[1].register_post_accumulate_grad_hook(check_buffers({0}, set()))
     model(torch.randn(4, 16, device=device)).sum().backward()
 
     assert all(group.partial_grad is None for group in groups)
