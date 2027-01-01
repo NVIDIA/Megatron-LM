@@ -69,7 +69,7 @@ def _moe_env():
         Utils.destroy_model_parallel()
 
 
-def _build_moe_layer(hidden_size=64, ffn=128, num_experts=4, topk=1):
+def _build_moe_layer(hidden_size=64, ffn=128, num_experts=4, topk=1, moe_permute_fusion=False):
     from megatron.core.models.gpt.gpt_layer_specs import (
         get_gpt_layer_with_transformer_engine_submodules,
     )
@@ -87,6 +87,7 @@ def _build_moe_layer(hidden_size=64, ffn=128, num_experts=4, topk=1):
         moe_grouped_gemm=True,
         moe_router_topk=topk,
         moe_token_dispatcher_type="alltoall",
+        moe_permute_fusion=moe_permute_fusion,
         moe_router_load_balancing_type="sinkhorn",
         gated_linear_unit=False,
         activation_func=F.gelu,
@@ -179,3 +180,67 @@ def test_tegroupedmlp_invariance_under_permutation(_moe_env, backend):
         f"MoE output not invariant to batch permutation; max abs diff: "
         f"{(y_ref.float() - y_unperm.float()).abs().max().item()}"
     )
+
+
+def test_tegroupedmlp_batch_invariant_with_moe_permute_fusion(_moe_env):
+    """Enabling moe_permute_fusion under batch_invariant_mode matches unfused forward/backward
+    and preserves batch invariance across splits."""
+    from megatron.core.transformer.moe.moe_utils import HAVE_TE, fused_permute_with_probs
+
+    if not HAVE_TE or fused_permute_with_probs is None:
+        pytest.skip("TE fused permute is unavailable")
+
+    layer_ref, cfg = _build_moe_layer(num_experts=8, topk=2, moe_permute_fusion=False)
+    layer_fused, _ = _build_moe_layer(num_experts=8, topk=2, moe_permute_fusion=True)
+    layer_fused.load_state_dict(layer_ref.state_dict())
+
+    torch.manual_seed(3)
+    M = 48
+    x_base = torch.randn(M, 1, cfg.hidden_size, device="cuda", dtype=torch.bfloat16)
+    dy = torch.randn_like(x_base)
+
+    x_ref = x_base.detach().clone().requires_grad_(True)
+    x_fused = x_base.detach().clone().requires_grad_(True)
+    x0 = x_base[: M // 2].detach().clone().requires_grad_(True)
+    x1 = x_base[M // 2 :].detach().clone().requires_grad_(True)
+
+    with set_batch_invariant_mode(True, backend="te_native"):
+        y_ref, _ = layer_ref(x_ref)
+        y_ref.backward(dy)
+
+        y_fused, _ = layer_fused(x_fused)
+        y_fused.backward(dy)
+        fused_param_grads = {
+            name: p.grad.detach().clone()
+            for name, p in layer_fused.named_parameters()
+            if p.grad is not None
+        }
+
+        layer_fused.zero_grad(set_to_none=True)
+        y0, _ = layer_fused(x0)
+        y0.backward(dy[: M // 2])
+        y1, _ = layer_fused(x1)
+        y1.backward(dy[M // 2 :])
+
+    assert torch.equal(y_fused, y_ref)
+    assert torch.equal(y_fused, torch.cat([y0, y1], dim=0))
+
+    assert torch.equal(x_fused.grad, x_ref.grad), (
+        f"input grad diff (fused vs unfused): "
+        f"{(x_fused.grad.float() - x_ref.grad.float()).abs().max().item()}"
+    )
+    assert torch.equal(x_fused.grad, torch.cat([x0.grad, x1.grad], dim=0)), (
+        f"input grad diff (full vs split): "
+        f"{(x_fused.grad.float() - torch.cat([x0.grad, x1.grad], dim=0).float()).abs().max().item()}"
+    )
+
+    ref_param_grads = {
+        name: p.grad for name, p in layer_ref.named_parameters() if p.grad is not None
+    }
+    assert set(fused_param_grads) == set(ref_param_grads) and fused_param_grads
+    for name, ref_grad in ref_param_grads.items():
+        fused_grad = fused_param_grads[name]
+        assert torch.equal(fused_grad, ref_grad), (
+            f"param grad diff for {name} (fused vs unfused): "
+            f"{(fused_grad.float() - ref_grad.float()).abs().max().item()}"
+        )

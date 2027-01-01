@@ -6186,10 +6186,9 @@ class TransformerConfig(ModelParallelConfig):
                     "training experts; and Torch/vLLM MXFP8 squared-ReLU/SwiGLU "
                     "or FlashInfer MXFP8 squared-ReLU inference experts."
                 )
-                assert not (self.moe_permute_fusion or self.moe_permute_fusion_into_hybridep), (
-                    "Batch-invariant MoE requires the unfused permute/unpermute path so "
-                    "top-k reductions use the fixed batch-invariant add tree."
-                )
+                assert (
+                    not self.moe_permute_fusion_into_hybridep
+                ), "Batch-invariant MoE does not support moe_permute_fusion_into_hybridep."
                 assert not (
                     self.moe_pad_expert_input_to_capacity
                     or self.moe_pad_experts_for_cuda_graph_inference

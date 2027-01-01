@@ -2710,3 +2710,63 @@ def test_ep_invariant_tree_replays(weighted):
     assert_replays_bit_exact(
         fn, inputs, replays=3, contention=True, what=f"EP-invariant tree, weighted={weighted}"
     )
+
+
+@pytest.mark.single_rank
+def test_batch_invariant_fused_permute_replays(monkeypatch):
+    """Fused permute + batch-invariant inverse map + rank-tree unpermute replays bit-exactly."""
+    from megatron.core.transformer.custom_layers.batch_invariant_kernels import (
+        set_batch_invariant_mode,
+    )
+    from megatron.core.transformer.moe.moe_utils import (
+        HAVE_TE,
+        fused_permute_with_probs,
+        permute,
+        unpermute,
+    )
+
+    if not HAVE_TE or fused_permute_with_probs is None or not batch_invariant.HAVE_TRITON:
+        pytest.skip("requires TE fused permute and Triton")
+
+    seeded()
+    monkeypatch.setattr(parallel_state, "get_expert_model_parallel_world_size", lambda: 2)
+    num_tokens, hidden, num_experts, topk = 1024, 256, 32, 4
+    scores = torch.rand(num_tokens, num_experts, device="cuda")
+    routing_map = torch.zeros(num_tokens, num_experts, dtype=torch.bool, device="cuda")
+    routing_map.scatter_(1, scores.topk(topk, dim=1).indices, True)
+    tokens = torch.randn(
+        num_tokens, hidden, device="cuda", dtype=torch.bfloat16, requires_grad=True
+    )
+    probs = torch.rand(
+        num_tokens, num_experts, device="cuda", dtype=torch.float32, requires_grad=True
+    )
+    grad = torch.randn(num_tokens, hidden, device="cuda", dtype=torch.bfloat16)
+
+    def run(x, p):
+        with set_batch_invariant_mode(True):
+            permuted, permuted_probs, row_id_map, inverse_map, _ = permute(
+                x,
+                routing_map,
+                probs=p,
+                num_out_tokens=num_tokens * topk,
+                fused=True,
+                return_batch_invariant_inverse_map=True,
+            )
+            scaled = (permuted.float() * permuted_probs.unsqueeze(-1)).to(x.dtype)
+            return unpermute(
+                scaled,
+                row_id_map,
+                x.shape,
+                routing_map=routing_map,
+                fused=False,
+                batch_invariant_inverse_map=inverse_map,
+            )
+
+    assert_replays_bit_exact(
+        run,
+        (tokens, probs),
+        replays=3,
+        contention=True,
+        grad_outputs={"out": grad},
+        what="batch-invariant fused permute + rank-tree unpermute",
+    )

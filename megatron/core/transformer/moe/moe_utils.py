@@ -29,6 +29,9 @@ from megatron.core.transformer.custom_layers.batch_invariant_kernels import (
 from megatron.core.transformer.moe.batch_invariant import (
     build_inverse_permutation_map as build_batch_invariant_inverse_permutation_map,
 )
+from megatron.core.transformer.moe.batch_invariant import (
+    build_inverse_permutation_map_from_row_id_map,
+)
 from megatron.core.transformer.moe.batch_invariant import unpermute as batch_invariant_unpermute
 from megatron.core.transformer.moe.moe_logging import get_moe_metrics_tracker
 from megatron.core.transformer.moe.router_replay import RouterReplay
@@ -461,27 +464,30 @@ def permute(
             (optional) pad_offsets, (optional) padded_tokens_per_expert.
     """
     if return_batch_invariant_inverse_map:
-        assert not fused, "batch-invariant MoE permute requires the unfused path"
         assert not drop_and_pad, "batch-invariant MoE supports dynamic dropless routing only"
+        assert not (
+            fused and tokens_per_expert is not None and align_size > 0
+        ), "batch-invariant MoE permute does not support fused permute-and-pad"
 
-    if fused and probs is None:
-        if not HAVE_TE or fused_permute is None:
-            raise ValueError("fused_permute is not available. Please install TE >= 2.1.0.")
-        permuted_input, sorted_indices = fused_permute(
-            tokens, routing_map, num_out_tokens=num_out_tokens
+    if fused:
+        fused_permute_func_available = (
+            fused_permute is not None
+            if probs is None
+            else (
+                fused_permute_and_pad_with_probs is not None or fused_permute_with_probs is not None
+            )
         )
-        return permuted_input, None, sorted_indices, None, tokens_per_expert
-
-    if fused and probs is not None:
-        if not HAVE_TE or (
-            fused_permute_and_pad_with_probs is None and fused_permute_with_probs is None
-        ):
+        if not (HAVE_TE and fused_permute_func_available):
             raise ValueError(
                 "Transformer Engine (TE) fused kernel is not available. "
-                "fused_permute_with_probs typically requires TE >= 2.1.0, and "
-                "fused_permute_and_pad_with_probs` typically requires TE >= 2.12.0. "
+                "fused_permute and fused_permute_with_probs typically require TE >= 2.1.0, and "
+                "fused_permute_and_pad_with_probs typically requires TE >= 2.12.0."
             )
-        if (
+
+        if probs is None:
+            output, row_id_map = fused_permute(tokens, routing_map, num_out_tokens=num_out_tokens)
+            permuted_probs = None
+        elif (
             fused_permute_and_pad_with_probs is not None
             and tokens_per_expert is not None
             and align_size > 0
@@ -493,7 +499,15 @@ def permute(
             output, permuted_probs, row_id_map = fused_permute_with_probs(
                 tokens, probs, routing_map, num_out_tokens=num_out_tokens
             )
-            return output, permuted_probs, row_id_map, None, tokens_per_expert
+
+        batch_invariant_inverse_map = (
+            build_inverse_permutation_map_from_row_id_map(
+                row_id_map, routing_map.size(1), num_out_tokens
+            )
+            if return_batch_invariant_inverse_map
+            else None
+        )
+        return (output, permuted_probs, row_id_map, batch_invariant_inverse_map, tokens_per_expert)
 
     num_tokens, hidden = tokens.shape
     num_experts = routing_map.shape[1]

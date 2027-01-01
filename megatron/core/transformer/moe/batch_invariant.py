@@ -65,6 +65,43 @@ def build_inverse_permutation_map(
     return torch.stack((inverse_rows, inverse_experts), dim=0)
 
 
+def build_inverse_permutation_map_from_row_id_map(
+    row_id_map: torch.Tensor, num_experts: int, num_out_tokens: int
+) -> torch.Tensor:
+    """Build `[2, num_tokens, topk]` batch-invariant inverse map from TE's `row_id_map`.
+
+    TE's `make_row_id_map` stores per-token destination rows in `row_id_map[:, :n_routed]` and
+    corresponding expert ids in `row_id_map[:, num_experts : num_experts + n_routed]` in
+    descending expert/row order, with `n_routed` in column `num_experts * 2`. Reversing each
+    token's active slice matches `build_inverse_permutation_map`'s ascending expert-id order.
+    """
+    num_tokens = row_id_map.size(0)
+    assert isinstance(
+        num_out_tokens, int
+    ), "batch-invariant graph unpermute requires static num_out_tokens"
+    if num_tokens == 0:
+        return torch.empty((2, 0, 0), device=row_id_map.device, dtype=torch.long)
+    assert (
+        num_out_tokens % num_tokens == 0
+    ), "batch-invariant graph unpermute expects fixed top-k per token"
+
+    topk = num_out_tokens // num_tokens
+    assert topk <= num_experts, "topk cannot exceed num_experts"
+
+    n_routed = row_id_map[:, num_experts * 2].unsqueeze(1).to(torch.long)
+    slots = torch.arange(topk, device=row_id_map.device, dtype=torch.long).unsqueeze(0)
+    valid = slots < n_routed
+    src_idx = (n_routed - 1 - slots).clamp(0, topk - 1)
+
+    inverse_rows = row_id_map[:, :topk].gather(1, src_idx).to(torch.long)
+    inverse_experts = (
+        row_id_map[:, num_experts : num_experts + topk].gather(1, src_idx).to(torch.long)
+    )
+    inverse_rows = torch.where(valid, inverse_rows, -1)
+    inverse_experts = torch.where(valid, inverse_experts, -1)
+    return torch.stack((inverse_rows, inverse_experts), dim=0)
+
+
 @triton.jit
 def _rank_tree_unpermute_kernel(
     rows_ptr,

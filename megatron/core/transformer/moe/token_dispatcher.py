@@ -911,7 +911,7 @@ class MoEAlltoAllTokenDispatcher(MoETokenDispatcher):
             self.reversed_local_input_permutation_mapping,
             restore_shape=self.hidden_shape_before_permute,
             routing_map=self.routing_map,
-            fused=self.config.moe_permute_fusion,
+            fused=self.config.moe_permute_fusion and not self.config.batch_invariant_mode,
             drop_and_pad=self.drop_and_pad,
             batch_invariant_inverse_map=self.batch_invariant_inverse_permutation_mapping,
             ep_invariant_combine=self.config.moe_ep_invariant_combine,
