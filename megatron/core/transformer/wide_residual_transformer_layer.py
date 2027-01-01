@@ -6,18 +6,71 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Optional
 
-from megatron.core.dist_checkpointing.mapping import ShardedStateDict
+from torch import Tensor
+
+from megatron.core.models.hybrid.layers.hybrid_layer import (
+    HybridLayer,
+    LayerExecution,
+    resolve_layer_execution,
+)
 from megatron.core.process_groups_config import ProcessGroupCollection
 from megatron.core.transformer.identity_op import IdentityOp
+from megatron.core.transformer.layer_interface import (
+    AuxInputs,
+    LayerAuxOutputs,
+    LayerOutput,
+    RecomputeInputs,
+    RotaryInputs,
+)
 from megatron.core.transformer.spec_utils import ModuleSpec, build_module
 from megatron.core.transformer.transformer_config import TransformerConfig
 from megatron.core.transformer.transformer_layer import TransformerLayer, TransformerLayerSubmodules
 from megatron.core.transformer.wide_residual import (
-    StreamwiseSigmoidWideResidualConnection,
+    WideResidual,
     WideResidualFusionSubmoduleMixin,
-    apply_combined_residual_keys,
-    load_residual_state,
+    build_wide_residual,
 )
+from megatron.core.utils import deprecate_inference_params
+
+
+def _branch_inputs_from_flat(
+    attention_mask=None,
+    context=None,
+    context_mask=None,
+    rotary_pos_emb=None,
+    rotary_pos_cos=None,
+    rotary_pos_sin=None,
+    rotary_pos_cos_sin=None,
+    attention_bias=None,
+    inference_context=None,
+    packed_seq_params=None,
+    sequence_len_offset=None,
+    padding_mask=None,
+    input_ids=None,
+    residual_stream_recompute_context=None,
+    *,
+    inference_params=None,
+) -> AuxInputs:
+    """Adapt direct TransformerLayer calls to the same inputs used by HybridStack."""
+    # Transitional glue for flat callers. Keep the positional order of _forward_attention.
+    return AuxInputs(
+        attention_mask=attention_mask,
+        context=context,
+        context_mask=context_mask,
+        rotary=RotaryInputs(
+            pos_emb=rotary_pos_emb,
+            cos=rotary_pos_cos,
+            sin=rotary_pos_sin,
+            cos_sin=rotary_pos_cos_sin,
+        ),
+        attention_bias=attention_bias,
+        inference_context=deprecate_inference_params(inference_context, inference_params),
+        packed_seq_params=packed_seq_params,
+        sequence_len_offset=sequence_len_offset,
+        padding_mask=padding_mask,
+        input_ids=input_ids,
+        recompute=RecomputeInputs(residual_stream_context=residual_stream_recompute_context),
+    )
 
 
 @dataclass
@@ -26,10 +79,10 @@ class WideResidualTransformerLayerSubmodules(
 ):
     """Transformer layer submodules with wide-residual reads and writes for each branch."""
 
-    residual_read_self_attn: ModuleSpec | type = StreamwiseSigmoidWideResidualConnection
-    residual_write_self_attn: ModuleSpec | type = StreamwiseSigmoidWideResidualConnection
-    residual_read_mlp: ModuleSpec | type = StreamwiseSigmoidWideResidualConnection
-    residual_write_mlp: ModuleSpec | type = StreamwiseSigmoidWideResidualConnection
+    residual_read_self_attn: ModuleSpec | type | None = None
+    residual_write_self_attn: ModuleSpec | type | None = None
+    residual_read_mlp: ModuleSpec | type | None = None
+    residual_write_mlp: ModuleSpec | type | None = None
 
     def is_attention_layer(self) -> bool:
         """Whether a single-branch layer's branch is attention (else its MLP)."""
@@ -61,10 +114,37 @@ class WideResidualTransformerLayerSubmodules(
         return (("residual_read_mlp", "residual_write_mlp"),)
 
 
-class WideResidualTransformerLayer(TransformerLayer):
+class WideResidualTransformerLayer(TransformerLayer, HybridLayer):
     """Transformer layer carrying a wide stream around ordinary-width branches."""
 
     supports_wide_residual_connections: bool = True
+
+    # Transitional glue for split TransformerLayer calls and shortcut fusion. Both
+    # still look up the active branch by its original endpoint names.
+    @property
+    def residual_read_self_attn(self):
+        """Return the attention reader when this branch is active."""
+        return self.residual.reader if self.residual.branch == "self_attention" else None
+
+    @property
+    def residual_write_self_attn(self):
+        """Return the attention writer when this branch is active."""
+        return self.residual.writer if self.residual.branch == "self_attention" else None
+
+    @property
+    def residual_read_mlp(self):
+        """Return the MLP reader when this branch is active."""
+        return self.mlp_residual.reader if self.mlp_residual is not None else None
+
+    @property
+    def residual_write_mlp(self):
+        """Return the MLP writer when this branch is active."""
+        return self.mlp_residual.writer if self.mlp_residual is not None else None
+
+    @property
+    def mlp_residual(self):
+        """Two-branch layers keep separate residuals for attention and the MLP."""
+        return self.residual if self.residual.branch == "mlp" else self.second_residual
 
     def seam_read_consumers(self):
         """Return the modules consuming the fused branch input."""
@@ -109,6 +189,7 @@ class WideResidualTransformerLayer(TransformerLayer):
         hash_moe_layer_threshold: Optional[int] = None,
         name: str | None = None,
         residual_fusion=None,
+        residual_spec: ModuleSpec | type = WideResidual,
     ) -> None:
         if residual_fusion is not None:
             submodules = residual_fusion(layer_number)
@@ -136,6 +217,7 @@ class WideResidualTransformerLayer(TransformerLayer):
         if config.wide_residual is None:
             raise ValueError("WideResidualTransformerLayer requires wide_residual config.")
         has_attention, has_mlp = self._validate_residual_branch_layout()
+        self._execution = resolve_layer_execution(self, config)
 
         # Direct layer construction also accepts ordinary TransformerLayerSubmodules.
         connections = (
@@ -143,77 +225,62 @@ class WideResidualTransformerLayer(TransformerLayer):
             if isinstance(submodules, WideResidualTransformerLayerSubmodules)
             else WideResidualTransformerLayerSubmodules
         )
-        self.residual_read_self_attn = None
-        self.residual_write_self_attn = None
-        if has_attention:
-            self.residual_read_self_attn = build_module(
+
+        # An empty legacy layer passes the stream through without any endpoints.
+        if not (has_attention or has_mlp):
+            self.residual = build_module(residual_spec, config=config)
+        elif has_attention:
+            self.residual = build_wide_residual(
+                residual_spec,
+                self,
+                "self_attention",
                 connections.residual_read_self_attn,
-                config,
-                self.layer_number,
-                "self_attention",
-                operation="read",
-            )
-            self.residual_write_self_attn = build_module(
                 connections.residual_write_self_attn,
-                config,
-                self.layer_number,
-                "self_attention",
-                operation="write",
             )
-
-        self.residual_read_mlp = None
-        self.residual_write_mlp = None
+        self.second_residual = None
         if has_mlp:
-            self.residual_read_mlp = build_module(
-                connections.residual_read_mlp, config, self.layer_number, "mlp", operation="read"
+            mlp = build_wide_residual(
+                residual_spec,
+                self,
+                "mlp",
+                connections.residual_read_mlp,
+                connections.residual_write_mlp,
             )
-            self.residual_write_mlp = build_module(
-                connections.residual_write_mlp, config, self.layer_number, "mlp", operation="write"
+            if has_attention:
+                self.second_residual = mlp
+            else:
+                self.residual = mlp
+        prefixes = dict(self.residual.checkpoint_prefixes or {})
+        if self.second_residual is not None:
+            prefixes.update(
+                {
+                    "second_" + name: saved
+                    for name, saved in self.second_residual.checkpoint_prefixes.items()
+                }
             )
+        self._preserve_checkpoint_keys(prefixes)
+        self.residual_stream_hidden_size = self.residual.residual_stream_hidden_size
 
-        self.register_load_state_dict_pre_hook(load_residual_state)
-        residual_connections = [
-            reader
-            for reader in (self.residual_read_self_attn, self.residual_read_mlp)
-            if reader is not None
-        ]
+    def _run_branch(self, hidden_states, inputs):
+        return self._forward_branch(hidden_states, inputs), inputs.context
 
-        if self.residual_read_self_attn is not None and self._input_layernorm_returns_residual:
-            raise ValueError(
-                "A self-attention residual connection cannot be combined with a layer norm "
-                "that returns its own residual."
-            )
-        if self.residual_read_mlp is not None and self._pre_mlp_layernorm_returns_residual:
-            raise ValueError(
-                "An MLP residual connection cannot be combined with a layer norm that returns "
-                "its own residual."
-            )
-        if residual_connections and self.config.inference_fuse_tp_communication:
-            raise NotImplementedError(
-                "Wide-residual connections do not support fused tensor-parallel inference."
-            )
+    def forward_interface(self, hidden_states: Tensor, aux_inputs: AuxInputs) -> LayerOutput:
+        """Run a single wide branch with the shared residual read and write."""
+        if self._execution is not LayerExecution.TRANSFORMER_BRANCH:
+            return super().forward_interface(hidden_states, aux_inputs)
 
-        self.residual_stream_hidden_size = (
-            config.wide_residual.num_streams * self.config.hidden_size
-        )
-        for connection in residual_connections:
-            if connection.residual_stream_hidden_size != self.residual_stream_hidden_size:
-                raise ValueError(
-                    "All wide-residual connections must carry num_streams * hidden_size "
-                    f"features, expected {self.residual_stream_hidden_size}, got "
-                    f"{connection.residual_stream_hidden_size}."
-                )
-            if connection.branch_hidden_size != self.config.hidden_size:
-                raise ValueError(
-                    "Wide-residual connections around TransformerLayer branches must produce "
-                    f"hidden_size={self.config.hidden_size}, got "
-                    f"{connection.branch_hidden_size}."
-                )
+        output, _ = self(hidden_states, aux_inputs=aux_inputs)
+        return output, LayerAuxOutputs()
 
-    def sharded_state_dict(
-        self, prefix: str = "", sharded_offsets: tuple = (), metadata: Optional[dict] = None
-    ) -> ShardedStateDict:
-        """Build the sharded state dict, using combined residual keys when loading them."""
-        sharded_state_dict = super().sharded_state_dict(prefix, sharded_offsets, metadata)
-        apply_combined_residual_keys(sharded_state_dict, prefix, metadata)
-        return sharded_state_dict
+    # Legacy TransformerLayer callers pass positional activations and expect context.
+    def forward(  # type: ignore[override]
+        self, hidden_states: Tensor, /, *args, aux_inputs: AuxInputs | None = None, **kwargs
+    ):
+        """Run the configured residual path for both flat and bundled inputs."""
+        if self._execution is not LayerExecution.TRANSFORMER_BRANCH:
+            if aux_inputs is not None:
+                return self._call_with_aux_inputs(super().forward, hidden_states, aux_inputs)
+            return super().forward(hidden_states, *args, **kwargs)
+        if aux_inputs is None:
+            aux_inputs = _branch_inputs_from_flat(*args, **kwargs)
+        return self._forward_with_residual(hidden_states, aux_inputs)

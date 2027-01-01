@@ -25,11 +25,16 @@ pytestmark = pytest.mark.single_rank
 
 def _make_hybrid_stack(num_layers, block_size):
     stack = SimpleNamespace(
-        layers=[None] * num_layers,
-        config=SimpleNamespace(mhc_recompute_layer_num=block_size),
-        _mhc_block_end_plan=None,
+        num_layers_per_pipeline_rank=num_layers,
+        residual_stream=SimpleNamespace(
+            block_size=block_size, recompute_enabled=Mock(return_value=True)
+        ),
+        _residual_stream_atomic_layer_pairs=(),
+        _residual_block_end_plan=None,
     )
-    stack._compute_mhc_block_end_plan = HybridStack._compute_mhc_block_end_plan.__get__(stack)
+    stack._compute_residual_block_end_plan = HybridStack._compute_residual_block_end_plan.__get__(
+        stack
+    )
     return stack
 
 
@@ -122,7 +127,7 @@ def test_active_mhc_adapters_reject_sizes_disallowed_by_config(block_size):
             build_mhc_recompute_layer_plan(num_layers, block_size, True)
         stack = _make_hybrid_stack(num_layers, block_size)
         with pytest.raises(ValueError, match="positive integer"):
-            HybridStack._build_mhc_recompute_layer_plan(stack, True)
+            HybridStack._build_residual_recompute_plan(stack)
 
 
 def test_active_mhc_adapter_rejects_negative_layer_count():
@@ -165,8 +170,8 @@ def test_managers_are_fresh_with_exactly_one_allocation_per_block(monkeypatch, b
 def test_adapters_agree_without_atomic_pairs(num_layers, block_size):
     expected = residual_recompute.build_recompute_block_end_plan(num_layers, block_size)
     stack = _make_hybrid_stack(num_layers, block_size)
-    assert stack._compute_mhc_block_end_plan() == expected
-    assert isinstance(stack._compute_mhc_block_end_plan(), tuple)
+    assert stack._compute_residual_block_end_plan() == expected
+    assert isinstance(stack._compute_residual_block_end_plan(), tuple)
     prior_managers = []
 
     for _ in range(2):
@@ -177,7 +182,9 @@ def test_adapters_agree_without_atomic_pairs(num_layers, block_size):
         assert len(warnings) == 1
         assert warnings[0].filename == __file__
         contexts = build_residual_stream_recompute_plan(num_layers, block_size)
-        hybrid_managers, hybrid_ends = HybridStack._build_mhc_recompute_layer_plan(stack, True)
+        hybrid = HybridStack._build_residual_recompute_plan(stack)
+        hybrid_managers = [ctx.manager for ctx in hybrid]
+        hybrid_ends = [ctx.is_block_end for ctx in hybrid]
 
         assert isinstance(contexts, list)
         assert all(isinstance(context, ResidualStreamRecomputeContext) for context in contexts)
@@ -195,33 +202,23 @@ def test_adapters_agree_without_atomic_pairs(num_layers, block_size):
 
 def test_hybrid_caches_only_immutable_boundaries(monkeypatch):
     stack = _make_hybrid_stack(5, 2)
-    compute = Mock(wraps=stack._compute_mhc_block_end_plan)
-    monkeypatch.setattr(stack, "_compute_mhc_block_end_plan", compute)
+    compute = Mock(wraps=stack._compute_residual_block_end_plan)
+    monkeypatch.setattr(stack, "_compute_residual_block_end_plan", compute)
 
-    first_managers, first_ends = HybridStack._build_mhc_recompute_layer_plan(stack, True)
-    cached = stack._mhc_block_end_plan
-    assert isinstance(cached, tuple)
+    first = HybridStack._build_residual_recompute_plan(stack)
+    cached = stack._residual_block_end_plan
     assert cached == (False, True, False, True, True)
-    assert isinstance(first_ends, list)
-    assert first_ends == list(cached)
-    _assert_manager_partition(first_managers, cached)
-
-    first_ends[:] = [False] * 5
-    first_managers[0].checkpoints.append(object())
-    second_managers, second_ends = HybridStack._build_mhc_recompute_layer_plan(stack, True)
-
-    compute.assert_called_once_with()
-    assert stack._mhc_block_end_plan is cached
-    assert second_ends == list(cached)
-    assert second_ends is not first_ends
-    _assert_manager_partition(second_managers, cached)
-    assert {id(manager) for manager in first_managers}.isdisjoint(
-        id(manager) for manager in second_managers
-    )
-    assert all(manager.checkpoints == [] for manager in second_managers)
-
-    assert HybridStack._build_mhc_recompute_layer_plan(stack, False) == ([None] * 5, [False] * 5)
-    assert stack._mhc_block_end_plan is cached
+    first[0].manager.checkpoints.append(object())
+    second = HybridStack._build_residual_recompute_plan(stack)
+    assert stack._residual_block_end_plan is cached
+    for plan in (first, second):
+        assert tuple(ctx.is_block_end for ctx in plan) == cached
+        _assert_manager_partition([ctx.manager for ctx in plan], cached)
+    assert {id(ctx.manager) for ctx in first}.isdisjoint(id(ctx.manager) for ctx in second)
+    assert all(ctx.manager.checkpoints == [] for ctx in second)
+    stack.residual_stream.recompute_enabled.return_value = False
+    assert HybridStack._build_residual_recompute_plan(stack) == ()
+    assert stack._residual_block_end_plan is cached
     compute.assert_called_once_with()
 
 
@@ -230,33 +227,25 @@ def test_disabled_or_empty_mhc_adapters_do_not_allocate(monkeypatch, num_layers,
     constructor = Mock(wraps=CheckpointWithoutOutputManager)
     monkeypatch.setattr(residual_recompute, "CheckpointWithoutOutputManager", constructor)
     stack = _make_hybrid_stack(num_layers, 0)
-    compute = Mock(wraps=stack._compute_mhc_block_end_plan)
-    monkeypatch.setattr(stack, "_compute_mhc_block_end_plan", compute)
+    compute = Mock(wraps=stack._compute_residual_block_end_plan)
+    monkeypatch.setattr(stack, "_compute_residual_block_end_plan", compute)
 
     with pytest.warns(DeprecationWarning, match="build_residual_stream_recompute_plan"):
         mhc_plan = build_mhc_recompute_layer_plan(num_layers, 0, enabled)
-    for managers, block_ends in (
-        mhc_plan,
-        HybridStack._build_mhc_recompute_layer_plan(stack, enabled),
-    ):
-        assert isinstance(managers, list)
-        assert isinstance(block_ends, list)
-        assert managers == [None] * num_layers
-        assert block_ends == [False] * num_layers
-
-    assert stack._mhc_block_end_plan is None
+    managers, block_ends = mhc_plan
+    assert managers == [None] * num_layers
+    assert block_ends == [False] * num_layers
+    stack.residual_stream.recompute_enabled.return_value = enabled
+    assert HybridStack._build_residual_recompute_plan(stack) == ()
+    assert stack._residual_block_end_plan is None
     compute.assert_not_called()
     constructor.assert_not_called()
 
 
 @pytest.mark.parametrize(
     "finalize",
-    [
-        residual_recompute.finalize_recompute_block,
-        finalize_mhc_recompute_layer,
-        HybridStack._finalize_mhc_recompute_layer,
-    ],
-    ids=["shared", "mhc", "hybrid"],
+    [residual_recompute.finalize_recompute_block, finalize_mhc_recompute_layer],
+    ids=["shared", "mhc"],
 )
 def test_finalization_dispatches_only_at_boundaries(finalize):
     hidden_states = torch.ones(2, 3, requires_grad=True)

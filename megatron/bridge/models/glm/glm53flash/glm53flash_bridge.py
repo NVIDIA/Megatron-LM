@@ -731,7 +731,7 @@ class GLM53FlashBridge(MegatronModelBridge):
         params (mapping_proj, bias, alpha_pre/post/res) are created by MCore but
         have no counterpart in GLM-5.3-Flash's HF checkpoint.
         """
-        hc = "hyper_connection"
+        hc = "residual.hyper_connection"
         return [
             InitOnlyMapping(f"{mg_layer}.{hc}.mapping_proj.weight"),
             InitOnlyMapping(f"{mg_layer}.{hc}.bias"),
@@ -749,12 +749,11 @@ class GLM53FlashBridge(MegatronModelBridge):
         """mHC hyper-connection mappings for one physical layer.
 
         ``kind`` is 'attn' or 'ffn'. With ``enable_mhc_connections`` MCore wraps
-        each physical layer in a ``HyperConnectionHybridLayer`` exposing a single
-        ``hyper_connection`` submodule (NOT separate ``self_attention_hyper_connection``
-        / ``mlp_hyper_connection``). The checkpoint stores ``hc_{kind}_{fn,base,scale}``
+        each physical layer in a ``HybridLayer`` with a single
+        ``residual.hyper_connection`` submodule. The checkpoint stores ``hc_{kind}_{fn,base,scale}``
         as bare parameters (no ``.weight`` suffix) on the HF layer.
         """
-        hc = "hyper_connection"
+        hc = "residual.hyper_connection"
         pre = f"{mg_layer}.{hc}.alpha_pre"
         post = f"{mg_layer}.{hc}.alpha_post"
         res = f"{mg_layer}.{hc}.alpha_res"

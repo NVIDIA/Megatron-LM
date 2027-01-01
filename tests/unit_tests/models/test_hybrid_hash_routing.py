@@ -18,8 +18,9 @@ from megatron.core.models.hybrid.hybrid_model import (
     _get_hash_moe_layer_threshold,
     _validate_hash_moe_pipeline_placement,
 )
-from megatron.core.models.hybrid.layers.hybrid_hyper_connection import HyperConnectionHybridLayer
+from megatron.core.models.hybrid.layers.hybrid_layer import HybridLayer
 from megatron.core.ssm.mlp_layer_config import MLPLayerConfig
+from megatron.core.transformer.hyper_connection import HyperConnectionResidual
 from megatron.core.transformer.identity_op import IdentityOp
 from megatron.core.transformer.layer_interface import AuxInputs, LayerAuxOutputs, RecomputeInputs
 from megatron.core.transformer.moe import router as router_module
@@ -29,6 +30,7 @@ from megatron.core.transformer.multi_token_prediction import (
     MultiTokenPredictionLayer,
     MultiTokenPredictionLayerSubmodules,
 )
+from megatron.core.transformer.residual_recompute import ResidualStreamRecomputeContext
 from megatron.core.transformer.transformer_config import TransformerConfig
 from megatron.core.transformer.transformer_layer import TransformerLayer
 from megatron.core.typed_torch import copy_signature
@@ -72,7 +74,10 @@ class RecordingHashMlpTransformerLayer(TransformerLayer):
         torch.nn.Module.__init__(self)
         self.layer_number = 1
         self.config = SimpleNamespace(
-            bias_dropout_fusion=False, cuda_graph_impl="none", inference_fuse_tp_communication=False
+            bias_dropout_fusion=False,
+            cuda_graph_impl="none",
+            inference_fuse_tp_communication=False,
+            enable_mhc_connections=True,
         )
         self.self_attention = IdentityOp()
         self.cross_attention = IdentityOp()
@@ -174,16 +179,20 @@ class PassthroughHyperConnection(torch.nn.Module):
 
 
 def wrap_with_passthrough_mhc(inner_layer):
-    wrapper = HyperConnectionHybridLayer.__new__(HyperConnectionHybridLayer)
-    torch.nn.Module.__init__(wrapper)
-    wrapper.config = SimpleNamespace(
-        fp32_residual_connection=False, params_dtype=None, cuda_graph_impl="none"
+    config = TransformerConfig(
+        num_layers=1,
+        hidden_size=8,
+        num_attention_heads=2,
+        use_cpu_initialization=True,
+        enable_mhc_connections=True,
+        mhc_num_residual_streams=1,
+        bias_dropout_fusion=False,
     )
-    wrapper.inner_layer = inner_layer
-    wrapper._is_custom_layer = False
-    wrapper.layer_number = inner_layer.layer_number
-    wrapper.hyper_connection = PassthroughHyperConnection()
-    return wrapper
+    with mock.patch(
+        "megatron.core.transformer.hyper_connection.HyperConnectionModule",
+        return_value=PassthroughHyperConnection(),
+    ):
+        return HybridLayer(config, inner_layer, residual=HyperConnectionResidual)
 
 
 def make_stack(layers, **config_overrides):
@@ -267,7 +276,12 @@ def test_hybrid_mhc_wrapper_passes_ids_and_recompute_manager_to_mlp_branch():
 
     output, _ = wrapped_layer.forward_interface(
         hidden_states,
-        AuxInputs(input_ids=input_ids, recompute=RecomputeInputs(mhc_manager=manager)),
+        AuxInputs(
+            input_ids=input_ids,
+            recompute=RecomputeInputs(
+                residual_stream_context=ResidualStreamRecomputeContext(manager, False)
+            ),
+        ),
     )
 
     assert output.shape == hidden_states.shape
@@ -286,7 +300,10 @@ def test_hybrid_mhc_wrapper_discards_managed_pre_mlp_norm_checkpoint():
     wrapped_layer.forward_interface(
         hidden_states,
         AuxInputs(
-            recompute=RecomputeInputs(mhc_manager=manager), input_ids=torch.arange(8).reshape(2, 4)
+            recompute=RecomputeInputs(
+                residual_stream_context=ResidualStreamRecomputeContext(manager, False)
+            ),
+            input_ids=torch.arange(8).reshape(2, 4),
         ),
     )
 

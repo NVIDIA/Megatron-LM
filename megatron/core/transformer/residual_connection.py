@@ -12,6 +12,7 @@ from typing import Generic, Literal, NamedTuple, Optional, TypeAlias, TypeVar, o
 import torch
 from torch import Tensor, nn
 
+from megatron.core.fusions.fused_bias_dropout import get_bias_dropout_add
 from megatron.core.transformer.residual_recompute import ResidualStreamRecomputeContext
 from megatron.core.transformer.spec_utils import ModuleSpec
 
@@ -489,3 +490,33 @@ class ResidualConnection(nn.Module, ABC):
         execution_context: object | None,
     ) -> Tensor:
         """Apply the branch update without registering replay, using the complete read state."""
+
+
+class PlainResidualConnection(ResidualConnection):
+    """Carry the input at residual precision and apply the branch's bias-dropout-add."""
+
+    def __init__(
+        self,
+        hidden_size: int,
+        *,
+        operation: ResidualConnectionOperation,
+        bda=get_bias_dropout_add,
+        fused: bool = False,
+    ):
+        super().__init__(hidden_size, hidden_size, operation=operation)
+        # A custom BDA module stays registered under the legacy layer's checkpoint path.
+        self.bda = bda.__call__ if isinstance(bda, nn.Module) else bda
+        self.fused = fused
+
+    def _eager_read(
+        self, hidden_states, *, fp32_residual_connection, branch_input_dtype, execution_context
+    ):
+        residual = hidden_states.float() if fp32_residual_connection else hidden_states
+        return hidden_states, (residual,)
+
+    def _eager_write(
+        self, branch_output, state, *, dropout_probability, training, execution_context
+    ):
+        (residual,) = state
+        output = branch_output if isinstance(branch_output, tuple) else (branch_output, None)
+        return self.bda(training, self.fused)(output, residual, dropout_probability)

@@ -13,7 +13,7 @@ from torch import nn
 from megatron.core.models.hybrid.hybrid_block import HybridStack
 from megatron.core.models.hybrid.hybrid_layer_allocation import validate_segment_layers
 from megatron.core.models.hybrid.hybrid_layer_specs import hybrid_stack_spec
-from megatron.core.models.hybrid.layers.hybrid_hyper_connection import HyperConnectionHybridLayer
+from megatron.core.models.hybrid.layers.hybrid_layer import HybridLayer
 from megatron.core.models.hybrid.layers.utils import validate_custom_layer_output
 from megatron.core.models.hybrid.shortcut_block import ShortcutMoEBlock
 from megatron.core.process_groups_config import ProcessGroupCollection
@@ -59,7 +59,7 @@ from tests.unit_tests.test_utilities import Utils
         GatedDeltaNet2,
         GatedDeltaProductMixer,
         HybridStack,
-        HyperConnectionHybridLayer,
+        HybridLayer,
         ShortcutMoEBlock,
     ],
 )
