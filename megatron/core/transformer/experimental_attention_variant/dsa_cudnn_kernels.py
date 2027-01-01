@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import functools
+import inspect
 from typing import TYPE_CHECKING, Optional, Protocol, Tuple
 
 import torch
@@ -35,7 +36,13 @@ class CudnnDsaInterface(Protocol):
     """
 
     def indexer_top_k_wrapper(
-        self, scores: Tensor, seq_lens: Tensor, top_k: int, next_n: int, return_val: bool
+        self,
+        scores: Tensor,
+        seq_lens: Tensor,
+        top_k: int,
+        next_n: int,
+        return_val: bool,
+        deterministic: bool = False,
     ) -> dict:
         """Select the top-``top_k`` key indices (and optional scores) per query row."""
 
@@ -65,6 +72,7 @@ class CudnnDsaInterface(Protocol):
         loss_coeff: float,
         grad_loss: Tensor,
         block_I: int,
+        deterministic: bool = False,
     ) -> dict:
         """Backprop the sparse (top-k) indexer KL loss to the indexer q/k/weights."""
 
@@ -107,6 +115,7 @@ class CudnnDsaInterface(Protocol):
         indices: Tensor,
         softmax_scale: float,
         topk_length: Tensor,
+        deterministic: bool = False,
     ) -> dict:
         """Backprop FlashMLA sparse attention to query and compressed KV (``"dq"``/``"dkv"``)."""
 
@@ -138,6 +147,34 @@ _DENSE_ATTN_LSE_CHUNK_MAX_BYTES = 1024 * 1024 * 1024
 _FLASH_MLA_REQUIRED_VALUE_DIM = 512
 _CUDA_GRID_Y_MAX = 65535
 _SPARSE_INDEXER_BACKWARD_CHUNK_ROWS = 32768
+_WRAPPER_SUPPORTS_DETERMINISTIC_CACHE: dict[int, tuple[object, bool]] = {}
+
+
+def _wrapper_supports_deterministic(wrapper) -> bool:
+    """Return whether a cuDNN/platform DSA wrapper accepts a ``deterministic`` kwarg."""
+    if wrapper is None:
+        return False
+    try:
+        return "deterministic" in inspect.signature(wrapper).parameters
+    except (TypeError, ValueError):
+        return False
+
+
+def _cudnn_dsa_deterministic_kwargs(wrapper, deterministic: bool) -> dict:
+    """Return explicit ``{"deterministic": bool}`` when supported by ``wrapper``."""
+    if wrapper is None:
+        return {}
+    key = id(wrapper)
+    cached = _WRAPPER_SUPPORTS_DETERMINISTIC_CACHE.get(key)
+    if cached is not None and cached[0] is wrapper:
+        supported = cached[1]
+    else:
+        supported = _wrapper_supports_deterministic(wrapper)
+        if len(_WRAPPER_SUPPORTS_DETERMINISTIC_CACHE) < 64:
+            _WRAPPER_SUPPORTS_DETERMINISTIC_CACHE[key] = (wrapper, supported)
+    if supported:
+        return {"deterministic": bool(deterministic)}
+    return {}
 
 
 def _assert_supported_indexer_scoring(use_relu: bool) -> None:
@@ -296,6 +333,7 @@ def run_fused_dsa_attention(
         local_packed_cp_query_start=local_packed_cp_query_start,
         local_packed_cp_query_len=local_packed_cp_query_len,
         tp_group=getattr(pg_collection, "tp", None),
+        deterministic=bool(getattr(config, "deterministic_mode", False)),
         **packed_thd_kwargs,
     )
 
@@ -461,7 +499,11 @@ def _remove_indexer_topk_tie_break(
 
 
 def _indexer_top_k_wrapper_chunked(
-    scores_flat: Tensor, seq_lens: Tensor, topk_k: int, return_topk_scores: bool
+    scores_flat: Tensor,
+    seq_lens: Tensor,
+    topk_k: int,
+    return_topk_scores: bool,
+    deterministic: bool = False,
 ) -> dict:
     """Run cuDNN top-k in row chunks to bound wrapper scratch allocation."""
     n_rows, sk = scores_flat.shape
@@ -470,10 +512,16 @@ def _indexer_top_k_wrapper_chunked(
     chunk_rows = _bytes_to_chunk_rows(
         n_rows, scratch_bytes_per_row, _TOPK_WRAPPER_MAX_SCRATCH_BYTES, _TOPK_WRAPPER_ROW_ALIGNMENT
     )
+    det_kwargs = _cudnn_dsa_deterministic_kwargs(_cudnn_dsa.indexer_top_k_wrapper, deterministic)
 
     if chunk_rows >= n_rows:
         return _cudnn_dsa.indexer_top_k_wrapper(
-            scores_flat, seq_lens, top_k=topk_k, next_n=1, return_val=return_topk_scores
+            scores_flat,
+            seq_lens,
+            top_k=topk_k,
+            next_n=1,
+            return_val=return_topk_scores,
+            **det_kwargs,
         )
 
     indices_chunks = []
@@ -486,6 +534,7 @@ def _indexer_top_k_wrapper_chunked(
             top_k=topk_k,
             next_n=1,
             return_val=return_topk_scores,
+            **det_kwargs,
         )
         indices_chunks.append(tk_result["indices"])
         if return_topk_scores:
@@ -578,6 +627,7 @@ def _indexer_topk_from_score_chunks(
     indexer_ratio: int = _INDEXER_RATIO,
     score_seq_lens: Optional[Tensor] = None,
     bottom_right_key_start: Optional[int] = None,
+    deterministic: bool = False,
 ) -> Tuple[Tensor, Optional[Tensor]]:
     b, sq, _idx_nh, _idx_hd = q_bshd.shape
     sk = k_bshd.size(1)
@@ -651,6 +701,7 @@ def _indexer_topk_from_score_chunks(
             chunk_seq_lens,
             topk_k=chunk_topk_k,
             return_topk_scores=return_topk_scores,
+            deterministic=deterministic,
         )
         topk_indices = tk_result["indices"].view(b, row_end - row_start, chunk_topk_k)
         topk_values = None
@@ -709,6 +760,7 @@ def _indexer_topk_multi_packed_cp_thd(
     packed_max_seqlen_k: int,
     cp_size: int,
     cp_rank: int,
+    deterministic: bool = False,
 ) -> Tuple[Tensor, Optional[Tensor]]:
     """Run cuDNN's THD indexer on packed CP front/back query segments."""
     b, sq, _idx_nh, _idx_hd = q_bshd.shape
@@ -764,7 +816,11 @@ def _indexer_topk_multi_packed_cp_thd(
     use_tie_break = _use_dense_indexer_topk_tie_break(scores, segment_topk)
     scores_for_topk = _add_indexer_topk_tie_break(scores, inplace=True) if use_tie_break else scores
     tk_result = _indexer_top_k_wrapper_chunked(
-        scores_for_topk, local_seq_lens, topk_k=segment_topk, return_topk_scores=return_topk_scores
+        scores_for_topk,
+        local_seq_lens,
+        topk_k=segment_topk,
+        return_topk_scores=return_topk_scores,
+        deterministic=deterministic,
     )
     topk_indices = tk_result["indices"].view(1, sq, segment_topk)
     topk_scores = None
@@ -792,6 +848,7 @@ def _indexer_topk_single_packed_cp_segments(
     local_packed_cp_rank: int,
     local_packed_cp_query_start: int = 0,
     local_packed_cp_query_len: Optional[int] = None,
+    deterministic: bool = False,
 ) -> Tuple[Tensor, Optional[Tensor]]:
     """Fast cuDNN top-k for one packed THD sequence split into CP front/back slices."""
     b, sq, _idx_nh, _idx_hd = q_bshd.shape
@@ -851,6 +908,7 @@ def _indexer_topk_single_packed_cp_segments(
             segment_topk,
             return_topk_scores,
             bottom_right_key_start=key_start + rel_start,
+            deterministic=deterministic,
         )
         topk_indices, topk_scores = _pad_topk_result(topk_indices, topk_scores, topk_k)
         indices_chunks.append(topk_indices)
@@ -1093,6 +1151,7 @@ def _indexer_topk_bshd(
     packed_max_seqlen_q: Optional[int] = None,
     packed_max_seqlen_k: Optional[int] = None,
     packed_cp_size: int = 1,
+    deterministic: bool = False,
 ) -> Tuple[Tensor, Tensor, Optional[Tensor]]:
     """BSHD-layout indexer scoring and top-K selection.
 
@@ -1145,7 +1204,13 @@ def _indexer_topk_bshd(
         seq_lens = _causal_seq_lens(q_idx, _INDEXER_RATIO, sk).to(torch.int32).repeat(b)
         if not return_scores:
             topk_indices, topk_scores = _indexer_topk_from_score_chunks(
-                q_bshd, k_bshd, w_bsh, seq_lens, topk_k, return_topk_scores
+                q_bshd,
+                k_bshd,
+                w_bsh,
+                seq_lens,
+                topk_k,
+                return_topk_scores,
+                deterministic=deterministic,
             )
         else:
             scores = _cudnn_dsa.indexer_forward_wrapper(
@@ -1165,6 +1230,7 @@ def _indexer_topk_bshd(
                 local_packed_cp_rank,
                 local_packed_cp_query_start,
                 local_packed_cp_query_len,
+                deterministic=deterministic,
             )
         elif (
             not return_scores
@@ -1188,6 +1254,7 @@ def _indexer_topk_bshd(
                 packed_max_seqlen_k,
                 packed_cp_size,
                 local_packed_cp_rank,
+                deterministic=deterministic,
             )
         elif not return_scores:
             topk_indices, topk_scores = _indexer_topk_from_score_chunks(
@@ -1202,6 +1269,7 @@ def _indexer_topk_bshd(
                 key_positions_i64=key_positions_i64,
                 indexer_ratio=_INDEXER_RATIO,
                 score_seq_lens=ends,
+                deterministic=deterministic,
             )
         else:
             # This branch runs only when ``starts`` is set; normalize_varlen_bounds then
@@ -1231,7 +1299,11 @@ def _indexer_topk_bshd(
         )
 
         tk_result = _indexer_top_k_wrapper_chunked(
-            scores_for_topk, seq_lens, topk_k=topk_k, return_topk_scores=return_topk_scores
+            scores_for_topk,
+            seq_lens,
+            topk_k=topk_k,
+            return_topk_scores=return_topk_scores,
+            deterministic=deterministic,
         )
         del scores_for_topk, scores_flat
         if not return_scores:
@@ -1330,6 +1402,7 @@ def run_fused_qk_topk(
     local_packed_cp_query_len: Optional[int] = None,
     packed_seq_params: Optional["PackedSeqParams"] = None,
     cp_size: int = 1,
+    deterministic: bool = False,
 ) -> Optional[Tuple[Tensor, Tensor]]:
     """Run the cuDNN fused indexer and return top-k indices for split DSA."""
     _assert_supported_indexer_scoring(use_relu)
@@ -1369,6 +1442,7 @@ def run_fused_qk_topk(
         packed_max_seqlen_q=packed_max_seqlen_q,
         packed_max_seqlen_k=packed_max_seqlen_k,
         packed_cp_size=cp_size,
+        deterministic=deterministic,
     )
     return topk_indices, topk_length
 
@@ -1460,6 +1534,7 @@ def run_fused_qk_topk_with_loss(
         packed_max_seqlen_k,
         cp_size,
         tp_group,
+        bool(getattr(config, "deterministic_mode", False)),
     )
 
 
@@ -1524,9 +1599,11 @@ def _run_sparse_indexer_backward(
     loss_coeff: float,
     grad_loss: Tensor,
     block_i: int,
+    deterministic: bool = False,
 ) -> Tuple[Tensor, Tensor, Tensor]:
     """Run cuDNN sparse indexer backward within CUDA's grid-Y limit."""
     sq = q_idx_bshd.size(1)
+    det_kwargs = _cudnn_dsa_deterministic_kwargs(_cudnn_dsa.indexer_backward_wrapper, deterministic)
     if sq <= _CUDA_GRID_Y_MAX:
         result = _cudnn_dsa.indexer_backward_wrapper(
             q_idx_bshd,
@@ -1539,6 +1616,7 @@ def _run_sparse_indexer_backward(
             loss_coeff=loss_coeff,
             grad_loss=grad_loss,
             block_I=block_i,
+            **det_kwargs,
         )
         return result["d_index_q"], result["d_weights"], result["d_index_k"]
 
@@ -1559,6 +1637,7 @@ def _run_sparse_indexer_backward(
             loss_coeff=loss_coeff * chunk_rows / sq,
             grad_loss=grad_loss,
             block_I=block_i,
+            **det_kwargs,
         )
         grad_q[:, row_start:row_end].copy_(result["d_index_q"])
         grad_w[:, row_start:row_end].copy_(result["d_weights"])
@@ -1773,6 +1852,7 @@ def _compute_sparse_indexer_loss_and_grads(
     query_valid_rows: Optional[Tensor],
     calculate_per_token_loss: bool,
     tp_group,
+    deterministic: bool = False,
 ) -> Tuple[Tensor, Tensor, Tensor, Tensor]:
     """Compute sparse indexer KL loss and precomputed indexer gradients."""
     sq, b, num_heads, _d = query.shape
@@ -1854,6 +1934,7 @@ def _compute_sparse_indexer_loss_and_grads(
         loss_coeff=indexer_loss_coeff,
         grad_loss=unit_grad_loss,
         block_i=block_i,
+        deterministic=deterministic,
     )
 
     grad_q_bshd, grad_w_bsh = _slice_indexer_backward_head_grads(
@@ -2013,6 +2094,7 @@ def _run_sparse_attention_backward(
     skv: int,
     grad_output: Tensor,
     all_rows_nonempty: bool = False,
+    deterministic: bool = False,
 ) -> Tuple[Tensor, Tensor]:
     """Run sparse attention backward, skipping rows that have no valid top-k entries."""
     d_v = out_flat.shape[-1]
@@ -2043,6 +2125,9 @@ def _run_sparse_attention_backward(
         bwd_attn_sink[:num_heads] = attn_sink
 
     _ensure_dsa_namespace()
+    det_kwargs = _cudnn_dsa_deterministic_kwargs(
+        _cudnn_dsa.sparse_attention_backward_wrapper, deterministic
+    )
     if all_rows_nonempty:
         attn_bwd = _cudnn_dsa.sparse_attention_backward_wrapper(
             bwd_q_flat,
@@ -2054,6 +2139,7 @@ def _run_sparse_attention_backward(
             global_idxs,
             softmax_scale=softmax_scale,
             topk_length=topk_length,
+            **det_kwargs,
         )
         grad_query_flat = attn_bwd["dq"]
         if padded_num_heads != num_heads:
@@ -2087,6 +2173,7 @@ def _run_sparse_attention_backward(
         global_idxs.index_select(0, compact_row_indices).contiguous(),
         softmax_scale=softmax_scale,
         topk_length=topk_length.index_select(0, compact_row_indices).contiguous(),
+        **det_kwargs,
     )
     grad_query_valid = attn_bwd["dq"][:-1]
     if padded_num_heads != num_heads:
@@ -2146,6 +2233,7 @@ class FusedIndexerSparseAttnFunc(torch.autograd.Function):
         packed_max_seqlen_k: Optional[int],
         packed_cp_size: int,
         tp_group,
+        deterministic: bool,
     ) -> Tuple[Tensor, Tensor]:
         """Fused forward: indexer scoring, sparse attention, KL loss, and indexer backward."""
         _ensure_dsa_namespace()
@@ -2183,6 +2271,7 @@ class FusedIndexerSparseAttnFunc(torch.autograd.Function):
             packed_max_seqlen_q=packed_max_seqlen_q,
             packed_max_seqlen_k=packed_max_seqlen_k,
             packed_cp_size=packed_cp_size,
+            deterministic=deterministic,
         )
 
         prepared_topk_length = (
@@ -2224,6 +2313,7 @@ class FusedIndexerSparseAttnFunc(torch.autograd.Function):
                     query_valid_rows=query_valid_rows,
                     calculate_per_token_loss=calculate_per_token_loss,
                     tp_group=tp_group,
+                    deterministic=deterministic,
                 )
             else:
                 # The dense fused indexer loss has no query-row masking and is only
@@ -2290,6 +2380,7 @@ class FusedIndexerSparseAttnFunc(torch.autograd.Function):
             and varlen_ends is not None
             and key_positions is None
         )
+        ctx.deterministic = deterministic
 
         output = out_flat.reshape(sq, b, num_heads, d_v).reshape(sq, b, num_heads * d_v)
         return output, indexer_loss
@@ -2328,6 +2419,7 @@ class FusedIndexerSparseAttnFunc(torch.autograd.Function):
             skv=skv,
             grad_output=grad_output,
             all_rows_nonempty=ctx.all_sparse_bwd_rows_nonempty,
+            deterministic=ctx.deterministic,
         )
 
         if ctx.has_precomputed_indexer_grads and grad_loss is not None:
@@ -2345,13 +2437,14 @@ class FusedIndexerSparseAttnFunc(torch.autograd.Function):
         #   use_local_indexer_varlen, single_packed_thd_sequence,
         #   local_packed_cp_rank, local_packed_cp_query_start,
         #   local_packed_cp_query_len, packed_cu_seqlens_q, packed_cu_seqlens_k,
-        #   packed_max_seqlen_q, packed_max_seqlen_k, packed_cp_size, tp_group.
+        #   packed_max_seqlen_q, packed_max_seqlen_k, packed_cp_size, tp_group, deterministic.
         return (
             grad_query,
             grad_kv_full,
             grad_q_indexer,
             grad_k_indexer,
             grad_weights,
+            None,
             None,
             None,
             None,
@@ -2406,6 +2499,7 @@ class FusedQKTopKWithSparseLossFunc(torch.autograd.Function):
         packed_max_seqlen_k: Optional[int],
         packed_cp_size: int,
         tp_group,
+        deterministic: bool,
     ) -> Tuple[Tensor, Tensor, Tensor]:
         """Compute shared attention top-k metadata and sparse indexer loss."""
         _ensure_dsa_namespace()
@@ -2436,6 +2530,7 @@ class FusedQKTopKWithSparseLossFunc(torch.autograd.Function):
             packed_max_seqlen_q=packed_max_seqlen_q,
             packed_max_seqlen_k=packed_max_seqlen_k,
             packed_cp_size=packed_cp_size,
+            deterministic=deterministic,
         )
 
         if indexer_score_payload is None:
@@ -2466,6 +2561,7 @@ class FusedQKTopKWithSparseLossFunc(torch.autograd.Function):
             query_valid_rows=query_valid_rows,
             calculate_per_token_loss=calculate_per_token_loss,
             tp_group=tp_group,
+            deterministic=deterministic,
         )
 
         ctx.save_for_backward(
@@ -2496,11 +2592,12 @@ class FusedQKTopKWithSparseLossFunc(torch.autograd.Function):
         #   single_packed_thd_sequence, local_packed_cp_rank,
         #   local_packed_cp_query_start, local_packed_cp_query_len,
         #   packed_cu_seqlens_q, packed_cu_seqlens_k, packed_max_seqlen_q,
-        #   packed_max_seqlen_k, packed_cp_size, tp_group.
+        #   packed_max_seqlen_k, packed_cp_size, tp_group, deterministic.
         return (
             grad_q_indexer,
             grad_k_indexer,
             grad_weights,
+            None,
             None,
             None,
             None,
@@ -2537,6 +2634,7 @@ class FusedSparseAttentionFunc(torch.autograd.Function):
         softmax_scale: float,
         d_v: int,
         topk_length: Optional[Tensor],
+        deterministic: bool,
     ) -> Tensor:
         """Run fused sparse attention for precomputed top-k metadata."""
         sq, b, num_heads, d = query.shape
@@ -2555,6 +2653,7 @@ class FusedSparseAttentionFunc(torch.autograd.Function):
         ctx.num_heads = num_heads
         ctx.d = d
         ctx.skv = skv
+        ctx.deterministic = deterministic
 
         return out_flat.reshape(sq, b, num_heads, d_v)
 
@@ -2580,9 +2679,10 @@ class FusedSparseAttentionFunc(torch.autograd.Function):
             d=d,
             skv=skv,
             grad_output=grad_output,
+            deterministic=ctx.deterministic,
         )
 
-        return grad_query, grad_kv_full, None, None, None, None
+        return grad_query, grad_kv_full, None, None, None, None, None
 
 
 def run_fused_absorbed_sparse_attention(
@@ -2592,6 +2692,7 @@ def run_fused_absorbed_sparse_attention(
     softmax_scale: float,
     v_channels: int,
     topk_length: Optional[Tensor] = None,
+    deterministic: bool = False,
 ) -> Optional[Tensor]:
     """Run cuDNN/FlashMLA sparse attention using externally supplied top-k indices."""
     if query.ndim != 4 or key.ndim != 4 or topk_indices.ndim != 3:
@@ -2609,7 +2710,7 @@ def run_fused_absorbed_sparse_attention(
 
     kv_full = key.squeeze(2).contiguous()
     return FusedSparseAttentionFunc.apply(
-        query, kv_full, topk_indices, softmax_scale, v_channels, topk_length
+        query, kv_full, topk_indices, softmax_scale, v_channels, topk_length, deterministic
     )
 
 
@@ -2640,6 +2741,7 @@ def fused_indexer_sparse_attn(
     packed_max_seqlen_k: Optional[int] = None,
     packed_cp_size: int = 1,
     tp_group=None,
+    deterministic: bool = False,
 ) -> Tuple[Tensor, Tensor]:
     """Fused DSv3.2 indexer, sparse attention, and optional indexer loss.
 
@@ -2689,6 +2791,7 @@ def fused_indexer_sparse_attn(
         packed_max_seqlen_k,
         packed_cp_size,
         tp_group,
+        deterministic,
     )
 
 
