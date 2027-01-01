@@ -328,7 +328,7 @@ def remove_non_pickleables(obj, max_depth: int = 3, current_depth: int = 0):
             # are not conversion metadata; keep them off the detached IPC copy
             # without unregistering any hooks on the live training provider.
             if attr_name in {"_pre_wrap_hooks", "_megatron_bridge_setup_pre_wrap_hooks"}:
-                delattr(cleaned_obj, attr_name)
+                del vars(cleaned_obj)[attr_name]
                 continue
             # Recursively clean attribute
             try:
@@ -338,8 +338,8 @@ def remove_non_pickleables(obj, max_depth: int = 3, current_depth: int = 0):
                     f"Cannot clean conversion metadata attribute {attr_name!r}: {exc}"
                 ) from exc
 
-            # Set the cleaned value (or None if it was removed)
-            setattr(cleaned_obj, attr_name, cleaned_value)
+            # Mirror the raw read on the detached copy, including for frozen dataclasses.
+            vars(cleaned_obj)[attr_name] = cleaned_value
 
         return cleaned_obj
 
