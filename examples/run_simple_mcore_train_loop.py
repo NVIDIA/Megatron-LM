@@ -7,7 +7,7 @@ from typing import Any, Callable, Dict, Iterator, Tuple
 
 import torch
 from torch.optim import Adam
-from torch.utils.data import DataLoader
+from torch.utils.data import DataLoader, DistributedSampler
 
 from megatron.core import dist_checkpointing, parallel_state
 from megatron.core.datasets.blended_megatron_dataset_builder import BlendedMegatronDatasetBuilder
@@ -24,6 +24,7 @@ from megatron.core.tokenizers import MegatronTokenizer
 from megatron.core.transformer.transformer_config import TransformerConfig
 
 _SEQUENCE_LENGTH: int = 64
+_SEED: int = 123
 
 def initialize_distributed(
     tensor_model_parallel_size: int = 1, pipeline_model_parallel_size: int = 1
@@ -86,6 +87,7 @@ def get_train_data_iterator() -> Iterator:
     This function sets up a mock dataset using the provided configuration and tokenizer, builds the dataset,
     and returns an iterator for use in the training loop. It ensures that helper functions are compiled
     across distributed processes if running in a distributed environment.
+    Sampling is sharded by data-parallel rank so tensor-parallel peers consume identical batches.
 
     Returns:
         Iterator: An iterator that yields training batches for the GPT model.
@@ -114,7 +116,17 @@ def get_train_data_iterator() -> Iterator:
         MockGPTDataset, [1000, None, None], lambda: True, config
     ).build()
 
-    train_dataloader: DataLoader = DataLoader(datasets[0], batch_size=8, shuffle=True)
+    sampler = DistributedSampler(
+        datasets[0],
+        num_replicas=parallel_state.get_data_parallel_world_size(),
+        rank=parallel_state.get_data_parallel_rank(),
+        shuffle=True,
+        seed=_SEED,
+        drop_last=True,
+    )
+    train_dataloader: DataLoader = DataLoader(
+        datasets[0], batch_size=8, sampler=sampler, drop_last=True
+    )
 
     train_iterator: Iterator = iter(train_dataloader)
 
@@ -220,7 +232,9 @@ def load_distributed_checkpoint(
 
 if __name__ == "__main__":
     initialize_distributed(tensor_model_parallel_size=2, pipeline_model_parallel_size=1)
-    model_parallel_cuda_manual_seed(123)
+    # CPU-initialized model shards must start from the same master weights.
+    torch.manual_seed(_SEED)
+    model_parallel_cuda_manual_seed(_SEED)
 
     gpt_model: GPTModel = model_provider()
     device: torch.device = torch.device("cuda")
