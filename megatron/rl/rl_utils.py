@@ -581,7 +581,7 @@ def update_inference_logprobs_group_stats(
 
 
 def align_unpacked_inference_logprobs(
-    inference_logprobs: List[torch.Tensor],
+    inference_logprobs: Sequence[Optional[torch.Tensor]],
     old_logprobs_for_data: torch.Tensor,
     generation_masks: torch.Tensor,
     group_stats: Any,
@@ -606,12 +606,15 @@ def align_unpacked_inference_logprobs(
     # old_logprobs arrives bf16 while the wire logprobs are float32 — cloning
     # the template dtype would silently downcast them in the assignment below.
     padded_inference_logprobs = old_logprobs_for_data.clone().float()
+    filled = torch.zeros_like(old_logprobs_for_data, dtype=torch.bool)
     width = padded_inference_logprobs.shape[1]
 
     # Inference logprobs cover only generated tokens; multi-turn rollouts have multiple regions.
     # Scatter each logprob: the logprob of the token at position p lives at index p-1.
 
     for i, inf_logprobs in enumerate(inference_logprobs):
+        if inf_logprobs is None:
+            continue  # No inference logprobs for this row (e.g. PAD or empty engine logprobs).
         gen_positions = gen_masks_for_alignment[i].nonzero(as_tuple=True)[0]
         if gen_positions.numel() == 0:
             continue  # No generation tokens; nothing to align.
@@ -624,6 +627,7 @@ def align_unpacked_inference_logprobs(
         padded_inference_logprobs[i, target[in_range]] = inf_logprobs[:n][in_range].to(
             padded_inference_logprobs.dtype
         )
+        filled[i, target[in_range]] = True
 
     # Create truncated mask for statistics
     if old_logprobs_for_data.shape[1] + 1 < gen_masks_for_alignment.shape[1]:
@@ -638,6 +642,9 @@ def align_unpacked_inference_logprobs(
         elif truncated_mask.shape[1] < old_logprobs_for_data.shape[1]:
             pad_size = old_logprobs_for_data.shape[1] - truncated_mask.shape[1]
             truncated_mask = torch.nn.functional.pad(truncated_mask, (0, pad_size), value=False)
+
+    # Exclude positions the inference engine never reported so stats match packed mode.
+    truncated_mask = truncated_mask & filled
 
     # Sanity check: Two probability values cannot be more than 1.0 apart
     abs_diffs = (old_logprobs_for_data.exp() - padded_inference_logprobs.exp()).abs()[truncated_mask]
@@ -2317,6 +2324,8 @@ def _is_collapsible_rollout(rollout) -> bool:
     """
     if not isinstance(rollout, TokenRollout) or len(rollout.trajectory) == 1:
         return True
+    if not rollout.logprobs:
+        return False
     turns = [_to_list(t) for t in rollout.trajectory]
     for prev, cur in zip(turns, turns[1:]):
         if len(prev) > len(cur) or cur[: len(prev)] != prev:
@@ -2405,7 +2414,7 @@ def prepare_trajectories(
             rollout, turn_idx = row
             trajectory = _to_list(rollout.trajectory[turn_idx])
             generation_mask = _to_list(rollout.generation_mask[turn_idx])
-            inf_logprobs = _to_list(rollout.logprobs[turn_idx])
+            inf_logprobs = _to_list(rollout.logprobs[turn_idx]) if rollout.logprobs else []
             single_turn_rows.append(False)
         elif isinstance(row, TokenRollout):
             # Collapse the (possibly multi-turn) rollout into ONE training sequence. The last
@@ -2419,7 +2428,7 @@ def prepare_trajectories(
                 for pos, generated in enumerate(_to_list(turn_mask)):
                     if generated:
                         generation_mask[pos] = True
-            inf_logprobs = [lp for turn in rollout.logprobs for lp in _to_list(turn)]
+            inf_logprobs = [lp for turn in (rollout.logprobs or ()) for lp in _to_list(turn)]
             single_turn_rows.append(len(rollout.trajectory) == 1)
         else:
             # Raw (non-token) rollout: tokenize the final turn; there is no per-token mask.
@@ -2683,12 +2692,20 @@ def prepare_data_for_update(
                 cfg.model.transformer.max_seq_length_per_sample,
                 cfg.rl.rl_skip_bos_token,
             )
+        inference_logprob_lengths = None
         if not has_inference_logprobs:
             inference_logprobs = None
         elif sequence_packing:
+            # Record each row's true engine-reported logprob count before zero-padding for
+            # all_gather (0 for None/PAD rows) so packing distinguishes real zeros from padding.
+            inference_logprob_lengths = [
+                0 if lp is None else len(lp) for lp in inference_logprobs
+            ]
             # Pad each row to seq_length and stack; an all-PAD (all-None) local slice becomes an
             # all-zero [num_rows, seq_length] tensor so this rank still joins the all_gather.
-            inference_logprobs = _pad_nonnull_with_zeros(inference_logprobs, cfg.model.transformer.max_seq_length_per_sample)
+            inference_logprobs = _pad_nonnull_with_zeros(
+                inference_logprobs, cfg.model.transformer.max_seq_length_per_sample
+            )
 
         packing_context = None
         # Build trajectories based on sequence packing or standard processing
@@ -2703,6 +2720,7 @@ def prepare_data_for_update(
                     cfg.rl.rl_sequence_packing_max_sequences_per_bin,
                     cfg.rl.rl_sequence_packing_algo,
                     seq_lengths=seq_lengths,
+                    inference_logprob_lengths=inference_logprob_lengths,
                 )
 
                 compute_trajs = packing_context.packed_trajs
@@ -2857,6 +2875,9 @@ def prepare_data_for_update(
                             packing_info=packing_context.packing_info,
                             generation_masks=packing_context.original_generation_masks,
                             bin_size=cfg.model.transformer.max_seq_length_per_sample,
+                            inference_logprob_lengths=(
+                                packing_context.original_inference_logprob_lengths
+                            ),
                         )
                     )
 
@@ -2869,6 +2890,17 @@ def prepare_data_for_update(
                         filled_mask=packed_inference_filled_mask,
                     )
 
+                    # Backfill slots not reported by the inference engine (e.g. train-side
+                    # appended EOD) with old_logprobs in float32, matching unpacked alignment so
+                    # IS correction applies a neutral 1.0 weight instead of exp(old_logprobs).
+                    packed_inference_logprobs = torch.where(
+                        packed_inference_filled_mask,
+                        packed_inference_logprobs,
+                        old_logprobs.to(
+                            device=packed_inference_logprobs.device,
+                            dtype=packed_inference_logprobs.dtype,
+                        ),
+                    )
 
                     # Store packed inference logprobs in packing context
                     packing_context.packed_inference_logprobs = packed_inference_logprobs.cuda()

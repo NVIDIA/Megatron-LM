@@ -2443,6 +2443,134 @@ class TestRLUtils:
         )
         torch.testing.assert_close(aligned, expected, rtol=0, atol=0)
 
+    def test_align_unpacked_inference_logprobs_skips_none_on_generated_row(self):
+        """A row with generated tokens (e.g. train-appended EOD) whose engine logprobs are empty
+        becomes None in prepare_trajectories; alignment must skip it without raising TypeError,
+        preserve old_logprobs in float32, and exclude unreported slots from mismatch stats."""
+        old = torch.full((2, 6), -2.5, dtype=torch.bfloat16)
+        masks = torch.tensor(
+            [
+                [False, False, True, False, False, False, False],
+                [False, True, True, False, False, False, False],
+            ]
+        )
+        probs = torch.tensor([-0.25, -0.75], dtype=torch.float32)
+        stats = SimpleNamespace()
+        aligned = rl_utils.align_unpacked_inference_logprobs([None, probs], old, masks, stats)
+        assert aligned.dtype == torch.float32
+        torch.testing.assert_close(aligned[0], old[0].float(), rtol=0, atol=0)
+        assert aligned[1, 0].item() == pytest.approx(-0.25)
+        assert aligned[1, 1].item() == pytest.approx(-0.75)
+        # Stats must average only the 2 engine-reported tokens, excluding row 0's None slot.
+        assert stats.mean_inf_prob == pytest.approx(probs.exp().mean().item(), abs=1e-5)
+
+    def test_prepare_trajectories_handles_none_logprobs_on_token_rollout(self):
+        """TokenRollout.logprobs=None must not crash _is_collapsible_rollout or
+        prepare_trajectories on single-turn, multi-turn prefix, or fallback rows."""
+        tokenizer = MockTokenizer()
+        single = make_token_rollout([[5, 7, tokenizer.eod]], None, [[False, True, True]])
+        multi = make_token_rollout(
+            [[5, 7], [5, 7, 8, tokenizer.eod]], None, [[False, True], [False, False, True, True]]
+        )
+        assert rl_utils._is_collapsible_rollout(single) is True
+        assert rl_utils._is_collapsible_rollout(multi) is False
+
+        _, _, inf_lps, _ = rl_utils.prepare_trajectories(
+            [single, (multi, 0), (multi, 1)], tokenizer, seq_length=8, skip_bos_token=False
+        )
+        assert inf_lps == [None, None, None]
+
+    @pytest.mark.parametrize("initialize_model_parallel", [(1, 1)], indirect=True)
+    def test_prepare_data_for_update_packed_backfills_unreported_eod_logprob(
+        self, initialize_model_parallel, monkeypatch
+    ):
+        """End-to-end prepare_data_for_update with sequence packing and IS correction preserves
+        true engine-reported logprob lengths through _pad_nonnull_with_zeros, excludes unreported
+        EOD from mismatch stats, and backfills unreported slots with old_logprobs so IS weight=1."""
+        _, dp, tp, pp = initialize_model_parallel
+        seq_len = 16
+        self.create_test_args(
+            micro_batch_size=1,
+            seq_length=seq_len,
+            tensor_model_parallel_size=tp,
+            pipeline_model_parallel_size=pp,
+            global_batch_size=2 * dp,
+            grpo_prompts_per_step=dp,
+            grpo_group_size=2,
+            rl_use_sequence_packing=True,
+            rl_inference_logprobs_is_correction=True,
+            rl_sequence_packing_max_sequences_per_bin=4,
+        )
+        tokenizer = MockTokenizer()
+        monkeypatch.setattr("megatron.rl.sequence_packing_utils.get_tokenizer", lambda: tokenizer)
+
+        # Two rollouts per DP rank: each has 3 generated tokens (including EOD) and 2 reported
+        # inference logprobs (unreported train-side EOD), including a genuine 0.0 engine logprob.
+        rollouts = [
+            [
+                make_token_rollout(
+                    [[5, 7, 8, 9, 10, tokenizer.eod]],
+                    [[0.0, -0.4]],
+                    [[False, False, False, True, True, True]],
+                    reward=1.0,
+                ),
+                make_token_rollout(
+                    [[5, 7, 8, 11, 12, tokenizer.eod]],
+                    [[-0.2, -0.6]],
+                    [[False, False, False, True, True, True]],
+                    reward=0.0,
+                ),
+            ]
+            for _ in range(dp)
+        ]
+
+        # Stub compute_logprobs_batch so old_logprobs matches every reported engine logprob
+        # exactly while unreported EOD slots sit at -3.0 (bf16).
+        def fake_compute_logprobs_batch(
+            *, packing_context, trajs_batch_size, seq_length, dtype, **kwargs
+        ):
+            out = torch.full((trajs_batch_size, seq_length - 1), -3.0, dtype=torch.bfloat16)
+            reported_map = {0: ([0.0, -0.4], [3, 4]), 1: ([-0.2, -0.6], [3, 4])}
+            for b_idx, seq_ids in enumerate(packing_context.packing_info.bin_seq_indices):
+                for pos_in_bin, s_id in enumerate(seq_ids):
+                    start = packing_context.packing_info.seq_starts[b_idx][pos_in_bin]
+                    lps, gpos = reported_map[s_id % 2]
+                    for lp, p in zip(lps, gpos):
+                        out[b_idx, start + p - 1] = lp
+            return out
+
+        monkeypatch.setattr(rl_utils, "compute_logprobs_batch", fake_compute_logprobs_batch)
+
+        _, group_stats, _ = rl_utils.prepare_data_for_update(
+            [MockModel()],
+            {},
+            rollouts,
+            tokenizer,
+            sequence_packing=True,
+            is_correction=True,
+            request_ledger=_ledger_for(*(r for group in rollouts for r in group)),
+        )
+
+        # Stats must exclude unreported EOD (-3.0 vs 0.0 -> ~0.95 diff if broken).
+        assert group_stats.max_inf_train_prob_abs_diff < 1e-2
+        assert group_stats.min_piold_to_inf_prob == pytest.approx(1.0, abs=1e-2)
+
+        ctx = rl_utils.get_rl_runtime_state().packing_context
+        assert ctx.packed_inference_logprobs.dtype == torch.float32
+        for b_idx, seq_ids in enumerate(ctx.packing_info.bin_seq_indices):
+            for pos_in_bin, _ in enumerate(seq_ids):
+                start = ctx.packing_info.seq_starts[b_idx][pos_in_bin]
+                # Position 5 (EOD) lives at logprob slot start + 4 and must be backfilled to -3.0.
+                assert ctx.packed_inference_logprobs[b_idx, start + 4].item() == pytest.approx(-3.0)
+                # Genuine engine-reported logprobs stay intact (including 0.0 on even seq_ids).
+                if seq_ids[pos_in_bin] % 2 == 0:
+                    assert ctx.packed_inference_logprobs[b_idx, start + 2].item() == pytest.approx(
+                        0.0
+                    )
+                    assert ctx.packed_inference_logprobs[b_idx, start + 3].item() == pytest.approx(
+                        -0.4
+                    )
+
     def test_grad_buffer_offload_deregistration_failure_preserves_storage(self):
         buffers = [
             MagicMock(nccl_mem_pool=object(), nccl_grad_pool_is_separate=True) for _ in range(3)

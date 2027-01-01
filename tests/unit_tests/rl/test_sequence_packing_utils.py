@@ -706,3 +706,248 @@ def test_create_packed_seq_params_rejects_invalid_bin(override, match):
     kwargs.update(override)
     with pytest.raises(AssertionError, match=match):
         sequence_packing_utils.create_packed_seq_params_for_bin(**kwargs)
+
+
+def test_pack_inference_logprobs_respects_reported_lengths_after_zero_padding():
+    """Zero-padding inference logprobs for DP all_gather must not mark unreported generated
+    slots (e.g. train-side appended EOD) as filled, while genuine engine-reported 0.0 values
+    remain marked as filled, None/empty rows stay skipped, and backfilled packed GRPO backward
+    matches unpacked GRPO backward."""
+    from types import SimpleNamespace
+
+    bin_size = 16
+    # Bin 0 packs 3 sequences:
+    # - seq 0 (len 6, start 0): multi-turn gen at [1, 2, 4, 5], 3 reported lps including real 0.0;
+    #   position 5 (slot 4) is an unreported train-side EOD.
+    # - seq 1 (len 4, start 6): gen at [2, 3], 1 reported lp; position 3 (slot 8) is unreported EOD.
+    # - seq 2 (len 3, start 10): gen at [2], None logprobs (empty engine logprobs).
+    packing_info = sequence_packing_utils.PackingInfo(
+        bin_seq_indices=[[0, 1, 2]],
+        seq_starts={0: [0, 6, 10, 13]},
+        seq_lengths=[6, 4, 3],
+        seq_to_bin_idx=[0, 0, 0],
+        packing_algo='fifo',
+    )
+    generation_masks = torch.zeros((3, bin_size), dtype=torch.bool)
+    generation_masks[0, [1, 2, 4, 5]] = True
+    generation_masks[1, [2, 3]] = True
+    generation_masks[2, [2]] = True
+
+    raw_inf_lps = [
+        torch.tensor([0.0, -0.25, -0.50], dtype=torch.float32),
+        torch.tensor([-0.40], dtype=torch.float32),
+        None,
+    ]
+    reported_lengths = [0 if lp is None else len(lp) for lp in raw_inf_lps]
+    padded_inf_lps = rl_utils._pad_nonnull_with_zeros(raw_inf_lps, bin_size)
+
+    packed, filled_mask = sequence_packing_utils.pack_inference_logprobs(
+        padded_inf_lps,
+        packing_info,
+        generation_masks,
+        bin_size,
+        inference_logprob_lengths=reported_lengths,
+    )
+
+    # Reported slots: seq 0 -> [0, 1, 3] (slot 0 has genuine 0.0); seq 1 -> [7]; seq 2 -> none.
+    # Unreported EOD / None slots: seq 0 -> [4]; seq 1 -> [8]; seq 2 -> [11].
+    expected_filled = [False] * (bin_size - 1)
+    for slot in (0, 1, 3, 7):
+        expected_filled[slot] = True
+    assert filled_mask[0].tolist() == expected_filled
+    assert packed[0, 0].item() == pytest.approx(0.0)
+    assert packed[0, 1].item() == pytest.approx(-0.25)
+    assert packed[0, 3].item() == pytest.approx(-0.50)
+    assert packed[0, 7].item() == pytest.approx(-0.40)
+
+    # Build packed_loss_mask and bf16 old_logprobs agreeing on reported slots,
+    # with -3.0 on every unreported generated slot.
+    packed_loss_mask = torch.zeros((1, bin_size), dtype=torch.float32)
+    packed_loss_mask[0, [1, 2, 4, 5, 8, 9, 12]] = 1.0
+    old_logprobs = torch.full((1, bin_size - 1), -3.0, dtype=torch.bfloat16)
+    old_logprobs[0, 0] = 0.0
+    old_logprobs[0, 1] = -0.25
+    old_logprobs[0, 3] = -0.50
+    old_logprobs[0, 7] = -0.40
+
+    stats = SimpleNamespace()
+    sequence_packing_utils.compute_packed_inference_logprobs_stats(
+        old_logprobs=old_logprobs,
+        packed_inference_logprobs=packed,
+        packed_loss_mask=packed_loss_mask,
+        group_stats=stats,
+        filled_mask=filled_mask,
+    )
+    # Unreported slots (-3.0 vs 0.0) must be excluded from mismatch stats.
+    assert stats.max_inf_train_prob_abs_diff == pytest.approx(0.0, abs=1e-2)
+    assert stats.min_piold_to_inf_prob == pytest.approx(1.0, abs=1e-2)
+
+    # Backfill unreported slots in fp32 and check exact GRPO loss & gradient parity vs unpacked.
+    backfilled = torch.where(
+        filled_mask, packed, old_logprobs.to(device=packed.device, dtype=packed.dtype)
+    )
+    assert backfilled.dtype == torch.float32
+
+    advantages = torch.tensor([1.0, -1.0, 0.5], dtype=torch.float32)
+    cur_packed = old_logprobs.float().clone().requires_grad_(True)
+    loss_packed, *_ = rl_utils.calculate_grpo_loss(
+        current_logprobs=cur_packed,
+        old_logprobs=old_logprobs.float(),
+        ref_logprobs=old_logprobs.float(),
+        advantages=advantages,
+        clamp_eps_lower=0.2,
+        clamp_eps_upper=0.2,
+        kl_beta=0.0,
+        entropy_weight=0.0,
+        inference_logprobs=backfilled,
+        seq_starts=packing_info.seq_starts[0],
+        seq_lengths=packing_info.seq_lengths,
+    )
+    (loss_packed * packed_loss_mask[:, 1:]).sum().backward()
+
+    # Run unpacked alignment + GRPO backward on the identical 3 sequences.
+    old_unpacked = torch.full((3, bin_size - 1), -3.0, dtype=torch.bfloat16)
+    old_unpacked[0, 0] = 0.0
+    old_unpacked[0, 1] = -0.25
+    old_unpacked[0, 3] = -0.50
+    old_unpacked[1, 1] = -0.40
+    unpacked_stats = SimpleNamespace()
+    aligned_unpacked = rl_utils.align_unpacked_inference_logprobs(
+        raw_inf_lps, old_unpacked, generation_masks, unpacked_stats
+    )
+    assert unpacked_stats.max_inf_train_prob_abs_diff == pytest.approx(0.0, abs=1e-2)
+    assert unpacked_stats.mean_inf_prob == pytest.approx(stats.mean_inf_prob, abs=1e-2)
+
+    cur_unpacked = old_unpacked.float().clone().requires_grad_(True)
+    loss_unpacked, *_ = rl_utils.calculate_grpo_loss(
+        current_logprobs=cur_unpacked,
+        old_logprobs=old_unpacked.float(),
+        ref_logprobs=old_unpacked.float(),
+        advantages=advantages,
+        clamp_eps_lower=0.2,
+        clamp_eps_upper=0.2,
+        kl_beta=0.0,
+        entropy_weight=0.0,
+        inference_logprobs=aligned_unpacked,
+    )
+    (loss_unpacked * generation_masks[:, 1:].float()).sum().backward()
+
+    for seq_idx, (start, length) in enumerate(
+        zip(packing_info.seq_starts[0], packing_info.seq_lengths)
+    ):
+        span = length - 1
+        torch.testing.assert_close(
+            loss_packed[0, start : start + span] * packed_loss_mask[0, start + 1 : start + length],
+            loss_unpacked[seq_idx, :span] * generation_masks[seq_idx, 1:length].float(),
+            rtol=0,
+            atol=1e-6,
+        )
+        torch.testing.assert_close(
+            cur_packed.grad[0, start : start + span],
+            cur_unpacked.grad[seq_idx, :span],
+            rtol=0,
+            atol=1e-6,
+        )
+    # Every unreported generated slot (4, 8, 11) has is_weight == 1.0 -> grad == -advantage.
+    assert cur_packed.grad[0, 4].item() == pytest.approx(-1.0, abs=1e-5)
+    assert cur_packed.grad[0, 8].item() == pytest.approx(1.0, abs=1e-5)
+    assert cur_packed.grad[0, 11].item() == pytest.approx(-0.5, abs=1e-5)
+
+
+@pytest.mark.parametrize("dp_rank", [0, 1], ids=["real-rank", "all-pad-rank"])
+def test_pack_all_trajectories_gathers_inference_logprob_lengths_with_all_pad_rank(dp_rank):
+    """pack_all_trajectories gathers inference_logprob_lengths alongside seq_lengths across DP
+    ranks (including an all-PAD local slice) and works with CP-aligned slots."""
+    from contextlib import nullcontext
+
+    tokenizer = MockTokenizer()
+    bin_size = 16
+    rank0_trajs = torch.tensor(
+        [[1, 10, 11, 12, 13, 2] + [tokenizer.pad] * 10, [1, 20, 21, 22, 2] + [tokenizer.pad] * 11],
+        dtype=torch.long,
+    )
+    rank1_trajs = torch.full((2, bin_size), tokenizer.pad, dtype=torch.long)
+    rank0_masks = torch.zeros((2, bin_size), dtype=torch.bool)
+    rank0_masks[0, 2:6] = True
+    rank0_masks[1, 2:5] = True
+    rank1_masks = torch.zeros((2, bin_size), dtype=torch.bool)
+
+    rank0_inf = torch.zeros((2, bin_size), dtype=torch.float32)
+    rank0_inf[0, :3] = torch.tensor([-0.1, -0.2, -0.3])
+    rank0_inf[1, :2] = torch.tensor([-0.4, -0.5])
+    rank1_inf = torch.zeros((2, bin_size), dtype=torch.float32)
+
+    rank0_meta = torch.tensor([[6, 3], [5, 2]], dtype=torch.long)
+    rank1_meta = torch.tensor([[0, 0], [0, 0]], dtype=torch.long)
+
+    # Identify each gathered payload by shape/dtype rather than assuming a fixed call order.
+    peers = {
+        (tuple(rank0_trajs.shape), rank0_trajs.dtype): (rank0_trajs, rank1_trajs),
+        (tuple(rank0_masks.shape), rank0_masks.dtype): (rank0_masks, rank1_masks),
+        (tuple(rank0_meta.shape), rank0_meta.dtype): (rank0_meta, rank1_meta),
+        (tuple(rank0_inf.shape), rank0_inf.dtype): (rank0_inf, rank1_inf),
+    }
+    gather_calls = 0
+
+    def fake_all_gather(output_list, tensor, group=None):
+        nonlocal gather_calls
+        r0, r1 = peers[(tuple(tensor.shape), tensor.dtype)]
+        torch.testing.assert_close(tensor, (r0, r1)[dp_rank].to(tensor.device))
+        output_list[0].copy_(r0.to(tensor.device))
+        output_list[1].copy_(r1.to(tensor.device))
+        gather_calls += 1
+
+    local_trajs = rank0_trajs if dp_rank == 0 else rank1_trajs
+    local_masks = rank0_masks if dp_rank == 0 else rank1_masks
+    local_inf = rank0_inf if dp_rank == 0 else rank1_inf
+    local_seq_lens = [6, 5] if dp_rank == 0 else [0, 0]
+    local_lp_lens = [3, 2] if dp_rank == 0 else [0, 0]
+
+    with (
+        patch.object(sequence_packing_utils, 'get_tokenizer', return_value=tokenizer),
+        patch.object(
+            sequence_packing_utils, 'get_nvtx_range', return_value=lambda *a, **k: nullcontext()
+        ),
+        patch.object(sequence_packing_utils.mpu, 'get_data_parallel_world_size', return_value=2),
+        patch.object(sequence_packing_utils.mpu, 'get_data_parallel_rank', return_value=dp_rank),
+        patch.object(sequence_packing_utils.mpu, 'get_data_parallel_group', return_value=None),
+        patch.object(sequence_packing_utils.mpu, 'get_context_parallel_world_size', return_value=2),
+        patch.object(torch.Tensor, 'cuda', lambda self: self),
+        patch.object(torch.distributed, 'all_gather', side_effect=fake_all_gather),
+        patch.object(torch.distributed, 'is_initialized', return_value=False),
+    ):
+        ctx = sequence_packing_utils.pack_all_trajectories(
+            trajs=local_trajs,
+            generation_masks=local_masks,
+            inference_logprobs=local_inf,
+            global_advantages=torch.tensor([1.0, -1.0, 0.0, 0.0]),
+            bin_size=bin_size,
+            max_sequences_per_bin=4,
+            packing_algo='fifo',
+            seq_lengths=local_seq_lens,
+            inference_logprob_lengths=local_lp_lens,
+        )
+
+    # 4 all_gathers total: trajs, generation_masks, combined [seq_len, lp_len], inference_logprobs.
+    assert gather_calls == 4
+    assert ctx.packing_info.seq_lengths == [6, 5, 0, 0]
+    assert ctx.original_inference_logprob_lengths == [3, 2, 0, 0]
+
+    packed, filled_mask = sequence_packing_utils.pack_inference_logprobs(
+        ctx.original_inference_logprobs,
+        ctx.packing_info,
+        ctx.original_generation_masks,
+        bin_size,
+        inference_logprob_lengths=ctx.original_inference_logprob_lengths,
+    )
+    if dp_rank == 0:
+        # CP=2 aligns seq 0 (len 6 -> slot 8, start 0) and seq 1 (len 5 -> slot 8, start 8).
+        expected_filled = [False] * (bin_size - 1)
+        for slot in (1, 2, 3, 9, 10):
+            expected_filled[slot] = True
+        assert filled_mask[0].tolist() == expected_filled
+        assert packed[0, [1, 2, 3]].tolist() == pytest.approx([-0.1, -0.2, -0.3])
+        assert packed[0, [9, 10]].tolist() == pytest.approx([-0.4, -0.5])
+    else:
+        # Rank 1 owns only an empty padding bin: no reported positions.
+        assert not filled_mask.any()
