@@ -2961,6 +2961,18 @@ def load_args_from_checkpoint(args, load_arg='load', checkpointing_context=None)
     # We need to be able to override hybrid_layer_pattern from the command-line so that different
     # pipelining can be specified when re-loading a model (e.g. for inference or post-training).
     _set_arg('hybrid_layer_pattern')
+    # Latent-recurrent block split (architecture; forced). Loop count/policy are per-run
+    # choices and are NOT forced from the checkpoint.
+    if (
+        hasattr(args, 'n_recurrent_layers')
+        and getattr(checkpoint_args, 'n_recurrent_layers', None) is not None
+    ):
+        _set_arg('n_input_layers', force=True)
+        _set_arg('n_recurrent_layers', force=True)
+        _set_arg('n_output_layers', force=True)
+        _set_arg('initial_state', force=True)
+        _set_arg('input_transform', force=True)
+        _set_arg('output_transform', force=True)
 
     # Heterogeneous args.
     _set_arg('heterogeneous_layers_config_path', force=True)
