@@ -30,12 +30,41 @@ from megatron.bridge.models.qwen.qwen4_exp.modeling.gated_residual_math import (
     activate_residual_gate,
     mix_residual_streams,
 )
+from megatron.bridge.models.qwen.qwen4_exp.modeling.model import Qwen4ExpHybridModel
 from megatron.bridge.models.qwen.qwen4_exp.modeling.norms import grouped_rmsnorm
 from megatron.bridge.models.qwen.qwen4_exp.modeling.qsa_selection import select_document_blocks
+from megatron.core.models.hybrid.hybrid_model import HybridModel
+from megatron.core.packed_seq_params import PackedSeqParams
 from megatron.core.transformer.hyper_connection import (
     HyperConnectionExecutionContext,
     HyperConnectionResidualConnection,
 )
+
+
+def test_qwen4_exp_forwards_packed_padding_mask(monkeypatch):
+    model = Qwen4ExpHybridModel.__new__(Qwen4ExpHybridModel)
+    torch.nn.Module.__init__(model)
+    model.config = SimpleNamespace(ple_layer_ids=(), mhc_num_residual_streams=2)
+    model.rotary_pos_emb = None
+    offsets = torch.tensor([0, 2, 5], dtype=torch.int32)
+    padded = torch.tensor([0, 4, 8], dtype=torch.int32)
+    packed = PackedSeqParams(
+        qkv_format="thd", cu_seqlens_q=offsets, cu_seqlens_q_padded=padded, pad_between_seqs=True
+    )
+    mask = torch.tensor([[False, False, True, True, False, False, False, True]])
+    hidden = torch.arange(8.0).view(8, 1, 1)
+
+    def read_valid_tokens(self, *, decoder_input, packed_seq_params, padding_mask, **kwargs):
+        assert packed_seq_params is packed
+        return decoder_input[:, 0, 0][~padding_mask[0]]
+
+    monkeypatch.setattr(HybridModel, "forward", read_valid_tokens)
+    result = model.forward(
+        None, None, None, decoder_input=hidden, packed_seq_params=packed, padding_mask=mask
+    )
+    torch.testing.assert_close(result, torch.tensor([0.0, 1.0, 4.0, 5.0, 6.0]))
+    with pytest.raises(NotImplementedError, match="padding masks"):
+        model.forward(None, None, None, decoder_input=hidden, padding_mask=mask)
 
 
 def _reference_norm(x, weight, groups, eps):

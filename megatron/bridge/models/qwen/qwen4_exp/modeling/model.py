@@ -200,10 +200,12 @@ class Qwen4ExpHybridModel(HybridModel):
         **kwargs: object,
     ) -> torch.Tensor:
         """Execute the language decoder, retaining raw IDs for PLE with VLM embeddings."""
-        if padding_mask is not None:
-            raise NotImplementedError(
-                "Qwen4-Exp padding masks are not supported yet; use packed inputs."
-            )
+        # THD batches carry a token padding mask for the MoE router, even
+        # when the packed attention boundaries require no extra padding.
+        if padding_mask is not None and (
+            packed_seq_params is None or packed_seq_params.qkv_format != "thd"
+        ):
+            raise NotImplementedError("Qwen4-Exp padding masks require packed THD inputs.")
         if inference_context is not None or kwargs.get("inference_params") is not None:
             raise NotImplementedError("Qwen4-Exp does not support cached inference yet.")
         if self.config.ple_layer_ids:
@@ -240,6 +242,7 @@ class Qwen4ExpHybridModel(HybridModel):
                 labels=labels,
                 runtime_gather_output=runtime_gather_output,
                 packed_seq_params=packed_seq_params,
+                padding_mask=padding_mask,
                 **kwargs,
             )
         finally:
