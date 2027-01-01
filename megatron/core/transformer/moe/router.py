@@ -378,7 +378,7 @@ class TopKRouter(Router):
             self._initialize_hash_routing()
 
     def _initialize_hash_routing(self) -> None:
-        """Initialize the hash lookup table and disable learned-routing expert bias."""
+        """Initialize the hash lookup table and disable learned-routing bias state."""
         if self.tid2eid is None:
             log_single_rank(
                 logger,
@@ -393,6 +393,10 @@ class TopKRouter(Router):
                 torch.int32
             )
 
+        # The micro-batch finalizer discovers learned routers by their beta accumulators.
+        self.qb_beta = None
+        self.qb_beta_accum = None
+        self.qb_beta_count = None
         # Dynamic expert bias applies to learned top-k selection, not a fixed lookup table.
         self.enable_expert_bias = False
         self.local_tokens_per_expert = None
@@ -1430,6 +1434,7 @@ class TopKRouter(Router):
                     -self.qb_beta
                     if self.routing_type == "quantile_balancing"
                     and self.qb_estimation_scope == "micro_batch"
+                    and self.qb_beta is not None
                     else self.expert_bias
                 )
                 actual_routing_map = routing_map
@@ -1580,6 +1585,13 @@ class TopKRouter(Router):
     def _load_from_state_dict(self, state_dict, prefix, *args, **kwargs):
         """Load the state dict of the router."""
         self._maintain_float32_expert_bias()  # switch to float32 before loading
+        if self.is_hash_layer:
+            # Older hash routers saved an unused micro-batch bias. Global QB still
+            # checkpoints its bin bounds, so preserve them when the buffer exists.
+            state_dict.pop(prefix + "qb_beta", None)
+            if self.qb_bin_bounds is None:
+                state_dict.pop(prefix + "qb_bin_bounds", None)
+                state_dict.pop(prefix + "logit_qb_bin_bounds", None)
         # Bias units are not interchangeable. Distinct keys also protect Core callers
         # and distributed checkpoints, which need not carry Megatron training args.
         if self.qb_bias_space == "logit":
