@@ -552,3 +552,47 @@ class TestSumGradientsAcrossTPDomain:
         torch.testing.assert_close(
             model.untouched.grad, torch.full_like(model.untouched, local_value)
         )
+
+
+@pytest.mark.parametrize("sequence_parallel", [False, True])
+def test_duplicated_linear_gradients_after_dp_reduction(sequence_parallel: bool) -> None:
+    """Average full gradients, sum SP contributions, and leave TP shards unchanged."""
+    from megatron.core.extensions.transformer_engine import TEColumnParallelLinear, TELinear
+
+    Utils.initialize_model_parallel(tensor_model_parallel_size=2)
+    try:
+        model_parallel_cuda_manual_seed(123)
+        tp = parallel_state.get_tensor_model_parallel_group()
+        config = TransformerConfig(
+            num_layers=1,
+            hidden_size=16,
+            num_attention_heads=2,
+            tensor_model_parallel_size=2,
+            sequence_parallel=sequence_parallel,
+        )
+        kwargs = dict(config=config, init_method=config.init_method, bias=True, skip_bias_add=False)
+        replica = TELinear(
+            16, 16, parallel_mode="duplicated", skip_weight_param_allocation=False, **kwargs
+        )
+        shard = TEColumnParallelLinear(
+            16, 32, gather_output=False, tp_group=tp, is_expert=False, **kwargs
+        )
+        model = torch.nn.ModuleList([replica, shard]).cuda()
+        model.ddp_config = DistributedDataParallelConfig()
+
+        # Model the gradients after DP synchronization without relying on NCCL topology.
+        # Two FP32 spacings give an exactly representable midpoint.
+        eps = torch.finfo(torch.float32).eps
+        value = 1.0 + tp.rank() * (1.0 if sequence_parallel else 2 * eps)
+        for param in model.parameters():
+            param.main_grad = torch.full_like(param, value, dtype=torch.float32)
+
+        _allreduce_non_tensor_model_parallel_grads([model], config, tp_group=tp)
+
+        expected = 3.0 if sequence_parallel else 1.0 + eps
+        for param in replica.parameters():
+            assert torch.equal(param.main_grad, torch.full_like(param.main_grad, expected))
+        for param in shard.parameters():
+            assert torch.equal(param.main_grad, torch.full_like(param.main_grad, value))
+    finally:
+        Utils.destroy_model_parallel()

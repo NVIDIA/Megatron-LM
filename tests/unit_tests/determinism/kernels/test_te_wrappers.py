@@ -24,6 +24,10 @@ import torch
 import megatron.core.extensions.transformer_engine as te_ext
 import megatron.core.transformer.custom_layers.batch_invariant_kernels as bik
 from megatron.core import parallel_state
+from megatron.core.distributed import DistributedDataParallelConfig
+from megatron.core.distributed.finalize_model_grads import (
+    _allreduce_non_tensor_model_parallel_grads,
+)
 from megatron.core.enums import Fp8Recipe
 from megatron.core.extensions.transformer_engine import HAVE_TE, TEFusedMLP, mark_grouped_tensor
 from megatron.core.fp8_utils import get_fp8_context, is_mxfp8tensor, prepare_model_for_fp8_inference
@@ -238,6 +242,51 @@ def _config(**overrides):
     )
     kwargs.update(overrides)
     return TransformerConfig(**kwargs)
+
+
+def test_duplicated_linear_tp_gradients_replay() -> None:
+    """Replay a duplicated linear through backward and post-DP gradient finalization."""
+    Utils.initialize_distributed()
+    if torch.distributed.get_world_size() % 2:
+        pytest.skip("requires a world size divisible by TP=2")
+
+    Utils.initialize_model_parallel(tensor_model_parallel_size=2)
+    try:
+        model_parallel_cuda_manual_seed(123)
+        tp = parallel_state.get_tensor_model_parallel_group()
+        config = _config(tensor_model_parallel_size=2, gradient_accumulation_fusion=False)
+        linear = te_ext.TELinear(
+            16,
+            16,
+            parallel_mode="duplicated",
+            config=config,
+            init_method=config.init_method,
+            bias=False,
+            skip_bias_add=False,
+            skip_weight_param_allocation=False,
+        ).cuda()
+        linear.ddp_config = DistributedDataParallelConfig()
+        eps = torch.finfo(torch.float32).eps
+
+        def step(x: torch.Tensor) -> dict[str, torch.Tensor]:
+            y, _ = linear(x)
+            dx, dw = torch.autograd.grad(y, (x, linear.weight), torch.ones_like(y))
+            # Simulate two FP32 spacings of DP rounding drift in a single element.
+            linear.weight.main_grad = dw.float()
+            linear.weight.main_grad[0, 0] += tp.rank() * (2 * eps)
+            _allreduce_non_tensor_model_parallel_grads([linear], config, tp_group=tp)
+            return {"output": y, "dx": dx, "dw": linear.weight.main_grad}
+
+        # With 16 tokens and a unit upstream gradient, every local weight gradient is 1.
+        x = torch.full((16, 1, 16), 1 / 16, device="cuda", dtype=torch.bfloat16, requires_grad=True)
+        outputs, _ = assert_replays_bit_exact(
+            step, (x,), backward=False, what="duplicated TELinear TP gradients"
+        )
+        expected = torch.ones_like(linear.weight, dtype=torch.float32)
+        expected[0, 0] += eps
+        assert bytes_equal(outputs["out.dw"], expected)
+    finally:
+        Utils.destroy_model_parallel()
 
 
 @pytest.mark.parametrize("parallel_mode", ["column", "row"])
