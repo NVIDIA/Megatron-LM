@@ -155,11 +155,12 @@ class SoftmaxOne(nn.Module):
     r"""
     Softmax-off-by-one function as introduced in
     https://www.evanmiller.org/attention-is-off-by-one.html
-    Supports fixed or learnable offset
+    Supports fixed or learnable logit-space offset, where logit ``0.0`` adds
+    ``exp(0.0) = 1.0`` to the denominator (and logit ``log(c)`` adds ``c``).
     """
 
     def __init__(
-        self, dim: Optional[int] = None, denominator_offset: Union[torch.Tensor, float] = 1.0
+        self, dim: Optional[int] = None, denominator_offset: Union[torch.Tensor, float] = 0.0
     ) -> None:
         super().__init__()
         self.dim = dim
@@ -167,12 +168,45 @@ class SoftmaxOne(nn.Module):
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         """forward pass"""
-        # sink: [np] --> [1, np, 1, 1] --> [b, np, sq, 1]
-        sink = self.denominator_offset.reshape(1, -1, 1, 1).expand(x.size(0), -1, x.size(2), -1)
-        # qk: [b, np, sq, sk] --> [b, np, sq, sk+1]
-        qk = torch.cat([x, sink], dim=-1)
-        # do softmax, and remove sink token at the end
-        ret = torch.softmax(qk, dim=-1)[..., :-1]
+        ndim = x.ndim
+        if ndim == 0:
+            raise ValueError("SoftmaxOne expects an input tensor with at least 1 dimension.")
+
+        dim = -1 if self.dim is None else self.dim
+        if dim < 0:
+            dim += ndim
+        if dim < 0 or dim >= ndim:
+            raise IndexError(
+                f"Dimension out of range (expected to be in range of [{-ndim}, {ndim - 1}], "
+                f"but got {self.dim})"
+            )
+
+        sink_shape = list(x.shape)
+        sink_shape[dim] = 1
+        offset = self.denominator_offset
+        if isinstance(offset, torch.Tensor):
+            offset_t = offset.to(device=x.device, dtype=x.dtype)
+            if offset_t.ndim == 0:
+                sink = offset_t.reshape([1] * ndim).expand(sink_shape)
+            elif ndim == 4 and offset_t.ndim == 1 and offset_t.size(0) in (1, x.size(1)):
+                if dim == 1 and offset_t.size(0) > 1:
+                    raise ValueError(
+                        "Per-head denominator_offset matching x.size(1) cannot be applied along "
+                        "dim=1."
+                    )
+                # sink: [np] --> [1, np, 1, 1] --> sink_shape (unit size along dim)
+                sink = offset_t.reshape(1, -1, 1, 1).expand(sink_shape)
+            else:
+                raise ValueError(
+                    "Tensor denominator_offset must be a 0-D scalar or a 1-D per-head tensor "
+                    f"matching x.size(1) for 4D inputs; got shape {tuple(offset_t.shape)} "
+                    f"for input shape {tuple(x.shape)}."
+                )
+        else:
+            sink = torch.full(sink_shape, float(offset), dtype=x.dtype, device=x.device)
+
+        qk = torch.cat([x, sink], dim=dim)
+        ret = torch.softmax(qk, dim=dim).narrow(dim, 0, x.size(dim))
         return ret
 
 
