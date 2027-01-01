@@ -49,12 +49,12 @@ def process_group_collection(distributed_setup, outer_dp_size):
 @pytest.mark.parametrize(
     "offload,full_iteration,optimizer_graph",
     [(True, True, False), (True, False, True), (False, True, True)],
-    ids=["reject_full_iteration", "reject_optimizer_graph", "resident_with_both_graphs"],
+    ids=["offload_full_iteration", "reject_optimizer_graph", "resident_with_both_graphs"],
 )
 def test_optimizer_state_offload_graph_compatibility(
     process_group_collection, offload, full_iteration, optimizer_graph
 ):
-    """Only resident optimizer state can be used with either captured step."""
+    """Offloaded optimizer state supports captured training with an eager optimizer."""
     config = TransformerConfig(
         num_layers=1,
         hidden_size=16,
@@ -84,7 +84,7 @@ def test_optimizer_state_offload_graph_compatibility(
         optimizer_cuda_graph=optimizer_graph,
         clip_grad=0.0,
     )
-    if offload:
+    if offload and optimizer_graph:
         with pytest.raises(ValueError, match="megatron_fsdp_offload_optimizer_state.*CUDA graphs"):
             get_megatron_optimizer(optimizer_config, [model])
     else:
@@ -92,17 +92,18 @@ def test_optimizer_state_offload_graph_compatibility(
 
 
 @pytest.mark.parametrize(
-    "outer_dp_size,inner_strategy,outer_strategy,overlap",
+    "outer_dp_size,inner_strategy,outer_strategy,overlap,offload",
     [
-        (1, "optim_grads_params", "no_shard", False),
-        (2, "optim_grads", "optim", False),
-        (2, "optim_grads_params", "no_shard", True),
-        (2, "optim_grads_params", "optim", True),
+        (1, "optim_grads_params", "no_shard", False, False),
+        (2, "optim_grads", "optim", False, False),
+        (2, "optim_grads_params", "no_shard", True, False),
+        (2, "optim_grads_params", "optim", True, False),
+        (2, "optim_grads_params", "optim", True, True),
     ],
-    ids=["zero3", "hybrid_zero2", "hsdp_overlap", "hfsdp_overlap"],
+    ids=["zero3", "hybrid_zero2", "hsdp_overlap", "hfsdp_overlap", "hfsdp_offload"],
 )
 def test_full_iteration_and_optimizer_cuda_graph_match_eager(
-    process_group_collection, outer_dp_size, inner_strategy, outer_strategy, overlap
+    process_group_collection, outer_dp_size, inner_strategy, outer_strategy, overlap, offload
 ):
     """Compare graph replay with an otherwise identical eager MFSDP v2 run."""
     eager_config = TransformerConfig(
@@ -137,6 +138,7 @@ def test_full_iteration_and_optimizer_cuda_graph_match_eager(
                 # matching dtypes (https://github.com/NVIDIA/TransformerEngine/issues/3358).
                 megatron_fsdp_main_grads_dtype=torch.float32,
                 megatron_fsdp_cuda_graph_mode=enable_cuda_graph,
+                megatron_fsdp_offload_optimizer_state=enable_cuda_graph and offload,
             ),
             module=model,
             pg_collection=process_group_collection,
@@ -152,7 +154,7 @@ def test_full_iteration_and_optimizer_cuda_graph_match_eager(
                 # TODO(#7074): Exercise nonzero clipping after MFSDP v2 precision-aware
                 # clipping is fixed.
                 clip_grad=0.0,
-                optimizer_cuda_graph=enable_cuda_graph,
+                optimizer_cuda_graph=enable_cuda_graph and not offload,
                 use_precision_aware_optimizer=True,
                 # Exercise MFSDP v2's precision-aware optimizer with BF16 moment state.
                 exp_avg_dtype=torch.bfloat16,
@@ -162,7 +164,7 @@ def test_full_iteration_and_optimizer_cuda_graph_match_eager(
         )
         assert isinstance(optimizer, FullyShardedOptimizer)
         optimizer.reload_model_params()
-        if enable_cuda_graph:
+        if enable_cuda_graph and not offload:
             # The factory makes FusedAdam capturable, while training installs this wrapper.
             optimizer.step = OptimizerCudaGraphWrapper(optimizer.step, cuda_graph_warmup_steps=1)
         return model, optimizer
@@ -220,7 +222,7 @@ def test_full_iteration_and_optimizer_cuda_graph_match_eager(
         graph_losses = run(graph_model, graph_optimizer, cuda_graph_forward_backward)
 
     graph_launches = sum(event.name == "cudaGraphLaunch" for event in prof.events())
-    assert graph_launches == 2 * (len(steps) - 1)
+    assert graph_launches == (1 if offload else 2) * (len(steps) - 1)
     assert FullCudaGraphWrapper.cuda_graph["training"] is not None
     # Verify that both runs use the requested BF16 moment state rather than silently
     # allocating FP32 state, so the comparison isolates CUDA-graph execution.
@@ -234,4 +236,5 @@ def test_full_iteration_and_optimizer_cuda_graph_match_eager(
     # the original step method, which keeps a reference to the optimizer it
     # operates on. Remove the wrapper to break this cycle so the optimizer's
     # GPU memory can be released when the test returns.
-    del graph_optimizer.step
+    if not offload:
+        del graph_optimizer.step

@@ -3307,7 +3307,10 @@ def train_step(
         return {}, True, should_checkpoint, should_exit, exit_code, None, None, 0, None, scheduled_num_microbatches
 
     # Empty unused memory.
-    if cfg.train.empty_unused_memory_level >= 1:
+    # Release unused warmup allocations before NCCL initializes the optimizer P2P edges.
+    if cfg.train.empty_unused_memory_level >= 1 or (
+        iteration == 0 and getattr(cfg.ddp, "megatron_fsdp_offload_optimizer_state", False)
+    ):
         torch.cuda.empty_cache()
 
     # Vision gradients.

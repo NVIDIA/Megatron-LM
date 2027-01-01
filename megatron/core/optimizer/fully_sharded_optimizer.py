@@ -98,18 +98,19 @@ class FullyShardedOptimizer(MixedPrecisionOptimizer):
             if self.ddp_config.megatron_fsdp_offload_optimizer_state and optimizer is not None
             else None
         )
+        self._borrowing_graph_scratch = False
         self._offloads_releasing_cache = 0
         if self._host_offload is not None:
-            if config.optimizer_cuda_graph or any(
-                chunk.config.cuda_graph_impl == "full_iteration" for chunk in self.model_chunks
-            ):
+            if config.optimizer_cuda_graph:
                 raise ValueError(
-                    "megatron_fsdp_offload_optimizer_state is not supported with "
-                    "full-iteration or optimizer CUDA graphs."
+                    "megatron_fsdp_offload_optimizer_state is not supported with optimizer CUDA graphs."
                 )
-            for model_chunk in self.model_chunks:
-                model_chunk.register_pre_grad_sync_hook(self._host_offload.prefetch)
             graph_config = self.model_chunks[0].config
+            # Full iteration only captures forward/backward. Start the optimizer reload
+            # from step_with_ready_grads outside the graph, since storage addresses change each step.
+            if graph_config.cuda_graph_impl != "full_iteration":
+                for model_chunk in self.model_chunks:
+                    model_chunk.register_pre_grad_sync_hook(self._host_offload.prefetch)
             self._offloads_releasing_cache = 1 + (
                 graph_config.cuda_graph_warmup_steps + 1
                 if graph_config.cuda_graph_impl != "none"
@@ -441,6 +442,10 @@ class FullyShardedOptimizer(MixedPrecisionOptimizer):
         if self._host_offload is not None:
             # Every chained optimizer has stepped and the compute weights are refreshed.
             self._host_offload.offload()
+            if self._borrowing_graph_scratch:
+                # Replaying the graph reuses these addresses without an allocator call.
+                self._host_offload.wait_for_offload()
+                self._borrowing_graph_scratch = False
             # The freed storages return to the caching allocator's default pool, where CUDA
             # graph private pools and NCCL (lazily created communicators) cannot use them.
             # Those allocate during the first steps (graph warmup and capture, first use of
@@ -477,7 +482,26 @@ class FullyShardedOptimizer(MixedPrecisionOptimizer):
     @torch.no_grad()
     def step_with_ready_grads(self) -> bool:
         """Step the optimizer and restore MFSDP gradient dtypes."""
-        self.reload_offloaded_state()
+        if self._host_offload is not None:
+            from megatron.core.full_cuda_graph import (
+                FullCudaGraphWrapper,
+                get_shared_capture_stream,
+            )
+
+            graph = FullCudaGraphWrapper.cuda_graph["training"]
+            pool = getattr(graph, "offload_pool", None)
+            if pool is None:
+                self.reload_offloaded_state()
+            else:
+                # Only the transient reloads may reuse this pool. Persistent states,
+                # optimizer kernels, and output tensors keep their regular allocator.
+                stream = get_shared_capture_stream()
+                caller = torch.cuda.current_stream()
+                stream.wait_stream(caller)
+                with torch.cuda.stream(stream), torch.cuda.use_mem_pool(pool):
+                    self.reload_offloaded_state()
+                caller.wait_stream(stream)
+                self._borrowing_graph_scratch = True
         success = super().step_with_ready_grads()
         self._restore_model_grads()
         return success

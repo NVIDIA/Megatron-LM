@@ -264,6 +264,10 @@ class OptimizerStateHostOffload:
         self._host = {entry.storage._cdata: entry for entry in entries}
         self.offloaded = True
 
+    def wait_for_offload(self) -> None:
+        """Order the caller after copies that still read the released GPU state."""
+        torch.cuda.current_stream().wait_stream(self._copy_stream)
+
     @torch.no_grad()
     def prefetch(self) -> None:
         """Start reloading on the copy stream; a later ``reload()`` waits for completion."""
