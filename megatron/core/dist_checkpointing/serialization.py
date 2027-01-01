@@ -155,8 +155,18 @@ def load(
     else:
         force_all_tensors_to_non_fp8(sharded_state_dict)
 
+    ckpt_sharded_metadata = None
+    strict = parse_strict_flag(strict)
+    if StrictHandling.requires_explicit_ckpt_mismatch_check(strict):
+        ckpt_sharded_metadata = load_sharded_metadata(str(checkpoint_dir), sharded_strategy)
+        # common_state is an internal format key loaded separately by load_common_state_dict();
+        # exclude it so it doesn't surface as a spurious missing key during strict validation.
+        ckpt_sharded_metadata = {
+            k: v for k, v in ckpt_sharded_metadata.items() if v.key != 'common_state'
+        }
+
     sharded_state_dict, nonpersistent_state_dict, sh_ten_factories = load_preprocess(
-        sharded_state_dict
+        sharded_state_dict, checkpoint_metadata=ckpt_sharded_metadata
     )
     # Common (non-tensor) data is stored either as a single ShardedObject inside the
     # torch_dist checkpoint (current format) or in a legacy common.pt.
@@ -169,16 +179,7 @@ def load(
     sharded_state_dict, _ = extract_sharded_base(sharded_state_dict)
 
     # Validation
-    ckpt_sharded_metadata = None
     local_metadata, global_metadata = None, None
-    strict = parse_strict_flag(strict)
-    if StrictHandling.requires_explicit_ckpt_mismatch_check(strict):
-        ckpt_sharded_metadata = load_sharded_metadata(str(checkpoint_dir), sharded_strategy)
-        # common_state is an internal format key loaded separately by load_common_state_dict();
-        # exclude it so it doesn't surface as a spurious missing key during strict validation.
-        ckpt_sharded_metadata = {
-            k: v for k, v in ckpt_sharded_metadata.items() if v.key != 'common_state'
-        }
     if validate_access_integrity or StrictHandling.requires_global_app_metadata(strict):
         local_metadata, global_metadata = determine_global_metadata(
             sharded_state_dict, process_group=process_group
