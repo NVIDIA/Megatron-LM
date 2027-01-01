@@ -95,6 +95,15 @@ def _accumulate_wgrad(
                 input2d, grad_out2d, layout="NT", out_dtype=weight.dtype, grad=True
             )[0]
         return grad_out2d.t().matmul(input2d)
+    if (
+        not distributed
+        and getattr(weight, "overwrite_main_grad", False)
+        and not getattr(weight, "grad_added_to_main_grad", False)
+    ):
+        # DDP skipped the grad-buffer zero fill (skip_grad_zero_single_microbatch): start the
+        # iteration's accumulation from zero, as tensor_parallel.layers does before its fused
+        # accumulation (importing its helper here would be circular).
+        main_grad.zero_()
     if use_te_gemm or distributed:
         te_cpp_extensions.general_gemm(
             input2d,

@@ -312,6 +312,19 @@ def _initialize_affine_weight_cpu(
     return None
 
 
+def _zero_main_grad_before_first_write(weight: torch.Tensor) -> None:
+    """Zero ``weight.main_grad`` if this is the first fused accumulation of the iteration into it
+    and DDP no longer zero-fills the grad buffer (``overwrite_main_grad``).
+
+    The accumulating kernel then writes the same values as after DDP's zero fill. Later
+    accumulations of the iteration (``grad_added_to_main_grad`` is set) add as usual.
+    """
+    if getattr(weight, "overwrite_main_grad", False) and not getattr(
+        weight, "grad_added_to_main_grad", False
+    ):
+        weight.main_grad.zero_()
+
+
 class EmbeddingWithGradAccumulationFusion(torch.autograd.Function):
     """``F.embedding`` whose backward adds the weight gradient into ``weight.main_grad``.
 
@@ -341,6 +354,7 @@ class EmbeddingWithGradAccumulationFusion(torch.autograd.Function):
         (ids,) = ctx.saved_tensors
         weight = ctx.weight
         main_grad = weight.main_grad
+        _zero_main_grad_before_first_write(weight)
         if can_accumulate_embedding_wgrad(ids, grad_output, main_grad):
             accumulate_embedding_wgrad(ids, grad_output, main_grad)
         else:
@@ -895,6 +909,7 @@ class LinearWithGradAccumulationAndAsyncCommunication(torch.autograd.Function):
                     weight.main_grad = weight.get_main_grad()
                     _wgrad_gemm(weight.main_grad, grad_output, total_input)
                 else:
+                    _zero_main_grad_before_first_write(weight)
                     if weight.main_grad.dtype == torch.float32:
                         fused_weight_gradient_mlp_cuda.wgrad_gemm_accum_fp32(
                             total_input, grad_output, weight.main_grad

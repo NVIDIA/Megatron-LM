@@ -319,6 +319,63 @@ class TestTensorParallelLayers:
             what=f"{layer} linear[fusion={grad_accum_fusion}]",
         )
 
+    @pytest.mark.parametrize(
+        "layer",
+        [
+            "embedding",
+            pytest.param(
+                "column",
+                marks=pytest.mark.skipif(
+                    not HAVE_WGRAD_ACCUM_EXT, reason="apex fused_weight_gradient_mlp_cuda missing"
+                ),
+            ),
+        ],
+    )
+    @pytest.mark.single_rank
+    def test_wgrad_fusion_overwrite_main_grad_matches_zero_fill(self, layer):
+        """With ``overwrite_main_grad`` (set by DDP's skip_grad_zero_single_microbatch) the first
+        fused weight-gradient write of an iteration zeroes ``main_grad`` first: a NaN-filled
+        main_grad ends bit-equal to a zero-filled one, and the next write still accumulates.
+        The embedding's sparse path touches only the rows of the ids that occur."""
+        seeded()
+        if layer == "embedding":
+            config = _config(deterministic_mode=False, gradient_accumulation_fusion=True)
+            module = VocabParallelEmbedding(
+                8192, 1024, init_method=init_method_normal(0.02), config=config
+            ).cuda()
+            inputs = [torch.randint(0, 64, (1, 4096), device="cuda") * 100 for _ in range(2)]
+        else:
+            config = _config(gradient_accumulation_fusion=True)
+            module = ColumnParallelLinear(
+                1024, 2048, config=config, init_method=init_method_normal(0.02), bias=False
+            ).cuda()
+            inputs = [
+                torch.randn(512, 2, 1024, device="cuda", dtype=torch.bfloat16) for _ in range(2)
+            ]
+        weight = module.weight
+        weight.main_grad = torch.empty_like(weight, dtype=torch.float32)
+
+        def run(fill, overwrite):
+            weight.main_grad.fill_(fill)
+            weight.grad_added_to_main_grad = False
+            if overwrite:
+                weight.overwrite_main_grad = True
+            main_grads = []
+            for x in inputs:
+                out = module(x)
+                out = out[0] if isinstance(out, tuple) else out
+                out.float().square().sum().backward()
+                assert weight.grad_added_to_main_grad
+                main_grads.append(weight.main_grad.clone())
+            if overwrite:
+                del weight.overwrite_main_grad
+            return main_grads
+
+        expected = run(0.0, overwrite=False)
+        actual = run(float("nan"), overwrite=True)
+        for step, (a, e) in enumerate(zip(actual, expected, strict=True)):
+            assert torch.equal(a.view(torch.int32), e.view(torch.int32)), f"write {step}"
+
     @pytest.mark.skipif(
         te_general_gemm is None, reason="Transformer Engine general_gemm is not available"
     )

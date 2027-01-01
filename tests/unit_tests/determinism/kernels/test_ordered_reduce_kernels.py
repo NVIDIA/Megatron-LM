@@ -221,6 +221,48 @@ class TestOrderedReduceKernels:
             what="row_parallel_shard_partials + ordered_fold",
         )
 
+    @pytest.mark.parametrize(
+        "use_te_gemm",
+        [
+            False,
+            pytest.param(
+                True, marks=pytest.mark.skipif(not orl.HAVE_TE, reason="needs Transformer Engine")
+            ),
+        ],
+        ids=["megatron", "te"],
+    )
+    @pytest.mark.single_rank
+    def test_accumulate_wgrad_overwrite_main_grad_matches_zero_fill(self, use_te_gemm):
+        """With ``overwrite_main_grad`` (set by DDP's skip_grad_zero_single_microbatch) the
+        first weight-gradient write of an iteration starts from zero: a NaN-filled main_grad
+        ends bit-equal to a zero-filled one, and the next write still accumulates."""
+        seeded()
+        weight = (torch.randn(HIDDEN, K, device="cuda") * 0.02).bfloat16()
+        weight.main_grad = torch.empty(HIDDEN, K, device="cuda", dtype=torch.float32)
+        writes = [
+            (_mixed_magnitudes((TOKENS, HIDDEN), 7 + i), _mixed_magnitudes((TOKENS, K), 9 + i))
+            for i in range(2)
+        ]
+
+        def run(fill, overwrite):
+            weight.main_grad.fill_(fill)
+            weight.grad_added_to_main_grad = False
+            if overwrite:
+                weight.overwrite_main_grad = True
+            main_grads = []
+            for grad_out, inputs in writes:
+                orl._accumulate_wgrad(weight, grad_out, inputs, use_te_gemm=use_te_gemm)
+                assert weight.grad_added_to_main_grad
+                main_grads.append(weight.main_grad.clone())
+            if overwrite:
+                del weight.overwrite_main_grad
+            return main_grads
+
+        expected = run(0.0, overwrite=False)
+        actual = run(float("nan"), overwrite=True)
+        for step, (a, e) in enumerate(zip(actual, expected, strict=True)):
+            assert torch.equal(a.view(torch.int32), e.view(torch.int32)), f"write {step}"
+
     @_requires_tp(4)
     @pytest.mark.parametrize("sequence_parallel", [False, True], ids=["all_reduce", "rs"])
     def test_mappings_ordered_forward_replays(self, sequence_parallel):
