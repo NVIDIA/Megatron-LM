@@ -43,10 +43,10 @@ from tokenizers import Tokenizer
 from tokenizers.models import WordLevel
 from transformers import LlamaConfig, LlamaForCausalLM, PreTrainedTokenizerFast
 
+from megatron.bridge.conversion import modelopt_utils
+from megatron.bridge.conversion.model_bridge import WeightConversionTask
+from megatron.bridge.conversion.param_mapping import QKVMapping
 from megatron.bridge.models import AutoBridge
-from megatron.bridge.models.conversion import modelopt_utils
-from megatron.bridge.models.conversion.model_bridge import WeightConversionTask
-from megatron.bridge.models.conversion.param_mapping import QKVMapping
 from megatron.core.utils import unwrap_model
 from tests.unit_tests.dist_checkpointing import TempNamedDir
 from tests.unit_tests.test_utilities import Utils

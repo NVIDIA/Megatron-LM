@@ -699,6 +699,35 @@ def test_async_sched_mtp_forward_compaction_preserves_input_rows():
     assert routing_record.row_indices.tolist() == [4, 5, 2, 3]
 
 
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+def test_async_sched_forward_compaction_copies_only_moved_rows():
+    """Compacting the graph-owned logits moves only the rows of relocated survivors, in place."""
+    controller = _make_async_sched_controller(_make_async_sched_context(total_request_count=4))
+    controller._enable_cuda_graph = True
+    controller._all_logits_cuda = torch.randn(1, 4, 4096, device="cuda")
+    logits_ptr = controller._all_logits_cuda.data_ptr()
+    # Rows 0 and 2 finished; row 3 moves into row 0 and row 1 stays.
+    survivor_idxs = torch.tensor([3, 1])
+    row_bytes = controller._all_logits_cuda[0, 0].nbytes
+
+    for _ in range(3):
+        controller._async_sched_forward = AsyncScheduleForwardState(is_valid=True)
+        expected_logits = controller._all_logits_cuda[:, survivor_idxs, :].clone()
+        torch.cuda.synchronize()
+        torch.cuda.reset_peak_memory_stats()
+        allocated_before = torch.cuda.memory_allocated()
+
+        controller._compact_async_sched_forward(survivor_idxs)
+
+        torch.cuda.synchronize()
+        # One moved row is staged; the survivor batch is never copied whole.
+        assert torch.cuda.max_memory_allocated() - allocated_before < 2 * row_bytes
+        assert controller._all_logits_cuda.data_ptr() == logits_ptr
+        assert torch.equal(
+            controller._all_logits_cuda[:, : survivor_idxs.numel(), :], expected_logits
+        )
+
+
 def test_publish_async_sched_routing_uses_saved_compacted_layout():
     """Routing publication is independent of the context's current token layout."""
     controller = _make_async_sched_controller()

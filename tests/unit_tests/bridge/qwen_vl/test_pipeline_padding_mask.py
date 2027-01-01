@@ -18,7 +18,7 @@ from types import SimpleNamespace
 
 import torch
 
-from megatron.bridge.models.qwen_vl.modelling_qwen3_vl.model import Qwen3VLModel
+from megatron.bridge.models.qwen.qwen3.modeling.model import Qwen3VLModel
 from megatron.core.packed_seq_params import PackedSeqParams
 
 
@@ -31,11 +31,11 @@ def test_forward_preserves_collate_packed_layout_for_sequence_parallel(monkeypat
     """
 
     monkeypatch.setattr(
-        "megatron.bridge.models.qwen_vl.modelling_qwen3_vl.model.torch.cuda.nvtx.range_push",
+        "megatron.bridge.models.qwen.qwen3.modeling.model.torch.cuda.nvtx.range_push",
         lambda *_args, **_kwargs: None,
     )
     monkeypatch.setattr(
-        "megatron.bridge.models.qwen_vl.modelling_qwen3_vl.model.torch.cuda.nvtx.range_pop",
+        "megatron.bridge.models.qwen.qwen3.modeling.model.torch.cuda.nvtx.range_pop",
         lambda *_args, **_kwargs: None,
     )
     scattered = []
@@ -46,7 +46,7 @@ def test_forward_preserves_collate_packed_layout_for_sequence_parallel(monkeypat
         return tensor[: tensor.shape[0] // 2]
 
     monkeypatch.setattr(
-        "megatron.bridge.models.qwen_vl.modelling_qwen3_vl.model.tensor_parallel.scatter_to_sequence_parallel_region",
+        "megatron.bridge.models.qwen.qwen3.modeling.model.tensor_parallel.scatter_to_sequence_parallel_region",
         scatter_first_half,
     )
 
@@ -116,11 +116,11 @@ def test_forward_passes_explicit_padding_mask_through_on_later_sequence_parallel
     """A caller-provided mask is already sharded by the step; the model must not scatter it again."""
 
     monkeypatch.setattr(
-        "megatron.bridge.models.qwen_vl.modelling_qwen3_vl.model.torch.cuda.nvtx.range_push",
+        "megatron.bridge.models.qwen.qwen3.modeling.model.torch.cuda.nvtx.range_push",
         lambda *_args, **_kwargs: None,
     )
     monkeypatch.setattr(
-        "megatron.bridge.models.qwen_vl.modelling_qwen3_vl.model.torch.cuda.nvtx.range_pop",
+        "megatron.bridge.models.qwen.qwen3.modeling.model.torch.cuda.nvtx.range_pop",
         lambda *_args, **_kwargs: None,
     )
 
@@ -130,7 +130,7 @@ def test_forward_passes_explicit_padding_mask_through_on_later_sequence_parallel
         )
 
     monkeypatch.setattr(
-        "megatron.bridge.models.qwen_vl.modelling_qwen3_vl.model.tensor_parallel.scatter_to_sequence_parallel_region",
+        "megatron.bridge.models.qwen.qwen3.modeling.model.tensor_parallel.scatter_to_sequence_parallel_region",
         fail_if_called,
     )
 

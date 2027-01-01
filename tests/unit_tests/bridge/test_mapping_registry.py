@@ -19,8 +19,8 @@ from types import SimpleNamespace
 
 import pytest
 
-from megatron.bridge.models.conversion.mapping_registry import MegatronMappingRegistry
-from megatron.bridge.models.conversion.param_mapping import AutoMapping, DirectMapping, QKVMapping
+from megatron.bridge.conversion.mapping_registry import MegatronMappingRegistry
+from megatron.bridge.conversion.param_mapping import AutoMapping, DirectMapping, QKVMapping
 
 
 class TestMixedWildcards:
@@ -486,7 +486,7 @@ class TestMegatronMappingRegistryEdgeCases:
 
     def test_describe_formatting(self):
         """Test the describe method formatting with various bridge types."""
-        from megatron.bridge.models.conversion.param_mapping import AutoMapping, GatedMLPMapping
+        from megatron.bridge.conversion.param_mapping import AutoMapping, GatedMLPMapping
 
         mappings = [
             DirectMapping("a.weight", "b.weight"),

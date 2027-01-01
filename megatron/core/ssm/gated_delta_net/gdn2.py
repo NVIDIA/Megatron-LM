@@ -208,6 +208,8 @@ class GatedDeltaNet2(_GDNBase):
 
         cp_group = resolve_cp_group(self.pg_collection.cp, packed_seq_params)
         cp_size = get_pg_size(cp_group)
+        if cp_size > 1 and self.config.linear_cp_mode != "headwise":
+            raise ValueError("GDN2 runtime context parallelism requires linear_cp_mode='headwise'")
 
         seq_len, batch, _ = hidden_states.shape
         seq_len = seq_len * self.sp_size * cp_size

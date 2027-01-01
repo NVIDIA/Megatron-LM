@@ -8,7 +8,8 @@ The FlashInfer DSA backend (``dsa_gqa_flashinfer``) splits a dynamic-batching st
   scores all of its keys, selects its top-k and attends to them;
 - **prefill tiles**: every other request's rows, cut into ``TILE_ROWS``-row tiles of one request
   each. A tile's rows select their keys through a sampled threshold, and attend in groups of
-  ``union_group(heads)`` consecutive rows (the "union core").
+  consecutive rows (the "union core"): ``union_group(heads)`` rows, or the smaller group
+  ``fitting_union_group`` picks when that one cannot cover ``max_sequence_length`` keys.
 
 Every kernel launch has a shape fixed by the *padded* batch, never by the live requests, so the
 plan can be built once per step on the CPU and replayed inside a CUDA graph. This module builds
@@ -43,7 +44,7 @@ all take the decode path, which computes the same thing for a one-row request.
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Optional, Sequence, TypedDict
+from typing import Mapping, Optional, Sequence, TypedDict
 
 import numpy as np
 import torch
@@ -71,6 +72,27 @@ def union_group(heads: int) -> int:
     It always divides ``TILE_ROWS``, so a group never spans two tiles.
     """
     return 1 << ((TILE_ROWS // heads).bit_length() - 1)
+
+
+def fitting_union_group(heads: int, num_keys: int, key_limits: Mapping[int, int]) -> int:
+    """The union-core group for rows that see at most ``num_keys`` keys: the largest power of
+    two up to ``union_group(heads)`` whose ``key_limits[group]`` (FlashInfer's
+    ``union_key_limit`` for that group and the top-k) is at least ``num_keys``.
+
+    A union's key bitmap and its rows' masks share the union kernel's shared memory, so a larger
+    group covers fewer keys: with one query head and top-k 2048 on SM100, 128-row groups cover
+    524,288 keys and 8-row groups 1,310,720. Groups missing from ``key_limits`` have no limit.
+    """
+    group = union_group(heads)
+    while group > 1 and key_limits.get(group, num_keys) < num_keys:
+        group //= 2
+    if key_limits.get(group, num_keys) < num_keys:
+        raise ValueError(
+            f"No union-core group covers {num_keys} keys (FlashInfer's union_key_limit is "
+            f"{key_limits[group]} for groups of {group}). Lower max_sequence_length, or use "
+            f"dsa_backend='triton'."
+        )
+    return group
 
 
 class PlanSizes(TypedDict):
@@ -123,8 +145,9 @@ class StepPlan:
     compact_ends: torch.Tensor  # [padded rows] causal key count of each compact row (pad: 0)
     compact_ordinals: torch.Tensor  # [padded rows] prefill request ordinal of each compact row
     tiled_compact: torch.Tensor  # [tiles * 128] compact index of each tiled row (pad: padded rows)
-    max_context: int  # bound on every row length (the graph's bound under CUDA graphs)
+    max_context: int  # bound on every row length, and the union core's key bound
     page_table: torch.Tensor  # [requests, pages] FlashInfer's 64-key pages (fill_page_table)
+    group: int  # rows per union-core group, as batch_starts was built for
 
 
 def plan_sizes(
@@ -376,13 +399,15 @@ def build_step_plan(
     decode_only: bool,
     heads: int,
     padded_prefill_requests: Optional[int] = None,
+    group: Optional[int] = None,
 ) -> StepPlanArrays:
     """The plan arrays (int32, CPU) of a step whose request ``i`` adds ``query_lengths[i]`` rows,
     in order, the last at key ``kv_lengths[i] - 1``; sizes depend only on the padded batch.
 
     The leading single-token requests whose rows are among the first ``decode_rows`` rows take
-    the decode path; every other request's rows go into prefill tiles. See the module docstring
-    for a worked example.
+    the decode path; every other request's rows go into prefill tiles, whose union-core groups
+    have ``group`` rows (``union_group(heads)`` by default; see ``fitting_union_group``). See the
+    module docstring for a worked example.
     """
     sizes = plan_sizes(padded_rows, padded_requests, decode_only, padded_prefill_requests)
     requests = _StepRequests.from_lengths(query_lengths, kv_lengths)
@@ -407,7 +432,9 @@ def build_step_plan(
         "sample_ends": _padded(
             _threshold_sample_ends(requests.kv_len[tiles.requests]), sizes["prefill_requests"]
         ),
-        "batch_starts": _union_core_batch_starts(query_rows, union_group(heads)),
+        "batch_starts": _union_core_batch_starts(
+            query_rows, union_group(heads) if group is None else group
+        ),
         "compact_rows": compact_rows,
         "compact_ends": compact_ends,
         "compact_ordinals": compact_ordinals,

@@ -8,7 +8,7 @@ import os
 import warnings
 from copy import deepcopy
 from dataclasses import MISSING, dataclass, field, fields
-from typing import Any, Callable, Dict, List, Literal, Optional, Self, Tuple, Union
+from typing import Any, Callable, Dict, List, Literal, Optional, Self, Tuple, Union, cast
 
 import torch
 import torch.nn.functional as F
@@ -479,13 +479,6 @@ class TransformerConfig(ModelParallelConfig):
     Both gdn and gdn2 also select the layer built for the hybrid layer pattern symbol 'G'.
     ``gated_delta_net`` is a deprecated compatibility alias for ``gdn`` and is normalized in
     ``__post_init__`` with a ``DeprecationWarning``.
-    """
-
-    cp_partition_mode: Literal["zigzag", "contiguous"] = "zigzag"
-    """How THD sequence rows are partitioned across context-parallel ranks.
-
-    Contiguous partitioning is defined only for THD inputs; BSHD context parallelism uses the
-    standard zigzag layout.
     """
 
     experimental_attention_variant_loss_scale_func: Optional[Callable[[torch.Tensor], None]] = None
@@ -1671,20 +1664,35 @@ class TransformerConfig(ModelParallelConfig):
     Explicit settings take precedence. Layer-specific config views preserve Mamba's
     headwise default unless the explicit layout API requests chunkwise GDP execution."""
 
-    linear_cp_layout: Optional[CPLayout] = None
-    """Layout at linear-layer boundaries. Unset follows legacy cp_partition_mode;
-    GDN/KDA perform their own module-local chunkwise conversion. Set contiguous
-    explicitly with chunkwise GDP to use stack-level CP layout conversion."""
+    linear_attention_cp_layout: Literal["auto", "contiguous", "zigzag"] = "auto"
+    """Linear/recurrent compute layout. Auto resolves from linear_cp_mode during config setup."""
 
     _linear_cp_layout_explicit: Optional[bool] = field(default=None, repr=False, compare=False)
     """Internal: whether linear_cp_layout was set explicitly. Derived in __post_init__ and
     carried by dataclasses.replace(), so the filled-in zigzag default stays implicit."""
 
-    attention_cp_layout: CPLayout = "zigzag"
-    """CP layout for softmax-attention layers.
+    attention_cp_layout: Literal["auto", "contiguous", "zigzag"] = "auto"
+    """Attention compute layout. Auto uses the selected attention variant's default.
 
     DSv4 zigzag CP requires static, per-document THD partitioning, window or
     ratio-128 layers, eager execution and no delayed weight gradients.
+    """
+
+    global_cp_layout: Literal["auto", "contiguous", "zigzag"] = "auto"
+    """Default CP layout for parts without a separate layout policy.
+
+    Auto follows the resolved linear layout, without scanning layers. Compute-layout auto
+    values resolve from their own rules; they do not inherit this field.
+    """
+
+    linear_cp_layout: CPLayout | None = None
+    """Compatibility alias for linear_attention_cp_layout; not an independent setting."""
+
+    cp_partition_mode: CPLayout | None = None
+    """Compatibility alias for a concrete global_cp_layout. Layer-run auto is removed.
+
+    It names how THD sequence rows are partitioned across context-parallel ranks. Contiguous
+    partitioning is defined only for THD inputs; BSHD context parallelism uses zigzag.
     """
 
     ##################
@@ -1712,6 +1720,13 @@ class TransformerConfig(ModelParallelConfig):
     """Number of warmup steps for CUDA graphs. Note: GTP (``gtp_weight_remat_size > 1``) forces a
     minimum of 2 per-graph warmup steps regardless of this value, because the first warmup builds
     the weight-prefetch chain and the second exercises the prefetch path before capture."""
+
+    cuda_graph_capture_eval: bool = False
+    """For cuda_graph_impl "local" only. When training graphs are captured, also capture one
+    forward-only graph per training input signature for eval-mode calls without autograd, such as
+    validation. Training graphs are never replayed in eval mode, so without this option those calls
+    run eagerly after capture. Megatron training enables it when validation runs during training
+    or when rl_training_cuda_graphs is set."""
 
     cuda_graph_pair_hybrid_layers: bool = False
     """With cuda_graph_impl="transformer_engine", capture each Hybrid mixer layer and the MoE or
@@ -2371,6 +2386,21 @@ class TransformerConfig(ModelParallelConfig):
     Same sign convention as moe_paged_stash_buffer_size_factor_cuda: positive = avg-based,
     negative = actual-max; scale = abs(factor)."""
 
+    moe_paged_stash_page_copy: Optional[bool] = field(
+        default=None,
+        metadata={
+            "argparse_meta": {
+                "action": argparse.BooleanOptionalAction,
+                "arg_names": ["--moe-paged-stash-page-copy"],
+            }
+        },
+    )
+    """Kernels the paged stash uses to copy activations. The page kernels copy a page in
+    contiguous chunks; the row kernels copy one row at a time. Results are bit-identical.
+    None (default) selects by row width: the page kernels when one chunk of a page holds more
+    than 4 rows (narrow rows such as scales and router probs; there they are up to 9x faster),
+    else the row kernels. True or False forces the page or the row kernels."""
+
     fine_grained_offloading_buffer_size_gib: float = 0.0
     """Fixed pinned activation buffer capacity per rank, in GiB; zero disables it.
     Capacity in bytes must be a positive multiple of 256 bytes and is pinned at that
@@ -2440,9 +2470,12 @@ class TransformerConfig(ModelParallelConfig):
         if self.experimental_attention_variant == "dsv4_hybrid":
             if self.cp_partition_mode == "contiguous":
                 self.attention_cp_layout = "contiguous"
-            self.cp_partition_mode = self.attention_cp_layout
-            if self.linear_cp_layout is None:
-                self.linear_cp_layout = self.attention_cp_layout
+            # An unset attention layout resolves in _validate_cp_layouts; the aliases accept
+            # only concrete layouts, so they follow the attention layout only once it is set.
+            if self.attention_cp_layout != "auto":
+                self.cp_partition_mode = self.attention_cp_layout
+                if self.linear_cp_layout is None:
+                    self.linear_cp_layout = self.attention_cp_layout
         for legacy, canonical, default in (
             ("moe_n_hash_layers", "moe_num_hash_layers", 0),
             ("actual_vocab_size", "hash_moe_vocab_size", None),
@@ -2543,7 +2576,36 @@ class TransformerConfig(ModelParallelConfig):
             )
 
     def _validate_cp_layouts(self) -> None:
-        """Validate context-parallel layout settings."""
+        """Resolve defaults once, before model construction; preserve explicit compute layouts."""
+        if self.linear_cp_mode not in ("headwise", "chunkwise"):
+            raise ValueError(f"Unsupported linear_cp_mode: {self.linear_cp_mode!r}")
+        for alias, target in (
+            ("linear_cp_layout", "linear_attention_cp_layout"),
+            ("cp_partition_mode", "global_cp_layout"),
+        ):
+            value = getattr(self, alias)
+            if value is not None:
+                if value not in ("contiguous", "zigzag"):
+                    raise ValueError(f"{alias} only accepts a concrete layout; use {target}=auto")
+                if getattr(self, target) not in ("auto", value):
+                    raise ValueError(f"Conflicting {alias} and {target}")
+                setattr(self, target, value)
+        defaults = {
+            "linear_attention_cp_layout": (
+                "contiguous" if self.linear_cp_mode == "chunkwise" else "zigzag"
+            ),
+            "attention_cp_layout": "zigzag",
+        }
+        for name in (*defaults, "global_cp_layout"):
+            value = getattr(self, name)
+            if value == "auto":
+                value = defaults.get(name, self.linear_attention_cp_layout)
+                setattr(self, name, value)
+            elif value not in ("contiguous", "zigzag"):
+                raise ValueError(f"Unsupported {name}: {value!r}")
+        # Normalize aliases too, so serialization/reconstruction retains concrete values.
+        self.linear_cp_layout = cast(CPLayout, self.linear_attention_cp_layout)
+        self.cp_partition_mode = cast(CPLayout, self.global_cp_layout)
         if (
             self.linear_cp_mode == "chunkwise"
             and self.linear_cp_layout != "contiguous"
@@ -2561,7 +2623,10 @@ class TransformerConfig(ModelParallelConfig):
             raise ValueError("Contiguous attention CP does not support dynamic CP.")
         if (
             self.context_parallel_size > 1
-            and self.linear_cp_layout != self.attention_cp_layout
+            and any(
+                layout != self.global_cp_layout
+                for layout in (self.linear_attention_cp_layout, self.attention_cp_layout)
+            )
             and self.sequence_parallel
             and self.tensor_model_parallel_size > 1
             and self.tensor_model_parallel_size % 2 != 0

@@ -22,7 +22,7 @@ from dataclasses import fields as dataclass_fields
 from dataclasses import is_dataclass
 from typing import Any, ClassVar
 
-from megatron.bridge.models.transformer_config import MLATransformerConfig, TransformerConfig
+from megatron.bridge.models.common.transformer_config import MLATransformerConfig, TransformerConfig
 from megatron.training.config.instantiate_utils import _resolve_target, instantiate
 from megatron.training.models.base import ModelConfig as _MegatronModelConfig
 

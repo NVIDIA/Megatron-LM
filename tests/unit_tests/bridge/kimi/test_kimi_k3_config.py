@@ -11,8 +11,8 @@ import pytest
 import torch
 from transformers import PretrainedConfig
 
-from megatron.bridge.models.kimi.kimi_k3_bridge import KimiK3Bridge
-from megatron.bridge.models.kimi.kimi_k3_config import (
+from megatron.bridge.models.kimi.kimi_k3.kimi_k3_bridge import KimiK3Bridge
+from megatron.bridge.models.kimi.kimi_k3.kimi_k3_config import (
     kimi_k3_layer_pattern,
     kimi_k3_pipeline_pattern,
 )
@@ -79,9 +79,9 @@ def test_native_config_roundtrip(kimi_k3_text_config, frequency):
 
 
 def test_default_bridge_dispatches_to_hybrid():
-    from megatron.bridge.models.conversion.model_bridge import get_model_bridge
-    from megatron.bridge.models.kimi.kimi_k3_bridge import KimiK3Bridge
-    from megatron.bridge.models.kimi.kimi_k3_config import KimiK3ModelConfig
+    from megatron.bridge.conversion.model_bridge import get_model_bridge
+    from megatron.bridge.models.kimi.kimi_k3.kimi_k3_bridge import KimiK3Bridge
+    from megatron.bridge.models.kimi.kimi_k3.kimi_k3_config import KimiK3ModelConfig
 
     bridge = get_model_bridge("KimiK3ForConditionalGeneration")
     assert type(bridge) is KimiK3Bridge
@@ -122,7 +122,7 @@ def test_pipeline_rejects_invalid_boundaries(pattern, stages, counts):
 
 @pytest.mark.parametrize("partitioned", [False, True])
 def test_saved_config_roundtrip(kimi_k3_text_config, partitioned):
-    from megatron.bridge.models.kimi.kimi_k3_config import (
+    from megatron.bridge.models.kimi.kimi_k3.kimi_k3_config import (
         KimiK3ModelConfig,
         KimiK3TransformerConfig,
         kimi_k3_stack_spec,
@@ -146,7 +146,7 @@ def test_saved_config_roundtrip(kimi_k3_text_config, partitioned):
     [("linear_num_key_heads", 123), ("linear_key_head_dim", 123), ("linear_conv_kernel_dim", 123)],
 )
 def test_rejects_inconsistent_geometry(kimi_k3_text_config, field, value):
-    from megatron.bridge.models.kimi.kimi_k3_config import kimi_k3_stack_spec
+    from megatron.bridge.models.kimi.kimi_k3.kimi_k3_config import kimi_k3_stack_spec
 
     hf = PretrainedConfig(text_config=PretrainedConfig(**vars(kimi_k3_text_config)))
     config = KimiK3Bridge().hf_config_to_model_config(hf)
@@ -169,7 +169,7 @@ def test_rejects_inconsistent_geometry(kimi_k3_text_config, field, value):
     ],
 )
 def test_rejects_unsupported_stack_execution(kimi_k3_text_config, field, value):
-    from megatron.bridge.models.kimi.kimi_k3_config import kimi_k3_stack_spec
+    from megatron.bridge.models.kimi.kimi_k3.kimi_k3_config import kimi_k3_stack_spec
 
     hf = PretrainedConfig(text_config=PretrainedConfig(**vars(kimi_k3_text_config)))
     config = KimiK3Bridge().hf_config_to_model_config(hf)

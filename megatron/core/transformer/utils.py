@@ -784,4 +784,6 @@ def precision_aware_checkpoint(
         )
     if kwargs:
         function = functools.partial(function, **kwargs)
-    return tensor_parallel.checkpoint(function, distribute_saved_activations, *args)
+    return tensor_parallel.checkpoint(
+        function, distribute_saved_activations, *args, tp_group=tp_group
+    )

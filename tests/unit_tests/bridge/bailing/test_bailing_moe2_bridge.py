@@ -36,10 +36,10 @@ from tokenizers import Tokenizer
 from tokenizers.models import WordLevel
 from transformers import PretrainedConfig, PreTrainedTokenizerFast
 
+from megatron.bridge.conversion.model_bridge import get_model_bridge
 from megatron.bridge.models import AutoBridge
-from megatron.bridge.models.bailing.bailing_moe2_bridge import BailingMoeV2Bridge
-from megatron.bridge.models.conversion.model_bridge import get_model_bridge
-from megatron.bridge.models.gpt.model_config import BridgeGPTModelConfig
+from megatron.bridge.models.bailing.bailing_moe_v2.bailing_moe2_bridge import BailingMoeV2Bridge
+from megatron.bridge.models.common.gpt.model_config import BridgeGPTModelConfig
 
 _ABSENT = object()
 
@@ -502,7 +502,8 @@ class TestBailingMoeV2HFExport:
     """An export includes the releases' remote code, or fails before writing anything."""
 
     @pytest.mark.parametrize("with_source", [False, True])
-    def test_export_without_trusting_remote_code_raises(self, tmp_path, with_source):
+    @pytest.mark.parametrize("weight_dtype", ["source", "megatron"])
+    def test_export_without_trusting_remote_code_raises(self, tmp_path, with_source, weight_dtype):
         bridge = AutoBridge.from_hf_config(_remote_toy_config())
         source = None
         if with_source:
@@ -511,11 +512,19 @@ class TestBailingMoeV2HFExport:
         output = tmp_path / "export"
 
         with (
-            patch.object(bridge, "save_hf_weights"),
-            pytest.raises(ValueError, match="trust_remote_code=True"),
+            patch.object(bridge, "save_hf_weights") as save_weights,
+            pytest.raises(
+                (
+                    ValueError
+                    if not torch.distributed.is_initialized() or torch.distributed.get_rank() == 0
+                    else RuntimeError
+                ),
+                match="trust_remote_code=True",
+            ),
         ):
-            bridge.save_hf_pretrained([], output, source_path=source)
+            bridge.save_hf_pretrained([], output, source_path=source, weight_dtype=weight_dtype)
 
+        save_weights.assert_not_called()
         assert not output.exists()
 
     def test_export_with_the_source_remote_code_reloads(self, tmp_path, monkeypatch):

@@ -27,9 +27,13 @@ from safetensors.torch import save_file
 from transformers import AutoConfig, PretrainedConfig
 
 from megatron.bridge.models import AutoBridge
-from megatron.bridge.models.nemotron_3 import super_vl_builder as super_vl_builder_module
-from megatron.bridge.models.nemotron_3.modeling_super_vl import patchify_dynamic_images
-from megatron.bridge.models.nemotron_omni.nemotron_omni_bridge import (
+from megatron.bridge.models.nemotron.nemotron_3_5_super_vl import (
+    super_vl_builder as super_vl_builder_module,
+)
+from megatron.bridge.models.nemotron.nemotron_3_5_super_vl.modeling.modeling_super_vl import (
+    patchify_dynamic_images,
+)
+from megatron.bridge.models.nemotron.nemotron_omni.nemotron_omni_bridge import (
     NemotronOmniBridge,
     NemotronSuperOmniBridge,
     _LegacyNemotronOmniBridge,

@@ -27,21 +27,23 @@ import torch
 from safetensors.torch import load_file, save_file
 from transformers import DeepseekV3Config, DeepseekV3ForCausalLM
 
-from megatron.bridge.models import AutoBridge
-from megatron.bridge.models.common.base import ModelConfig
-from megatron.bridge.models.conversion import quantization_utils
-from megatron.bridge.models.conversion.mapping_registry import MegatronMappingRegistry
-from megatron.bridge.models.conversion.model_bridge import MegatronModelBridge, WeightConversionTask
-from megatron.bridge.models.conversion.utils import (
+from megatron.bridge.conversion import quantization_utils
+from megatron.bridge.conversion.mapping_registry import MegatronMappingRegistry
+from megatron.bridge.conversion.model_bridge import MegatronModelBridge, WeightConversionTask
+from megatron.bridge.conversion.utils import (
     carry_rope_into_rope_parameters,
     conform_config_to_reference,
 )
-from megatron.bridge.models.deepseek import deepseek_v3_bridge
-from megatron.bridge.models.deepseek.attention import get_deepseek_decoder_block_spec
-from megatron.bridge.models.deepseek.common import get_common_mapping_list
-from megatron.bridge.models.deepseek.deepseek_v3_bridge import DeepSeekV3Bridge
-from megatron.bridge.models.gpt.model_config import BridgeGPTMLAModelConfig
-from megatron.bridge.models.transformer_config import MLATransformerConfig
+from megatron.bridge.models import AutoBridge
+from megatron.bridge.models.common.base import ModelConfig
+from megatron.bridge.models.common.gpt.model_config import BridgeGPTMLAModelConfig
+from megatron.bridge.models.common.transformer_config import MLATransformerConfig
+from megatron.bridge.models.deepseek.deepseek_v3 import deepseek_v3_bridge
+from megatron.bridge.models.deepseek.deepseek_v3.common import get_common_mapping_list
+from megatron.bridge.models.deepseek.deepseek_v3.deepseek_v3_bridge import DeepSeekV3Bridge
+from megatron.bridge.models.deepseek.deepseek_v3.modeling.attention import (
+    get_deepseek_decoder_block_spec,
+)
 from tests.unit_tests.dist_checkpointing import TempNamedDir
 from tests.unit_tests.test_utilities import Utils
 
@@ -621,7 +623,7 @@ class TestDeepSeekV3AutoBridge:
 
         with (
             patch(
-                "megatron.bridge.models.conversion.checkpoint.temporary_distributed_context",
+                "megatron.bridge.conversion.checkpoint.temporary_distributed_context",
                 return_value=nullcontext(),
             ),
             patch.object(AutoBridge, "get_model", return_value=megatron_model) as mock_get_model,

@@ -120,7 +120,7 @@ def test_strict_export_from_an_fp8_source_skips_its_weight_scales(
     """Exports write the dequantized weights, so strict saving must not wait for the source scales."""
     from safetensors.torch import load_file, save_file
 
-    from megatron.bridge.models.hf_pretrained.state import SafeTensorsStateSource
+    from megatron.bridge.hf_pretrained.state import SafeTensorsStateSource
 
     # The saver writes from rank 0 only; run it as one process under a distributed launch too.
     monkeypatch.setattr(torch.distributed, "is_initialized", lambda: False)

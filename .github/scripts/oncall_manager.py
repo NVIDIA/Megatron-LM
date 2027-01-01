@@ -16,10 +16,14 @@ import argparse
 import json
 import os
 import sys
+import time
 from datetime import datetime, timedelta, timezone
 
 import requests
-from github_slack_utils import SlackApiError, get_slack_client, get_slack_user_id, get_user_email
+from github_issue_assignment import get_issue_assignment_events, is_automatic_assignment
+from github_slack_utils import SlackApiError
+from github_slack_utils import get_headers as get_token_headers
+from github_slack_utils import get_slack_client, get_slack_user_id, get_user_email
 
 # Constants
 GITHUB_API_URL = "https://api.github.com"
@@ -68,7 +72,7 @@ def get_team_members(org, team_slug):
     members = set()
     page = 1
     while True:
-        resp = requests.get(f"{url}?per_page=100&page={page}", headers=headers)
+        resp = requests.get(f"{url}?per_page=100&page={page}", headers=headers, timeout=30)
         if resp.status_code != 200:
             print(f"Error fetching team members: {resp.status_code} {resp.text}")
             sys.exit(1)
@@ -348,36 +352,11 @@ def ensure_schedule_filled(schedule, rotation_order=None):
         print(f"Appended: {new_entry}")
 
 
-def assign_reviewer(pr_number):
-    """Assigns mcore-oncall if no reviewers are set or community-request is applied."""
-    owner, repo = get_repo_info()
-
-    pr_url = f"{GITHUB_API_URL}/repos/{owner}/{repo}/pulls/{pr_number}"
-    pr_resp = requests.get(pr_url, headers=get_headers())
-
-    if pr_resp.status_code != 200:
-        print(f"Failed to fetch PR: {pr_resp.status_code} {pr_resp.text}")
-        sys.exit(1)
-
-    pr_data = pr_resp.json()
-    if pr_data["draft"] or pr_data["state"] != "open":
-        print(f"Skipping reviewer request: PR #{pr_number} is draft or closed")
-        return
-
+def request_oncall_review(pr_url, pr_data, headers):
+    """Request the on-call team for an unlabeled PR that has no reviewers."""
     requested_reviewers = pr_data.get("requested_reviewers", [])
     requested_teams = pr_data.get("requested_teams", [])
-    labels = {label.get("name") for label in pr_data.get("labels", [])}
-    requested_team_slugs = {team.get("slug") for team in requested_teams}
-    has_community_request_label = COMMUNITY_REQUEST_LABEL in labels
-
-    if ACTIVE_ONCALL_TEAM_SLUG in requested_team_slugs:
-        print(
-            f"Skipping reviewer request: team NVIDIA/{ACTIVE_ONCALL_TEAM_SLUG} "
-            "is already requested"
-        )
-        return
-
-    if not has_community_request_label and (requested_reviewers or requested_teams):
+    if requested_reviewers or requested_teams:
         print(
             "Skipping reviewer request: PR already has "
             f"{len(requested_reviewers)} user reviewer(s) and "
@@ -385,17 +364,139 @@ def assign_reviewer(pr_number):
         )
         return
 
-    url = f"{GITHUB_API_URL}/repos/{owner}/{repo}/pulls/{pr_number}/requested_reviewers"
+    response = requests.post(
+        f"{pr_url}/requested_reviewers",
+        headers=headers,
+        json={"team_reviewers": [ACTIVE_ONCALL_TEAM_SLUG]},
+        timeout=30,
+    )
+    response.raise_for_status()
+    print(f"Successfully requested review from team NVIDIA/{ACTIVE_ONCALL_TEAM_SLUG}")
 
-    # Assign the oncall team as reviewer
-    data = {"team_reviewers": [ACTIVE_ONCALL_TEAM_SLUG]}
-    resp = requests.post(url, headers=get_headers(), json=data)
 
-    if resp.status_code in [201, 200]:
-        print(f"Successfully requested review from team NVIDIA/{ACTIVE_ONCALL_TEAM_SLUG}")
-    else:
-        print(f"Failed to request review: {resp.status_code} {resp.text}")
-        sys.exit(1)
+def get_active_oncall(owner):
+    for attempt in range(3):
+        members = {
+            login
+            for login in get_team_members(owner, ACTIVE_ONCALL_TEAM_SLUG)
+            if login.casefold() != SERVICE_ACCOUNT_USERNAME
+        }
+        if len(members) == 1:
+            return next(iter(members))
+        if attempt < 2:
+            time.sleep(2)
+    raise RuntimeError(
+        f"Expected one on-call engineer in {owner}/{ACTIVE_ONCALL_TEAM_SLUG}, "
+        f"found {len(members)}. Retry after the team membership is corrected."
+    )
+
+
+def is_open_assignment_target(item, pr_action):
+    if item["state"] != "open":
+        return False
+    if pr_action:
+        return not item["draft"] and item["base"]["ref"] == "main"
+    return "pull_request" not in item
+
+
+def has_community_request_label(item):
+    return any(label["name"] == COMMUNITY_REQUEST_LABEL for label in item.get("labels", []))
+
+
+def get_assignment_target(url, headers):
+    response = requests.get(url, headers=headers, timeout=30)
+    response.raise_for_status()
+    return response.json()
+
+
+def is_current_ready_transition(owner, repo, number, ready_event_id, headers):
+    response = requests.post(
+        f"{GITHUB_API_URL}/graphql",
+        headers=headers,
+        json={
+            "query": """
+                query($owner: String!, $repo: String!, $number: Int!) {
+                  repository(owner: $owner, name: $repo) {
+                    pullRequest(number: $number) {
+                      state
+                      isDraft
+                      baseRefName
+                      timelineItems(itemTypes: [READY_FOR_REVIEW_EVENT, CONVERT_TO_DRAFT_EVENT], last: 1) {
+                        nodes { ... on ReadyForReviewEvent { id } }
+                      }
+                    }
+                  }
+                }
+            """,
+            "variables": {"owner": owner, "repo": repo, "number": number},
+        },
+        timeout=30,
+    )
+    response.raise_for_status()
+    data = response.json()
+    if data.get("errors"):
+        raise RuntimeError(f"Failed to read PR #{number} readiness: {data['errors']}")
+
+    pr = data["data"]["repository"]["pullRequest"]
+    return (
+        pr["state"] == "OPEN"
+        and not pr["isDraft"]
+        and pr["baseRefName"] == "main"
+        and any(node.get("id") == ready_event_id for node in pr["timelineItems"]["nodes"])
+    )
+
+
+def assign_item(number, *, pr_action=None, ready_event_id=None):
+    """Add the active on-call engineer or request the unlabeled PR reviewer fallback."""
+    owner, repo = get_repo_info()
+    repo_url = f"{GITHUB_API_URL}/repos/{owner}/{repo}"
+    issue_url = f"{repo_url}/issues/{number}"
+    item_url = f"{repo_url}/pulls/{number}" if pr_action else issue_url
+    headers = get_headers()
+
+    if pr_action and not ready_event_id:
+        print(f"Skipping on-call routing: PR #{number} has no accepted ready transition")
+        return
+
+    item = get_assignment_target(item_url, headers)
+    if not is_open_assignment_target(item, pr_action):
+        print(f"Skipping on-call routing: item #{number} is no longer eligible")
+        return
+    if not has_community_request_label(item):
+        if pr_action == "ready_for_review":
+            request_oncall_review(item_url, item, headers)
+        return
+    if any(
+        is_automatic_assignment(event) for event in get_issue_assignment_events(issue_url, headers)
+    ):
+        print(f"Skipping on-call assignment: item #{number} already received it")
+        return
+
+    login = get_active_oncall(owner)
+    item = get_assignment_target(item_url, headers)
+    if not is_open_assignment_target(item, pr_action) or not has_community_request_label(item):
+        print(f"Skipping on-call assignment: item #{number} is no longer eligible")
+        return
+    if any(assignee["login"].casefold() == login.casefold() for assignee in item["assignees"]):
+        print(f"Skipping on-call assignment: {login} is already assigned to #{number}")
+        return
+    if pr_action and not is_current_ready_transition(owner, repo, number, ready_event_id, headers):
+        print(f"Skipping on-call assignment: PR #{number} changed readiness")
+        return
+
+    response = requests.post(
+        f"{issue_url}/assignees",
+        headers=get_token_headers("ASSIGNMENT_TOKEN"),
+        json={"assignees": [login]},
+        timeout=30,
+    )
+    response.raise_for_status()
+    if not any(
+        assignee["login"].casefold() == login.casefold()
+        for assignee in response.json()["assignees"]
+    ):
+        raise RuntimeError(f"GitHub did not assign {login} to #{number}")
+    print(f"Assigned {login} to #{number}")
 
 
 def main():
@@ -414,8 +515,13 @@ def main():
     )
 
     # Assign command
-    parser_assign = subparsers.add_parser("assign", help="Assign current oncall to PR")
-    parser_assign.add_argument("--pr", type=int, required=True, help="PR number")
+    parser_assign = subparsers.add_parser(
+        "assign", help="Route an issue or PR to the on-call engineer"
+    )
+    target = parser_assign.add_mutually_exclusive_group(required=True)
+    target.add_argument("--pr", type=int, help="PR number")
+    target.add_argument("--issue", type=int, help="Issue number")
+    parser_assign.add_argument("--action", choices=("ready_for_review", "labeled"))
 
     args = parser.parse_args()
 
@@ -431,7 +537,14 @@ def main():
         save_schedule(schedule)
         print("Schedule filled and saved.")
     elif args.command == "assign":
-        assign_reviewer(args.pr)
+        if args.pr is not None:
+            if args.action is None:
+                parser_assign.error("--action is required with --pr")
+            assign_item(
+                args.pr, pr_action=args.action, ready_event_id=os.environ.get("READY_EVENT_ID")
+            )
+        else:
+            assign_item(args.issue)
 
 
 if __name__ == "__main__":

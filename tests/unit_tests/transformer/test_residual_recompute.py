@@ -10,7 +10,7 @@ from torch import Tensor, nn
 
 from megatron.core.fusions.fused_bias_dropout import get_bias_dropout_add
 from megatron.core.models.hybrid.hybrid_block import HybridStack, HybridStackSubmodules
-from megatron.core.models.hybrid.hybrid_layer_allocation import Symbols
+from megatron.core.models.hybrid.hybrid_layer_allocation import Symbols, validate_segment_layers
 from megatron.core.models.hybrid.hybrid_layer_specs import (
     hybrid_stack_spec,
     wide_residual_gated_delta_product_inference_stack_spec,
@@ -261,7 +261,10 @@ class _RecordingMambaLayer(WideResidualMambaLayer):
         self.event_log.append("mamba_forward")
         self.received_packed_seq_params = kwargs.get("packed_seq_params")
         self.received_residual_recompute_context = kwargs.get("residual_stream_recompute_context")
-        return super().forward(*args, **kwargs)
+        output = super().forward(*args, **kwargs)
+        self.event_log.append("mamba_return")
+        self.returned_hidden_states = output
+        return output
 
 
 class _OffloadedQKVBranch(_TransformerBranch):
@@ -987,13 +990,13 @@ class TestResidualStreamRecomputeIntegration:
         assert recomputed_output.dtype == expected_dtype
 
     @pytest.mark.parametrize("block_size", [1, 2])
-    def test_hybrid_mamba_cp_layout_replay_finalization(self, monkeypatch, block_size):
+    def test_hybrid_mamba_preserves_boundary_before_residual_replay(self, monkeypatch, block_size):
         config = _wide_recompute_config(num_layers=1)
         config.residual_stream_recompute_num_layers = block_size
         stack = HybridStack(
             config,
             HybridStackSubmodules(mamba_layer=_recording_mamba_spec()),
-            layer_type_list=[Symbols.MAMBA],
+            layer_config_list=validate_segment_layers(Symbols.MAMBA, config),
             post_layer_norm=False,
             pg_collection=_process_groups(),
         ).cuda()
@@ -1063,27 +1066,17 @@ class TestResidualStreamRecomputeIntegration:
             packed_seq_params=boundary_packed_seq_params,
         )
 
-        assert stack.layers[0].received_packed_seq_params is layer_packed_seq_params
+        expected = (
+            ["mamba_forward", "replay_finalize", "mamba_return"]
+            if block_size == 1
+            else ["mamba_forward", "mamba_return", "replay_finalize"]
+        )
+        assert events == expected
+        assert stack.layers[0].received_packed_seq_params is boundary_packed_seq_params
         assert stack.layers[0].received_residual_recompute_context is not None
         assert len(replay_inputs) == 1
-        if block_size == 1:
-            assert events == [
-                "cp_build",
-                "cp_prepare",
-                "mamba_forward",
-                "replay_finalize",
-                "cp_finalize",
-            ]
-            assert replay_inputs[0] is cp_layout_state.input_hidden_states
-        else:
-            assert events == [
-                "cp_build",
-                "cp_prepare",
-                "mamba_forward",
-                "cp_finalize",
-                "replay_finalize",
-            ]
-            assert replay_inputs[0] is cp_layout_state.finalized_hidden_states
+        assert replay_inputs[0] is stack.layers[0].returned_hidden_states
+        assert replay_inputs[0].shape[-1] == 3 * config.hidden_size
         assert output.shape == hidden_states.shape
 
     @pytest.mark.parametrize("block_size", [1, 2])

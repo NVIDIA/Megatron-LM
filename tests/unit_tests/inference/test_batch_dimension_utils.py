@@ -931,3 +931,28 @@ class TestSpeculativeDecodingBatchDimensions:
         # Odd ranks have prefill → any prefill rank forces all to eager (None).
         _assert_consistent_across_ranks(result, ep_group)
         assert result is None, "Any prefill rank should force all ranks to eager mode"
+
+
+class TestSpeculativeMixedGraphMatching:
+    """Prefill slots of a mixed graph may stand in for decode requests only without MTP."""
+
+    @pytest.mark.parametrize("num_speculative_tokens", [0, 1, 3])
+    def test_decode_requests_need_decode_slots_with_speculation(self, num_speculative_tokens):
+        """A graph returns one logit row per prefill slot and num_speculative_tokens + 1 per
+        decode slot. 7 decode + 1 prefill requests fit the 8 slots of a 2 P + 6 D graph, but
+        with speculation that graph returns fewer rows than the step verifies, so the match
+        must move to the larger graph that has a decode slot for each decode request."""
+        rows_per_decode = num_speculative_tokens + 1
+        real = BD(token_count=7 * rows_per_decode + 40, prefill_req_count=1, decode_req_count=7)
+        short_on_decode_slots = BD(token_count=128, prefill_req_count=2, decode_req_count=6)
+        decode_slot_per_request = BD(token_count=256, prefill_req_count=1, decode_req_count=7)
+
+        matched = CUDAGraphBatchDimensionBuilder.match_graph_config(
+            real_batch_dim=real,
+            cuda_graph_batch_dimensions_list=[short_on_decode_slots, decode_slot_per_request],
+            match_ep_token_counts=False,
+            num_speculative_tokens=num_speculative_tokens,
+        )
+
+        expected = decode_slot_per_request if num_speculative_tokens else short_on_decode_slots
+        assert matched == expected

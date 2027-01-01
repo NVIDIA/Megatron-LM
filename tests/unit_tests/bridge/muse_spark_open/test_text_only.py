@@ -17,9 +17,9 @@ from transformers import PretrainedConfig
 
 pytest.importorskip("transformers.models.muse_spark")
 
-from megatron.bridge.models.hf_pretrained.causal_lm import PreTrainedCausalLM
-from megatron.bridge.models.hf_pretrained.state import SafeTensorsStateSource
-from megatron.bridge.models.muse_spark_open.text_only import (
+from megatron.bridge.hf_pretrained.causal_lm import PreTrainedCausalLM
+from megatron.bridge.hf_pretrained.state import SafeTensorsStateSource
+from megatron.bridge.models.muse.muse_spark_open.text_only import (
     MuseSparkTextStateSource,
     export_text_artifacts,
     select_text_pretrained,
@@ -91,7 +91,7 @@ def _tiny_text_model():
     pytest.importorskip("transformers.models.muse_spark.modeling_muse_spark")
     from transformers.models.muse_spark.configuration_muse_spark import MuseSparkTextConfig
 
-    from megatron.bridge.models.muse_spark_open.modeling_muse_spark_open import (
+    from megatron.bridge.models.muse.muse_spark_open.modeling import (
         muse_spark_open_transformers_patch as exported,
     )
 

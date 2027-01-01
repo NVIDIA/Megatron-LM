@@ -13,7 +13,7 @@ Beam-1.0-501B-A23B: hidden size 5120, 48 attention heads of width 128 and 256 ro
 import pytest
 import torch
 
-from megatron.bridge.models.beam.modeling_beam import model as modeling_beam
+from megatron.bridge.models.beam.modeling import model as modeling_beam
 from megatron.core.transformer.moe import moe_utils
 from tests.unit_tests.determinism.kernels.harness import (
     CONTENTION_TOKENS,

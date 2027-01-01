@@ -27,10 +27,10 @@ import torch
 from safetensors.torch import load_file, save_file
 from transformers import DeepseekV4Config, DeepseekV4ForCausalLM
 
+from megatron.bridge.conversion import quantization_utils
+from megatron.bridge.hf_pretrained.state import SafeTensorsStateSource
 from megatron.bridge.models import AutoBridge
-from megatron.bridge.models.conversion import quantization_utils
-from megatron.bridge.models.deepseek.deepseek_v4_bridge import DeepSeekV4Bridge
-from megatron.bridge.models.hf_pretrained.state import SafeTensorsStateSource
+from megatron.bridge.models.deepseek.deepseek_v4.deepseek_v4_bridge import DeepSeekV4Bridge
 from tests.unit_tests.dist_checkpointing import TempNamedDir
 from tests.unit_tests.test_utilities import Utils
 
@@ -442,7 +442,7 @@ class TestDeepSeekV4WeightRoundTrip:
         return bridge, models
 
     @staticmethod
-    def _export(bridge, models, weight_dtype=None):
+    def _export(bridge, models, weight_dtype="source"):
         return dict(
             bridge.export_hf_weights(
                 models, cpu=True, show_progress=False, weight_dtype=weight_dtype
@@ -475,11 +475,11 @@ class TestDeepSeekV4WeightRoundTrip:
     @pytest.mark.parametrize(
         ("quantized", "weight_dtype", "strict", "distributed_save", "second_shard"),
         [
-            (False, None, True, False, None),
+            (False, "source", True, False, None),
             (True, torch.bfloat16, False, False, None),
-            (False, None, True, True, None),
+            (False, "source", True, True, None),
             # A checkpoint saved with an extra shard already has one with that name.
-            (False, None, True, True, "model-extra-keys.safetensors"),
+            (False, "source", True, True, "model-extra-keys.safetensors"),
         ],
         ids=[
             "default-strict",

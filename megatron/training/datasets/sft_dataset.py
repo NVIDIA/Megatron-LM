@@ -154,6 +154,7 @@ class SFTDataset(MegatronDataset):
         pack_targets = []
         pack_positions = []
         cu_seqlens = [0]
+        real_tokens = squared_lengths = 0
         eod = tokenizer.eod
         pad = tokenizer.pad
         # TODO(duncan): Track number of convs dropped and/or truncated and amount of end-padding
@@ -166,6 +167,10 @@ class SFTDataset(MegatronDataset):
             tokens_list = tokens.tolist()
             targets_list = targets.tolist()
 
+            # Only input positions that survive pack-level truncation contribute FLOPs.
+            length = min(len(tokens_list), pack_length - len(pack_tokens))
+            real_tokens += length
+            squared_lengths += length**2
             pack_tokens.extend(tokens_list)
             pack_targets.extend(targets_list)
 
@@ -242,6 +247,7 @@ class SFTDataset(MegatronDataset):
             'loss_mask': loss_mask,
             'position_ids': position_ids,
             'cu_seqlens': padded_cu_seqlens,
+            "packed_seqlen_stats": torch.tensor([real_tokens, squared_lengths], dtype=torch.int64),
             'max_seqlen': max_seqlen,
         }
 
@@ -465,6 +471,9 @@ class MockSFTDataset(SFTDataset):
             pad_len = pad_granularity - mod_token_count
             extend_with_padding(pack_tokens, pack_positions, pad_len)
 
+        # Only real input positions contribute FLOPs; alignment padding does not.
+        real_length = valid_len
+
         # Apply shift for next-token prediction.
         input_ids = torch.tensor(pack_tokens[:-1], dtype=torch.int64)
         labels = torch.tensor(pack_tokens[1:], dtype=torch.int64)
@@ -486,5 +495,6 @@ class MockSFTDataset(SFTDataset):
             'loss_mask': loss_mask,
             'position_ids': position_ids,
             'cu_seqlens': cu_seqlens,
+            "packed_seqlen_stats": torch.tensor([real_length, real_length**2], dtype=torch.int64),
             'max_seqlen': max_seqlen,
         }

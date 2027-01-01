@@ -329,10 +329,11 @@ Examples:
     )
     export_parser.add_argument(
         "--export-weight-dtype",
-        choices=DTYPE_CHOICES,
+        choices=(*DTYPE_CHOICES, "source", "megatron"),
         help=(
-            "Cast exported Hugging Face weights to this dtype (GPU backend only). Bridges "
-            "whose checkpoint format pins tensors to FP32 keep those tensors in FP32."
+            "Re-encode FP8/FP4 against source scales where supported ('source'), keep "
+            "converted tensor dtypes ('megatron'), or cast floating weights to a dtype. "
+            "Requires the GPU or distributed CPU backend."
         ),
     )
 

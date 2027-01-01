@@ -20,10 +20,10 @@
 import inspect
 
 from megatron.bridge.models.exaone.exaone45.exaone45_config import Exaone45ModelConfig
-from megatron.bridge.models.exaone.exaone45.modeling_exaone45.exaone45_layer_spec import (
+from megatron.bridge.models.exaone.exaone45.modeling.exaone45_layer_spec import (
     exaone_45_transformer_layer_spec,
 )
-from megatron.bridge.models.exaone.exaone45.modeling_exaone45.model import Exaone45Model
+from megatron.bridge.models.exaone.exaone45.modeling.model import Exaone45Model
 from megatron.core.pipeline_parallel.utils import (
     is_pp_first_stage,
     is_pp_last_stage,

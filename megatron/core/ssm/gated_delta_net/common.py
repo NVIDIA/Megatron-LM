@@ -221,6 +221,8 @@ class _GDNBase(MegatronModule, TwoStageAttentionLayer):
     accepts ``attention_mask`` only for signature compatibility with
     ``TransformerLayer`` and never reads it, and it has no ``attn_mask_type``. See
     ``Attention.uses_attention_mask`` for the contract."""
+    # A new kernel may override this declaration without relaxing every GDN implementation.
+    supported_cp_layouts = {"headwise": ("zigzag",), "chunkwise": ("contiguous",)}
 
     def __init__(
         self,
@@ -284,6 +286,13 @@ class _GDNBase(MegatronModule, TwoStageAttentionLayer):
         # Static/max CP size from model construction. Runtime dynamic CP paths must resolve
         # the effective group from packed_seq_params instead of using this value.
         self.cp_size = self.pg_collection.cp.size()
+        if self.cp_size > 1 or config.dynamic_context_parallel:
+            supported = self.supported_cp_layouts[config.linear_cp_mode]
+            if config.linear_attention_cp_layout not in supported:
+                raise ValueError(
+                    f"{type(self).__name__} {config.linear_cp_mode} CP supports {supported}; "
+                    "select a kernel that supports the requested layout instead of overriding it"
+                )
         self.tp_size = self.pg_collection.tp.size()
         self.sp_size = self.tp_size if config.sequence_parallel else 1
 
@@ -454,9 +463,14 @@ class _GDNBase(MegatronModule, TwoStageAttentionLayer):
         )
         # TODO: Packed sequence cu_seqlens can vary per batch; cache only static SBHD
         # cp_context entries here and revisit routing metadata lifetime in the CP layout refactor.
-        self._chunkwise_cp_context_cache: dict[tuple[int, int], tuple[torch.Tensor, object]] = {}
+        self._chunkwise_cp_context_cache: dict[tuple[int, ...], tuple[torch.Tensor, object]] = {}
 
         self.reset_parameters()
+
+    @property
+    def cp_input_layout(self):
+        """Headwise kernels consume dual chunks; chunkwise kernels consume causal rank order."""
+        return self.config.linear_attention_cp_layout
 
     def forward_post_core_attn(
         self, norm_out: torch.Tensor
@@ -582,7 +596,10 @@ class _GDNBase(MegatronModule, TwoStageAttentionLayer):
                     hidden_states,
                 )
             return tensor_parallel.checkpoint(
-                _checkpointed_forward, self.config.distribute_saved_activations, hidden_states
+                _checkpointed_forward,
+                self.config.distribute_saved_activations,
+                hidden_states,
+                tp_group=self.pg_collection.tp,
             )
 
         norm_out = self.forward_pre_attn_and_core_attn(

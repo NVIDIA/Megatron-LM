@@ -8,6 +8,7 @@ import torch.nn.functional as F
 from torch import Tensor
 
 if TYPE_CHECKING:
+    from megatron.core.context_parallel.module import CPLayoutViews
     from megatron.core.context_parallel_layout import ThdCpRoute
 
 
@@ -49,6 +50,10 @@ class PackedSeqParams:
     tokens_per_sample: int = None
     cp_partition_route: Optional["ThdCpRoute"] = None
     cp_scatter_cache: object = None
+    # Concrete physical ordering. None is retained for callers that do not use layout conversion.
+    cp_partition_mode: Literal["zigzag", "contiguous"] | None = None
+    # Producer-owned acyclic route/metadata context; filtered before calling TE.
+    cp_layout_views: "CPLayoutViews | None" = None
 
     def __post_init__(self):
         """Pre-compute seq_idx for Mamba mixer CUDA graph compatibility.

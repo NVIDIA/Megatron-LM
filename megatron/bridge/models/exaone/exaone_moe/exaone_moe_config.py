@@ -26,8 +26,8 @@ the model.
 from dataclasses import dataclass
 from typing import ClassVar
 
-from megatron.bridge.models.gpt.model_config import BridgeGPTModelConfig
-from megatron.bridge.models.transformer_config import TransformerConfig
+from megatron.bridge.models.common.gpt.model_config import BridgeGPTModelConfig
+from megatron.bridge.models.common.transformer_config import TransformerConfig
 
 # The context-parallel communication types under which Transformer Engine runs sliding-window
 # attention. It rejects the others, including ``p2p`` (Megatron Core's default) and ``a2a+p2p``.

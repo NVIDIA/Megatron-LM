@@ -4,9 +4,10 @@
 
 import pytest
 import torch
+import torch.distributed as dist
 from torch import nn
 from torch.distributed.device_mesh import init_device_mesh
-from torch.distributed.tensor import Partial, Replicate, Shard
+from torch.distributed.tensor import DTensor, Partial, Replicate, Shard
 from transformer_engine.pytorch.optimizers import FusedAdam
 
 from megatron.core.distributed.fsdp.src.megatron_fsdp.experimental import (
@@ -17,6 +18,7 @@ from megatron.core.distributed.fsdp.src.megatron_fsdp.experimental import (
     fully_shard_optimizer,
 )
 from megatron.core.distributed.fsdp.src.megatron_fsdp.mixed_precision import MixedPrecisionPolicy
+from megatron.core.optimizer.fully_sharded_optimizer import FullyShardedOptimizer
 
 
 class TinyModel(nn.Module):
@@ -203,3 +205,47 @@ def test_optimizer_post_step_syncs_once_per_parameter_group(distributed_setup, m
         assert all(sync_count == step for sync_count in sync_counts.values())
         optimizer.step()
         assert all(sync_count == step + 1 for sync_count in sync_counts.values())
+
+
+def test_fused_grad_norm_with_mixed_shard_layouts(distributed_setup):
+    """The global norm matches FP32 square-and-sum across mixed layouts and dtypes."""
+    world_size = distributed_setup.world_size
+    device = distributed_setup.device
+    if world_size < 2:
+        pytest.skip("The test requires multiple ranks to exercise replica weighting.")
+
+    mesh = init_device_mesh(device.type, (world_size,))
+    local_grads = [
+        (torch.full((4,), 2.0, device=device), Shard(0)),
+        (torch.full((3,), 4.0, device=device), Replicate()),
+        (torch.full((3,), 5.0, dtype=torch.bfloat16, device=device), Shard(0)),
+        (torch.full((2,), 8.0, dtype=torch.float16, device=device), Shard(0)),
+        (torch.full((8,), 6.0, device=device)[::2], Shard(0)),
+        (torch.full((5,), 3.0, device=device), Shard(0)),
+        (torch.full((7,), 7.0, dtype=torch.bfloat16, device=device), Shard(0)),
+    ]
+    parameters = []
+    for local_grad, placement in local_grads:
+        grad = DTensor.from_local(local_grad, mesh, [placement])
+        parameter = torch.nn.Parameter(torch.zeros_like(grad))
+        parameter.grad = grad
+        parameters.append(parameter)
+
+    # get_grad_norm only reads param groups and the grad-stats group. __init__ also requires
+    # MFSDP model chunks and checkpoint names, which this layout mix does not have.
+    optimizer = FullyShardedOptimizer.__new__(FullyShardedOptimizer)
+    optimizer.optimizer = torch.optim.SGD(parameters, lr=0.1)
+    optimizer.grad_stats_parallel_group = dist.group.WORLD
+
+    norm = optimizer.get_grad_norm()
+
+    # Shard pieces are disjoint across ranks, so each rank's square sum is added.
+    # Replicated pieces are identical copies, so the square sum is counted once.
+    expected_squared = torch.zeros((), dtype=torch.float32, device=device)
+    for local_grad, placement in local_grads:
+        local_squared = local_grad.detach().float().pow(2).sum()
+        if placement.is_shard():
+            expected_squared += local_squared * world_size
+        else:
+            expected_squared += local_squared
+    torch.testing.assert_close(norm, expected_squared.sqrt())

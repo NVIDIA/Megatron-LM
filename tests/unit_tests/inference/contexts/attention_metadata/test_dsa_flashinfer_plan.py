@@ -317,6 +317,47 @@ def test_build_step_plan_matches_reference(seed):
         )
 
 
+# FlashInfer's union_key_limit(group, 2048) on SM100 (227 KiB of shared memory).
+UNION_KEY_LIMITS_2048 = {
+    128: 524288,
+    64: 1048576,
+    32: 1179648,
+    16: 1310720,
+    8: 1310720,
+    4: 1441792,
+    2: 1441792,
+    1: 1441792,
+}
+
+
+@pytest.mark.parametrize(
+    "heads, num_keys, group",
+    [(1, 2, 128), (1, 524288, 128), (1, 1 << 20, 64), (1, 1_200_000, 16), (16, 1 << 20, 8)],
+)
+def test_fitting_union_group(heads, num_keys, group):
+    """The largest group up to union_group(heads) whose key limit covers the step's keys: a
+    1M-token context with one query head and top-k 2048 needs 64-row groups; short steps keep
+    128."""
+    assert plan_lib.fitting_union_group(heads, num_keys, UNION_KEY_LIMITS_2048) == group
+    assert plan_lib.fitting_union_group(heads, num_keys, {}) == union_group(heads)
+
+
+def test_fitting_union_group_rejects_a_context_beyond_every_limit():
+    with pytest.raises(ValueError, match="No union-core group covers 1500000 keys"):
+        plan_lib.fitting_union_group(1, 1_500_000, UNION_KEY_LIMITS_2048)
+
+
+def test_batch_starts_follow_the_chosen_group():
+    """A smaller group gives proportionally more union-core batches over the same rows."""
+    kwargs = dict(padded_rows=384, padded_requests=4, decode_only=False, heads=1)
+    default = build_step_plan([1, 300, 37], [700, 3000, 37], **kwargs)
+    halved = build_step_plan([1, 300, 37], [700, 3000, 37], group=64, **kwargs)
+    tiled = len(default["query_rows"])
+    assert len(default["batch_starts"]) == tiled // 128 + 1
+    assert len(halved["batch_starts"]) == tiled // 64 + 1
+    assert halved["batch_starts"][::2].tolist() == default["batch_starts"].tolist()
+
+
 def test_union_group():
     """Union-core groups hold the most tokens whose heads fit a 128-row FA4 tile."""
     assert [union_group(h) for h in (8, 16, 24, 32, 64, 96, 128)] == [16, 8, 4, 4, 2, 1, 1]
@@ -373,3 +414,54 @@ def test_metadata_holds_the_step_plan_on_the_gpu():
     assert torch.equal(plan.page_table, pages[:8])
     metadata.reset()
     assert metadata.plan().num_tiles == 0 and metadata.plan().row_ends.numel() == 0
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
+@pytest.mark.parametrize("heads", [1, 16])
+def test_metadata_uses_one_group_and_key_bound_for_every_step(heads):
+    """The union-core group is the one that covers the configured context, and every plan's
+    key bound is the configured context, whatever the step: short and long prefills (a short one
+    used to get 128-row groups with one head), decode-only, and after ``reset``."""
+    from megatron.core.inference.contexts.attention_context.dsa_flashinfer_metadata import (
+        FlashInferDSAMetadata,
+    )
+
+    context = 1 << 20
+    metadata = FlashInferDSAMetadata(
+        max_requests=4,
+        max_tokens=256,
+        max_kv_blocks=context // 256,
+        block_size_tokens=256,
+        max_sequence_length=context,
+        query_heads=heads,
+        index_topk=2048,
+        union_key_limits=UNION_KEY_LIMITS_2048,
+    )
+    group = plan_lib.fitting_union_group(heads, context, UNION_KEY_LIMITS_2048)
+    assert metadata.group == group == (64 if heads == 1 else 8)
+    block_table = torch.zeros(4, context // 256, dtype=torch.int32, device="cuda")
+    steps = [([2, 37], [2, n], False) for n in (37, 3000, 524288, 524289, context)]
+    for query_lengths, kv_lengths, decode_only in steps + [([1, 1], [5, context], True)]:
+        rows = 4 if decode_only else 256
+        metadata.update(
+            query_lengths,
+            kv_lengths,
+            padded_tokens=rows,
+            padded_requests=4,
+            decode_only=decode_only,
+        )
+        metadata.transfer(block_table, non_blocking=False)
+        plan = metadata.plan()
+        assert (plan.group, plan.max_context) == (group, context), kv_lengths
+        expected = build_step_plan(
+            query_lengths,
+            kv_lengths,
+            padded_rows=rows,
+            padded_requests=4,
+            decode_only=decode_only,
+            heads=heads,
+            group=group,
+        )
+        assert plan.batch_starts.tolist() == expected["batch_starts"].tolist()
+    metadata.reset()
+    assert (metadata.plan().group, metadata.plan().max_context) == (group, context)

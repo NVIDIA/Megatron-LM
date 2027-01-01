@@ -195,6 +195,9 @@ class _NixlAgentContext:
         self.agent = nixl_agent(agent_name, agent_config)
         self.known_peers: Dict[str, Any] = {}
         self.ref_count = 0
+        # Exported metadata snapshots the agent's registrations, and peers load
+        # an agent once by name, so a later registration would be unreachable.
+        self.metadata_exported = False
 
     def acquire(self) -> Any:
         """Retain the shared agent for one buffer registration."""
@@ -326,6 +329,11 @@ class NixlTransferBackend:
 
         if self._agent_context is None:
             raise RuntimeError("cannot register a buffer on a closed NIXL backend")
+        if self._agent_context.metadata_exported:
+            raise RuntimeError(
+                f"NIXL agent {self._agent_context.agent_name!r} already exported its metadata; "
+                "register every state buffer before calling export_meta()"
+            )
         return type(self)(_shared_context=self._agent_context, **kwargs)
 
     def export_meta(self) -> Dict[str, Any]:
@@ -335,6 +343,7 @@ class NixlTransferBackend:
         source blocks into decode-owned blocks.
         """
         agent_metadata = self._agent.get_agent_metadata()
+        self._agent_context.metadata_exported = True
         meta = {
             "agent_name": self._agent_context.agent_name,
             "agent_metadata_b64": base64.b64encode(agent_metadata).decode("ascii"),

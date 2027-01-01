@@ -27,8 +27,8 @@ from typing import Tuple
 
 import torch
 
-from megatron.bridge.models.conversion.param_mapping import QKVGMapping
-from megatron.bridge.models.conversion.utils import remove_non_pickleables
+from megatron.bridge.conversion.param_mapping import QKVGMapping
+from megatron.bridge.conversion.utils import remove_non_pickleables
 
 
 def _geometry(config) -> Tuple[int, int, int, int]:

@@ -1,5 +1,7 @@
 # Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 
+from contextlib import nullcontext
+from dataclasses import dataclass
 from functools import partial
 from typing import Any, Callable, List, Optional
 
@@ -195,6 +197,21 @@ class RecomputeSegment:
             cs.mhc_grad_carrier = None
 
 
+@dataclass
+class LayerScheduleGroup:
+    """Schedule slots supplied by a model for a contiguous group of physical layers.
+
+    The callables enter each layer's quantization context. The terminal layer config
+    controls dispatch and activation storage for an MoE group.
+    """
+
+    layers: tuple[torch.nn.Module, ...]
+    forward: list
+    backward_dw: dict
+    is_moe: bool
+    num_local_experts: Optional[int]
+
+
 class TransformerLayerSchedulePlan:
     """Schedule the execution plan for nodes in a transformer or MTP layer.
 
@@ -245,14 +262,16 @@ class TransformerLayerSchedulePlan:
         chunk_state,
         comp_stream,
         comm_stream,
-        extra_args={},
+        extra_args=None,
         tensor_release=None,
     ):
         """Initializes a transformer layer schedule plan.
 
         Args:
-            layer (TransformerLayer):
-                split a transformer layer into multiple nodes for fine-grained scheduling.
+            layer (TransformerLayer | MultiTokenPredictionLayer | LayerScheduleGroup):
+                Layer or group of physical layers to split into schedule nodes. A group
+                supplies its own callables and MoE metadata. Its terminal layer's config
+                controls dispatch and activation storage for the group's nodes.
             event (torch.cuda.Event):
                 record CUDA event across multiple nodes on different streams for synchronization.
             chunk_state (ModelChunkState): model state shared in the model chunk.
@@ -265,7 +284,11 @@ class TransformerLayerSchedulePlan:
         """
         from megatron.core.models.gpt.fine_grained_callables import TransformerLayerState
 
-        self.config = layer.config
+        if extra_args is None:
+            extra_args = {}
+        self.config = (
+            layer.layers[-1].config if isinstance(layer, LayerScheduleGroup) else layer.config
+        )
         self.layer_state = TransformerLayerState()
         self.chunk_state = chunk_state
         self.layer = layer
@@ -342,19 +365,41 @@ class TransformerLayerSchedulePlan:
         from megatron.core.transformer.moe.moe_layer import MoELayer
         from megatron.core.transformer.multi_token_prediction import MultiTokenPredictionLayer
 
-        # build the forward and backward callables for the transformer/mtp layer
-        fwd_callables, bwd_dw_callable_map = build_layer_callables(self.layer)
+        if isinstance(self.layer, LayerScheduleGroup):
+            # Groups use the shared schedule-slot contract: five forward callables with no
+            # mHC post node, and pre-dispatch wgrads keyed "pre_dispatch_computation".
+            # Map them onto this plan's six-slot layout and its "attn" node.
+            fwd_callables = list(self.layer.forward)
+            if len(fwd_callables) == 5:
+                fwd_callables.append(None)
+            bwd_dw_callable_map = dict(self.layer.backward_dw)
+            if "pre_dispatch_computation" in bwd_dw_callable_map:
+                bwd_dw_callable_map["attn"] = bwd_dw_callable_map.pop("pre_dispatch_computation")
+            is_moe = self.layer.is_moe
+            num_local_experts = self.layer.num_local_experts
+        else:
+            # build the forward and backward callables for the transformer/mtp layer
+            fwd_callables, bwd_dw_callable_map = build_layer_callables(self.layer)
+            transformer_layer = (
+                self.layer.mtp_model_layer
+                if isinstance(self.layer, MultiTokenPredictionLayer)
+                else self.layer
+            )
+            is_moe = isinstance(transformer_layer.mlp, MoELayer)
+            num_local_experts = transformer_layer.mlp.num_local_experts if is_moe else None
 
         # get flags for latter use
         is_mtp = isinstance(self.layer, MultiTokenPredictionLayer)
-        transformer_layer = self.layer.mtp_model_layer if is_mtp else self.layer
-        is_moe = isinstance(transformer_layer.mlp, MoELayer)
-        num_local_experts = transformer_layer.mlp.num_local_experts if is_moe else None
 
-        extra_args["config"] = self.layer.config
+        extra_args["config"] = self.config
         extra_args["is_moe"] = is_moe
         extra_args["num_local_experts"] = num_local_experts
-        extra_args["delay_wgrad_compute"] = self.layer.config.delay_wgrad_compute
+        # A group supplies only the wgrad callables its physical layers actually defer.
+        extra_args["delay_wgrad_compute"] = (
+            bool(bwd_dw_callable_map)
+            if isinstance(self.layer, LayerScheduleGroup)
+            else self.config.delay_wgrad_compute
+        )
         extra_args["is_mtp"] = is_mtp
 
         # wrapper to help create TransformerLayerNode
@@ -444,26 +489,36 @@ class TransformerLayerSchedulePlan:
         first forward node and last backward node. ``TransformerLayerNode`` fires
         it after ``backward()``, or after ``backward_dw()`` when wgrad is delayed.
 
+        A schedule group calls each hook once per physical layer: forward hooks in
+        forward order, backward hooks in reverse order.
+
         Args:
             post_forward_hook: Callable(module) invoked after the last forward node.
             post_backward_hook: Callable(module) invoked after the last backward
                 operation, including delayed weight-gradient computation.
         """
         from megatron.core.transformer.multi_token_prediction import MultiTokenPredictionLayer
-        from megatron.core.transformer.transformer_layer import TransformerLayer
 
-        assert isinstance(self.layer, (TransformerLayer, MultiTokenPredictionLayer)), (
-            f"Megatron FSDP with EP Overlap only supports TransformerLayer, "
-            f"but got {type(self.layer).__name__}."
-        )
-
-        if isinstance(self.layer, TransformerLayer):
-            hook_module = self.layer
+        if isinstance(self.layer, LayerScheduleGroup):
+            hook_modules = self.layer.layers
         else:
-            hook_module = self.layer.mtp_model_layer
+            from megatron.core.transformer.transformer_layer import TransformerLayer
+
+            assert isinstance(self.layer, (TransformerLayer, MultiTokenPredictionLayer)), (
+                f"Megatron FSDP with EP Overlap only supports TransformerLayer, "
+                f"but got {type(self.layer).__name__}."
+            )
+            if isinstance(self.layer, MultiTokenPredictionLayer):
+                hook_modules = (self.layer.mtp_model_layer,)
+            else:
+                hook_modules = (self.layer,)
+
+        def release_backward():
+            for module in reversed(hook_modules):
+                post_backward_hook(module)
 
         # After the last backward op (attn), release backward-pass params.
-        self.attn.set_post_backward_hook(lambda: post_backward_hook(hook_module))
+        self.attn.set_post_backward_hook(release_backward)
 
         # Determine the last node in forward order. mHC post-processing runs after
         # the combine, so releasing forward-pass params at the combine would pull
@@ -476,7 +531,18 @@ class TransformerLayerSchedulePlan:
             last_fwd_node = self.moe_combine
 
         # After the last forward op, release forward-pass params.
-        last_fwd_node.set_post_forward_hook(lambda: post_forward_hook(hook_module))
+        release_stream = last_fwd_node.stream
+
+        def release_forward():
+            # The combine node can run on the communication stream. Release on the
+            # consuming stream so FSDP can order storage reclamation after its kernels.
+            with torch.cuda.stream(
+                release_stream() if callable(release_stream) else release_stream
+            ):
+                for module in hook_modules:
+                    post_forward_hook(module)
+
+        last_fwd_node.set_post_forward_hook(release_forward)
 
     def _iter_layer_nodes(self):
         """Yield this layer's nodes in forward order, NoopScheduleNodes included.
@@ -558,7 +624,9 @@ class TransformerLayerSchedulePlan:
         )
 
     def get_low_precision_context(self):
-        """Get the low-precision context for the transformer layer."""
+        """A group enters each physical layer's context within its own callables."""
+        if isinstance(self.layer, LayerScheduleGroup):
+            return nullcontext()
         return self.layer.get_inner_quantization_context()
 
     def get_fp8_context(self):
@@ -703,9 +771,17 @@ class TransformerModelChunkSchedulePlan(AbstractSchedulePlan):
     │   ├── layer[1]: TransformerLayerSchedulePlan
     │   └── ...
     └── post_process: PostProcessNode
+
+    Subclasses can swap the per-layer schedule plan by overriding the
+    ``LAYER_SCHEDULE_PLAN_CLASS`` class attribute. They can also
+    swap the pre/post-process node classes via ``PRE_PROCESS_NODE_CLASS`` /
+    ``POST_PROCESS_NODE_CLASS`` so each model owns its own embedding / output
+    layer node implementations.
     """
 
     LAYER_SCHEDULE_PLAN_CLASS = None
+
+    #: The default nodes call the supplied model's _preprocess and _postprocess methods.
     PRE_PROCESS_NODE_CLASS = None
     POST_PROCESS_NODE_CLASS = None
 
@@ -726,6 +802,7 @@ class TransformerModelChunkSchedulePlan(AbstractSchedulePlan):
         mtp_input_mask: Optional[Tensor] = None,
         output_processor: Optional[Callable[..., Any]] = None,
         output_processor_context: Optional[Any] = None,
+        decoder_layer_groups: Optional[list[LayerScheduleGroup]] = None,
     ):
         """Initialize the schedule plan of all Transformer layers' sub-modules.
 
@@ -752,6 +829,7 @@ class TransformerModelChunkSchedulePlan(AbstractSchedulePlan):
                 default logits/loss path.
             output_processor_context (Any): User-defined context object forwarded to
                 `output_processor`.
+            decoder_layer_groups: Model-supplied schedule slots over the decoder layers.
 
         Returns:
             The model chunk schedule plan.
@@ -811,7 +889,11 @@ class TransformerModelChunkSchedulePlan(AbstractSchedulePlan):
         # The methods to obtain layers are different for MTP so we need the other build plan for
         # MTP. Also, this can help annotate MTP layer so that it can know where MTP is.
         self._build_layer_schedule_plan(
-            model.decoder, get_comp_stream, get_comm_stream, module_tag="decoder"
+            model.decoder,
+            get_comp_stream,
+            get_comm_stream,
+            module_tag="decoder",
+            layers=decoder_layer_groups,
         )
         # Segmentation applies different rules to the decoder and MTP; mark the split.
         self._num_decoder_layers = len(self._transformer_layers)
@@ -836,9 +918,17 @@ class TransformerModelChunkSchedulePlan(AbstractSchedulePlan):
         # Split into segments; pre_process and post_process keep their graphs.
         self._build_recompute_segments(model.config)
 
-    def _build_layer_schedule_plan(self, module, comp_stream, comm_stream, module_tag="decoder"):
+    def _build_layer_schedule_plan(
+        self, module, comp_stream, comm_stream, module_tag="decoder", layers=None
+    ):
+        """Append one layer plan per entry of ``layers``, defaulting to ``module.layers``.
+
+        ``layers`` lets a model supply ``LayerScheduleGroup`` slots over its decoder layers.
+        """
         if module is None:
             return
+        if layers is None:
+            layers = module.layers
 
         from megatron.core.tensor_parallel.random import MHCCheckpointManager
 
@@ -856,7 +946,7 @@ class TransformerModelChunkSchedulePlan(AbstractSchedulePlan):
             ):
                 plan_kwargs["tensor_release"] = self._tensor_release
 
-        num_layers = len(module.layers)
+        num_layers = len(layers)
         config = module.config
         use_mhc_recompute = (
             module.training
@@ -886,7 +976,7 @@ class TransformerModelChunkSchedulePlan(AbstractSchedulePlan):
                 }
             )
             layer_plan = plan_cls(
-                module.layers[layer_idx],
+                layers[layer_idx],
                 self.event,
                 self.state,
                 comp_stream,
@@ -1297,6 +1387,11 @@ class TransformerModelChunkSchedulePlan(AbstractSchedulePlan):
                 )
             if b_schedule_plan._on_backward_complete is not None:
                 b_schedule_plan._on_backward_complete()
+            model = b_schedule_plan._model_chunk_state.model
+            if isinstance(model, FsdpModule):
+                # This schedule bypasses the root's autograd completion callback.
+                # Finish this microbatch's weight cleanup; gradient sync stays caller-managed.
+                model.context.post_microbatch()
             # Release reference as early as possible, this helps avoid memory leak.
             b_schedule_plan.release_state()
 

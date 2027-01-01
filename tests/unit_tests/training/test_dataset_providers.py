@@ -67,6 +67,7 @@ def test_sft_preserves_pack_level_truncation():
     assert sample["tokens"].tolist() == [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 1, 2]
     assert sample["labels"].tolist() == [2, 3, 4, 5, 6, 7, 8, 9, 10, 1, 2, 0]
     assert sample["cu_seqlens"][:3].tolist() == [0, 10, 12]
+    assert sample["packed_seqlen_stats"].tolist() == [12, 10**2 + 2**2]
     assert sample["loss_mask"].tolist() == [1] * 11 + [0]
 
     # Mock samples also retain tokens beyond sequence_length when the pack fits them.
@@ -84,6 +85,8 @@ def test_sft_preserves_pack_level_truncation():
     # Dev's THD mock pads to padding_divisor only, not to the pack length.
     assert sample["tokens"].tolist() == [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
     assert sample["labels"].tolist() == [2, 3, 4, 5, 6, 7, 8, 9, 10, 99]
+    # Only the 10 real input positions count toward packed FLOP statistics.
+    assert sample["packed_seqlen_stats"].tolist() == [10, 10**2]
 
 
 MODEL_ARGV = (

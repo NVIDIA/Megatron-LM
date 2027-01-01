@@ -43,7 +43,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 from torch import Tensor
 
-from megatron.bridge.models.common.te_layers import TERowParallelLinearLayerNorm
+from megatron.bridge.models.common.layers import TERowParallelLinearLayerNorm
 from megatron.bridge.models.gemma.modules import _is_local_attn_layer
 from megatron.core import parallel_state, tensor_parallel
 from megatron.core.extensions.transformer_engine import (

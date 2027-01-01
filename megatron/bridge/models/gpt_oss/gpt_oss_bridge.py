@@ -23,18 +23,18 @@ import torch.nn as nn
 from torch.distributed._tensor import DTensor
 from transformers import GptOssForCausalLM, PretrainedConfig
 
-from megatron.bridge.models.conversion.gtp import _get_mapping_shape
-from megatron.bridge.models.conversion.mapping_registry import MegatronMappingRegistry
-from megatron.bridge.models.conversion.model_bridge import MegatronModelBridge
-from megatron.bridge.models.conversion.param_mapping import (
+from megatron.bridge.conversion.gtp import _get_mapping_shape
+from megatron.bridge.conversion.mapping_registry import MegatronMappingRegistry
+from megatron.bridge.conversion.model_bridge import MegatronModelBridge
+from megatron.bridge.conversion.param_mapping import (
     AutoMapping,
     QKVMapping,
     _align_expert_weight_to_shape,
     _LooseGatedMLPMapping,
 )
-from megatron.bridge.models.conversion.quantization_utils import dequantize_mxfp4
-from megatron.bridge.models.conversion.utils import get_module_and_param_from_name
-from megatron.bridge.models.gpt.model_config import BridgeGPTModelConfig
+from megatron.bridge.conversion.quantization_utils import dequantize_mxfp4
+from megatron.bridge.conversion.utils import get_module_and_param_from_name
+from megatron.bridge.models.common.gpt.model_config import BridgeGPTModelConfig
 from megatron.bridge.utils.common import extract_expert_number_from_param
 from megatron.core.fusions.fused_bias_geglu import quick_gelu
 from megatron.core.models.gpt.gpt_model import GPTModel

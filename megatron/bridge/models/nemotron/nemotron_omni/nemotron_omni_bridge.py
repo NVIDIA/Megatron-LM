@@ -1,0 +1,222 @@
+# Copyright (c) 2026, NVIDIA CORPORATION.  All rights reserved.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+# Adapted from https://github.com/NVIDIA-NeMo/Megatron-Bridge/blob/c9451327102e19cffb8f7702425160e37e78c9d5/src/megatron/bridge/models/nemotron_omni/nemotron_omni_bridge.py
+# and https://github.com/NVIDIA-NeMo/Megatron-Bridge/blob/c9451327102e19cffb8f7702425160e37e78c9d5/src/megatron/bridge/models/nemotron_vl/nemotron_vl_bridge.py
+# Source license: Apache-2.0.
+
+"""Nemotron Omni conversion bridges.
+
+Bridges for the Nemotron-3 Nano and Super Omni checkpoints (HF architectures
+``NemotronH_Nano_Omni_Reasoning_V3`` and ``NemotronH_Super_Omni_Reasoning_V3``) and for MoE
+Nano Omni checkpoints that carry the historical ``NemotronH_Nano_VL_V2`` label. The
+language, vision and video mappings are the Nemotron 3.5 Super VL ones; these bridges add:
+
+- the config fields of the optional Parakeet sound encoder and its projection;
+- the sound projection and sound encoder parameters (the latter via a single ``**``
+  wildcard, since the Megatron sound encoder is HF transformers' ``ParakeetEncoder`` and
+  the parameter names line up 1:1 with ``sound_encoder.encoder.*``);
+- the sound feature-extractor buffers, which export copies from the source checkpoint;
+- the transitive configuration imports that local remote-code reloads of an export need.
+"""
+
+import copy
+from pathlib import Path
+from typing import Any
+
+from transformers import PretrainedConfig
+
+from megatron.bridge.conversion.mapping_registry import MegatronMappingRegistry
+from megatron.bridge.conversion.model_bridge import MegatronModelBridge
+from megatron.bridge.conversion.param_mapping import AutoMapping, ReplicatedMapping
+from megatron.bridge.models.nemotron.nemotron_3_5_super_vl.modeling.modeling_super_vl import (
+    Nemotron35SuperVLModel,
+)
+from megatron.bridge.models.nemotron.nemotron_3_5_super_vl.super_vl_bridge import (
+    _SuperVLMappingBase,
+)
+from megatron.bridge.models.nemotron.nemotron_omni.nemotron_omni_config import (
+    NemotronOmniModelConfig,
+)
+
+
+def _is_legacy_v2_omni_config(hf_config) -> bool:
+    """Identify Nano Omni checkpoints serialized with the historical V2 label."""
+
+    architectures = getattr(hf_config, "architectures", None) or []
+    llm_config = getattr(hf_config, "llm_config", None)
+    return (
+        "NemotronH_Nano_VL_V2" in architectures
+        and llm_config is not None
+        and getattr(llm_config, "n_routed_experts", None) is not None
+    )
+
+
+@MegatronModelBridge.register_bridge(
+    source="NemotronH_Nano_Omni_Reasoning_V3",
+    target=Nemotron35SuperVLModel,
+    model_type="NemotronH_Nano_Omni_Reasoning_V3",
+)
+class NemotronOmniBridge(_SuperVLMappingBase):
+    """Bridge for the expanded-sequence Nemotron-3 Nano Omni model.
+
+    The Super Omni and V2-labeled bridges below reuse it under their own HF names.
+    """
+
+    MODEL_CONFIG_CLASS = NemotronOmniModelConfig
+
+    _HF_PASSTHROUGH_KEYS = (
+        "sound_encoder.encoder.feature_extractor.featurizer.fb",
+        "sound_encoder.encoder.feature_extractor.featurizer.window",
+        *_SuperVLMappingBase._HF_PASSTHROUGH_KEYS,
+    )
+
+    def postprocess_hf_export_artifacts(self, path: Path) -> None:
+        """Make transitive Omni configuration modules discoverable on local reload.
+
+        The pinned Nemotron Omni Hugging Face repositories expose ``modeling.py``
+        as their ``auto_map`` entrypoint. Fail explicitly if that required export
+        artifact is absent so an incomplete checkpoint is never reported as saved.
+        """
+        modeling_path = path / "modeling.py"
+        if not modeling_path.is_file():
+            raise FileNotFoundError(
+                f"Nemotron Omni export is missing required artifact: {modeling_path}"
+            )
+
+        modeling_source = modeling_path.read_text()
+        if self._HF_DYNAMIC_MODULE_IMPORTS.strip() not in modeling_source:
+            modeling_path.write_text(
+                modeling_source.rstrip() + self._HF_DYNAMIC_MODULE_IMPORTS + "\n"
+            )
+
+    # ------------------------------------------------------------------
+    # Model config translation
+    # ------------------------------------------------------------------
+
+    def hf_config_to_model_config_kwargs(self, hf_config: PretrainedConfig) -> dict[str, Any]:
+        """Convert a Hugging Face Omni config to builder config kwargs.
+
+        The language and vision fields are mapped as for Nemotron 3.5 Super VL. The
+        presence of ``sound_config`` is the Hugging Face checkpoint's sound
+        capability.
+        """
+        # The shared Super VL mapping rejects audio, so map everything else from a
+        # sound-free view of the config, then add the sound encoder settings.
+        media_config = copy.copy(hf_config)
+        media_config.sound_config = None
+        config_kwargs = super().hf_config_to_model_config_kwargs(media_config)
+
+        sc = getattr(hf_config, "sound_config", None)
+        config_kwargs["has_sound"] = sc is not None
+        if sc is not None:
+            config_kwargs["sound_model_type"] = getattr(sc, "model_type", "parakeet")
+            config_kwargs["sound_hidden_size"] = sc.hidden_size
+            config_kwargs["sound_projection_hidden_size"] = sc.projection_hidden_size
+            config_kwargs["sound_context_token_id"] = hf_config.sound_context_token_id
+            config_kwargs["sound_config"] = sc.to_dict() if hasattr(sc, "to_dict") else dict(sc)
+        return config_kwargs
+
+    @classmethod
+    def megatron_to_hf_config(cls, model_config) -> dict:
+        """Export sound capability consistently with model construction."""
+        hf_config = super().megatron_to_hf_config(model_config)
+        if model_config.has_sound:
+            hf_config["sound_config"] = model_config.sound_config
+            hf_config["sound_context_token_id"] = model_config.sound_context_token_id
+        return hf_config
+
+    # ------------------------------------------------------------------
+    # Parameter mapping
+    # ------------------------------------------------------------------
+
+    def _llava_mapping_registry(self) -> MegatronMappingRegistry:
+        """Add the sound projection and the sound encoder to the shared media mappings."""
+        mapping_list = list(super()._llava_mapping_registry().mappings)
+
+        # Sound projection (same MultimodalProjector structure as vision projection).
+        for megatron_param, hf_param in {
+            "llava_model.sound_projection.encoder.linear_fc1.layer_norm_weight": "sound_projection.norm.weight",
+            "llava_model.sound_projection.encoder.linear_fc1.weight": "sound_projection.linear1.weight",
+            "llava_model.sound_projection.encoder.linear_fc2.weight": "sound_projection.linear2.weight",
+        }.items():
+            mapping_list.append(AutoMapping(megatron_param=megatron_param, hf_param=hf_param))
+
+        # Sound encoder: the Megatron sound encoder is HF transformers'
+        # ``ParakeetEncoder``, so its parameter names line up 1:1 with the
+        # ``sound_encoder.encoder.*`` keys in the Nemotron-Omni HF
+        # checkpoint. A single wildcard mapping handles the whole subtree
+        # (conformer layers, subsampling convs, subsampling linear).
+        # Feature extractor buffers (``feature_extractor.featurizer.fb``,
+        # ``.window``) live outside the encoder and are intentionally
+        # unmapped. They are preserved directly from the source checkpoint
+        # during export.
+        mapping_list.append(
+            ReplicatedMapping(
+                megatron_param="llava_model.sound_model.encoder.**",
+                hf_param="sound_encoder.encoder.**",
+            )
+        )
+
+        return MegatronMappingRegistry(*mapping_list)
+
+
+@MegatronModelBridge.register_bridge(
+    source="NemotronH_Super_Omni_Reasoning_V3",
+    target=Nemotron35SuperVLModel,
+    model_type="NemotronH_Super_Omni_Reasoning_V3",
+)
+class NemotronSuperOmniBridge(NemotronOmniBridge):
+    """Bridge for the Nemotron-3 Super Omni model.
+
+    The mappings are the Nano Omni ones. A registration records the HF architecture and
+    model type that config export writes, so each architecture needs its own class.
+    """
+
+
+@MegatronModelBridge.register_bridge(
+    source="NemotronH_Nano_VL_V2", target=Nemotron35SuperVLModel, model_type="nemotron_vl"
+)
+class _LegacyNemotronOmniBridge(NemotronOmniBridge):
+    """Load MoE Nano Omni checkpoints carrying the historical V2 label; dense V2 configs are rejected."""
+
+    @staticmethod
+    def _require_omni_language_model(hf_config) -> None:
+        """Reject retired dense Nemotron Nano v2 VL configs.
+
+        Some Nano Omni checkpoints were exported before the dedicated architecture name
+        existed. Only those MoE-shaped V2 configs map to the Nemotron Omni model.
+
+        Raises:
+            ValueError: If the config is a dense Nemotron Nano v2 VL config.
+        """
+        if not _is_legacy_v2_omni_config(hf_config):
+            raise ValueError(
+                "Dense Nemotron Nano v2 VL checkpoints are not supported; Megatron Bridge 0.6.x "
+                "converts them. Only Nemotron Omni MoE checkpoints retain compatibility with the "
+                "legacy V2 architecture label."
+            )
+
+    def hf_config_to_model_config_kwargs(self, hf_config: PretrainedConfig) -> dict[str, Any]:
+        """Map a MoE config with the V2 label like the Nemotron Omni bridge."""
+        self._require_omni_language_model(hf_config)
+        return super().hf_config_to_model_config_kwargs(hf_config)
+
+    def mapping_registry(self) -> MegatronMappingRegistry:
+        """Return the Nemotron Omni mappings for a MoE config with the V2 label."""
+        self._require_omni_language_model(getattr(self, "hf_config", None))
+        return super().mapping_registry()
+
+
+__all__ = ["NemotronOmniBridge", "NemotronSuperOmniBridge"]

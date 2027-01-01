@@ -693,7 +693,7 @@ class KimiDeltaAttention(_GDNBase):
                 )
             else:
                 out, out_bias = tensor_parallel.checkpoint(
-                    _checkpointed_compute, False, hidden_states
+                    _checkpointed_compute, False, hidden_states, tp_group=self.pg_collection.tp
                 )
         else:
             out, out_bias = self._forward_compute(

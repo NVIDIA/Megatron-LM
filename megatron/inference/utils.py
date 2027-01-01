@@ -267,10 +267,62 @@ def get_model_for_inference(
     # Eval mode.
     model.eval()
 
-    if args.transformer_impl == "inference_optimized" and args.fp8_recipe == "mxfp8":
-        quant_backend = resolve_mxfp8_backend(args.inference_grouped_gemm_backend)
-        quantize_model_to_mxfp8(unwrap_model(model), backend=quant_backend)
+    quantize_model_weights_for_inference(model, args)
     return model
+
+
+def _mcore_mxfp8_weight_consumers(model: torch.nn.Module) -> list:
+    """Return the modules whose inference forward runs MCore MXFP8 GEMMs on their weights.
+
+    The inference-optimized linears run ``mm_mxfp8`` on an MCore ``MXFP8Tensor`` weight, and
+    ``InferenceGroupedMLP`` runs MCore MXFP8 grouped GEMMs on its experts' weights. Any other
+    Transformer Engine module, such as a TE layer of a language model built with a TE spec or
+    a vision encoder, runs TE's own forward, which needs TE storage.
+    """
+    from megatron.core.tensor_parallel.inference_layers import (
+        InferenceColumnParallelLinear,
+        InferenceLayerNormColumnParallelLinear,
+        InferenceLinear,
+        InferenceRowParallelLinear,
+    )
+    from megatron.core.transformer.moe.experts import InferenceGroupedMLP
+
+    consumer_types = (
+        InferenceLinear,
+        InferenceColumnParallelLinear,
+        InferenceRowParallelLinear,
+        InferenceLayerNormColumnParallelLinear,
+        InferenceGroupedMLP,
+    )
+    return [module for module in model.modules() if isinstance(module, consumer_types)]
+
+
+def quantize_model_weights_for_inference(model: torch.nn.Module, args: Namespace) -> bool:
+    """Convert a loaded model's MXFP8 weights to the storage the inference GEMMs consume.
+
+    With ``--transformer-impl inference_optimized --fp8-recipe mxfp8``, the selected weights
+    are built as TE MXFP8 tensors. The inference-optimized linear and grouped-MoE layers run
+    MXFP8 GEMMs only on MCore ``MXFP8Tensor`` weights, so their TE MXFP8 weights are converted
+    to MCore MXFP8. Weights of other modules, including TE layers that run TE's own forward,
+    keep their storage, as do BF16 weights. Call this after loading the checkpoint.
+
+    Args:
+        model: The loaded model, possibly wrapped.
+        args: Parsed arguments; reads ``transformer_impl``, ``fp8_recipe`` and
+            ``inference_grouped_gemm_backend``.
+
+    Returns:
+        Whether the conversion ran.
+    """
+    if not (
+        getattr(args, "transformer_impl", None) == "inference_optimized"
+        and getattr(args, "fp8_recipe", None) == "mxfp8"
+    ):
+        return False
+    quant_backend = resolve_mxfp8_backend(args.inference_grouped_gemm_backend)
+    for module in _mcore_mxfp8_weight_consumers(unwrap_model(model)):
+        quantize_model_to_mxfp8(module, backend=quant_backend)
+    return True
 
 
 def add_inference_args(parser: ArgumentParser) -> ArgumentParser:

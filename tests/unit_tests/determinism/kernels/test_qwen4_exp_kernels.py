@@ -17,8 +17,8 @@ import math
 import pytest
 import torch
 
-from megatron.bridge.models.qwen.modeling_qwen4_exp import norms, qsa
-from megatron.bridge.models.qwen.modeling_qwen4_exp.qsa_selection import select_document_blocks
+from megatron.bridge.models.qwen.qwen4_exp.modeling import norms, qsa
+from megatron.bridge.models.qwen.qwen4_exp.modeling.qsa_selection import select_document_blocks
 from megatron.core.packed_seq_params import PackedSeqParams
 from tests.unit_tests.determinism.kernels.harness import (
     CONTENTION_TOKENS,

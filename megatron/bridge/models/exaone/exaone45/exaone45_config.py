@@ -26,7 +26,7 @@ with the EXAONE 4.5 vision encoder.
 from dataclasses import dataclass
 from typing import Any, ClassVar, Literal
 
-from megatron.bridge.models.gpt.model_config import BridgeGPTModelConfig
+from megatron.bridge.models.common.gpt.model_config import BridgeGPTModelConfig
 
 
 @dataclass(kw_only=True)

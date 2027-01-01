@@ -1,6 +1,6 @@
 # Copyright (c) 2026, NVIDIA CORPORATION. All rights reserved.
 
-from typing import Optional, Sequence
+from typing import Mapping, Optional, Sequence
 
 import torch
 
@@ -19,6 +19,14 @@ class FlashInferDSAMetadata(MetadataBase):
     table (once per step, outside CUDA graphs); ``plan`` returns the views a DSA layer reads. A
     step's view sizes depend only on its padded batch, so captured graphs replay on any batch that
     fits them.
+
+    The union core's group size (``group``) is fixed for the context: the largest that fits
+    FlashInfer's ``union_key_limit`` (``union_key_limits``: the limit of each group size) for
+    ``max_sequence_length`` keys, so a row's attention does not depend on the other requests in
+    its step or on whether the step runs as a CUDA graph. A configuration that no group can serve
+    is rejected here. Every step, eager or graphed, sizes the union core for
+    ``max_sequence_length`` keys, so its kernels compile once
+    (``dsa_gqa_flashinfer.warm_up_union_core``).
     """
 
     def __init__(
@@ -31,14 +39,21 @@ class FlashInferDSAMetadata(MetadataBase):
         max_sequence_length: int,
         query_heads: int,
         index_topk: int,
+        union_key_limits: Optional[Mapping[int, int]] = None,
     ) -> None:
         super().__init__()
         plan_lib.check_plan_rows(max_tokens)
         self.block_size_tokens = block_size_tokens
         self.max_sequence_length = max_sequence_length
         self.query_heads = query_heads
+        self.union_key_limits = dict(union_key_limits or {})
+        # Raises now, rather than at the first long prefill, if no group covers the context.
+        self.group = plan_lib.fitting_union_group(
+            query_heads, max_sequence_length, self.union_key_limits
+        )
         device = torch.cuda.current_device()
         tiles = plan_lib.plan_sizes(max_tokens, max_requests, False)["tiles"]
+        self.max_prefill_tiles = tiles
         tiled = tiles * plan_lib.TILE_ROWS
         self._capacity = {
             "decode_requests": max_requests,
@@ -49,7 +64,8 @@ class FlashInferDSAMetadata(MetadataBase):
             "query_rows": tiled,
             "request_rows": max_requests,
             "sample_ends": max_requests,
-            "batch_starts": tiled // plan_lib.union_group(query_heads) + 1,
+            # Groups can be as small as one row (fitting_union_group).
+            "batch_starts": tiled + 1,
             "compact_rows": max_tokens,
             "compact_ends": max_tokens,
             "compact_ordinals": max_tokens,
@@ -94,6 +110,7 @@ class FlashInferDSAMetadata(MetadataBase):
             decode_only=decode_only,
             heads=self.query_heads,
             padded_prefill_requests=padded_prefill_requests,
+            group=self.group,
         )
         for name, values in arrays.items():
             assert values.size <= self._capacity[name], name
@@ -116,6 +133,7 @@ class FlashInferDSAMetadata(MetadataBase):
             num_tiles=self._sizes["tiles"],
             max_context=self.max_sequence_length,
             page_table=self.page_table[: self._page_rows],
+            group=self.group,
             **{name: view[: self._lengths[name]] for name, view in self._gpu_views.items()},
         )
 

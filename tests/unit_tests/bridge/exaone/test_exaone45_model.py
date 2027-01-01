@@ -26,21 +26,17 @@ from transformers.models.exaone4_5.configuration_exaone4_5 import Exaone4_5_Conf
 
 from megatron.bridge.models.exaone.exaone45.exaone45_bridge import Exaone45Bridge
 from megatron.bridge.models.exaone.exaone45.exaone45_builder import Exaone45ModelBuilder
-from megatron.bridge.models.exaone.exaone45.modeling_exaone45.model import Exaone45Model
-from megatron.bridge.models.exaone.exaone45.modeling_exaone45.rope import (
-    Exaone45MultimodalRotaryEmbedding,
-)
-from megatron.bridge.models.exaone.exaone45.modeling_exaone45.text_model import Exaone45GPTModel
-from megatron.bridge.models.exaone.exaone45.modeling_exaone45.transformer_block import (
+from megatron.bridge.models.exaone.exaone45.modeling.model import Exaone45Model
+from megatron.bridge.models.exaone.exaone45.modeling.rope import Exaone45MultimodalRotaryEmbedding
+from megatron.bridge.models.exaone.exaone45.modeling.text_model import Exaone45GPTModel
+from megatron.bridge.models.exaone.exaone45.modeling.transformer_block import (
     Exaone45VisionTransformerBlock,
 )
-from megatron.bridge.models.exaone.exaone45.modeling_exaone45.utils import (
+from megatron.bridge.models.exaone.exaone45.modeling.utils import (
     Exaone45VisionPatchMerger,
     PatchMergerSubmodules,
 )
-from megatron.bridge.models.exaone.exaone45.modeling_exaone45.vision_model import (
-    Exaone45VisionModel,
-)
+from megatron.bridge.models.exaone.exaone45.modeling.vision_model import Exaone45VisionModel
 from megatron.core.process_groups_config import ProcessGroupCollection
 from megatron.core.tensor_parallel.random import model_parallel_cuda_manual_seed
 from megatron.core.transformer.multi_token_prediction import MTPLossAutoScaler, process_mtp_loss
@@ -48,7 +44,7 @@ from megatron.core.transformer.transformer_block import TransformerBlock
 from megatron.core.transformer.transformer_config import TransformerConfig
 from tests.unit_tests.test_utilities import Utils
 
-_MODELING = "megatron.bridge.models.exaone.exaone45.modeling_exaone45"
+_MODELING = "megatron.bridge.models.exaone.exaone45.modeling"
 _VISION_MODULE = f"{_MODELING}.vision_model"
 
 IMAGE, VIDEO, VISION_START, VISION_END = 67, 68, 73, 74

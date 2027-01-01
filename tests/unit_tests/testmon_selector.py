@@ -32,11 +32,17 @@ class _SelectionOutput:
             key=lambda item: self._collection_order.get(item.nodeid, len(self._collection_order)),
         )
         # " single_rank" after a node id tells run_ci_test.sh which selected tests have that
-        # marker: its one-GPU shards get those ids only.
-        selected_tests = dict.fromkeys(
-            item.nodeid + (" single_rank" if item.get_closest_marker("single_rank") else "")
-            for item in ordered_items
-        )
+        # marker: its one-GPU shards get those ids only. " ranks=N" gives a large test's ranks
+        # (its marker's, one by default) for the unit-tests-large scope, which collects with
+        # this plugin through the unit tests' conftest. Testmon never selects a large test.
+        selected_tests = {}
+        for item in ordered_items:
+            nodeid = item.nodeid
+            if item.get_closest_marker("single_rank"):
+                nodeid += " single_rank"
+            if large := item.get_closest_marker("large"):
+                nodeid += f" ranks={large.kwargs.get('ranks', 1)}"
+            selected_tests[nodeid] = None
         self.output.write_text("".join(f"{nodeid}\n" for nodeid in selected_tests))
 
 

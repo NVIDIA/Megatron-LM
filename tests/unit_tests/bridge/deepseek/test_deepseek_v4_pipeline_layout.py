@@ -22,13 +22,13 @@ from unittest.mock import patch
 import pytest
 from transformers import DeepseekV4Config
 
-from megatron.bridge.models.conversion.auto_bridge import AutoBridge
-from megatron.bridge.models.deepseek.deepseek_v4_bridge import (
+from megatron.bridge.conversion.auto_bridge import AutoBridge
+from megatron.bridge.models.common.transformer_config import MLATransformerConfig
+from megatron.bridge.models.deepseek.deepseek_v4.deepseek_v4_bridge import (
     DeepSeekV4Bridge,
     set_deepseek_v4_pipeline_model_parallel_layout,
 )
-from megatron.bridge.models.deepseek.deepseek_v4_config import DeepSeekV4ModelConfig
-from megatron.bridge.models.transformer_config import MLATransformerConfig
+from megatron.bridge.models.deepseek.deepseek_v4.deepseek_v4_config import DeepSeekV4ModelConfig
 from megatron.core.models.hybrid import hybrid_layer_allocation as allocation
 from megatron.core.models.hybrid.hybrid_model import (
     _get_hash_moe_layer_threshold,
@@ -165,6 +165,16 @@ def test_explicit_stage_counts_keep_last_stage_room_for_mtp():
     set_deepseek_v4_pipeline_model_parallel_layout(cfg, logical_layers_per_stage=[4] * 15 + [1])
     assert [len(segment) for segment in cfg.hybrid_layer_pattern.split("|")] == [8] * 15 + [2]
     assert cfg.pipeline_model_parallel_layout[-1] == ["decoder", "decoder", "mtp", "loss"]
+
+
+def test_native_pipeline_segments_keep_bracketed_groups():
+    """EP-overlap brackets survive re-segmentation, and the segments count physical layers."""
+    cfg = _model_config(6, 2)
+    flat = cfg.hybrid_layer_pattern
+    cfg.hybrid_layer_pattern = "".join(f"[{flat[i : i + 2]}]" for i in range(0, len(flat), 2))
+    set_deepseek_v4_pipeline_model_parallel_layout(cfg)
+    assert cfg.hybrid_layer_pattern.split("|") == ["[WE][WE][CE]", "[HE][CE][HE]"]
+    cfg.validate()
 
 
 def test_return_to_pp_one_removes_inherited_stage_boundaries_and_keeps_mtp():
