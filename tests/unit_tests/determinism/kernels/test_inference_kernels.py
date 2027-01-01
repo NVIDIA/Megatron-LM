@@ -924,6 +924,38 @@ def test_sigmoid_topk_routing_replay(num_experts, topk, scaling_factor, num_toke
     )
 
 
+def test_sigmoid_topk_routing_padded_replay():
+    """A changed global count must mask the right SP rows, including stale live slots."""
+    from megatron.core.inference.moe.sigmoid_topk import sigmoid_topk_routing
+
+    seeded()
+    logits = torch.randn(3, 512, device="cuda")
+    bias = torch.randn(512, device="cuda") * 0.05
+    count = _dev_scalar(6)
+    reference_probs, reference_ids = sigmoid_topk_routing(logits, bias, 10, 2.5)
+
+    def route():
+        return sigmoid_topk_routing(logits, bias, 10, 2.5, routing_padding=(count, 1))
+
+    # SP rank 1 owns rows [3, 6). Reuse a single graph through drain and refill.
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(stream):
+        route()
+    torch.cuda.current_stream().wait_stream(stream)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        probs, ids = route()
+
+    for global_rows, local_rows in [(6, 3), (4, 1), (0, 0), (5, 2), (6, 3)]:
+        count.fill_(global_rows)
+        graph.replay()
+        assert torch.equal(ids[:local_rows], reference_ids[:local_rows])
+        assert torch.equal(probs[:local_rows], reference_probs[:local_rows])
+        assert torch.all(ids[local_rows:] == -1)
+        assert torch.all(probs[local_rows:] == 0)
+
+
 # --- batch-invariant kernels -----------------------------------------------------------------
 
 

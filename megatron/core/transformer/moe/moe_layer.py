@@ -37,7 +37,7 @@ from megatron.core.transformer.moe.moe_layer_mixins import (
     maybe_skip_or_early_return_by_te_cuda_graph,
 )
 from megatron.core.transformer.moe.moe_utils import get_default_pg_collection
-from megatron.core.transformer.moe.router import TopKRouter
+from megatron.core.transformer.moe.router import InferenceTopKRouter, TopKRouter
 from megatron.core.transformer.moe.router_replay import RouterReplay
 from megatron.core.transformer.moe.shared_experts import SharedExpertMLP
 from megatron.core.transformer.moe.token_dispatcher import (
@@ -600,6 +600,21 @@ class MoELayer(TEPartialCaptureMoEMixin, BaseMoELayer, LayerInterface):
             padding_mask = padding_mask.transpose(0, 1).bool()
         if self.token_dispatcher is not None:
             hidden_states = self.token_dispatcher.wrap_layer_input(hidden_states)
+        # Only skip local selection. Even ranks with no real input must participate
+        # in dispatch and serve experts for their peers. Leave the first layer of
+        # each forward (including MTP) on its normal metadata initialization path.
+        router_kwargs = {}
+        dispatcher = self.token_dispatcher
+        if (
+            isinstance(dispatcher, NVLSAllGatherVDispatcher)
+            and isinstance(self.router, InferenceTopKRouter)
+            and not dispatcher._runs_metadata_sync
+            and dispatcher._real_token_count_tensor is not None
+        ):
+            router_kwargs["routing_padding"] = (
+                dispatcher._real_token_count_tensor,
+                dispatcher.sp_rank,
+            )
         with RouterReplay.replay_indices_for_call(
             getattr(self.router, "router_replay", None), replay_topk_idx
         ):
@@ -608,6 +623,7 @@ class MoELayer(TEPartialCaptureMoEMixin, BaseMoELayer, LayerInterface):
                 padding_mask,
                 input_ids=input_ids,
                 packed_seq_params=packed_seq_params,
+                **router_kwargs,
             )
         return probs, routing_map
 
