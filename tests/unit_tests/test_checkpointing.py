@@ -3,6 +3,7 @@
 import contextlib
 import os
 from dataclasses import fields, replace
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Optional
 from unittest import mock
@@ -21,6 +22,7 @@ from megatron.core.num_microbatches_calculator import (
     init_num_microbatches_calculator,
     unset_num_microbatches_calculator,
 )
+from megatron.core.optimizer.optimizer import ChainedOptimizer
 from megatron.core.parallel_state import get_data_parallel_world_size
 from megatron.core.rerun_state_machine import RerunMode, RerunState, RerunStateMachine
 from megatron.core.tensor_parallel.random import model_parallel_cuda_manual_seed
@@ -2533,6 +2535,190 @@ def test_the_pretrained_reference_load_requests_the_llm_only_metadata(
             load_optim=False,
         )
     assert templates[0].get("load_from_llm_only_checkpoint", False) is cleared
+
+
+class _ExternalAdam(MockOptimizer):
+    """Keep AdamW counters and moments out of the main checkpoint."""
+
+    has_external_parameter_state = True
+
+    def __init__(self, value=1.0) -> None:
+        super().__init__({"optimizer": "metadata"})
+        self.param = torch.nn.Parameter(torch.full((4,), value))
+        self.adam = torch.optim.AdamW([self.param])
+        self.reload_model_params = mock.Mock()
+
+    def step(self, grad):
+        self.param.grad = grad
+        self.adam.step()
+
+    def save_external_parameter_state(self, checkpoint_dir):
+        path = Path(checkpoint_dir)
+        path.mkdir(parents=True, exist_ok=True)
+        torch.save((self.param.detach(), self.adam.state[self.param]), path / "state.pt")
+
+    def load_external_parameter_state(self, checkpoint_dir):
+        path = Path(checkpoint_dir) / "state.pt"
+        if not path.is_file():
+            return False
+        weights, state = torch.load(path, weights_only=True)
+        self.param.detach().copy_(weights)
+        self.adam.state[self.param] = state
+        return True
+
+
+@pytest.fixture
+def external_checkpoint(monkeypatch, create_ckpt_load_args, run_config, tmp_path):
+    """Run the checkpoint lifecycle on CPU with single-rank process groups."""
+    monkeypatch.setenv("RANK", "0")
+    monkeypatch.setenv("WORLD_SIZE", "1")
+    monkeypatch.setattr(torch.distributed, "is_initialized", lambda: False)
+    monkeypatch.setattr(checkpointing, "get_rng_state", lambda *args, **kw: [])
+    train_state = TrainState()
+    monkeypatch.setattr(checkpointing, "get_train_state", lambda: train_state)
+    rerun = SimpleNamespace(state_dict=lambda **kw: {}, validate_state_dict=lambda sd: False)
+    monkeypatch.setattr(checkpointing, "get_rerun_state_machine", lambda: rerun)
+    for axis in (
+        "tensor_model_parallel",
+        "pipeline_model_parallel",
+        "expert_model_parallel",
+        "gtp_weight_remat",
+        "data_parallel",
+    ):
+        monkeypatch.setattr(checkpointing.mpu, f"get_{axis}_rank", lambda **kw: 0)
+        monkeypatch.setattr(checkpointing.mpu, f"get_{axis}_world_size", lambda **kw: 1)
+    for axis in ("tensor_model_parallel", "pipeline_model_parallel", "data_parallel"):
+        monkeypatch.setattr(checkpointing.mpu, f"get_{axis}_group", lambda **kw: None)
+    checkpoint = run_config.checkpoint
+    checkpoint.save = checkpoint.load = str(tmp_path)
+    checkpoint.ckpt_format = "torch"
+    checkpoint.save_rng = checkpoint.load_rng = checkpoint.save_tokenizer_assets = False
+    run_config.optimizer.use_distributed_optimizer = True
+    return [MockModel(TransformerConfig(num_layers=1, kv_channels=1))], _ExternalAdam()
+
+
+def test_external_optimizer_adamw_resume(external_checkpoint, tmp_path):
+    model, first = external_checkpoint
+    members = [first, _ExternalAdam(2.0)]
+    for idx, opt in enumerate(members):
+        opt.step(torch.full((4,), idx + 1.0))
+    save_checkpoint(2, model, ChainedOptimizer(members), None, 99)
+    directory = tmp_path / "iter_0000002"
+    assert not (directory / "mp_rank_00" / "distrib_optim.pt").exists()
+
+    restored = [_ExternalAdam(0.0), _ExternalAdam(0.0)]
+    assert load_checkpoint(
+        model, ChainedOptimizer(restored), None, restore_training_state=True
+    ) == (2, 99)
+    for original, resumed in zip(members, restored):
+        original.step(torch.arange(4.0))
+        resumed.step(torch.arange(4.0))
+        assert torch.equal(original.param, resumed.param)
+        for key in ("step", "exp_avg", "exp_avg_sq"):
+            assert torch.equal(
+                original.adam.state[original.param][key], resumed.adam.state[resumed.param][key]
+            )
+
+
+@pytest.mark.parametrize(
+    "save_optim,options,reloads",
+    [
+        (False, {}, 1),
+        (True, {"load_optim": False}, 1),
+        (True, {"skip_load_to_model_and_opt": True}, 0),
+    ],
+)
+def test_external_optimizer_weights_only(
+    external_checkpoint, run_config, tmp_path, save_optim, options, reloads
+):
+    model, opt = external_checkpoint
+    run_config.checkpoint.save_optim = save_optim
+    save_checkpoint(3, model, opt, None, 0)
+    assert (tmp_path / "iter_0000003" / "external_optim").exists() == save_optim
+    run_config.checkpoint.save_optim = True
+    target = _ExternalAdam(0.0)
+    load_checkpoint(model, target, None, **{"restore_training_state": True, **options})
+    assert target.reload_model_params.call_count == reloads
+    assert torch.equal(target.param, torch.zeros(4))
+
+
+def test_external_optimizer_error_guards(external_checkpoint, tmp_path):
+    model, opt = external_checkpoint
+    save_checkpoint(2, model, opt, None, 0)
+    with mock.patch.object(opt, "save_external_parameter_state", side_effect=OSError("full")):
+        with pytest.raises(OSError, match="full"):
+            save_checkpoint(3, model, opt, None, 0)
+    assert load_checkpoint(model, opt, None, restore_training_state=True) == (2, 0)
+
+    ext_dir = tmp_path / "iter_0000002" / "external_optim" / "rank_0"
+    (ext_dir / "state.pt").unlink()
+    with pytest.raises(RuntimeError, match="Failed to restore external"):
+        load_checkpoint(model, opt, None, restore_training_state=True)
+    ext_dir.rmdir()
+    with pytest.raises(RuntimeError, match="was not found"):
+        load_checkpoint(model, opt, None, restore_training_state=True)
+
+
+def test_external_optimizer_topology_change(external_checkpoint, monkeypatch):
+    model, opt = external_checkpoint
+    monkeypatch.setenv("WORLD_SIZE", "2")
+    save_checkpoint(2, model, opt, None, 0)
+    monkeypatch.setenv("WORLD_SIZE", "1")
+    with pytest.raises(RuntimeError, match="changed parallel topology"):
+        load_checkpoint(model, opt, None, restore_training_state=True)
+    load_checkpoint(model, opt, None, restore_training_state=True, load_optim=False)
+    opt.reload_model_params.assert_called_once()
+
+
+def test_external_optimizer_torch_dist(external_checkpoint, run_config, tmp_path, monkeypatch):
+    model, opt = external_checkpoint
+    run_config.checkpoint.ckpt_format = "torch_dist"
+    run_config.checkpoint.async_save = True
+    shard = tmp_path / "iter_0000008" / "external_optim" / "rank_0" / "state.pt"
+    request = mock.Mock()
+
+    def save(*args, **kwargs):
+        assert not shard.exists()
+        return request
+
+    def schedule(pending):
+        assert pending is request and shard.exists()
+
+    enqueue = mock.Mock(side_effect=schedule)
+    monkeypatch.setattr(checkpointing, "schedule_async_save", enqueue)
+    monkeypatch.setattr(checkpointing.dist_checkpointing, "save", save)
+    with mock.patch.dict(
+        "sys.modules", {"nvidia_resiliency_ext.checkpointing.async_ckpt.core": mock.Mock()}
+    ):
+        save_checkpoint(8, model, opt, None, 0)
+    assert shard.is_file() and enqueue.call_count == 1
+
+    run_config.checkpoint.save_optim = False
+    template = checkpointing.generate_state_dict(
+        get_args(),
+        model,
+        opt,
+        None,
+        None,
+        ckpt_format="torch_dist",
+        optim_sd_kwargs={"is_loading": True},
+    )
+    assert template["optimizer"]["optimizer"] == "metadata"
+
+
+def test_external_optimizer_nonzero_dp_rank(external_checkpoint, tmp_path, monkeypatch):
+    model, opt = external_checkpoint
+    monkeypatch.setattr(torch.distributed, "is_initialized", lambda: True)
+    monkeypatch.setattr(torch.distributed, "get_rank", lambda: 1)
+    monkeypatch.setattr(torch.distributed, "get_world_size", lambda: 2)
+    monkeypatch.setattr(torch.distributed, "barrier", lambda: None)
+    monkeypatch.setattr(checkpointing, "is_last_rank", lambda: False)
+    monkeypatch.setattr(checkpointing.mpu, "get_data_parallel_rank", lambda: 1)
+    monkeypatch.setattr(checkpointing.mpu, "get_expert_data_parallel_rank", lambda: 1)
+    save_checkpoint(6, model, opt, None, 0)
+    directory = tmp_path / "iter_0000006"
+    assert not (directory / "mp_rank_00" / "model_optim_rng.pt").exists()
+    assert (directory / "external_optim" / "rank_1" / "state.pt").is_file()
 
 
 def _loader_args(**overrides):

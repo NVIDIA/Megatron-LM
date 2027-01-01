@@ -225,6 +225,88 @@ def _checkpoint_dir(checkpoint_name: str, ckpt_type) -> str:
     return checkpoint_name
 
 
+def _legacy_external_parallel_sizes(state_dict, checkpoint_model, cfg):
+    """Return saved and runtime ((TP, PP), world size, DP) for legacy external resume."""
+    ckpt_args = state_dict.get("args")
+    ckpt_tp_pp = tuple(
+        getattr(ckpt_args, name, 1) if value is _MISSING_CONFIG_VALUE else value
+        for name in ("tensor_model_parallel_size", "pipeline_model_parallel_size")
+        for value in (_checkpoint_model_arg(checkpoint_model, name),)
+    )
+    run_tp_pp = (
+        cfg.model.transformer.tensor_model_parallel_size,
+        cfg.model.transformer.pipeline_model_parallel_size,
+    )
+    saved_ps = state_dict.get("parallel_state") or {}
+    run_dp = (
+        cfg.get_data_parallel_size()
+        if isinstance(cfg, PretrainConfigContainer)
+        else mpu.get_data_parallel_world_size(with_gtp_remat=False)
+    )
+    return (
+        (
+            ckpt_tp_pp,
+            saved_ps.get("world_size", getattr(ckpt_args, "world_size", 0)),
+            saved_ps.get("data_parallel_size", getattr(ckpt_args, "data_parallel_size", 0)),
+        ),
+        (run_tp_pp, safe_get_world_size(), run_dp),
+    )
+
+
+def _validate_external_optimizer_format(ckpt_format: str, ckpt_type, path: Optional[str]) -> None:
+    """Reject checkpoint formats/storage unsupported by external optimizer hooks."""
+    if ckpt_type == CheckpointType.LOCAL:
+        raise RuntimeError("Local checkpointing does not support external optimizer state.")
+    if ckpt_format not in ("torch", "torch_dist"):
+        raise RuntimeError(f"{ckpt_format} does not support external optimizer state.")
+    if path is not None and "://" in os.fspath(path):
+        raise RuntimeError("External optimizer state requires a shared POSIX checkpoint directory.")
+
+
+def _external_optimizer_state_dir(checkpoint_name: str, ckpt_type) -> str:
+    """Return this rank's isolated external optimizer directory."""
+    return os.path.join(
+        _checkpoint_dir(checkpoint_name, ckpt_type), "external_optim", f"rank_{get_rank_safe()}"
+    )
+
+
+def _validate_external_optimizer_resume(checkpoint_name, ckpt_type, ckpt_sizes, run_sizes) -> str:
+    """Verify matching topology and external directory presence before mutating state."""
+    if ckpt_sizes != run_sizes:
+        raise RuntimeError(
+            "External optimizer parameter state requires matching parallel sizes. "
+            f"Missing or changed parallel topology ((TP, PP), world size, DP) "
+            f"{ckpt_sizes} vs {run_sizes}. "
+            "Pass --no-load-optim or --finetune to start with a fresh optimizer."
+        )
+    ext_dir = _external_optimizer_state_dir(checkpoint_name, ckpt_type)
+    if not os.path.isdir(ext_dir):
+        raise RuntimeError(
+            f"External optimizer parameter state was not found at {ext_dir!r}. "
+            "Pass --no-load-optim or --finetune to start with a fresh optimizer."
+        )
+    return ext_dir
+
+
+def _optimizer_has_external_parameter_state(optimizer) -> bool:
+    """Return whether a non-stub optimizer manages parameter state externally."""
+    return (
+        optimizer is not None
+        and not getattr(optimizer, "is_stub_optimizer", False)
+        and bool(getattr(optimizer, "has_external_parameter_state", False))
+    )
+
+
+def _optimizer_has_internal_parameter_state(optimizer) -> bool:
+    """Return whether a non-stub optimizer stores parameter state internally."""
+    if optimizer is None or getattr(optimizer, "is_stub_optimizer", False):
+        return False
+    chained = getattr(optimizer, "chained_optimizers", None)
+    if chained is not None:
+        return any(_optimizer_has_internal_parameter_state(member) for member in chained)
+    return not getattr(optimizer, "has_external_parameter_state", False)
+
+
 def _read_checkpoint_run_config(state_dict, checkpoint_name, ckpt_type) -> Optional[dict]:
     """The run config saved with a checkpoint: the common payload of a local checkpoint, the YAML
     sidecar of every other kind. None for checkpoints written before it was saved."""
@@ -1011,6 +1093,13 @@ def save_checkpoint(
             )
 
     ckpt_format = save_format if ckpt_type == CheckpointType.GLOBAL else 'torch'
+    save_external = (
+        not skip_weight_ckpt
+        and checkpoint.save_optim
+        and _optimizer_has_external_parameter_state(optimizer)
+    )
+    if save_external:
+        _validate_external_optimizer_format(save_format, ckpt_type, save_dir)
     print_rank_0(
         f'[{datetime.now().strftime("%Y-%m-%d %H:%M:%S.%f")}] saving checkpoint '
         f'at iteration {iteration:7d} to {save_dir} in {ckpt_format} format'
@@ -1056,9 +1145,11 @@ def save_checkpoint(
     can_save_optim = optimizer is not None and hasattr(cfg, "optimizer")
     if (
         can_save_optim
+        and not skip_weight_ckpt
         and cfg.optimizer.use_distributed_optimizer
         and checkpoint.save_optim
         and ckpt_type == CheckpointType.LEGACY
+        and _optimizer_has_internal_parameter_state(optimizer)
     ):
         optim_checkpoint_name = get_distributed_optimizer_checkpoint_name(checkpoint_name)
         ensure_directory_exists(optim_checkpoint_name)
@@ -1361,6 +1452,13 @@ def save_checkpoint(
         dp_group=dp_gtp_remat_group,
         cp_group=cp_group,
     )
+
+    if save_external:
+        # Even with async_save, finish copying mutable files before the next step can
+        # overwrite them. A failed hook must never advance the latest tracker.
+        ext_dir = _external_optimizer_state_dir(checkpoint_name, ckpt_type)
+        os.makedirs(ext_dir, exist_ok=True)
+        optimizer.save_external_parameter_state(ext_dir)
 
     start_misc = time()
     if ckpt_type != CheckpointType.LOCAL:
@@ -2057,12 +2155,14 @@ def generate_state_dict(
             state_dict['args'].uses_hybrid_layer_config_list = True
             state_dict['args'].mtp_num_layers = model[0].config.mtp_num_layers
     state_dict['checkpoint_version'] = 3.1
-    if ckpt_format == 'torch_dist':
+    if ckpt_format == "torch_dist" or (
+        ckpt_format == "torch"
+        and checkpoint.save_optim
+        and _optimizer_has_external_parameter_state(optimizer)
+    ):
         cfg = get_run_config()
-        # Launch topology is runtime metadata, not user configuration. RNG/rerun
-        # restoration needs it even when the checkpoint has no CLI namespace.
-        # Other formats do not consume this metadata; adding it to their strict
-        # load templates would reject existing checkpoints that lack these keys.
+        # Native runs can omit CLI args. Legacy external shards also need the saved
+        # replica counts to detect a changed layout before reading rank-local files.
         state_dict['parallel_state'] = {
             'world_size': safe_get_world_size(),
             'data_parallel_size': (
@@ -2095,8 +2195,12 @@ def generate_state_dict(
 
         state_dict[key] = model_sd
 
-    # Optimizer stuff.
-    if checkpoint.save_optim:
+    # The load path already selected the optimizer based on the saved policy. A
+    # --no-save-optim run may still resume a checkpoint containing optimizer state.
+    if checkpoint.save_optim or (
+        (optim_sd_kwargs or {}).get("is_loading", False)
+        and _optimizer_has_external_parameter_state(optimizer)
+    ):
         if optimizer is not None and not optimizer.is_stub_optimizer:
             if ckpt_format == 'torch_dist':
                 optimizer_sd = optimizer.sharded_state_dict(
@@ -3275,6 +3379,7 @@ def load_checkpoint(
     )
 
     ckpt_format = load_format
+    ckpt_type = None
     state_dict = None
     release = False
     if checkpoint.auto_detect_ckpt_format or ckpt_format in ('torch_dist', 'fsdp_dtensor'):
@@ -3365,6 +3470,24 @@ def load_checkpoint(
         else (None, False)
     )
     gpt_compat_load_optim = gpt_compat_load_optim and not release and restore_training_state
+
+    external_dir = None
+    external_optimizer = _optimizer_has_external_parameter_state(optimizer)
+    resume_external = (
+        external_optimizer
+        and restore_training_state
+        and not release
+        and load_optim
+        and (not finetune or gpt_compat_load_optim)
+        and not skip_load_to_model_and_opt
+    )
+    if resume_external and saved.save_optim and ckpt_format is not None:
+        _validate_external_optimizer_format(ckpt_format, ckpt_type, load_dir)
+        if gpt_compat_load_optim:
+            raise RuntimeError(
+                "Loading optimizer state from a GPT checkpoint into a hybrid model is "
+                "unsupported for external optimizers. Pass --no-load-optim to start fresh."
+            )
 
     def validate_glu_layout(checkpoint_state, is_release):
         model_config = cfg.model.transformer if cfg.model is not None else args
@@ -3501,6 +3624,14 @@ def load_checkpoint(
         ):
             gen_sd_optim = optimizer
             gen_sd_opt_param_scheduler = opt_param_scheduler
+
+            if resume_external:
+                external_dir = _validate_external_optimizer_resume(
+                    checkpoint_name,
+                    ckpt_type,
+                    (ckpt_tp_pp, ckpt_world_size, ckpt_dp),
+                    (run_tp_pp, run_world_size, run_dp),
+                )
 
             if cfg.optimizer.use_distributed_optimizer:
                 if sharded_sd_metadata is None:
@@ -3825,6 +3956,24 @@ def load_checkpoint(
         checkpoint_config,
         default=True,
     )
+    if external_optimizer:
+        # Legacy checkpoints may first become available here. Honor the policy of
+        # the actual checkpoint, even if this run will save with different flags.
+        saved = _saved_checkpoint_policy(checkpoint_config, state_dict.get("args"))
+        if not saved.save_optim:
+            if resume_external and not release:
+                print_rank_0(
+                    "Checkpoint saved without optimizer state. Rebuilding external main weights."
+                )
+            load_optim = False
+        elif resume_external and not release and ckpt_type == CheckpointType.LEGACY:
+            external_dir = _validate_external_optimizer_resume(
+                checkpoint_name,
+                ckpt_type,
+                *_legacy_external_parallel_sizes(
+                    state_dict, (checkpoint_config or {}).get("model"), cfg
+                ),
+            )
     validate_glu_layout(state_dict, release)
     state_dict = prepare_glu_checkpoint_for_load(
         state_dict, cfg.model.transformer if cfg.model is not None else args
@@ -4014,6 +4163,8 @@ def load_checkpoint(
                 cfg.optimizer.use_distributed_optimizer
                 and not is_torch_dist
                 and ckpt_format not in ['torch_dcp', 'fsdp_dtensor']
+                and _optimizer_has_internal_parameter_state(optimizer)
+                and not skip_load_to_model_and_opt
             ):
                 # NOTE: this re-resolves the iteration the base load selected.
                 # This code should not be reached when reading from a non_persistent checkpoint
@@ -4029,6 +4180,14 @@ def load_checkpoint(
                 optimizer.load_parameter_state(
                     optim_checkpoint_name,
                     update_legacy_format=checkpoint.ckpt_convert_update_legacy_dist_opt_format,
+                )
+
+            if external_dir is not None and not optimizer.load_external_parameter_state(
+                external_dir
+            ):
+                raise RuntimeError(
+                    f"Failed to restore external optimizer parameter state at {external_dir!r}. "
+                    "Pass --no-load-optim or --finetune to start with a fresh optimizer."
                 )
 
             # Load scheduler unless --finetune requests a fresh iteration and LR schedule.
@@ -4113,10 +4272,15 @@ def load_checkpoint(
         # CPU offload keeps separate optimizer copies of FP32 parameters as well,
         # so they must be refreshed from the loaded model even without fp16/bf16.
         # Inference config containers have no optimizer section.
-        if optimizer is not None and (
-            cfg.model.transformer.fp16
-            or cfg.model.transformer.bf16
-            or getattr(getattr(cfg, 'optimizer', None), 'optimizer_cpu_offload', False)
+        if (
+            optimizer is not None
+            and (
+                cfg.model.transformer.fp16
+                or cfg.model.transformer.bf16
+                or getattr(getattr(cfg, 'optimizer', None), 'optimizer_cpu_offload', False)
+                or external_optimizer
+            )
+            and not (external_optimizer and skip_load_to_model_and_opt)
         ):
             if checkpoint.load_main_params_from_ckpt:
                 optimizer.reload_model_params(state_dict=state_dict)
