@@ -1005,8 +1005,15 @@ class MixedPrecisionOptimizer(MegatronOptimizer):
         return found_inf_flag
 
     @torch.no_grad()
-    def prepare_grads(self) -> bool:
-        """Pre-processing gradients before the optimizer step, returns whether inf/nan is found."""
+    def prepare_grads(self, update_grad_scaler: bool = True) -> bool:
+        """Pre-processing gradients before the optimizer step, returns whether inf/nan is found.
+
+        Args:
+            update_grad_scaler (bool): Whether to update ``self.grad_scaler`` after checking for
+                inf/nan. Set to ``False`` when a parent optimizer (e.g. :class:`ChainedOptimizer`)
+                aggregates overflow across multiple sub-optimizers before updating their scalers
+                in lockstep.
+        """
         timers = self.config.timers
 
         # Copy gradients from model params to main params.
@@ -1034,7 +1041,8 @@ class MixedPrecisionOptimizer(MegatronOptimizer):
 
             # We are done with scaling gradients
             # so we can update the loss scale.
-            self.grad_scaler.update(found_inf_flag)
+            if update_grad_scaler:
+                self.grad_scaler.update(found_inf_flag)
 
             return found_inf_flag
 
@@ -2096,11 +2104,35 @@ class ChainedOptimizer(MegatronOptimizer):
                 optimizer._copy_main_params_to_param_buffer()
 
     @torch.no_grad()
-    def prepare_grads(self) -> bool:
-        """Pre-processing gradients before the optimizer step, returns whether inf/nan is found."""
+    def _prepare_grads_without_updating_scalers(
+        self, deferred_scalers: Dict[int, MegatronGradScaler]
+    ) -> bool:
+        """Prepare gradients for all children while deferring grad scaler updates."""
         found_inf_flag = False
         for optimizer in self.chained_optimizers:
-            found_inf_flag |= optimizer.prepare_grads()
+            if isinstance(optimizer, ChainedOptimizer):
+                found_inf_flag |= optimizer._prepare_grads_without_updating_scalers(
+                    deferred_scalers
+                )
+            elif (
+                isinstance(optimizer, MixedPrecisionOptimizer) and optimizer.grad_scaler is not None
+            ):
+                found_inf_flag |= optimizer.prepare_grads(update_grad_scaler=False)
+                deferred_scalers[id(optimizer.grad_scaler)] = optimizer.grad_scaler
+            else:
+                found_inf_flag |= optimizer.prepare_grads()
+
+        return found_inf_flag
+
+    @torch.no_grad()
+    def prepare_grads(self) -> bool:
+        """Pre-processing gradients before the optimizer step, returns whether inf/nan is found."""
+        deferred_scalers: Dict[int, MegatronGradScaler] = {}
+        found_inf_flag = self._prepare_grads_without_updating_scalers(deferred_scalers)
+
+        # Keep all chained grad scalers in lockstep using the aggregated overflow signal.
+        for grad_scaler in deferred_scalers.values():
+            grad_scaler.update(found_inf_flag)
 
         return found_inf_flag
 
