@@ -23,7 +23,7 @@ from megatron.core.ssm.ops.gdp.batch_invariant import (
     prefill,
     train,
 )
-from megatron.core.ssm.packed_seq_helpers import get_cu_seqlens
+from megatron.core.ssm.packed_seq_helpers import get_cu_seqlens, is_thd_packed_seq
 from megatron.core.transformer.custom_layers.batch_invariant_kernels import mean_dim
 
 # Largest input whose element offsets fit the pinned causal_conv1d kernel's uint32 math.
@@ -36,8 +36,12 @@ def validate_config(mixer) -> None:
     # gdp_backend does not apply: the canonical path runs its own kernels.
     if config.fp8 or config.fp4:
         raise ValueError("Canonical GDP requires BF16 in both modes")
-    if mixer.pg_collection.cp.size() != 1:
-        raise NotImplementedError("Canonical GDP currently requires CP=1")
+    if config.linear_cp_mode == "chunkwise" and (
+        mixer.pg_collection.cp.size() > 1 or config.dynamic_context_parallel
+    ):
+        raise NotImplementedError(
+            "Canonical GDP supports headwise context parallelism, not linear_cp_mode='chunkwise'"
+        )
     if mixer.d_conv != 4:
         raise NotImplementedError("Canonical GDP currently supports convolution width four")
     if mixer.recompute_in_proj or mixer.recompute_qkv or mixer.offload_gdp_qkv:
@@ -237,7 +241,6 @@ class GDPPackedTrainingPlan:
     """
 
     source: torch.Tensor
-    version: int | None
     total: int
     seq_idx: torch.Tensor
     buckets: tuple[tuple[int, int], ...]
@@ -253,70 +256,36 @@ class GDPPackedTrainingPlan:
         # Bucket indices and the replay guard's offset snapshot are immutable and
         # can be shared by every layer capturing this layout.
         params._gdp_packed_plan = (
-            replace(self, source=source, version=source._version)
-            if isinstance(source, torch.Tensor)
-            else self
+            replace(self, source=source) if isinstance(source, torch.Tensor) else self
         )
 
     def matches(self, params) -> bool:
-        """Check on the host, before graph launch, that params carry the recorded offsets.
-
-        A match binds this plan to params, so later layers sharing the same offset
-        tensor skip the device-to-host comparison.
-        """
+        """Check on the host, before graph launch, that params carry the recorded offsets."""
         source = get_cu_seqlens(params)
         if not isinstance(source, torch.Tensor):
             return False
-        try:
-            version = source._version
-        except RuntimeError:
-            version = None
-        bound = params._gdp_packed_plan
-        if (
-            bound is not None
-            and version is not None
-            and bound.source_values is self.source_values
-            and bound.source is source
-            and bound.version == version
-        ):
-            return True
         expected = self.source_values
-        if (
-            source.shape != expected.shape
-            or source.dtype != expected.dtype
-            or source.device != expected.device
-            or not torch.equal(source, expected)
-        ):
-            return False
-        if version is not None:
-            params._gdp_packed_plan = replace(self, source=source, version=version)
-        return True
+        return (source.shape, source.dtype, source.device) == (
+            expected.shape,
+            expected.dtype,
+            expected.device,
+        ) and torch.equal(source, expected)
 
 
-def _packed_plan(params, total):
+def _packed_plan(params, total: int) -> GDPPackedTrainingPlan:
     source = get_cu_seqlens(params)
-    # Inference tensors have no version counter and cannot safely cache a plan.
-    try:
-        version = source._version
-    except RuntimeError:
-        version = None
     plan = params._gdp_packed_plan
     capturing = source.is_cuda and torch.cuda.is_current_stream_capturing()
-    if (
-        plan is not None
-        and version is not None
-        and plan.source is source
-        and plan.version == version
-        and plan.total == total
-    ):
-        if capturing:
+    if capturing:
+        if plan is not None and plan.source is source and plan.total == total:
             torch._assert_async(
                 (source == plan.source_values).all(),
                 "Packed GDP graph replay requires fixed offsets; warm up and recapture",
             )
-        return plan
-    if capturing:
+            return plan
         raise ValueError("Warm up packed GDP with fixed offsets before CUDA graph capture")
+    if plan is not None and plan.total == total and plan.matches(params):
+        return plan
     if source.ndim != 1 or source.dtype not in (torch.int32, torch.int64) or total < 1:
         raise ValueError("Packed GDP requires integer offsets and a nonempty token stream")
     bounds = source.tolist()
@@ -356,9 +325,9 @@ def _packed_plan(params, total):
         gather, valid = torch.cat(indices), torch.cat(masks)
         restore = torch.tensor(row_bases, device=source.device)[seq_idx] + rows - cu[seq_idx]
     plan = GDPPackedTrainingPlan(
-        source, version, total, seq_idx[None], buckets, gather, valid, restore, source.clone()
+        source, total, seq_idx[None], buckets, gather, valid, restore, source.clone()
     )
-    params._gdp_packed_plan = plan if version is not None else None
+    params._gdp_packed_plan = plan
     return plan
 
 
@@ -389,16 +358,24 @@ def chunk_forward(
     mixer, hidden_states, conv_state=None, ssm_state=None, packed_seq_params=None, *, runtime_cp
 ):
     """Run common projection/preparation/recurrence for training or static prefill."""
-    if runtime_cp.group.size() != 1:
-        raise NotImplementedError("Batch-invariant GDP requires runtime CP=1")
+    if runtime_cp.chunkwise:
+        raise NotImplementedError(
+            "Batch-invariant GDP does not support chunkwise context parallelism"
+        )
+    if runtime_cp.group.size() != 1 and (conv_state is not None or ssm_state is not None):
+        raise NotImplementedError("Batch-invariant GDP inference requires runtime CP=1")
     # Native TE normalization requires a contiguous token matrix.
     projection, _ = mixer.in_proj(hidden_states.contiguous())
-    # Column-parallel projection gathers SP token shards before the recurrence;
-    # the output projection reduce-scatters them afterwards. Packed boundaries
+    if runtime_cp.group.size() > 1:
+        assert runtime_cp.helper is not None
+        projection = runtime_cp.helper.pre_conv_ssm(projection, packed_seq_params=packed_seq_params)
+    # Column-parallel projection gathers SP token shards and headwise CP gathers
+    # the full sequence across CP ranks before the recurrence; the output
+    # projection and post_conv_ssm scatter them back afterwards. Packed boundaries
     # describe this complete sequence, not the rank-local hidden-state shard.
     sequence_length = projection.shape[0]
     plan = None
-    if packed_seq_params is not None:
+    if is_thd_packed_seq(packed_seq_params):
         if hidden_states.shape[1] != 1 or ssm_state is not None:
             raise ValueError("Packed training requires B=1 and no inference state")
         plan = _packed_plan(packed_seq_params, sequence_length)
