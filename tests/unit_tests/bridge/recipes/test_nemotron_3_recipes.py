@@ -113,6 +113,12 @@ def hf_config_reads(monkeypatch):
     return reads
 
 
+@pytest.fixture(autouse=True)
+def te_v1_offload(monkeypatch):
+    """Launch as Bridge does: the Ultra EP16 recipes offload activations through TE's v1 path."""
+    monkeypatch.setenv("NVTE_CPU_OFFLOAD_V1", "1")
+
+
 @pytest.fixture
 def launch_size(monkeypatch):
     """Finalize against the launch size a recipe is written for, not this test's ranks."""

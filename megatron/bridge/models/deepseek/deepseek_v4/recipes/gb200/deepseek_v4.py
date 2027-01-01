@@ -34,6 +34,12 @@ docstrings.
 Bridge's experimental deepseek_v4_flash_pretrain_64gpu_gb200_bf16_fsdp_config is not ported:
 it combines activation offloading with mHC full-iteration CUDA graphs, which Megatron Core
 rejects (NotImplementedError) since NVIDIA/Megatron-LM#7337.
+
+The ``*_deterministic_config`` recipes follow Bridge's deterministic recipes of the same name
+at NVIDIA-NeMo/Megatron-Bridge f9cf4d7c053d4bbdaa112a7daa8e41c6bf440fe9. Each one wraps a base
+recipe in this module. For them, MLM's runtime fills in NCCL_ALGO=Ring,
+NCCL_EP_HT_EM_AG_SCAN_MODE=1, NVTE_ALLOW_NONDETERMINISTIC_ALGO=0 and
+CUBLAS_WORKSPACE_CONFIG=:4096:8 when they are unset.
 """
 
 import torch
@@ -290,10 +296,179 @@ def deepseek_v4_flash_proxy_pretrain_8gpu_gb200_bf16_config() -> PretrainConfigC
     return cfg
 
 
+def _apply_deepseek_v4_determinism_overrides(
+    cfg: PretrainConfigContainer, *, keep_param_gather_overlap: bool = False
+) -> None:
+    """Apply Bridge's determinism overrides and pin mHC to the fused cuTile backend.
+
+    The overrides turn off fused cross-entropy, the MoE aux-loss fusion and
+    tensor-parallel communication overlap, whose kernels or NCCL collectives are
+    not deterministic. Fused TopK routing stays on.
+
+    The mHC implementation is pinned here instead of being derived from the GPU of the
+    host that builds the config. The cuTile backend has a kernel for every mHC operation,
+    including the fused projection, RMS norm and compute_h. The Triton backend runs that
+    operation with ``torch.compile``-generated code, which changed ``h_post`` by one ULP
+    in some GB300 runs. It also keeps an FP32 copy of the residual stream for backward,
+    and with PP=8 that ran pipeline stage 0 out of memory on GB200. Fused mHC puts the
+    norm epsilon outside the square root.
+
+    The parameter all-gather of the distributed optimizer runs synchronously unless
+    ``keep_param_gather_overlap`` is set. The comm-overlap value is set explicitly, because
+    left unset it derives True at data-parallel sizes above one and would override the
+    optimizer's value.
+    """
+    transformer = cfg.model.transformer
+    transformer.deterministic_mode = True
+    transformer.cross_entropy_loss_fusion = False
+    transformer.moe_router_aux_loss_fusion = False
+    transformer.tp_comm_overlap = False
+    cfg.comm_overlap.tp_comm_overlap = False
+    cfg.optimizer.overlap_param_gather = keep_param_gather_overlap
+    cfg.comm_overlap.overlap_param_gather = keep_param_gather_overlap
+    transformer.use_fused_mhc = True
+    transformer.mhc_norm_eps_inside_sqrt = False  # Fused mHC only supports eps outside the sqrt.
+    transformer.mhc_fused_backend = "cutile"
+
+
+def deepseek_v4_flash_pretrain_64gpu_gb200_bf16_deterministic_config() -> PretrainConfigContainer:
+    """Return a deterministic DeepSeek-V4-Flash BF16 pretrain config for 64 GB200 GPUs (PP8, EP8).
+
+    Wraps :func:`deepseek_v4_flash_pretrain_64gpu_gb200_bf16_config` with Bridge's determinism
+    overrides and fused cuTile mHC. All other settings stay the base recipe's.
+
+    Requirements:
+
+    - An SM10x GPU (GB200 or GB300). Under deterministic mode the CSA layers use cuDNN's
+      deterministic sparse-attention backward, which needs SM10x and nvidia-cudnn-frontend >= 1.29.
+    - Transformer Engine >= 2.20. Earlier versions have a write race in the fused MoE permute
+      backward (router-probability gradient), and this recipe keeps permute fusion on.
+    - The ``cuda-tile`` package, for the cuTile mHC kernels.
+    - ``NVTE_CPU_OFFLOAD_V1=1`` exported before launch, for the base recipe's activation
+      offloading. MLM's runtime does not fill it in, and with Transformer Engine >= 2.10
+      validation rejects the config without it.
+
+    Two runs match bit for bit on the same rack layout. Each GB200 or GB300 NVL72 rack is
+    one NVLink domain, and NCCL ring sums that span racks add in an order that follows the
+    rack layout. Runs on different allocations can match only when both conditions hold:
+
+    - Each data-parallel gradient reduce-scatter group sits inside one rack. In this recipe a
+      group is 8 ranks on 2 consecutive nodes, so launch with a Slurm ``--segment`` that is a
+      multiple of 2.
+    - The squared gradient norm, all-reduced over all 64 ranks, is summed in a fixed rank
+      order. Megatron Core does not do this yet, so the norm, and with it the
+      gradient-clipping factor, can change by one ULP between rack layouts.
+    """
+    cfg = deepseek_v4_flash_pretrain_64gpu_gb200_bf16_config()
+    _apply_deepseek_v4_determinism_overrides(cfg)
+    return cfg
+
+
+def deepseek_v4_flash_pretrain_64gpu_gb200_bf16_ep4_deterministic_config() -> (
+    PretrainConfigContainer
+):
+    """Return the deterministic DeepSeek-V4-Flash BF16 64-GPU config with EP4 (PP8).
+
+    Same as :func:`deepseek_v4_flash_pretrain_64gpu_gb200_bf16_deterministic_config`, except that
+    each expert-parallel group spans one node (EP4) and the experts are data-parallel over two
+    groups. The requirements and the rack-layout conditions are the same, with ``--segment`` a
+    multiple of 2.
+    """
+    cfg = deepseek_v4_flash_pretrain_64gpu_gb200_bf16_deterministic_config()
+    cfg.model.transformer.expert_model_parallel_size = 4
+    return cfg
+
+
+def deepseek_v4_flash_pretrain_64gpu_gb200_bf16_vpp_deterministic_config() -> (
+    PretrainConfigContainer
+):
+    """Return the deterministic DeepSeek-V4-Flash BF16 64-GPU config with an interleaved pipeline.
+
+    Same as :func:`deepseek_v4_flash_pretrain_64gpu_gb200_bf16_deterministic_config`, except that
+    it uses PP4 with four virtual stages per rank (VPP4) and EP16. Each EP group spans four
+    nodes, so they must share one NVLink domain for HybridEP. The requirements are the same.
+    Each data-parallel gradient group is 16 ranks on 4 nodes, so launch with a Slurm
+    ``--segment`` that is a multiple of 4.
+    """
+    cfg = deepseek_v4_flash_pretrain_64gpu_gb200_bf16_deterministic_config()
+    transformer = cfg.model.transformer
+    transformer.pipeline_model_parallel_size = 4
+    transformer.virtual_pipeline_model_parallel_size = 4
+    transformer.expert_model_parallel_size = 16
+    set_deepseek_v4_pipeline_model_parallel_layout(cfg.model)
+    return cfg
+
+
+def deepseek_v4_flash_pretrain_64gpu_gb200_fp8mx_deterministic_config() -> PretrainConfigContainer:
+    """Return a deterministic DeepSeek-V4-Flash MXFP8 config for 64 GB200 GPUs (PP8, EP8).
+
+    Wraps :func:`deepseek_v4_flash_pretrain_64gpu_gb200_fp8mx_config` with the same determinism
+    overrides and cuTile mHC as
+    :func:`deepseek_v4_flash_pretrain_64gpu_gb200_bf16_deterministic_config`. All other settings
+    stay the base recipe's. The requirements and the rack-layout conditions are the same, with
+    ``--segment`` a multiple of 2.
+    """
+    cfg = deepseek_v4_flash_pretrain_64gpu_gb200_fp8mx_config()
+    _apply_deepseek_v4_determinism_overrides(cfg)
+    return cfg
+
+
+def deepseek_v4_flash_pretrain_64gpu_gb200_fp8mx_library_deterministic_config() -> (
+    PretrainConfigContainer
+):
+    """Return the deterministic MXFP8 library DeepSeek-V4-Flash config for 64 GB200 GPUs.
+
+    Wraps :func:`deepseek_v4_flash_pretrain_64gpu_gb200_fp8mx_library_config` (PP4, VPP4, EP16,
+    FP8 parameter all-gather staged in gradient buffers) with the same determinism overrides and
+    cuTile mHC as :func:`deepseek_v4_flash_pretrain_64gpu_gb200_bf16_deterministic_config`. The
+    parameter all-gather stays overlapped. All other settings stay the base recipe's.
+
+    Under deterministic mode, Megatron Core applies the router probabilities after FC2 of the
+    Transformer Engine operation-fuser grouped MLP, so their gradient is not accumulated with
+    atomic adds (NVIDIA/Megatron-LM#7769). The numerics therefore differ from the
+    non-deterministic recipe.
+
+    Each data-parallel gradient group is 16 ranks on 4 nodes, so launch with a Slurm
+    ``--segment`` that is a multiple of 4.
+    """
+    cfg = deepseek_v4_flash_pretrain_64gpu_gb200_fp8mx_library_config()
+    _apply_deepseek_v4_determinism_overrides(cfg, keep_param_gather_overlap=True)
+    return cfg
+
+
+def deepseek_v4_flash_proxy_pretrain_8gpu_gb200_bf16_deterministic_config() -> (
+    PretrainConfigContainer
+):
+    """Return a deterministic DeepSeek-V4-Flash six-layer BF16 proxy config for 8 GB200 GPUs.
+
+    Wraps :func:`deepseek_v4_flash_proxy_pretrain_8gpu_gb200_bf16_config` with the same
+    determinism overrides and cuTile mHC as
+    :func:`deepseek_v4_flash_pretrain_64gpu_gb200_bf16_deterministic_config`. All other settings
+    stay the base recipe's.
+
+    The proxy runs every DeepSeek-V4 layer type (sliding-window, CSA with the DSA indexer, HCA,
+    mHC, hash-routed MoE and MTP) on two nodes, so it is the cheap check for
+    :func:`deepseek_v4_flash_pretrain_64gpu_gb200_bf16_deterministic_config`. It runs BF16 on one
+    pipeline stage, so it does not cover the MXFP8, interleaved-pipeline or library paths.
+    Launch it with a Slurm ``--segment`` of 2, so both nodes share one rack. The requirements
+    are those of :func:`deepseek_v4_flash_pretrain_64gpu_gb200_bf16_deterministic_config`,
+    except ``NVTE_CPU_OFFLOAD_V1``: the proxy does not offload activations.
+    """
+    cfg = deepseek_v4_flash_proxy_pretrain_8gpu_gb200_bf16_config()
+    _apply_deepseek_v4_determinism_overrides(cfg)
+    return cfg
+
+
 __all__ = [
     "deepseek_v4_flash_pretrain_64gpu_gb200_bf16_config",
+    "deepseek_v4_flash_pretrain_64gpu_gb200_bf16_deterministic_config",
+    "deepseek_v4_flash_pretrain_64gpu_gb200_bf16_ep4_deterministic_config",
     "deepseek_v4_flash_pretrain_64gpu_gb200_bf16_muon_config",
+    "deepseek_v4_flash_pretrain_64gpu_gb200_bf16_vpp_deterministic_config",
     "deepseek_v4_flash_pretrain_64gpu_gb200_fp8mx_config",
+    "deepseek_v4_flash_pretrain_64gpu_gb200_fp8mx_deterministic_config",
     "deepseek_v4_flash_pretrain_64gpu_gb200_fp8mx_library_config",
+    "deepseek_v4_flash_pretrain_64gpu_gb200_fp8mx_library_deterministic_config",
     "deepseek_v4_flash_proxy_pretrain_8gpu_gb200_bf16_config",
+    "deepseek_v4_flash_proxy_pretrain_8gpu_gb200_bf16_deterministic_config",
 ]

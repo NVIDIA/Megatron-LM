@@ -19,6 +19,7 @@ from megatron.core.optimizer.optimizer_config import resolve_layer_wise_distribu
 from megatron.core.quantization.quant_config import RecipeConfig
 from megatron.training.argument_utils import resolve_tokenizer_vocab_size
 from megatron.training.config import PretrainConfigContainer, container
+from megatron.training.determinism import ARG_VALUES_REQUIRED_FOR_DETERMINISM
 from megatron.training.vocab_utils import build_tokenizer_and_pad_vocab_size
 
 FLASH_ID = "deepseek-ai/DeepSeek-V4-Flash"
@@ -33,8 +34,29 @@ RECIPES = [
     ("deepseek_v4_flash_pretrain_64gpu_gb200_fp8mx_library_config", 64),
     ("deepseek_v4_flash_pretrain_64gpu_gb200_bf16_muon_config", 64),
     ("deepseek_v4_flash_proxy_pretrain_8gpu_gb200_bf16_config", 8),
+    ("deepseek_v4_flash_pretrain_64gpu_gb200_bf16_deterministic_config", 64),
+    ("deepseek_v4_flash_pretrain_64gpu_gb200_bf16_ep4_deterministic_config", 64),
+    ("deepseek_v4_flash_pretrain_64gpu_gb200_bf16_vpp_deterministic_config", 64),
+    ("deepseek_v4_flash_pretrain_64gpu_gb200_fp8mx_deterministic_config", 64),
+    ("deepseek_v4_flash_pretrain_64gpu_gb200_fp8mx_library_deterministic_config", 64),
+    ("deepseek_v4_flash_proxy_pretrain_8gpu_gb200_bf16_deterministic_config", 8),
 ]
 NAMES = [name for name, _ in RECIPES]
+LAUNCH_SIZES = dict(RECIPES)
+# Deterministic recipes pin fused cuTile mHC; the others follow the GPU that builds them.
+DETERMINISTIC_NAMES = [name for name in NAMES if "deterministic" in name]
+HOST_FOLLOWING_NAMES = [name for name in NAMES if name not in DETERMINISTIC_NAMES]
+# Deterministic recipe -> the base recipe it wraps without changing the topology.
+_P = "deepseek_v4_flash_pretrain_64gpu_gb200_"
+_PROXY = "deepseek_v4_flash_proxy_pretrain_8gpu_gb200_bf16_"
+DETERMINISTIC_BASES = {
+    f"{_P}bf16_deterministic_config": f"{_P}bf16_config",
+    f"{_P}fp8mx_deterministic_config": f"{_P}fp8mx_config",
+    f"{_P}fp8mx_library_deterministic_config": f"{_P}fp8mx_library_config",
+    f"{_PROXY}deterministic_config": f"{_PROXY}config",
+}
+# The deterministic recipe whose parameter all-gather stays overlapped.
+OVERLAPPED_PARAM_GATHER = {f"{_P}fp8mx_library_deterministic_config"}
 RECIPE_PARAMS = [pytest.param(name, size, id=name) for name, size in RECIPES]
 NULL_TOKENIZER_PARAMS = [param for param in RECIPE_PARAMS if "proxy" not in param.values[0]]
 MUON_PARAMS = [param for param in RECIPE_PARAMS if "muon" in param.values[0]]
@@ -90,6 +112,12 @@ def gpu(monkeypatch):
 
     set_gpu(blackwell=False)
     return set_gpu
+
+
+@pytest.fixture(autouse=True)
+def te_v1_offload(monkeypatch):
+    """Launch as Bridge does: the 64-GPU PP8 recipes offload activations through TE's v1 path."""
+    monkeypatch.setenv("NVTE_CPU_OFFLOAD_V1", "1")
 
 
 @pytest.fixture
@@ -182,7 +210,7 @@ def test_pipeline_segments_keep_attention_and_moe_pairs(name, world_size, launch
 
 
 @pytest.mark.parametrize("blackwell", [False, True], ids=["hopper", "blackwell"])
-@pytest.mark.parametrize("name", NAMES)
+@pytest.mark.parametrize("name", HOST_FOLLOWING_NAMES)
 def test_fused_kernels_follow_the_gpu(name, blackwell, gpu):
     """As in Bridge, fused mHC is on only when built on Blackwell; DSA always uses cuDNN."""
     gpu(blackwell=blackwell, fused_dsa_kernels=blackwell)
@@ -245,3 +273,122 @@ def test_mxfp8_library_recomputes_whole_moe_block(launch_size):
 
 def test_module_exports_its_recipes():
     assert sorted(gb200_recipes.__all__) == sorted(NAMES)
+
+
+@pytest.mark.parametrize("name,base", DETERMINISTIC_BASES.items())
+def test_deterministic_recipe_changes_only_determinism_settings(name, base):
+    cfg = _recipe(name)().to_dict()
+    expected = _recipe(base)().to_dict()
+    expected["model"]["transformer"].update(
+        deterministic_mode=True,
+        cross_entropy_loss_fusion=False,
+        moe_router_aux_loss_fusion=False,
+        tp_comm_overlap=False,
+        use_fused_mhc=True,
+        mhc_norm_eps_inside_sqrt=False,
+        mhc_fused_backend="cutile",
+    )
+    overlapped = name in OVERLAPPED_PARAM_GATHER
+    expected["optimizer"]["overlap_param_gather"] = overlapped
+    expected["comm_overlap"].update(tp_comm_overlap=False, overlap_param_gather=overlapped)
+    assert _comparable(cfg) == _comparable(expected)
+
+
+@pytest.mark.parametrize(
+    "name,topology",
+    [
+        pytest.param(
+            f"{_P}bf16_ep4_deterministic_config", {"expert_model_parallel_size"}, id="ep4"
+        ),
+        pytest.param(
+            f"{_P}bf16_vpp_deterministic_config",
+            {
+                "pipeline_model_parallel_size",
+                "virtual_pipeline_model_parallel_size",
+                "expert_model_parallel_size",
+                "pipeline_model_parallel_layout",
+            },
+            id="vpp",
+        ),
+    ],
+)
+def test_deterministic_topology_variant_changes_only_topology(name, topology):
+    cfg = _recipe(name)().to_dict()
+    reference = _recipe(f"{_P}bf16_deterministic_config")().to_dict()
+    changed_transformer = {
+        key
+        for key, value in cfg["model"]["transformer"].items()
+        if reference["model"]["transformer"].get(key) != value
+    }
+    assert changed_transformer <= topology and "expert_model_parallel_size" in changed_transformer
+    changed_model = {
+        key
+        for key in cfg["model"]
+        if key != "transformer" and cfg["model"][key] != reference["model"][key]
+    }
+    assert changed_model <= {"hybrid_layer_pattern"}
+    del cfg["model"], reference["model"]
+    assert cfg == reference
+
+
+@pytest.mark.parametrize("blackwell", [False, True], ids=["hopper", "blackwell"])
+@pytest.mark.parametrize("name", DETERMINISTIC_NAMES)
+def test_deterministic_recipe_pins_cutile_mhc_on_any_build_host(name, blackwell, gpu, launch_size):
+    gpu(blackwell=blackwell, fused_dsa_kernels=blackwell)
+    launch_size(LAUNCH_SIZES[name])
+    cfg = _recipe(name)()
+    cfg.finalize()
+    model = cfg.model.transformer
+    assert (model.use_fused_mhc, model.mhc_norm_eps_inside_sqrt, model.mhc_fused_backend) == (
+        True,
+        False,
+        "cutile",
+    )
+
+
+@pytest.mark.parametrize("name", DETERMINISTIC_NAMES)
+def test_deterministic_recipe_satisfies_runtime_checks(name, launch_size):
+    """The runtime only verifies these settings, so the recipe must set them."""
+    launch_size(LAUNCH_SIZES[name])
+    cfg = _recipe(name)()
+    cfg.finalize()
+    model = cfg.model.transformer
+    assert model.deterministic_mode is True
+    for option, required in ARG_VALUES_REQUIRED_FOR_DETERMINISM.items():
+        assert getattr(model, option) == required, option
+    assert model.moe_router_aux_loss_fusion is False and model.tp_comm_overlap is False
+    # Fused TopK routing and the permute fusion stay on.
+    assert model.moe_router_fusion and model.moe_permute_fusion
+
+
+@pytest.mark.parametrize("name", DETERMINISTIC_NAMES)
+def test_deterministic_recipe_param_gather_overlap(name, launch_size):
+    """Finalization keeps the optimizer's parameter all-gather setting in the DDP config."""
+    launch_size(LAUNCH_SIZES[name])
+    cfg = _recipe(name)()
+    cfg.finalize()
+    overlapped = name in OVERLAPPED_PARAM_GATHER
+    assert cfg.optimizer.overlap_param_gather is overlapped
+    assert cfg.ddp.overlap_param_gather is overlapped
+    assert cfg.ddp.overlap_grad_reduce is True
+
+
+def test_activation_offloading_requires_te_v1_offload(launch_size, monkeypatch):
+    """Without NVTE_CPU_OFFLOAD_V1=1, TE >= 2.10 would also offload weights; validation refuses."""
+    monkeypatch.setattr(container, "is_te_min_version", lambda version: True)
+    launch_size(64)
+    cfg = gb200_recipes.deepseek_v4_flash_pretrain_64gpu_gb200_bf16_config()
+    cfg.validate()
+    monkeypatch.delenv("NVTE_CPU_OFFLOAD_V1")
+    with pytest.raises(ValueError, match="NVTE_CPU_OFFLOAD_V1=1"):
+        cfg.validate()
+
+
+@pytest.mark.parametrize("name", [f"{_PROXY}config", f"{_PROXY}deterministic_config"])
+def test_runner_dry_run_with_text_step(name, monkeypatch, capsys):
+    from examples.bridge.recipes import run_recipe
+
+    monkeypatch.setattr("megatron.core._rank_utils.safe_get_rank", lambda: 0)
+    monkeypatch.setattr(container, "safe_get_world_size", lambda: 8)
+    run_recipe.main(["--recipe", f"{gb200_recipes.__name__}:{name}", "--dry-run"])
+    assert "Recipe config (not finalized)" in capsys.readouterr().out
