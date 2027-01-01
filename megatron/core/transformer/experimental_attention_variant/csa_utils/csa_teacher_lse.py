@@ -51,7 +51,7 @@ if _TRITON_AVAILABLE:
         BLOCK_K: tl.constexpr,
     ):
         """Compute ``log(exp(sink) + sum_window(exp(q @ k * scale)))``."""
-        query_row = tl.program_id(0)
+        query_row = tl.program_id(0).to(tl.int64)
         head_block = tl.program_id(1)
 
         head_offsets = head_block * BLOCK_H + tl.arange(0, BLOCK_H)
@@ -82,7 +82,10 @@ if _TRITON_AVAILABLE:
             valid_keys = index_mask & (global_indices >= 0) & (global_indices < total_kv)
             safe_indices = tl.where(valid_keys, global_indices, 0)
 
-            k_offsets = dim_offsets[:, None] * stride_kv_dim + safe_indices[None, :] * stride_kv_row
+            k_offsets = (
+                dim_offsets[:, None] * stride_kv_dim
+                + safe_indices.to(tl.int64)[None, :] * stride_kv_row
+            )
             k = tl.load(
                 full_kv + k_offsets, mask=dim_mask[:, None] & valid_keys[None, :], other=0.0
             )
@@ -136,13 +139,15 @@ if _TRITON_AVAILABLE:
         """Add the causal compressed-key mass for fixed-shape SBHD input."""
         query_blocks = tl.cdiv(seqlen_q, BLOCK_Q)
         batch = tl.program_id(0) // query_blocks
+        batch_i64 = batch.to(tl.int64)
         query_block = tl.program_id(0) % query_blocks
         head_block = tl.program_id(1)
 
         row_offsets = tl.arange(0, BLOCK_Q * BLOCK_H)
         query_offsets = query_block * BLOCK_Q + row_offsets // BLOCK_H
+        query_offsets_i64 = query_offsets.to(tl.int64)
         head_offsets = head_block * BLOCK_H + row_offsets % BLOCK_H
-        flat_query_rows = query_offsets * batch_size + batch
+        flat_query_rows = query_offsets_i64 * batch_size + batch_i64
         row_mask = (query_offsets < seqlen_q) & (head_offsets < num_heads)
         dim_offsets = tl.arange(0, BLOCK_D)
         dim_mask = dim_offsets < head_dim
@@ -168,9 +173,9 @@ if _TRITON_AVAILABLE:
             key_offsets = key_start + tl.arange(0, BLOCK_K)
             key_mask = key_offsets < seqlen_k
             k_offsets = (
-                batch * stride_k_batch
+                batch_i64 * stride_k_batch
                 + dim_offsets[:, None] * stride_k_dim
-                + key_offsets[None, :] * stride_k_row
+                + key_offsets.to(tl.int64)[None, :] * stride_k_row
             )
             k = tl.load(
                 compressed_kv + k_offsets, mask=dim_mask[:, None] & key_mask[None, :], other=0.0
@@ -192,8 +197,8 @@ if _TRITON_AVAILABLE:
 
         lse = tl.where(running_sum > 0.0, running_max + tl.log(running_sum), -float("inf"))
         output_offsets = (
-            batch * stride_out_batch
-            + query_offsets * stride_out_row
+            batch_i64 * stride_out_batch
+            + query_offsets_i64 * stride_out_row
             + head_offsets * stride_out_head
         )
         tl.store(output + output_offsets, lse, mask=row_mask)
@@ -251,7 +256,7 @@ if _TRITON_AVAILABLE:
 
         row_offsets = tl.arange(0, BLOCK_Q * BLOCK_H)
         local_queries = query_block * BLOCK_Q + row_offsets // BLOCK_H
-        query_rows = query_start + local_queries
+        query_rows = query_start.to(tl.int64) + local_queries.to(tl.int64)
         head_offsets = head_block * BLOCK_H + row_offsets % BLOCK_H
         row_mask = (local_queries < query_length) & (head_offsets < num_heads)
         dim_offsets = tl.arange(0, BLOCK_D)
@@ -277,9 +282,9 @@ if _TRITON_AVAILABLE:
         for key_start in range(0, max_seqlen_k, BLOCK_K):
             local_keys = key_start + tl.arange(0, BLOCK_K)
             key_mask = local_keys < key_length
-            k_offsets = (key_start_offset + local_keys[None, :]) * stride_k_row + dim_offsets[
-                :, None
-            ] * stride_k_dim
+            k_offsets = (
+                key_start_offset.to(tl.int64) + local_keys.to(tl.int64)[None, :]
+            ) * stride_k_row + dim_offsets[:, None] * stride_k_dim
             k = tl.load(
                 compressed_kv + k_offsets, mask=dim_mask[:, None] & key_mask[None, :], other=0.0
             )
