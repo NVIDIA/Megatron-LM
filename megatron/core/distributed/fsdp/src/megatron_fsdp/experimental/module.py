@@ -17,8 +17,7 @@
 # Postpone annotations so FsdpModule can refer to itself in method signatures.
 from __future__ import annotations
 
-from collections import defaultdict
-from collections.abc import Callable, Iterator, Sequence
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from functools import cached_property
 from typing import cast
@@ -33,7 +32,6 @@ from torch.distributed.tensor.placement_types import Placement
 from ..mixed_precision import MixedPrecisionPolicy
 from .context import FsdpContext, GradientFinalizationMode
 from .countdown import Countdown
-from .dbuffer import DBuffer
 from .execution_order import ExecutionEvent, ExecutionOrder
 from .module_utils import get_parameter_owner, is_in_backward
 from .parameter_group import (
@@ -48,37 +46,28 @@ from .schedule_policy import SchedulePolicy
 
 
 class SharedWeightBuffer:
-    """Bind sequential, resharded units to fixed gather addresses until close()."""
+    """Static gather storage shared by sequential units in one FSDP context."""
 
-    def __init__(self, modules: Sequence[FsdpModule]) -> None:
+    def __init__(self) -> None:
         self.owner: FsdpModule | None = None
-        self._modules = list(modules)
-        self._original: dict[DBuffer, torch.Tensor] = {}
-        planes: dict[tuple[torch.dtype, bool, int], list[DBuffer]] = defaultdict(list)
-        gathering = set()
-        for module in self._modules:
-            for group in module.parameter_groups:
-                for index, plane in enumerate(group.gathered_weight_planes()):
-                    gathering.add(module)
-                    planes[group.dtype, group.requires_grad, index].append(plane)
+        self._planes: dict[tuple[torch.dtype, bool, int], torch.Tensor] = {}
 
-        # Allocate all planes before changing any live bindings.
-        bindings = []
-        for views in planes.values():
-            largest = max((plane.local_buffer for plane in views), key=torch.Tensor.numel)
-            with torch.cuda.stream(modules[0].context.allgather_stream):
-                shared = torch.empty_like(largest)
-            for plane in views:
-                bindings.append((plane, shared[: plane.local_buffer.numel()]))
-
-        for plane, view in bindings:
-            self._original[plane] = plane.local_buffer
-            plane.local_buffer = view
-        for module in gathering:
-            module._shared_weight_buffer = self
-        for module in self._modules:
+    def bind(self, module: FsdpModule) -> None:
+        """Size each plane during construction, before any unit can run."""
+        with torch.cuda.stream(module.context.allgather_stream):
             for group in module.parameter_groups:
                 group.retain_unsharded_storage = True
+                for index, plane in enumerate(group.gathered_weight_planes()):
+                    key = (group.dtype, group.requires_grad, index)
+                    size = plane.local_buffer.numel()
+                    if key not in self._planes:
+                        self._planes[key] = torch.empty_like(plane.local_buffer)
+                    shared = self._planes[key]
+                    # Existing slices follow the same Storage as larger units join.
+                    if size > shared.numel():
+                        shared.resize_(size)
+                    plane.local_buffer = shared[:size]
+                    module._shared_weight_buffer = self
 
     def available(self, module: FsdpModule) -> bool:
         """Whether this module can gather without overwriting another unit's weights."""
@@ -89,20 +78,6 @@ class SharedWeightBuffer:
         if not self.available(module):
             raise RuntimeError(f"Shared gather buffer is busy while unsharding {module.name}.")
         self.owner = module
-
-    def close(self) -> None:
-        """Restore ordinary gather allocation after the last use of the shared weights."""
-        # Drop Parameter aliases before restoring the original gather buffers.
-        for module in self._modules:
-            module._shared_weight_buffer = None
-            for group in module.parameter_groups:
-                group.retain_unsharded_storage = False
-            module.reshard()
-        for plane, buffer in self._original.items():
-            plane.local_buffer = buffer
-        self.owner = None
-        self._modules.clear()
-        self._original.clear()
 
 
 class FsdpModule:

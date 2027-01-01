@@ -27,7 +27,7 @@ from torch.distributed.tensor.placement_types import Placement
 from ..mixed_precision import MixedPrecisionPolicy
 from .context import FsdpContext
 from .mesh_utils import MeshAxis, mesh_axis_index
-from .module import FsdpModule
+from .module import FsdpModule, SharedWeightBuffer
 from .placement import ShardLayout
 from .schedule_policy import SchedulePolicy
 
@@ -95,6 +95,7 @@ def fully_shard(
     grad_scale: float = 1.0,
     schedule_policy: SchedulePolicy = SchedulePolicy(),
     shard_layout: ShardLayout = ShardLayout.PADDED,
+    weight_buffer: SharedWeightBuffer | None = None,
 ) -> None:
     """Apply FSDP to a module in place.
 
@@ -129,6 +130,8 @@ def fully_shard(
             ``ShardLayout.PADDED`` (default) pads every group to equal shards;
             ``ShardLayout.UNPADDED`` packs each group without padding and splits it at row
             boundaries (32-row block boundaries for MXFP8) into generally unequal shards.
+        weight_buffer: Optional fixed gather storage for sequential units. Use separate
+            buffers for units whose gathers and computation overlap.
     """
     if isinstance(module, FsdpModule):
         raise ValueError("This module is already managed by FSDP.")
@@ -161,6 +164,8 @@ def fully_shard(
             use_symmetric_memory=context.use_symmetric_memory,
             shard_layout=shard_layout,
         )
+        if weight_buffer is not None:
+            weight_buffer.bind(module)
     except Exception:
         module.__class__ = original_cls
         raise

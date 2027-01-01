@@ -89,25 +89,22 @@ def test_shared_gather_address(distributed_setup):
     device = distributed_setup.device
     mesh = init_device_mesh(device.type, (distributed_setup.world_size,))
     x = torch.eye(8, device=device, dtype=torch.bfloat16)
-    a, b = [nn.Linear(8, 8, bias=False, device=device, dtype=x.dtype) for _ in range(2)]
+    a, b = [nn.Linear(8, n, bias=False, device=device, dtype=x.dtype) for n in (8, 16)]
     first, second = nn.init.ones_(a.weight), nn.init.zeros_(b.weight)
+    buffer = SharedWeightBuffer()
     with fully_shard_context(FsdpContext(device=device)):
-        fully_shard(a, mesh, _default_placements())
-        fully_shard(b, mesh, _default_placements())
+        fully_shard(a, mesh, _default_placements(), weight_buffer=buffer)
+        fully_shard(b, mesh, _default_placements(), weight_buffer=buffer)
 
-    buffer = SharedWeightBuffer([a, b])
     torch.testing.assert_close(a(x), torch.ones_like(x))
     address = first.data_ptr()
     b.unshard(wait=False)
     with pytest.raises(RuntimeError, match="gather buffer is busy"):
         a.unshard(wait=False)
-    torch.testing.assert_close(b(x), torch.zeros_like(x))
+    torch.testing.assert_close(b(x), x.new_zeros((8, 16)))
     assert second.data_ptr() == address != 0
     torch.testing.assert_close(a(x), torch.ones_like(x))
     assert first.data_ptr() == address
-    buffer.close()
-    torch.testing.assert_close(b(x), torch.zeros_like(x))
-    assert first.untyped_storage().nbytes() == second.untyped_storage().nbytes() == 0
 
 
 def test_shared_layer_releases_storage(distributed_setup):
