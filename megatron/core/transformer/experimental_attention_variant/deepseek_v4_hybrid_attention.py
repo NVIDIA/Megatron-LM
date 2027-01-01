@@ -401,42 +401,21 @@ class DSv4HybridAttention(Attention):
             return self.linear_o_group_proj.weight
         return self.linear_o_group_proj
 
-    @property
-    def _linear_o_group_proj_checkpoint_shape(self) -> tuple[int, int]:
-        """Legacy 2D checkpoint shape for the grouped output projection."""
-        return (
-            self.output_projection_local_groups * self.config.output_projection_lora_rank,
-            self._linear_o_group_proj_weight.size(-1),
-        )
-
     def _linear_o_group_proj_state_dict_hook(
         self, module, state_dict, prefix, local_metadata
     ) -> None:
-        """Serialize the TE grouped output projection in its legacy 2D layout."""
+        """Save the TE grouped output projection under its legacy key."""
         assert module is self
         checkpoint_key = f"{prefix}linear_o_group_proj"
-        runtime_key = f"{checkpoint_key}.weight"
-        state_dict[checkpoint_key] = state_dict.pop(runtime_key).reshape(
-            self._linear_o_group_proj_checkpoint_shape
-        )
+        state_dict[checkpoint_key] = state_dict.pop(f"{checkpoint_key}.weight")
         state_dict.pop(f"{prefix}linear_o_group_proj._extra_state", None)
 
     def _load_from_state_dict(self, state_dict, prefix, *args, **kwargs):
-        """Restore the legacy matrix-shaped grouped projection parameter."""
+        """Load the grouped output projection from its legacy key."""
         if self._uses_te_batched_linear:
             checkpoint_key = f"{prefix}linear_o_group_proj"
-            runtime_key = f"{checkpoint_key}.weight"
             if checkpoint_key in state_dict:
-                checkpoint_weight = state_dict.pop(checkpoint_key)
-                state_dict.setdefault(runtime_key, checkpoint_weight)
-            checkpoint_weight = state_dict.get(runtime_key)
-            if (
-                isinstance(checkpoint_weight, torch.Tensor)
-                and tuple(checkpoint_weight.shape) == self._linear_o_group_proj_checkpoint_shape
-            ):
-                state_dict[runtime_key] = checkpoint_weight.reshape(
-                    self._linear_o_group_proj_weight.shape
-                )
+                state_dict.setdefault(f"{checkpoint_key}.weight", state_dict.pop(checkpoint_key))
             state_dict.setdefault(f"{prefix}linear_o_group_proj._extra_state", None)
         super()._load_from_state_dict(state_dict, prefix, *args, **kwargs)
 
