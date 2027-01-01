@@ -291,7 +291,9 @@ def test_zero1_memory_uses_sharded_optimizer_and_replicated_weight(distributed_s
     full_bf16_grad_nbytes = full_bf16_weight_nbytes
     assert parameter_group.main_grad.placements == (Partial("avg"),)
     assert parameter_group.main_grad.local_buffer.nbytes == full_bf16_grad_nbytes
-    assert parameter_group.pre_optimizer_main_grad.local_buffer.nbytes == sharded_bf16_weight_nbytes
+    local_grad = model.weight.grad.to_local()
+    assert local_grad.nbytes == sharded_bf16_weight_nbytes
+    assert local_grad.untyped_storage() is parameter_group.main_grad.local_buffer.untyped_storage()
     expected_resting_nbytes = (
         full_bf16_weight_nbytes + full_bf16_grad_nbytes + 3 * sharded_fp32_weight_nbytes
     )

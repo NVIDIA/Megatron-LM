@@ -37,8 +37,8 @@ def count_replication(parameter: torch.nn.Parameter) -> int:
 
     A sharded mesh axis holds disjoint pieces that must all be counted; a replicated
     axis holds identical copies that must be counted once, so a gradient statistic
-    summed over the grad-stats group has to divide by this. The layout comes from the
-    buffer that owns the finalized gradient.
+    summed over the grad-stats group has to divide by this. Finalized gradients share the
+    optimizer layout of the main weights.
     """
     parameter_group = get_containing_parameter_group(parameter)
     if not parameter_group.has_finalized_gradients():
@@ -46,7 +46,7 @@ def count_replication(parameter: torch.nn.Parameter) -> int:
             "MFSDP v2 gradient is not finalized when gradient statistics are taken; "
             "its outer reduction must run first."
         )
-    buffer = parameter_group.pre_optimizer_main_grad
+    buffer = parameter_group.main_weight
     replication = 1
     for axis, placement in enumerate(buffer.placements):
         if placement.is_replicate():

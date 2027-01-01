@@ -341,3 +341,71 @@ def test_prefetch_size_zero_disables_allgather_overlap(distributed_setup):
         not any(event_groups_overlap(allgather, gemm) for gemm in gemm_groups)
         for allgather in allgather_groups
     ), "All-gathers overlapped GEMM compute despite zero prefetch budgets."
+
+
+def test_hybrid_zero1_separates_inner_and_outer_reduction_streams(distributed_setup):
+    """2D hybrid ZeRO-1 runs DP-inner and DP-outer reductions on distinct streams."""
+    world_size = distributed_setup.world_size
+    device = distributed_setup.device
+    if world_size < 4 or world_size % 2 != 0:
+        pytest.skip("This test requires an even world size of at least 4 ranks.")
+
+    dim = 256
+    num_children = 2
+    dtype = torch.bfloat16
+    if not dist.is_initialized():
+        dist.init_process_group(backend="nccl")
+    mesh = init_device_mesh(device.type, (2, world_size // 2), mesh_dim_names=("dp_outer", "dp"))
+    model = MultiChildModel(dim=dim, num_children=num_children).to(device=device, dtype=dtype)
+    policy = MixedPrecisionPolicy(main_params_dtype=dtype, main_grads_dtype=dtype)
+    placements = Placements(
+        dp_axes=[0, 1],
+        parameter=[Replicate(), Replicate()],
+        gradient=[Partial("avg"), Partial("avg")],
+        optimizer=[Shard(0), Shard(0)],
+    )
+    with fully_shard_context(
+        FsdpContext(device=device, runtime_policy=RuntimePolicy(overlap_outer_communication=True))
+    ) as context:
+        for layer in model.layers:
+            fully_shard(layer, mesh=mesh, placements=placements, mixed_precision_policy=policy)
+
+    optimizer = torch.optim.SGD(model.parameters(), lr=0.01, foreach=False)
+    fully_shard_optimizer(optimizer)
+    x = torch.randn(4, dim, device=device, dtype=dtype, requires_grad=True)
+
+    def train_one_step() -> None:
+        optimizer.zero_grad(set_to_none=True)
+        for microbatch_index in range(2):
+            with context.finalize_gradients(
+                mode=(
+                    GradientFinalizationMode.REDUCE_OUTER_AND_WAIT
+                    if microbatch_index == 1
+                    else GradientFinalizationMode.REDUCE_INNER_ONLY
+                )
+            ):
+                model(x).sum().backward()
+        optimizer.step()
+
+    train_one_step()
+    torch.cuda.synchronize(device)
+    with torch.profiler.profile() as prof:
+        train_one_step()
+        torch.cuda.synchronize(device)
+
+    gemm_groups = collect_linked_event_groups(prof, _GEMM_OP_NAME_SUBSTRING)
+    reduce_scatter_groups = collect_linked_event_groups(prof, _REDUCE_SCATTER_OP_NAME_SUBSTRING)
+    # Only the final microbatch reduces gradients, running one DP-inner and one DP-outer
+    # reduce-scatter per child module on separate streams.
+    assert len(reduce_scatter_groups) == 2 * num_children, (
+        f"Expected {2 * num_children} reduce-scatter groups, got "
+        f"{len(reduce_scatter_groups)}: {reduce_scatter_groups}"
+    )
+    gemm_streams = {event.device_resource_id for event in chain.from_iterable(gemm_groups)}
+    reduce_scatter_streams = {
+        event.device_resource_id for event in chain.from_iterable(reduce_scatter_groups)
+    }
+    assert (
+        len(reduce_scatter_streams) == 2
+    ), f"Expected separate DP-inner and DP-outer reduction streams, got {reduce_scatter_streams}."
+    assert reduce_scatter_streams.isdisjoint(gemm_streams)

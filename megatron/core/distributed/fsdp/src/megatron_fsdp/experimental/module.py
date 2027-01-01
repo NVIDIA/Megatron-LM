@@ -383,7 +383,7 @@ class FsdpModule:
             # The previous module may have already prepared this buffer during backward prefetch.
             if group.partial_grad is not None:
                 continue
-            if not group.requires_inner_reduction:
+            if not group.reduce_per_microbatch:
                 group.partial_grad = group.main_grad
                 continue
             with torch.cuda.stream(inner_reduction_stream):
@@ -541,58 +541,48 @@ class FsdpModule:
         reduction; otherwise both share the reduce-scatter stream and stay serialized.
         """
         with self._nvtx_range("reduce_gradients"):
-            context = self.context
-            inner_reduction_stream = context.inner_reduction_stream
-
+            mode = self.context.gradient_finalization_mode
             for group in self._parameter_groups:
                 if not group.requires_grad:
                     continue
+                self._accumulate_gradients(group)
+                if mode is not GradientFinalizationMode.REDUCE_INNER_ONLY:
+                    self._finalize_gradients(group)
 
-                if group.requires_inner_reduction:
-                    self._reduce_inner_gradients(group)
-                else:
-                    self._accumulate_local_gradients(group)
+    def _accumulate_gradients(self, group: FsdpParameterGroup) -> None:
+        """Accumulate this microbatch, reducing first when main_grad is sharded."""
+        compute = self.context.current_stream()
+        inner = self.context.inner_reduction_stream
+        if not group.reduce_per_microbatch:
+            group.accumulate_local_gradients()
+            # Compute consumed the gradients, so release them without waiting for reductions.
+            for fsdp_parameter in group.fsdp_parameters:
+                fsdp_parameter.unsharded.grad = None
+            inner.wait_stream(compute)
+            return
 
-                if context.gradient_finalization_mode is GradientFinalizationMode.REDUCE_INNER_ONLY:
-                    continue
-                # Finalize the DP-outer reduction. When overlap is enabled its stream is
-                # distinct, so it overlaps the following group's DP-inner reduce; the
-                # persistent accumulator and its optimizer-layout view stay alive across
-                # the handoff. When disabled the stream aliases inner_reduction_stream and
-                # this stays serialized.
-                if context.outer_reduction_stream is not inner_reduction_stream:
-                    context.outer_reduction_stream.wait_stream(inner_reduction_stream)
-                with torch.cuda.stream(context.outer_reduction_stream):
-                    group.reduce_outer_gradients()
-
-    def _accumulate_local_gradients(self, group: FsdpParameterGroup) -> None:
-        """Accumulate on compute without waiting for other groups' inner reductions."""
-        group.accumulate_local_gradients()
-        # The source gradients are read on compute, where they were allocated,
-        # so their storage can be released without joining the reduction stream.
-        for fsdp_parameter in group.fsdp_parameters:
-            fsdp_parameter.unsharded.grad = None
-        # Preserve the existing completion dependency for outer reduction and
-        # finish_grad_sync(), without making compute wait for earlier collectives.
-        self.context.inner_reduction_stream.wait_stream(self.context.current_stream())
-
-    def _reduce_inner_gradients(self, group: FsdpParameterGroup) -> None:
-        """Pack on compute and enqueue reduction on the inner reduction stream.
-
-        Fused groups prepare the buffer before backward; unfused groups allocate it here to
-        avoid extending its lifetime through backward compute. On return, the inner stream
-        contains the queued reduction and accumulation into main_grad.
-        """
-        current_stream = self.context.current_stream()
-        inner_reduction_stream = self.context.inner_reduction_stream
+        # Fused groups already allocated the reduction input before backward.
         if group.partial_grad is None:
-            with torch.cuda.stream(inner_reduction_stream):
+            with torch.cuda.stream(inner):
                 group.allocate_partial_gradients()
-            current_stream.wait_stream(inner_reduction_stream)
+            compute.wait_stream(inner)
         group.copy_partial_gradients()
-        inner_reduction_stream.wait_stream(current_stream)
-        with torch.cuda.stream(inner_reduction_stream):
+        inner.wait_stream(compute)
+        with torch.cuda.stream(inner):
             group.reduce_inner_gradients()
+
+    def _finalize_gradients(self, group: FsdpParameterGroup) -> None:
+        """Finish deferred reductions after accumulating the last microbatch."""
+        inner = self.context.inner_reduction_stream
+        outer = self.context.outer_reduction_stream
+        if not group.reduce_per_microbatch:
+            with torch.cuda.stream(inner):
+                group.reduce_inner_gradients()
+
+        if outer is not inner:
+            outer.wait_stream(inner)
+        with torch.cuda.stream(outer):
+            group.reduce_outer_gradients()
 
     @property
     def parameter_groups(self) -> tuple[FsdpParameterGroup, ...]:
