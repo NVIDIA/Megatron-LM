@@ -104,7 +104,7 @@ class TestCUDAGraphTokenCountAlignment:
     HYBRID (the shipping default) deliberately spaces the two families differently, so
     that alignment does not hold. It does not need to: a prefill on any EP rank sends
     every rank eager (`adjust_batch_dims_for_expert_parallelism` returns None as soon as
-    the all-reduced non-decode flag is set), so a mixed graph is never selected while
+    the all-reduced prefill count is positive), so a mixed graph is never selected while
     another rank is decode-only. What EP does rely on is that every rank picks the same
     graph for a decode-only step, which
     `test_decode_only_ep_ranks_select_the_same_graph` covers for both distributions.
@@ -149,18 +149,11 @@ class TestCUDAGraphTokenCountAlignment:
     )
     @pytest.mark.parametrize("num_cuda_graphs", [1, 4, 16, 32, -1])
     def test_decode_only_ep_ranks_select_the_same_graph(self, num_cuda_graphs, sizing_distribution):
-        """On a decode-only step, EP ranks all-reduce-max their token count and then match
-        independently against their own (identical) graph list. Every rank must land on the
-        same graph, or the ranks replay mismatched captures.
-
-        The all-reduce is emulated here rather than run over a process group: the ranks
-        differ only in their local decode_req_count, which is what could pull them onto
-        different rungs."""
+        """Without token padding, a shared token limit alone fixes the decode graph."""
         graph_list = _generate_graphs(num_cuda_graphs, sizing_distribution=sizing_distribution)
         per_rank_decode_counts = [1, 3, 7, 16, 33, 64, MAX_REQUESTS]
 
-        # adjust_batch_dims_for_expert_parallelism elevates every rank's token count to
-        # the group max, leaving decode_req_count local.
+        # Keep the local request counts here to check the unpadded ladders in isolation.
         synced_token_count = max(per_rank_decode_counts)
         selected = {
             CUDAGraphBatchDimensionBuilder.match_graph_config(
@@ -176,6 +169,25 @@ class TestCUDAGraphTokenCountAlignment:
             f"{sorted(str(s) for s in selected)}"
         )
         assert None not in selected, "Decode-only step at the request limit found no graph"
+
+    def test_ep_sync_checks_decode_slots_after_token_padding(self, monkeypatch):
+        """A padded graph can fit the peer's tokens without fitting its decode requests."""
+        monkeypatch.setattr(
+            "megatron.core.inference.batch_dimensions_utils.get_pg_size", lambda _: 2
+        )
+
+        class Peer:
+            @staticmethod
+            def sync_all_reduce_max(*values):
+                # The other rank has 41 decode requests with three tokens each.
+                return tuple(max(x, y) for x, y in zip(values, (123, 0, 41)))
+
+        small = BD(128, 0, 40)
+        large = BD(256, 0, 80)
+        selected = CUDAGraphBatchDimensionBuilder.match_graph_config(
+            BD(120, 0, 40), [large, small], ep_zmq_communicator=Peer(), num_speculative_tokens=2
+        )
+        assert selected == large
 
 
 class TestGenerateCUDAGraphEdgeCases:
@@ -392,6 +404,24 @@ class TestSizingDistributions:
 
         assert min(decode_counts) == min_decode_tokens
         assert max(decode_counts) == max_requests * (num_speculative_tokens + 1)
+
+    @pytest.mark.parametrize("mixed", [False, True])
+    def test_speculative_decode_aligns_requests_and_tokens_together(self, mixed):
+        """A three-token decode step and TP=8 require multiples of 24 tokens."""
+        graphs, _ = CUDAGraphBatchDimensionBuilder.generate_cuda_graph_batch_dimensions_list(
+            tp_size=8,
+            num_cuda_graphs=8,
+            cuda_graph_max_tokens=1024,
+            cuda_graph_mixed_prefill_request_count=MIXED_PREFILL_COUNT,
+            max_requests=256,
+            max_tokens=1024,
+            max_sequence_length=MAX_SEQ_LEN,
+            use_cuda_graphs_for_non_decode_steps=mixed,
+            num_speculative_tokens=2,
+        )
+        decode = [g for g in graphs if g.prefill_req_count == 0]
+        assert [g.token_count for g in decode] == [768, 624, 504, 384, 240, 120, 48, 24]
+        assert all(g.token_count == 3 * g.decode_req_count for g in decode)
 
     @pytest.mark.parametrize("max_requests", [8, 64, 1024])
     @pytest.mark.parametrize("num_cuda_graphs", [1, 2, 3, 4, 16, 32])
