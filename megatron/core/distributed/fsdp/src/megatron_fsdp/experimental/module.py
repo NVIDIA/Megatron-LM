@@ -349,24 +349,35 @@ class FsdpModule:
     def _prefetch_parameter_groups(self, order: ExecutionOrder, prefetch_size: int | None) -> None:
         """Prefetch weights for future hooks in this pass."""
 
-        if prefetch_size == 0:
+        def weight_successors() -> Iterator[tuple[FsdpModule, Phase]]:
+            for event in order.remaining():
+                phase = _weight_prefetch_phase(event.kind)
+                if phase is not None:
+                    module = cast(FsdpModule, event.module)
+                    planes = module._static_weight_planes
+                    if planes and any(p.has_storage_conflict for p in planes):
+                        return
+                    yield module, phase
+
+        successors = weight_successors()
+        if prefetch_size is None:
+            # An unspecified budget prefetches just one successor.
+            successor = next(successors, None)
+            if successor is not None:
+                module, phase = successor
+                module.unshard(phase, wait=False)
             return
-        for event in order.remaining():
-            phase = _weight_prefetch_phase(event.kind)
-            if phase is None:
-                continue
-            module = cast(FsdpModule, event.module)
-            # Recomputation can visit layers out of order. Stop before issuing any
-            # part of a conflicting gather; the normal hook will gather on demand.
-            planes = module._static_weight_planes
-            if planes and any(p.in_use_by_peer for p in planes):
-                break
+
+        while prefetch_size > 0:
+            successor = next(successors, None)
+            if successor is None:
+                return
+            module, phase = successor
+            # If we're below the target, gather the entire next module.
+            # That gather can put us over the target. Keep this behavior from
+            # MFSDP v1 for now to avoid changing which gathers are issued.
             module.unshard(phase, wait=False)
-            if prefetch_size is None:
-                break  # An unspecified budget prefetches just one successor.
             prefetch_size -= module.num_parameter_elements
-            if prefetch_size <= 0:
-                break
 
     def _preallocate_partial_gradients(self) -> None:
         """Prepare the destination for fused weight gradients before backward."""
