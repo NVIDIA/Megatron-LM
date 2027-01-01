@@ -1091,10 +1091,12 @@ def test_supplied_block_hashes_are_not_re_salted():
 def test_payload_staging_metadata_survives_checkpoint_and_stays_off_reply():
     admission = {"rollout_id": "r0", "model_call_id": "c1"}
     media_tensors = {"imgs": torch.ones(1, 2, 4)}
+    prefix_media_geometry = {"imgs_sizes": torch.tensor([[2, 2]])}
     request = _make_dynamic_request(
         uid="chatcmpl-fixed",
         offload_params={"ng_capture": admission},
         media_tensors=media_tensors,
+        prefix_media_geometry=prefix_media_geometry,
         generated_tokens=[10],
     )
     request.generated_log_probs = [-0.25]
@@ -1105,13 +1107,16 @@ def test_payload_staging_metadata_survives_checkpoint_and_stays_off_reply():
     snapshot = LiveRequestSnapshot.from_record(record)
     assert (snapshot.uid, snapshot.offload_params) == ("chatcmpl-fixed", {"ng_capture": admission})
     assert (snapshot.record.num_tokens_to_generate, snapshot.payload.media_tensors) == (5, None)
+    assert snapshot.payload.prefix_media_geometry is None
     assert record.requests[-1].sampling_params.num_tokens_to_generate == 4
     assert record.requests[-1].media_tensors is media_tensors
+    assert record.requests[-1].prefix_media_geometry is prefix_media_geometry
     merged = record.merge()
 
     assert merged.uid == "chatcmpl-fixed"
     assert merged.offload_params == {"ng_capture": admission}
     assert merged.media_tensors is media_tensors
+    assert merged.prefix_media_geometry is prefix_media_geometry
 
     serialized = merged.serialize(
         payload_offloaded=True,
@@ -1120,6 +1125,7 @@ def test_payload_staging_metadata_survives_checkpoint_and_stays_off_reply():
     assert serialized["uid"] == "chatcmpl-fixed"
     assert "offload_params" not in serialized
     assert "media_tensors" not in serialized
+    assert "prefix_media_geometry" not in serialized
     assert serialized["generated_log_probs"] is None
     assert serialized["payload_offloaded"] is True
     assert serialized["payload_stage_metadata"] == {"ng_commit_coords": {"staging_key": "r0/c1"}}
@@ -1307,8 +1313,12 @@ def test_served_resume_reproduces_its_snapshot():
     def seeded(value):
         return value is not None and not (isinstance(value, (list, dict)) and not value)
 
+    assert snapshot.payload.media_tensors is None
+    assert snapshot.payload.prefix_media_geometry is None
     assert all(
-        seeded(value) for name, value in vars(snapshot.payload).items() if name != "media_tensors"
+        seeded(value)
+        for name, value in vars(snapshot.payload).items()
+        if name not in ("media_tensors", "prefix_media_geometry")
     ), vars(snapshot.payload)
     # payload is consumer-owned (Megatron RL's stager pins it); the engine never fills it.
     assert all(
