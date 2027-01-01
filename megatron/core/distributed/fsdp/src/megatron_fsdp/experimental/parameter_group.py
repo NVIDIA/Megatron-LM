@@ -612,8 +612,7 @@ class FsdpParameterGroup:
             buffers = unsharded_model_weight.planes_for(rowwise=rowwise, columnwise=columnwise)
         with self._symmetric_memory_context():
             for buffer in buffers:
-                # Even a same-size resize can move a captured CUDA allocation.
-                if not self.retain_unsharded_storage or not buffer.is_allocated:
+                if not self.retain_unsharded_storage:
                     buffer.reallocate_storage()
 
         # This buffer backs unsharded Parameters whose views may be saved by autograd.

@@ -107,7 +107,8 @@ class FsdpContext:
         self.autograd_completes_execution = runtime_policy.autograd_completes_execution
         self.use_symmetric_memory = runtime_policy.use_symmetric_memory
         self.suspend_gradient_hooks = False
-        self.reset_execution_order()
+        self.execution_order = ExecutionOrder()
+        self._recording_execution_order = True
         self._post_autograd_hook_registered = False
         self._delayed_post_backward_callbacks: list[
             tuple[nn.Module, Callable[[nn.Module], None]]
@@ -154,11 +155,6 @@ class FsdpContext:
     def is_recording_execution_order(self) -> bool:
         """Whether module calls are being recorded for subsequent prefetching."""
         return self._recording_execution_order
-
-    def reset_execution_order(self) -> None:
-        """Record the next step when switching between eager and graphed hooks."""
-        self.execution_order = ExecutionOrder()
-        self._recording_execution_order = True
 
     def register_module(self, module: nn.Module) -> None:
         """Register a module after its FSDP initialization completes in this context."""

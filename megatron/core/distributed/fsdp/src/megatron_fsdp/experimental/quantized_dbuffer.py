@@ -132,7 +132,7 @@ def update_mxfp8_tensor(
     # Callers can assign dst.data = src directly; there will be
     # no padded copies to preserve across phases.
     def refresh_scale(compact, installed, pad):
-        # A graph reads its padded copy by address. Unpadded scales already alias the gather.
+        # Unpadded scales already alias the gather. Refresh only the padded copies.
         if (
             keep_scale_addresses
             and installed is not None

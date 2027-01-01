@@ -722,21 +722,15 @@ class _TransformerLayer(GraphableMegatronModule, BaseTransformerLayer, TwoStageA
         mhc_recompute_manager: Optional['CheckpointWithoutOutputManager'] = None,
         *,
         inference_params: Optional[Any] = None,
-        input_is_normalized: bool = False,
     ):
         """Run input norm and self-attention, returning the raw output before BDA."""
         # Transitional glue for hybrid mHC. It needs the attention output before the local
         # residual add until it can call the attention layer core directly.
         inference_context = deprecate_inference_params(inference_context, inference_params)
 
-        if input_is_normalized:
-            input_layernorm_output, residual, attn_state = hidden_states, None, ()
-            self.attn_norm_manager = None
-            self._input_layernorm_checkpoint_active = False
-        else:
-            input_layernorm_output, residual, attn_state = self._run_input_layernorm(
-                hidden_states, mhc_recompute_manager=mhc_recompute_manager
-            )
+        input_layernorm_output, residual, attn_state = self._run_input_layernorm(
+            hidden_states, mhc_recompute_manager=mhc_recompute_manager
+        )
         if attn_state:
             raise RuntimeError(
                 "Raw HybridStack attention execution requires an ordinary TransformerLayer "
@@ -1186,6 +1180,13 @@ class _TransformerLayer(GraphableMegatronModule, BaseTransformerLayer, TwoStageA
             or (mhc_recompute_manager is not None and self.mhc_checkpoint_input_layernorm)
         )
         if self._input_layernorm_checkpoint_active:
+            # During eager warmup, replay the split graph's norm at attention backward,
+            # not at the block boundary before the owning layer unshards its weights.
+            if (
+                mhc_recompute_manager is not None
+                and self.config.mhc_recompute_attn_cuda_graph_split
+            ):
+                mhc_recompute_manager = None
             self.input_layernorm_checkpoint = tensor_parallel.CheckpointWithoutOutput(
                 ckpt_manager=(
                     recompute_context.manager if replay_input_layernorm else mhc_recompute_manager

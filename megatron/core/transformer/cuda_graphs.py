@@ -3775,6 +3775,7 @@ class TECudaGraphHelper:
             else:
                 rng_context = nullcontext()
             with (
+                ExitStack() as buffers,
                 ExitStack() as fsdp_capture,
                 rng_context,
                 capture_constants(self),
@@ -3782,11 +3783,12 @@ class TECudaGraphHelper:
             ):
                 callables = []
                 for chunk, layers in zip(self.model, self.callables_per_chunk):
-                    if hasattr(chunk, "capture_fsdp_layers"):
-                        layers = fsdp_capture.enter_context(chunk.capture_fsdp_layers(layers))
+                    if hasattr(chunk, "prepare_graph_capture"):
+                        layers = chunk.prepare_graph_capture(layers, fsdp_capture, buffers)
                     callables.extend(layers)
                 with _keep_class_calls(callables):
                     graphs = make_graphed_callables(tuple(callables), sample_args, **kwargs)
+                self._weight_buffers = buffers.pop_all()
 
             # The returned callables can outlive this helper. Share the capture's
             # constants with those actual graph owners instead of retaining them here.
@@ -3850,9 +3852,8 @@ class TECudaGraphHelper:
                 layer.te_cuda_graph_manual_hooks = []
                 layer._after_te_cuda_graphs_deleted()
 
-        for chunk in self.model:
-            if hasattr(chunk, "release_cuda_graph_buffers"):
-                chunk.release_cuda_graph_buffers()
+        if hasattr(self, "_weight_buffers"):
+            self._weight_buffers.close()
 
         log_on_each_pipeline_stage(
             logger=logger,

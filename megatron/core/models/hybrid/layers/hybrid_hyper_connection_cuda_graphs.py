@@ -120,7 +120,6 @@ class TECudaGraphHyperConnectionHybridLayerMixin(TECudaGraphMixin):
                 attention_mask=kwargs.get("attention_mask"),
                 rotary_pos_emb=kwargs.get("rotary_pos_emb"),
                 packed_seq_params=kwargs.get("packed_seq_params"),
-                input_is_normalized=self.te_cuda_graph_use_module_hooks,
             )
             return (output,) if bias is None else (output, bias)
         _validate_mhc_te_graph_inputs(kwargs)
@@ -190,9 +189,6 @@ class TECudaGraphHyperConnectionHybridLayerMixin(TECudaGraphMixin):
         aggregated, h_res, h_post, residual = self.hyper_connection(
             hidden_states, return_residual=True
         )
-        if self.te_cuda_graph_use_module_hooks:
-            # A separately sharded norm needs its own forward and backward hooks.
-            aggregated, _, _ = self.inner_layer._run_input_layernorm(aggregated)
         return (
             partial(self._te_cuda_graph_replay_graph, aggregated, **kwargs),
             partial(
@@ -235,8 +231,6 @@ class TECudaGraphHyperConnectionHybridLayerMixin(TECudaGraphMixin):
 
     def _get_submodules_under_cudagraphs(self):
         if self._is_attention_graph_split():
-            if self.te_cuda_graph_use_module_hooks:
-                return [self.inner_layer.self_attention]
             # The hyper connection runs eagerly and triggers its own parameter hooks.
             return self.inner_layer._get_submodules_under_cudagraphs()
         if self._is_partial_moe_graph():

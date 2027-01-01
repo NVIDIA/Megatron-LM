@@ -16,7 +16,7 @@
 
 import contextlib
 import logging
-from contextlib import ExitStack, nullcontext
+from contextlib import nullcontext
 from dataclasses import replace
 from typing import List, NamedTuple, Optional, Tuple, Type
 
@@ -50,14 +50,12 @@ try:
         ShardLayout,
         fully_shard,
         fully_shard_context,
+        share_weight_buffer,
     )
     from megatron.core.distributed.fsdp.src.megatron_fsdp.experimental.fully_shard import (
         current_fully_shard_context,
     )
-    from megatron.core.distributed.fsdp.src.megatron_fsdp.experimental.module import (
-        FsdpModule,
-        UnshardedWeightSlot,
-    )
+    from megatron.core.distributed.fsdp.src.megatron_fsdp.experimental.module import FsdpModule
     from megatron.core.distributed.fsdp.src.megatron_fsdp.experimental.module_utils import (
         copy_parameter_attributes,
     )
@@ -559,37 +557,25 @@ class FullyShardedDataParallelV2(_BaseDataParallel):
         if ddp_config.megatron_fsdp_max_pool_double_buffer:
             raise ValueError("MFSDP v2 does not support megatron_fsdp_max_pool_double_buffer.")
 
-    @contextlib.contextmanager
-    def capture_fsdp_layers(self, layers):
+    def prepare_graph_capture(self, layers, capture, buffers):
         """Expose both weight planes to TE without running a training microbatch."""
         context = self.module.context
         if not all(isinstance(layer, FsdpModule) for layer in layers):
             raise ValueError("Each TE graph must be owned by an FSDP unit.")
-        with ExitStack() as buffers:
-            # Alternate slots so the next layer can gather while the current layer computes.
-            for i in range(2):
-                UnshardedWeightSlot.bind(layers[i::2], buffers)
-            context.allgather_stream.wait_stream(context.current_stream())
-            with ExitStack() as capture:
-                capture.callback(
-                    setattr, context, "suspend_gradient_hooks", context.suspend_gradient_hooks
-                )
-                context.suspend_gradient_hooks = True
-                for layer in layers:
-                    layer.te_cuda_graph_use_module_hooks = True
-                    buffers.callback(setattr, layer, "te_cuda_graph_use_module_hooks", False)
-                    capture.callback(layer.reshard)
-                    layer.unshard()
-                    # TE needs the unsharded Parameter objects, not exclusive slot ownership.
-                    layer.release_unsharded_storage()
-                yield [_CaptureBody(layer) for layer in layers]
-            self._cuda_graph_buffers = buffers.pop_all()
-        context.reset_execution_order()
-
-    def release_cuda_graph_buffers(self) -> None:
-        """Return to eager weight allocation after all graphs have been reset."""
-        self._cuda_graph_buffers.close()
-        self.module.context.reset_execution_order()
+        # Alternate slots to allow prefetch. Only the buffers outlive capture.
+        buffers.enter_context(share_weight_buffer(layers[::2]))
+        buffers.enter_context(share_weight_buffer(layers[1::2]))
+        context.allgather_stream.wait_stream(context.current_stream())
+        capture.callback(setattr, context, "suspend_gradient_hooks", context.suspend_gradient_hooks)
+        context.suspend_gradient_hooks = True
+        for layer in layers:
+            layer.te_cuda_graph_use_module_hooks = True
+            buffers.callback(setattr, layer, "te_cuda_graph_use_module_hooks", False)
+            capture.callback(layer.reshard)
+            layer.unshard()
+            # Keep the Parameter bindings for TE, but let the next layer reuse the slot.
+            layer.release_unsharded_storage()
+        return [_CaptureBody(layer) for layer in layers]
 
     @contextlib.contextmanager
     def no_sync(self):

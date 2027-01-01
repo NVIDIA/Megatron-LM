@@ -25,6 +25,7 @@ from megatron.core.distributed.fsdp.src.megatron_fsdp.experimental import (
     fully_shard,
     fully_shard_context,
     fully_shard_optimizer,
+    share_weight_buffer,
 )
 from megatron.core.distributed.fsdp.src.megatron_fsdp.experimental.placement import RowAtomic
 from megatron.core.distributed.fsdp.src.megatron_fsdp.mixed_precision import MixedPrecisionPolicy
@@ -78,6 +79,30 @@ def _zero2_placements() -> Placements:
 
 def _mb(num_bytes: int) -> str:
     return f"{num_bytes / 1024**2:.2f} MB"
+
+
+def test_shared_gather_address(distributed_setup):
+    """Resharding keeps one address, but every gather must refresh its contents."""
+    if distributed_setup.world_size < 2:
+        pytest.skip("Gathering requires at least two ranks.")
+    device = distributed_setup.device
+    mesh = init_device_mesh(device.type, (distributed_setup.world_size,))
+    layers = [nn.Linear(8, 8, bias=False, device=device) for _ in range(2)]
+    weights = [layer.weight for layer in layers]
+    with fully_shard_context(FsdpContext(device=device)):
+        for index, layer in enumerate(layers):
+            nn.init.constant_(layer.weight, index + 1)
+            fully_shard(layer, mesh, _default_placements())
+
+    x = torch.ones(1, 8, device=device)
+    with torch.no_grad(), share_weight_buffer(layers):
+        addresses = []
+        for index in (0, 1, 0):
+            torch.testing.assert_close(layers[index](x), x * (8 * (index + 1)))
+            addresses.append(weights[index].data_ptr())
+        assert addresses[0] == addresses[1] == addresses[2] != 0
+    assert all(weight.untyped_storage().nbytes() == 0 for weight in weights)
+    torch.testing.assert_close(layers[1](x), x * 16)
 
 
 def test_shared_layer_releases_storage(distributed_setup):

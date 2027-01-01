@@ -18,6 +18,7 @@ from .checkpoint import load_checkpoint, save_checkpoint
 from .context import FsdpContext, GradientFinalizationMode
 from .dbuffer import DBuffer
 from .fully_shard import Placements, fully_shard, fully_shard_context
+from .module import share_weight_buffer
 from .optimizer import fully_shard_optimizer, init_optimizer_state
 from .placement import ShardLayout
 from .runtime_policy import RuntimePolicy
@@ -38,5 +39,6 @@ __all__ = [
     "init_optimizer_state",
     "load_checkpoint",
     "save_checkpoint",
+    "share_weight_buffer",
     "uneven_dtensor_to_full_tensor",
 ]

@@ -47,42 +47,49 @@ from .placement import BlockAtomic, RowAtomic, ShardLayout
 from .schedule_policy import SchedulePolicy
 
 
-class UnshardedWeightSlot:
-    """Share fixed gather addresses among layers that never compute at the same time."""
+class _WeightSlot:
+    """At most one module can use a shared set of gathered weights."""
 
     owner: FsdpModule | None = None
 
-    @classmethod
-    def bind(cls, layers: Sequence[FsdpModule], buffers: ExitStack) -> None:
-        """Keep one shared allocation per gather plane until the caller closes buffers."""
-        slot = cls()
-        planes: dict[tuple[torch.dtype, bool, int], list[DBuffer]] = defaultdict(list)
-        for layer in layers:
-            for group in layer.parameter_groups:
-                for index, plane in enumerate(group.gathered_weight_planes()):
-                    planes[group.dtype, group.requires_grad, index].append(plane)
 
+@contextmanager
+def share_weight_buffer(modules: Sequence[FsdpModule]) -> Iterator[None]:
+    """Keep gather addresses fixed across training steps for sequential FSDP units.
+
+    Enter and exit with the units resharded. Use separate scopes for units that
+    need to overlap, e.g. alternating layers for one-step prefetch.
+    """
+    slot = _WeightSlot()
+    planes: dict[tuple[torch.dtype, bool, int], list[DBuffer]] = defaultdict(list)
+    for module in modules:
+        for group in module.parameter_groups:
+            for index, plane in enumerate(group.gathered_weight_planes()):
+                planes[group.dtype, group.requires_grad, index].append(plane)
+
+    with ExitStack() as buffers:
         for views in planes.values():
             largest = max(views, key=lambda plane: plane.local_buffer.numel())
-            shared = torch.zeros_like(largest.local_buffer)
+            with torch.cuda.stream(modules[0].context.allgather_stream):
+                shared = torch.empty_like(largest.local_buffer)
             for plane in views:
                 buffers.callback(setattr, plane, "local_buffer", plane.local_buffer)
                 plane.local_buffer = shared[: plane.local_buffer.numel()]
 
-        for layer in layers:
-            buffers.callback(cls._detach, layer)
-            for group in layer.parameter_groups:
-                group.retain_unsharded_storage = True
-                if group.gathered_weight_planes():
-                    layer._weight_slot = slot
-
-    @staticmethod
-    def _detach(layer: FsdpModule) -> None:
-        # Drop the Parameters' live storage aliases before restoring the original buffers.
-        layer._weight_slot = None
-        for group in layer.parameter_groups:
-            group.retain_unsharded_storage = False
-        layer.reshard()
+        try:
+            for module in modules:
+                for group in module.parameter_groups:
+                    group.retain_unsharded_storage = True
+                    if group.gathered_weight_planes():
+                        module._weight_slot = slot
+            yield
+        finally:
+            # Release Parameter aliases before restoring the original gather buffers.
+            for module in modules:
+                module._weight_slot = None
+                for group in module.parameter_groups:
+                    group.retain_unsharded_storage = False
+                module.reshard()
 
 
 class FsdpModule:
@@ -125,7 +132,7 @@ class FsdpModule:
         self._phase = Phase.RESTING
         self._schedule_policy = schedule_policy
         self._post_accumulate_grad_hooks = []
-        self._weight_slot: UnshardedWeightSlot | None = None
+        self._weight_slot: _WeightSlot | None = None
         owned_parameters = _collect_owned_parameters(self)
         if grad_scale <= 0:
             raise ValueError(f"grad_scale must be positive, got {grad_scale}.")

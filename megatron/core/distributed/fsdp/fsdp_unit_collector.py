@@ -171,6 +171,11 @@ class FsdpUnitCollector:
             if recompute_norms:
                 # Early replay requires parameterized norms to have their own hooks.
                 for norm in (inner_layer.input_layernorm, inner_layer.pre_mlp_layernorm):
+                    if (
+                        norm is inner_layer.input_layernorm
+                        and config.mhc_recompute_attn_cuda_graph_split
+                    ):
+                        continue  # The attention unit owns and replays this norm locally.
                     if next(norm.parameters(), None) is not None:
                         self._units.append(norm)
             self._collect_routed_experts(inner_layer)
