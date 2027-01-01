@@ -13,6 +13,10 @@ from torch.nn import functional as F
 
 from megatron.core import dist_checkpointing
 from megatron.core.dist_checkpointing.mapping import ShardedTensor
+from megatron.core.distributed import DistributedDataParallelConfig
+from megatron.core.distributed.finalize_model_grads import (
+    _allreduce_non_tensor_model_parallel_grads,
+)
 from megatron.core.extensions.transformer_engine import TEColumnParallelGroupedLinear, TELinear
 from megatron.core.inference.utils import InferenceMode
 from megatron.core.models.gpt.gpt_layer_specs import get_gpt_layer_with_transformer_engine_spec
@@ -21,12 +25,14 @@ from megatron.core.muon_h_initialization import initialize_muon_h_parameters
 from megatron.core.optimizer import HAVE_EMERGING_OPTIMIZERS, get_megatron_optimizer
 from megatron.core.optimizer.distrib_optimizer import DistributedOptimizer
 from megatron.core.optimizer.optimizer_config import is_muon_parameter
+from megatron.core.post_training.modelopt.layers import Linear as ModelOptLinear
 from megatron.core.process_groups_config import ProcessGroupCollection
 from megatron.core.tensor_parallel import ColumnParallelLinear, RowParallelLinear
 from megatron.core.tensor_parallel.random import model_parallel_cuda_manual_seed
 from megatron.core.transformer.attention_layer_config import AttentionLayerConfig
 from megatron.core.transformer.module import Float16Module
 from megatron.core.transformer.moe.moe_layer_config import MoELayerConfig
+from megatron.core.transformer.peft.adapters import LinearAdapter
 from megatron.core.transformer.peft.lora import LoRALinearSplitQKV
 from megatron.core.transformer.peft.utils import finalize_model_grads_with_expert_adapter_sync
 from megatron.core.transformer.transformer_block import TransformerBlock
@@ -707,6 +713,59 @@ def test_row_parallel_adapter_accepts_unsharded_input():
         torch.testing.assert_close(output, x.sum(-1, keepdim=True).expand_as(output) * 0.5)
         output.sum().backward()
         torch.testing.assert_close(x.grad, torch.full_like(x, 4))
+    finally:
+        Utils.destroy_model_parallel()
+
+
+@pytest.mark.parametrize("sequence_parallel", [False, True])
+def test_replicated_linear_adapter_gradients_match_full_sequence(sequence_parallel):
+    """LoRA on a replicated nn.Linear gets the full gradient when TP ranks split the sequence."""
+    if Utils.world_size < 2:
+        pytest.skip("requires at least 2 ranks")
+    Utils.initialize_model_parallel(tensor_model_parallel_size=2)
+    try:
+        model_parallel_cuda_manual_seed(123)
+        groups = ProcessGroupCollection.use_mpu_process_groups()
+        config = TransformerConfig(
+            num_layers=1,
+            hidden_size=8,
+            num_attention_heads=2,
+            tensor_model_parallel_size=2,
+            sequence_parallel=sequence_parallel,
+        )
+        model = nn.Module()
+        model.ddp_config = DistributedDataParallelConfig()
+        model.linear_q_down_proj = ModelOptLinear(
+            8, 6, config=config, init_method=None, bias=False, parallel_mode="duplicated"
+        )
+        apply_lora(
+            model, LoRAConfig(target_modules=["linear_q_down_proj"], dim=4), pg_collection=groups
+        )
+        model.cuda()
+        adapter = model.linear_q_down_proj.adapter
+        assert isinstance(adapter, LinearAdapter)
+
+        # The same weights and data on every rank.
+        generator = torch.Generator().manual_seed(123)
+        with torch.no_grad():
+            for param in model.parameters():
+                param.copy_(torch.randn(param.shape, generator=generator))
+        inputs = torch.randn(4, 2, 8, generator=generator).cuda()
+        output_grad = torch.randn(4, 2, 6, generator=generator).cuda()
+
+        reference = deepcopy(adapter)
+        reference(inputs).backward(output_grad)
+
+        if sequence_parallel:
+            rank = groups.tp.rank()
+            inputs, output_grad = inputs.chunk(2)[rank], output_grad.chunk(2)[rank]
+        output = model.linear_q_down_proj(inputs)
+        output = output[0] if isinstance(output, tuple) else output
+        output.backward(output_grad)
+        _allreduce_non_tensor_model_parallel_grads([model], config, groups.tp)
+
+        for actual, expected in zip(adapter.parameters(), reference.parameters()):
+            torch.testing.assert_close(actual.grad, expected.grad)
     finally:
         Utils.destroy_model_parallel()
 
