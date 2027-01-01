@@ -85,14 +85,14 @@ class MuonExcludedMatrixModel(nn.Module):
 class ExpertModel(nn.Module):
     """Dense and expert matrices (Muon) with biases (Adam); the experts are expert-parallel."""
 
-    def __init__(self):
+    def __init__(self, bias=True):
         super().__init__()
-        self.fc1 = nn.Linear(80, 48)
+        self.fc1 = nn.Linear(80, 48, bias=bias)
         # Named "experts" so the Muon factory tags them for the expert TP group.
-        self.experts = nn.ModuleList([nn.Linear(48, 48) for _ in range(3)])
+        self.experts = nn.ModuleList([nn.Linear(48, 48, bias=bias) for _ in range(3)])
         for param in self.experts.parameters():
             param.allreduce = False
-        self.out = nn.Linear(48, 10)
+        self.out = nn.Linear(48, 10, bias=bias)
 
     def forward(self, x):
         x = F.relu(self.fc1(x))
@@ -159,6 +159,7 @@ def _create(
     use_layer_wise=True,
     overlap_param_gather=False,
     optimizer_overlap_param_gather=None,
+    muon_expert_tp_mode=None,
     embedding_min_norm=None,
     grad_reduce_in_fp32=False,
     bucket_size=None,
@@ -214,6 +215,7 @@ def _create(
             overlap_param_gather=optimizer_overlap_param_gather,
             embedding_min_norm=embedding_min_norm,
             muon_tp_mode="duplicated",
+            muon_expert_tp_mode=muon_expert_tp_mode,
             use_layer_wise_distributed_optimizer=use_layer_wise,
             layer_wise_param_layout=(param_layout if use_layer_wise else 'padded'),
         ),
