@@ -13,6 +13,7 @@ from megatron.core import ModelParallelConfig
 from megatron.core.full_cuda_graph import (
     FullCudaGraphWrapper,
     StaticBufferLoader,
+    clone_tensors_in_struct,
     get_shared_capture_stream,
 )
 from megatron.core.rerun_state_machine import RerunMode, RerunStateMachine
@@ -177,6 +178,50 @@ def test_ddp_grad_accumulators_share_full_cuda_graph_stream():
     ]
     assert not stream_mismatch_warnings
     assert all(param.grad is not None for param in wrapped_model.parameters())
+
+
+@pytest.mark.single_rank
+@pytest.mark.parametrize("container", [lambda value: {"mask": value}, lambda value: [value]])
+@pytest.mark.parametrize("tensor_first", [False, True])
+def test_clone_tensors_in_struct_rejects_optional_tensor_changes(container, tensor_first):
+    """Replay cannot add or remove a tensor input recorded by the captured graph."""
+    value = torch.arange(4, dtype=torch.float32)
+    original = value if tensor_first else None
+    target = container(original)
+    source = container(None if tensor_first else value)
+
+    with pytest.raises(ValueError, match="tensor inputs must keep the same structure"):
+        clone_tensors_in_struct(target, source)
+
+    assert (target["mask"] if isinstance(target, dict) else target[0]) is original
+
+
+@pytest.mark.single_rank
+def test_clone_tensors_in_struct_preserves_static_tensor_storage():
+    """Valid updates retain captured addresses and leave absent optional fields absent."""
+    value = torch.arange(4, dtype=torch.float32)
+    buffer = torch.zeros(4)
+    target = {"nested": [buffer, None]}
+
+    clone_tensors_in_struct(target, {"nested": [value, None]})
+
+    assert target["nested"][0] is buffer
+    assert torch.equal(buffer, value)
+    assert target["nested"][1] is None
+
+
+@pytest.mark.single_rank
+def test_clone_tensors_in_struct_accepts_new_nested_non_tensor_key():
+    """A nested dict may gain a non-tensor key without a lookup of the missing key."""
+    value = torch.arange(4, dtype=torch.float32)
+    buffer = torch.zeros(4)
+    target = {"nested": {"tokens": buffer}}
+
+    clone_tensors_in_struct(target, {"nested": {"tokens": value, "max_seqlen": 4}})
+
+    assert target["nested"]["tokens"] is buffer
+    assert torch.equal(buffer, value)
+    assert target["nested"]["max_seqlen"] == 4
 
 
 @pytest.mark.single_rank
