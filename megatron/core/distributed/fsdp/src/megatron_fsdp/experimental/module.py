@@ -17,7 +17,8 @@
 # Postpone annotations so FsdpModule can refer to itself in method signatures.
 from __future__ import annotations
 
-from collections.abc import Callable, Iterator
+from collections import defaultdict
+from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager
 from functools import cached_property
 from typing import cast
@@ -43,41 +44,6 @@ from .parameter_group import (
 from .phase import Phase
 from .placement import BlockAtomic, RowAtomic, ShardLayout
 from .schedule_policy import SchedulePolicy
-
-
-class SharedWeightBuffer:
-    """Static gather storage shared by sequential units in one FSDP context."""
-
-    def __init__(self) -> None:
-        self.owner: FsdpModule | None = None
-        self._planes: dict[tuple[torch.dtype, bool, int], torch.Tensor] = {}
-
-    def bind(self, module: FsdpModule) -> None:
-        """Size each plane during construction, before any unit can run."""
-        with torch.cuda.stream(module.context.allgather_stream):
-            for group in module.parameter_groups:
-                group.retain_unsharded_storage = True
-                for index, plane in enumerate(group.gathered_weight_planes()):
-                    key = (group.dtype, group.requires_grad, index)
-                    size = plane.local_buffer.numel()
-                    if key not in self._planes:
-                        self._planes[key] = torch.empty_like(plane.local_buffer)
-                    shared = self._planes[key]
-                    # Existing slices follow the same Storage as larger units join.
-                    if size > shared.numel():
-                        shared.resize_(size)
-                    plane.local_buffer = shared[:size]
-                    module._shared_weight_buffer = self
-
-    def available(self, module: FsdpModule) -> bool:
-        """Whether this module can gather without overwriting another unit's weights."""
-        return self.owner is None or self.owner is module
-
-    def acquire(self, module: FsdpModule) -> None:
-        """Claim the buffer for a required gather."""
-        if not self.available(module):
-            raise RuntimeError(f"Shared gather buffer is busy while unsharding {module.name}.")
-        self.owner = module
 
 
 class FsdpModule:
@@ -120,7 +86,6 @@ class FsdpModule:
         self._phase = Phase.RESTING
         self._schedule_policy = schedule_policy
         self._post_accumulate_grad_hooks = []
-        self._shared_weight_buffer: SharedWeightBuffer | None = None
         owned_parameters = _collect_owned_parameters(self)
         if grad_scale <= 0:
             raise ValueError(f"grad_scale must be positive, got {grad_scale}.")
@@ -363,9 +328,6 @@ class FsdpModule:
                 raise ValueError(
                     f"Unsharding requires a FORWARD, BACKWARD, or None phase, got {phase!r}."
                 )
-            buffer = self._shared_weight_buffer
-            if buffer is not None:
-                buffer.acquire(self)
             # Recomputation that does not re-enter this module's pre_forward reads MXFP8 rowwise
             # planes in backward, so gather them together with columnwise ones. Other dtype
             # weights serve both phases already.
@@ -385,23 +347,31 @@ class FsdpModule:
     def _prefetch_parameter_groups(self, order: ExecutionOrder, prefetch_size: int | None) -> None:
         """Prefetch weights for future hooks in this pass."""
 
-        if prefetch_size == 0:
+        def weight_successors() -> Iterator[tuple[FsdpModule, Phase]]:
+            for event in order.remaining():
+                phase = _weight_prefetch_phase(event.kind)
+                if phase is not None:
+                    yield cast(FsdpModule, event.module), phase
+
+        successors = weight_successors()
+        if prefetch_size is None:
+            # An unspecified budget prefetches just one successor.
+            successor = next(successors, None)
+            if successor is not None:
+                module, phase = successor
+                module.unshard(phase, wait=False)
             return
-        for event in order.remaining():
-            phase = _weight_prefetch_phase(event.kind)
-            if phase is None:
-                continue
-            module = cast(FsdpModule, event.module)
-            buffer = module._shared_weight_buffer
-            if buffer is not None and not buffer.available(module):
-                break
+
+        while prefetch_size > 0:
+            successor = next(successors, None)
+            if successor is None:
+                return
+            module, phase = successor
+            # If we're below the target, gather the entire next module.
+            # That gather can put us over the target. Keep this behavior from
+            # MFSDP v1 for now to avoid changing which gathers are issued.
             module.unshard(phase, wait=False)
-            if prefetch_size is None:
-                break  # An unspecified budget prefetches just one successor.
-            # Gather whole modules even if the last one exceeds the budget.
             prefetch_size -= module.num_parameter_elements
-            if prefetch_size <= 0:
-                break
 
     def _preallocate_partial_gradients(self) -> None:
         """Prepare the destination for fused weight gradients before backward."""
@@ -470,10 +440,6 @@ class FsdpModule:
         with torch.cuda.stream(allgather_stream):
             for group in groups_to_release:
                 group.release_unsharded_storage(rowwise_only=rowwise_only)
-        # The stream wait above orders the next occupant's gather after this compute.
-        buffer = self._shared_weight_buffer
-        if not rowwise_only and buffer is not None and buffer.owner is self:
-            buffer.owner = None
 
     def pre_backward(self) -> None:
         """Prepare full parameters and prefetch the next FsdpModule in backward order."""
@@ -655,6 +621,54 @@ class FsdpModule:
             yield
         finally:
             torch.cuda.nvtx.range_pop()
+
+
+def bind_static_weight_buffers(modules: Sequence[FsdpModule]) -> None:
+    """Give sequential, resharded units fixed gather addresses before their first capture."""
+    if not modules or all(g.static_peers is not None for m in modules for g in m.parameter_groups):
+        return
+
+    # The scheduler gathers whole successors until it reaches the element budget.
+    # Only intervening weights count: the last gather can overshoot the budget.
+    budget = max(
+        1 if size is None else size
+        for m in modules
+        for size in (
+            m._schedule_policy.forward_prefetch_size,
+            m._schedule_policy.backward_prefetch_size,
+        )
+    )
+    conflicts: dict[FsdpModule, set[FsdpModule]] = {m: set() for m in modules}
+    trace = [
+        cast(FsdpModule, event.module)
+        for event in modules[0].context.execution_order
+        if event.module in conflicts and _weight_prefetch_phase(event.kind) is not None
+    ]
+    # Include the declared order even before warmup, and any recompute or backward
+    # transitions in the recorded order. Omitting other units only widens the window.
+    for order in (modules, trace):
+        for i, module in enumerate(order):
+            remaining = budget
+            for j in range(i + 1, len(order)):
+                if remaining <= 0:
+                    break
+                other = order[j]
+                conflicts[module].add(other)
+                conflicts[other].add(module)
+                remaining -= other.num_parameter_elements
+
+    slots: dict[FsdpModule, int] = {}
+    pools: dict[tuple[int, torch.dtype, bool], list[FsdpParameterGroup]] = defaultdict(list)
+    for module in modules:
+        busy = {slots[m] for m in conflicts[module] if m in slots}
+        slot = next(i for i in range(len(busy) + 1) if i not in busy)
+        slots[module] = slot
+        for group in module.parameter_groups:
+            pools[slot, group.dtype, group.requires_grad].append(group)
+
+    with torch.cuda.stream(modules[0].context.allgather_stream):
+        for groups in pools.values():
+            FsdpParameterGroup.bind_static_storage(groups)
 
 
 def _weight_prefetch_phase(kind: ExecutionEvent.Kind) -> Phase | None:

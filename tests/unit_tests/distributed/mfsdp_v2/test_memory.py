@@ -22,7 +22,8 @@ from megatron.core.distributed.fsdp.src.megatron_fsdp.experimental import (
     GradientFinalizationMode,
     Placements,
     RuntimePolicy,
-    SharedWeightBuffer,
+    SchedulePolicy,
+    bind_static_weight_buffers,
     fully_shard,
     fully_shard_context,
     fully_shard_optimizer,
@@ -81,30 +82,31 @@ def _mb(num_bytes: int) -> str:
     return f"{num_bytes / 1024**2:.2f} MB"
 
 
+@pytest.mark.parametrize("budget, live", [(0, 1), (None, 2), (65, 3)])
 @torch.no_grad()
-def test_shared_gather_address(distributed_setup):
-    """Resharding keeps one address, but every gather must refresh its contents."""
+def test_shared_gather_address(distributed_setup, budget, live):
+    """Keep the current layer and all prefetched weights distinct, then reuse storage."""
     if distributed_setup.world_size < 2:
         pytest.skip("Gathering requires at least two ranks.")
     device = distributed_setup.device
     mesh = init_device_mesh(device.type, (distributed_setup.world_size,))
     x = torch.eye(8, device=device, dtype=torch.bfloat16)
-    a, b = [nn.Linear(8, n, bias=False, device=device, dtype=x.dtype) for n in (8, 16)]
-    first, second = nn.init.ones_(a.weight), nn.init.zeros_(b.weight)
-    buffer = SharedWeightBuffer()
+    layers = [nn.Linear(8, 8, bias=False, device=device, dtype=x.dtype) for _ in range(4)]
+    weights = [nn.init.constant_(layer.weight, i) for i, layer in enumerate(layers)]
+    policy = SchedulePolicy(forward_prefetch_size=budget, backward_prefetch_size=budget)
     with fully_shard_context(FsdpContext(device=device)):
-        fully_shard(a, mesh, _default_placements(), weight_buffer=buffer)
-        fully_shard(b, mesh, _default_placements(), weight_buffer=buffer)
+        for layer in layers:
+            fully_shard(layer, mesh, _default_placements(), schedule_policy=policy)
 
-    torch.testing.assert_close(a(x), torch.ones_like(x))
-    address = first.data_ptr()
-    b.unshard(wait=False)
-    with pytest.raises(RuntimeError, match="gather buffer is busy"):
-        a.unshard(wait=False)
-    torch.testing.assert_close(b(x), x.new_zeros((8, 16)))
-    assert second.data_ptr() == address != 0
-    torch.testing.assert_close(a(x), torch.ones_like(x))
-    assert first.data_ptr() == address
+    bind_static_weight_buffers(layers)
+    for i, layer in enumerate(layers):
+        torch.testing.assert_close(layer(x), torch.full_like(x, i))
+    addresses = [weight.data_ptr() for weight in weights]
+    assert len(set(addresses[:live])) == live
+    assert addresses[live] == addresses[0] != 0
+    bind_static_weight_buffers(layers)
+    torch.testing.assert_close(layers[0](x), torch.zeros_like(x))
+    assert weights[0].data_ptr() == addresses[0]
 
 
 def test_shared_layer_releases_storage(distributed_setup):
