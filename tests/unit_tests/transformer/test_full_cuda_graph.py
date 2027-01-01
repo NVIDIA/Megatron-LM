@@ -585,6 +585,15 @@ def test_full_cuda_graph_replay_with_batched_input_staging(mocker, device):
             consumed_event = StaticBufferLoader.consumed_event['training']
             assert (consumed_event is not None) == (step >= warmup_steps)
         assert wrapper.cuda_graph['training'] is not None
+        with pytest.raises(ValueError, match="microbatches"):
+            wrapper(
+                model=[torch.nn.Identity()],
+                data_iterator=[iterator],
+                num_microbatches=num_microbatches - 1,
+                seq_length=16,
+                forward_only=False,
+            )
+        assert iterator.count == num_steps * num_microbatches
     finally:
         wrapper.reset_cuda_graph()
         Utils.destroy_model_parallel()

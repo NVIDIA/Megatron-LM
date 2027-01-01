@@ -799,11 +799,19 @@ class FullCudaGraphWrapper:
         num_microbatches = kwargs['num_microbatches']
 
         training = not kwargs['forward_only']
+        training_str = 'training' if training else 'validation'
+        graph = FullCudaGraphWrapper.cuda_graph[training_str]
+        # Even with fixed token capacity, a new pack can change the number of
+        # microbatches. Replaying the previous schedule would read stale inputs.
+        if graph is not None and graph.num_microbatches != num_microbatches:
+            raise ValueError(
+                f"Captured {graph.num_microbatches} microbatches but received {num_microbatches}. "
+                "Reset the full-iteration graph before changing the schedule."
+            )
         data_iterator = kwargs['data_iterator']
         data_list = self.data_read(data_iterator, model, training, num_microbatches)
         kwargs['data_iterator'] = data_list
 
-        training_str = 'training' if training else 'validation'
         curr_iteration = self.curr_iter(training_str)
         if curr_iteration == self.cuda_graph_warmup_steps:
             logger.info(f'Capture CUDA graph for {training_str}!!!')
@@ -844,6 +852,7 @@ class FullCudaGraphWrapper:
                 )
             torch.cuda.synchronize()
             torch.distributed.barrier()
+            FullCudaGraphWrapper.cuda_graph[training_str].num_microbatches = num_microbatches
             logger.info(f'CUDA graph capture done for {training_str}!!!')
         if FullCudaGraphWrapper.cuda_graph[training_str] is None:
             # Keep autograd nodes retained during warmup on the eventual capture stream.

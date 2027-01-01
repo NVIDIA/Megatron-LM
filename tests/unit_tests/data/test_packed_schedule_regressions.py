@@ -697,3 +697,48 @@ def test_real_seqlen_stats_cover_every_dp_rank(monkeypatch):
     assert real_tokens == sum(lengths)
     assert real_token_squares == sum(length * length for length in lengths)
     assert len(reduced_groups) == 1 and reduced_groups[0] is dp_group
+
+
+@pytest.mark.parametrize("cp_size", [1, 2])
+def test_full_iteration_packed_inputs_are_partitioned_once(
+    cpu_batch_communication, monkeypatch, cp_size
+):
+    """Staging must preserve the logical boundaries while changing the live tokens."""
+    pg = ProcessGroupCollection(
+        tp=_group(1), pp=_group(1), cp=_group(cp_size), dp=_group(1), dp_cp=_group(cp_size)
+    )
+    config = SimpleNamespace(
+        cuda_graph_impl="full_iteration",
+        sequence_packing_scheduler="dp_balanced",
+        pad_packed_seq_alignment="max",
+        max_seqlen_per_dp_cp_rank=16,
+        cuda_graph_thd_max_packed_sequences=4,
+        dynamic_context_parallel=False,
+        global_cp_layout="contiguous",
+        sequence_parallel=False,
+        virtual_pipeline_model_parallel_size=None,
+        pipeline_model_parallel_layout=None,
+        mtp_num_layers=None,
+    )
+
+    def schedule(*args):
+        first, second = _batch([8, 4]), _batch([4, 8])
+        second["tokens"].add_(100)
+        return iter([first, second]), 2, 24, 160
+
+    monkeypatch.setattr(DpBalancedScheduler, "run", schedule)
+    iterator, count, tokens, squares = data_schedule.wrap_data_iterator(None, config, 2, pg)
+    assert (count, tokens, squares) == (2, 24, 160)
+    for start, boundary in [(0, 8), (100, 4)]:
+        result = data_schedule.get_batch_on_this_rank_for_sequence_packing(
+            iterator, pg_collection=pg, config=config, return_context_parallel_batch=True
+        )
+        batch = result.get_batch()
+        params = result.get_packed_seq_params()
+        assert batch["tokens"].shape == (1, 16)
+        assert batch["tokens"][0, 0].item() == start
+        assert batch["padding_mask"].sum().item() == 4
+        assert params.cu_seqlens_q.tolist() == [0, boundary, 12, 12, 12]
+        assert params.cu_seqlens_q_padded.tolist() == [0, boundary, 12, 16 * cp_size, 16 * cp_size]
+        assert params.max_seqlen_q == params.total_tokens == 16 * cp_size
+        assert params.seq_idx.numel() == 16 * cp_size
