@@ -389,7 +389,9 @@ if _TRITON_AVAILABLE:
         """out[s, c] = sum_i x[s, i, c] * h[s, i]."""
         pid_s = tl.program_id(0)
         pid_c = tl.program_id(1)
-        offs_s = pid_s * BLOCK_S + tl.arange(0, BLOCK_S)
+        # int64 tokens, so the offsets below are int64 products: x's token stride n * C passes
+        # 2**31 elements from 74900 tokens at n 4, C 7168.
+        offs_s = pid_s.to(tl.int64) * BLOCK_S + tl.arange(0, BLOCK_S)
         offs_c = pid_c * BLOCK_C + tl.arange(0, BLOCK_C)
         mask_s = offs_s < sb
         mask_c = offs_c < C
@@ -463,7 +465,9 @@ if _TRITON_AVAILABLE:
         """out = hr.T @ orig + hp * (x + bias)."""
         pid_s = tl.program_id(0)
         pid_c = tl.program_id(1)
-        offs_s = pid_s * BLOCK_S + tl.arange(0, BLOCK_S)
+        # int64 tokens, so the offsets below are int64 products: the residual's and out's token
+        # stride n * C passes 2**31 elements from 74900 tokens at n 4, C 7168.
+        offs_s = pid_s.to(tl.int64) * BLOCK_S + tl.arange(0, BLOCK_S)
         offs_c = pid_c * BLOCK_C + tl.arange(0, BLOCK_C)
         mask_s = offs_s < sb
         mask_c = offs_c < C
