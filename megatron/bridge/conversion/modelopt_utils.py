@@ -29,6 +29,7 @@ import torch
 
 from megatron.bridge.conversion import model_bridge as model_bridge_utils
 from megatron.bridge.conversion._modelopt_kv import _attach_kv_hooks, _KVExportHook, _local_kv_hooks
+from megatron.bridge.conversion.glu import deinterleave_glu_tensor, get_glu_interleave_size
 from megatron.bridge.conversion.model_bridge import HFWeightTuple, WeightConversionTask
 from megatron.bridge.conversion.param_mapping import (
     AutoMapping,
@@ -76,6 +77,8 @@ class _SourceState:
     gdn_layout: tuple[int, int, int, int] | None = None
     mamba_layout: tuple[int, int, int, int, int] | None = None
     traced_rows: tuple[tuple[str, tuple[int, ...]], ...] | None = None
+    # Gate/up block size of interleaved FC1 rows; their per-row state follows the same order.
+    glu_interleave_size: int | None = None
 
 
 # Recipes keep GatedDeltaNet's beta / alpha gates in BF16, but Megatron fuses them into the
@@ -310,6 +313,13 @@ def _mamba_row_indices(shards: list[_SourceState], tp_size: int) -> torch.Tensor
     return torch.cat([component.reshape(-1) for component in torch.split(rows, local_sizes, dim=1)])
 
 
+def _glu_interleave_size(task: WeightConversionTask) -> int | None:
+    if not isinstance(task.mapping, GatedMLPMapping):
+        return None
+    config = getattr(task.megatron_module, "config", None)
+    return get_glu_interleave_size(config, task.global_param_name, task.megatron_module)
+
+
 def _validate_quantized_task(task: WeightConversionTask) -> None:
     if isinstance(task.mapping, AutoMapping) and task.mapping.permute_dims is not None:
         raise NotImplementedError("ModelOpt export does not support dimension-permuting mappings")
@@ -337,6 +347,7 @@ def _capture_source_state(task: WeightConversionTask) -> _SourceState | None:
         task.param_weight.dtype,
         _gdn_layout(task.mapping, task.megatron_module),
         _mamba_layout(task.mapping, task.megatron_module),
+        glu_interleave_size=_glu_interleave_size(task),
     )
 
 
@@ -376,6 +387,7 @@ def _capture_source_spec(task: WeightConversionTask) -> _SourceState | None:
         task.param_weight.dtype,
         _gdn_layout(task.mapping, task.megatron_module) if spec is not None else None,
         _mamba_layout(task.mapping, task.megatron_module) if spec is not None else None,
+        glu_interleave_size=_glu_interleave_size(task) if spec is not None else None,
     )
 
 
@@ -565,8 +577,12 @@ def _transform_source_state(
             if fused_size % 2:
                 raise ValueError(f"Expected an even gated dimension for {task.global_param_name}")
             midpoint = fused_size // 2
-            gate_states.append(_select_state(state, 0, torch.arange(midpoint)))
-            up_states.append(_select_state(state, 0, torch.arange(midpoint, fused_size)))
+            # Rows of each shard in [gate; up] order, as the gated mapping exports its weight.
+            rows = torch.arange(fused_size)
+            if shard.glu_interleave_size is not None:
+                rows = deinterleave_glu_tensor(rows, shard.glu_interleave_size)
+            gate_states.append(_select_state(state, 0, rows[:midpoint]))
+            up_states.append(_select_state(state, 0, rows[midpoint:]))
         transformed = {
             names["gate"]: _merge_states(gate_states, 0),
             names["up"]: _merge_states(up_states, 0),

@@ -34,6 +34,7 @@ from typing import (
 
 import torch
 
+from megatron.bridge.conversion.glu import get_glu_interleave_size
 from megatron.bridge.conversion.gtp import _gather_gtp_weight, _is_gtp_param
 from megatron.core.fp8_utils import (  # noqa: F401
     get_grouped_quantized_members,
@@ -41,7 +42,7 @@ from megatron.core.fp8_utils import (  # noqa: F401
     is_mxfp8tensor,
 )
 from megatron.core.transformer.module import MegatronModule
-from megatron.core.utils import unwrap_model
+from megatron.core.utils import get_pg_size, unwrap_model
 
 if TYPE_CHECKING:
     from megatron.bridge.conversion.model_bridge import HFWeightTuple, WeightConversionTask
@@ -351,6 +352,70 @@ def _validate_local_native_mxfp8_params_against_specs(
             f"{global_param_name}: native MXFP8 mapping result changed after structural preflight"
         )
     return validated
+
+
+def _quantized_export_keeps_hf_layout(mapping: "MegatronParamMapping") -> bool:
+    """Whether the mapping's quantized export writes the same HF rows as its plain export.
+
+    A subclass that changes the HF layout in ``megatron_to_hf`` but inherits the quantized export
+    (Inkling2 alternates single gate and up rows) would quantize [gate; up] rows instead.
+    """
+
+    def owner(name: str) -> type:
+        return next(cls for cls in type(mapping).__mro__ if name in vars(cls))
+
+    return issubclass(owner("megatron_to_hf_quant"), owner("megatron_to_hf"))
+
+
+def _validate_interleaved_glu_quantized_export(
+    tasks: Iterable[Optional["WeightConversionTask"]],
+    model_config: object,
+    quantization_checker: Callable[[str], bool],
+) -> None:
+    """Reject interleaved GLU parameters that the quantized stream cannot reorder.
+
+    Only the gated mappings restore [gate; up] rows before quantizing, and the quantized stream
+    does not gather Megatron FSDP tensors first. Only the owning PP stage can tell whether a
+    parameter is interleaved, so every stage agrees on the result before any stage raises.
+    """
+    from megatron.bridge.conversion.param_mapping import FusedGatedExpertMapping, GatedMLPMapping
+
+    problem, pp_group = None, None
+    for task in tasks:
+        if task is None:
+            continue
+        pp_group = pp_group if pp_group is not None else task.mapping.pp_group
+        module = task.megatron_module
+        if problem is not None or module is None:
+            continue
+        config = getattr(module, "config", None) or model_config
+        if get_glu_interleave_size(config, task.global_param_name, module) is None:
+            continue
+        mapping = task.mapping
+        supported = _quantized_export_keeps_hf_layout(mapping) and (
+            isinstance(mapping, GatedMLPMapping)
+            or (
+                isinstance(mapping, FusedGatedExpertMapping)
+                and mapping.permute_dims is None
+                and not mapping.transpose_on_export
+            )
+        )
+        if quantization_checker(task.global_param_name) and not supported:
+            problem = (
+                f"{task.global_param_name}: quantized HF export of interleaved GLU rows is not "
+                f"implemented by {type(mapping).__name__}; export unquantized weights instead"
+            )
+        elif _uses_dtensor_or_fsdp(task.param_weight, module):
+            problem = (
+                f"{task.global_param_name}: quantized HF export of interleaved GLU rows does not "
+                "support Megatron FSDP; export unquantized weights and quantize them afterwards"
+            )
+    if pp_group is not None and (pp_size := get_pg_size(pp_group)) > 1:
+        problems = [None] * pp_size
+        torch.distributed.all_gather_object(problems, problem, group=pp_group)
+        problem = next((found for found in problems if found is not None), None)
+    if problem is not None:
+        raise NotImplementedError(problem)
 
 
 class MegatronQuantizationBridge:
@@ -777,6 +842,9 @@ class MegatronQuantizationBridge:
         megatron_to_hf_tasks = conversion_tasks
         unwrapped_model = unwrap_model(megatron_model)[0]
         model_config = unwrapped_model.config
+        _validate_interleaved_glu_quantized_export(
+            megatron_to_hf_tasks, model_config, quantization_checker
+        )
         embeddings_are_tied = self._share_embeddings_and_output_weights(unwrapped_model)
 
         hf_state_dict: Mapping[str, torch.Tensor] = (

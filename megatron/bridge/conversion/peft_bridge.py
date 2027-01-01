@@ -31,11 +31,17 @@ from typing import TYPE_CHECKING, Dict, Iterable, List, Optional, Tuple, TypeVar
 
 import torch
 
+from megatron.bridge.conversion.glu import (
+    classify_glu_fc1,
+    deinterleave_glu_tensor,
+    get_glu_interleave_size,
+)
 from megatron.bridge.conversion.gtp import _gather_gtp_weight
 from megatron.bridge.conversion.param_mapping import (
     ColumnParallelMapping,
     ConcatenatedQKVMapping,
     MambaInProjMapping,
+    MegatronParamMapping,
     ReplicatedMapping,
     RowParallelMapping,
     _split_gdn_grouped_to_separate,
@@ -120,6 +126,8 @@ class AdapterWeightConversionTask:
     linear_in_task: "WeightConversionTask"
     linear_out_task: "WeightConversionTask"
     requires_expert_splits: bool = False
+    # Interleave block size of the base FC1 rows that LoRA B shares, or None for [gate; up].
+    glu_interleave_size: Optional[int] = None
 
 
 @dataclass(frozen=True)
@@ -813,6 +821,16 @@ class MegatronPeftBridge:
                 param_weight=linear_out_weight,
             )
 
+            # LoRA B produces the base FC1's rows, so it shares their interleaved order. The
+            # config decides expert layouts on every PP stage; canonical adapters cover one
+            # projection each, and only FC1 adapters need the config.
+            base_param_name = f"{global_base_prefix}.weight"
+            glu_interleave_size = (
+                get_glu_interleave_size(unwrap_model(megatron_model)[0].config, base_param_name)
+                if adapter_key is None and classify_glu_fc1(base_param_name) is not None
+                else None
+            )
+
             tasks_by_base[global_base_prefix].append(
                 AdapterWeightConversionTask(
                     global_base_prefix=global_base_prefix,
@@ -822,6 +840,7 @@ class MegatronPeftBridge:
                     requires_expert_splits=requires_expert_splits,
                     linear_in_task=linear_in_task,
                     linear_out_task=linear_out_task,
+                    glu_interleave_size=glu_interleave_size,
                 )
             )
 
@@ -859,6 +878,13 @@ class MegatronPeftBridge:
                 )
                 linear_out_tensor = next(iter(linear_out_dict.values()))
 
+            if adapter_task.glu_interleave_size is not None:
+                linear_out_tensor = self._lora_b_to_gate_up_rows(
+                    linear_out_tensor,
+                    adapter_task.glu_interleave_size,
+                    adapter_task.linear_out_task.mapping,
+                )
+
             materialized.append(
                 AdapterWeight(
                     global_base_prefix=adapter_task.global_base_prefix,
@@ -879,6 +905,19 @@ class MegatronPeftBridge:
             )
 
         return materialized
+
+    @staticmethod
+    def _lora_b_to_gate_up_rows(
+        linear_out: torch.Tensor, interleave_size: int, mapping: "MegatronParamMapping"
+    ) -> torch.Tensor:
+        """Give each gathered TP shard of LoRA B [gate; up] rows, as the base FC1 export does."""
+        row_dim = linear_out.ndim - 2
+        tp_size = mapping.tp_size if isinstance(mapping, ColumnParallelMapping) else 1
+        shards = torch.chunk(linear_out, tp_size, dim=row_dim)
+        return torch.cat(
+            [deinterleave_glu_tensor(shard, interleave_size, row_dim=row_dim) for shard in shards],
+            dim=row_dim,
+        )
 
     def _materialize_grouped_expert_adapter_tensor(
         self, task: "WeightConversionTask", *, tp_axis: int
