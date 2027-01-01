@@ -816,7 +816,7 @@ class CoordinatorMixin:
                         _SUBMIT_REQUEST_FRAMES,
                     )
                     continue
-                request_id, sampling_params, media_meta = data[1:]
+                request_id, serialized_params, media_meta = data[1:]
                 # The prompt, the media, and the offload params each ride in
                 # their own frame; the engine is their first consumer, so this
                 # is where they finally get decoded. The coordinator forwarded
@@ -826,16 +826,17 @@ class CoordinatorMixin:
                 nvtx_range_push(nvtx_range)
                 try:
                     prompt = msgpack.unpackb(message[1], raw=False)
+                    sampling_params = None
                     try:
+                        sampling_params = SamplingParams.deserialize(serialized_params)
                         media_hash_keychain = normalize_media_cache_keychain(
                             media_meta.get("media_hash_keychain")
                             if isinstance(media_meta, dict)
                             else None
                         )
-                    except ValueError as error:
-                        self._fail_submission(
-                            request_id, SamplingParams.deserialize(sampling_params), error
-                        )
+                    except (AssertionError, TypeError, ValueError) as error:
+                        # A rejected submission must not interrupt the rest of the broadcast batch.
+                        self._fail_submission(request_id, sampling_params, error)
                         continue
                     media_modality = (
                         media_meta.get("modality") if isinstance(media_meta, dict) else None
@@ -849,7 +850,6 @@ class CoordinatorMixin:
                     else:
                         multi_modal_data = None
                     offload_params = msgpack.unpackb(message[3], raw=False)
-                    sampling_params = SamplingParams.deserialize(sampling_params)
                 finally:
                     nvtx_range_pop(nvtx_range)
                 if self._is_disaggregated_role("decode"):
