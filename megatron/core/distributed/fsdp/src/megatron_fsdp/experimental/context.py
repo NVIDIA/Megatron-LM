@@ -238,19 +238,25 @@ class FsdpContext:
         finally:
             self._gradient_finalization_mode = previous_mode
 
-    def validate_grad_sync(self) -> None:
-        """Require a caller-owned wait or a pending autograd completion callback."""
+    def require_pending_grad_sync(self) -> None:
+        """Raise if a gradient reduction launched now would never be waited on.
+
+        REDUCE_OUTER_AND_WAIT promises to wait for reductions with the autograd completion
+        callback that a root's backward hook queues. A reduction launched when no such
+        callback is pending, because no root's backward hook ran or the callback already
+        fired, would never be waited on. Other modes leave the wait to the caller's
+        finish_grad_sync().
+        """
         if (
-            self._gradient_finalization_mode is not GradientFinalizationMode.REDUCE_OUTER_AND_WAIT
-            or self._post_autograd_hook_registered
+            self._gradient_finalization_mode is GradientFinalizationMode.REDUCE_OUTER_AND_WAIT
+            and not self._post_autograd_hook_registered
         ):
-            return
-        raise RuntimeError(
-            "Gradient reduction has no pending autograd completion callback. "
-            "Use context.finalize_gradients(mode=GradientFinalizationMode.REDUCE_OUTER) "
-            "and call context.finish_grad_sync() after all backward work, including "
-            "delayed weight-gradient computation, before consuming gradients."
-        )
+            raise RuntimeError(
+                "Gradient reduction has no pending autograd completion callback. "
+                "Use context.finalize_gradients(mode=GradientFinalizationMode.REDUCE_OUTER) "
+                "and call context.finish_grad_sync() after all backward work, including "
+                "delayed weight-gradient computation, before consuming gradients."
+            )
 
     def finish_grad_sync(self) -> None:
         """Reshard remaining weights and wait on submitted gradient reductions.

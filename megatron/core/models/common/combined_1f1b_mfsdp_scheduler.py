@@ -40,7 +40,7 @@ def _module_post_forward_hook(module: FsdpModule, _args, _output) -> None:
 def complete_fsdp_unit_backward(module: FsdpModule) -> None:
     """Reshard the unit and submit gradient reductions after its last backward use."""
     module.reshard()
-    module.post_accumulate_grad()
+    module.reduce_gradients()
 
 
 def reshard_fsdp_modules(module: nn.Module) -> None:
