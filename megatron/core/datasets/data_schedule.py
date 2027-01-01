@@ -6,7 +6,7 @@ from typing import Any, Callable, Dict, Optional, Sequence, Type
 
 import torch
 
-from megatron.core.context_parallel import get_batches_on_this_cp_rank
+from megatron.core.context_parallel import ContextParallelBatch, get_batches_on_this_cp_rank
 from megatron.core.context_parallel.groups import get_valid_dynamic_context_parallel_group_sizes
 from megatron.core.context_parallel.module import get_cp_boundary_layout
 from megatron.core.datasets.data_schedule_utils import (
@@ -25,6 +25,7 @@ from megatron.core.datasets.data_schedule_utils import (
 )
 from megatron.core.packed_seq_params import PackedSeqParams
 from megatron.core.process_groups_config import ProcessGroupCollection
+from megatron.core.rerun_state_machine import RerunDataIterator
 from megatron.core.transformer.multi_token_prediction import (
     mtp_on_this_rank as mtp_on_this_pipeline_rank,
 )
@@ -577,6 +578,52 @@ def wrap_data_iterator(
         data_iterator, num_microbatches, dp_group, tp_group, pp_group, dp_cp_group, dev, config
     )
 
+    # Prepare dynamic padding and CP metadata before the graph's static input copy.
+    if (
+        getattr(config, "cuda_graph_impl", None) == "full_iteration"
+        and scheduler_type == PackingSchedulerEnum.DP_BALANCED
+        and getattr(config, "cuda_graph_thd_max_packed_sequences", None) is not None
+    ):
+        if (
+            tp_group.size() != 1
+            or config.dynamic_context_parallel
+            or config.pad_packed_seq_alignment != "max"
+            or get_cp_boundary_layout(config) != "contiguous"
+        ):
+            raise ValueError("Packed full iteration requires TP1 and fixed contiguous THD inputs.")
+
+        def stage(iterator, vp_stage: int | None) -> RerunDataIterator:
+            vpp_size = config.virtual_pipeline_model_parallel_size
+            mtp = mtp_on_this_pipeline_rank(
+                layout=config.pipeline_model_parallel_layout,
+                mtp_num_layers=config.mtp_num_layers,
+                ignore_virtual=False,
+                vp_stage=vp_stage,
+                pp_group=pp_group,
+                vp_size=vpp_size or 1,
+            )
+            batches = []
+            for _ in range(num_micro_batches):
+                prepared = get_batch_on_this_rank_for_sequence_packing(
+                    iterator,
+                    vpp_size=vpp_size,
+                    mtp_on_this_rank=mtp,
+                    vp_stage=vp_stage,
+                    pg_collection=pg_collection,
+                    config=config,
+                    return_context_parallel_batch=True,
+                    required_cp_layouts={"contiguous"},
+                )
+                fields = {k: v for k, v in prepared.get_batch().items() if v is not None}
+                fields["_packed_seq_idx"] = prepared.get_packed_seq_params().seq_idx
+                batches.append(fields)
+            return RerunDataIterator(iter(batches))
+
+        if isinstance(new_data_iterator, list):
+            new_data_iterator = [stage(it, i) for i, it in enumerate(new_data_iterator)]
+        else:
+            new_data_iterator = stage(new_data_iterator, None)
+
     return (
         new_data_iterator,
         num_micro_batches,
@@ -702,6 +749,33 @@ def get_batch_on_this_rank_for_sequence_packing(
     if is_tp_rank_0:
         assert data_iterator is not None
         batch = next(data_iterator)
+        if "_packed_seq_idx" in batch:
+            if not return_context_parallel_batch or set(required_cp_layouts or ()) - {"contiguous"}:
+                raise ValueError("Staged packed graphs require the contiguous CP batch interface.")
+            # Static input buffers can contain the union of all virtual stages' keys.
+            if not (is_first_stage or mtp_on_this_rank):
+                batch["tokens"] = batch["position_ids"] = None
+            if not (is_last_stage or mtp_on_this_rank):
+                batch["labels"] = batch["loss_mask"] = None
+            logical = batch["cu_seqlens"].squeeze(0)
+            padded = batch["cu_seqlens_padded"].squeeze(0)
+            bound = config.max_seqlen_per_dp_cp_rank * cp_group.size()
+            params = PackedSeqParams(
+                qkv_format="thd",
+                cu_seqlens_q=logical,
+                cu_seqlens_kv=logical,
+                cu_seqlens_q_padded=padded,
+                cu_seqlens_kv_padded=padded,
+                max_seqlen_q=bound,
+                max_seqlen_kv=bound,
+                pad_between_seqs=True,
+                cp_partition_mode="contiguous",
+            )
+            # The scheduler already built seq_idx outside capture. Passing total_tokens to
+            # the constructor would trigger a second, synchronizing repeat_interleave.
+            params.total_tokens = bound
+            params.seq_idx = batch.pop("_packed_seq_idx")
+            return ContextParallelBatch.from_single_layout("contiguous", batch, params)
         for key in batch_keys:
             assert key in batch, f"{key} is missing in current batch."
     else:
