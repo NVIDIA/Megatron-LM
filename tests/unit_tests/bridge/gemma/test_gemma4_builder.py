@@ -360,6 +360,24 @@ class TestGemma4DenseModelBuilder:
         # RoPE splits positions over the model's CP group, which may not be the global grid's.
         assert mocks.rope.call_args.kwargs == {"cp_group": "model-cp-group"}
 
+    def test_rejects_context_parallelism_for_vision_language(self, model_config):
+        """TE attention with explicit masks, which VL models use, has no context parallelism."""
+        model_config.transformer.context_parallel_size = 2
+        model_config.transformer.text_config = SimpleNamespace(use_bidirectional_attention="vision")
+
+        with patch(f"{_BUILDER}.HAVE_TE", True):
+            with pytest.raises(NotImplementedError, match="vision-language models support CP=1"):
+                Gemma4DenseModelBuilder(model_config).build_model(pg_collection="pgs")
+
+    def test_vision_language_model_applies_its_own_masks(self, model_config):
+        model_config.transformer.text_config = SimpleNamespace(use_bidirectional_attention="vision")
+
+        with patch(f"{_BUILDER}.HAVE_TE", True):
+            _, _, mocks = self._build(model_config)
+
+        # Gemma4TEDotProductAttention applies the masks, so the forward does not refuse them.
+        assert mocks.ple_forward.call_args.kwargs == {"reject_document_masks": False}
+
     def test_rejects_virtual_pipeline_stage(self, model_config):
         with pytest.raises(NotImplementedError, match="PP=1"):
             Gemma4DenseModelBuilder(model_config).build_model(pg_collection="pgs", vp_stage=0)

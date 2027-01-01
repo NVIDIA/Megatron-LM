@@ -20,7 +20,8 @@ which TE runs only in its unfused attention: a vision-language model's sliding l
 blocks with the window composed in, and a caller's padding reaches global layers the same way.
 DiffusionGemma's single pass gives every layer one complete mask per layer type, also unfused.
 Dense models built with TE run Megatron Core's TE attention in the same two modes, with the
-global layer at head_dim 512.
+global layer at head_dim 512. Dense vision-language models run Gemma 4's TE core attention with the
+same explicit masks.
 """
 
 from types import SimpleNamespace
@@ -36,7 +37,10 @@ from megatron.bridge.models.gemma.gemma4_config import (
     Gemma4DenseTransformerConfig,
     Gemma4TransformerConfig,
 )
-from megatron.bridge.models.gemma.gemma_vl.gemma4_vl_config import Gemma4VLTransformerConfig
+from megatron.bridge.models.gemma.gemma_vl.gemma4_vl_config import (
+    Gemma4DenseVLTransformerConfig,
+    Gemma4VLTransformerConfig,
+)
 from megatron.bridge.models.gemma.modeling_gemma4.model import (
     Gemma4TEDotProductAttention,
     get_gemma4_layer_spec,
@@ -116,6 +120,36 @@ def _config(config_class=Gemma4TransformerConfig, **overrides):
     return config_class(**kwargs)
 
 
+def _dense_config(config_class=Gemma4DenseTransformerConfig, **overrides):
+    config = config_class(
+        num_layers=6,
+        hidden_size=HEADS * HEAD_DIM,
+        num_attention_heads=HEADS,
+        num_query_groups=KV_HEADS,
+        kv_channels=HEAD_DIM,
+        global_kv_channels=DENSE_GLOBAL_HEAD_DIM,
+        num_global_query_groups=KV_HEADS,
+        num_kv_shared_layers=0,
+        bf16=True,
+        params_dtype=torch.bfloat16,
+        attention_dropout=0.0,
+        hidden_dropout=0.0,
+        deterministic_mode=True,
+        # As the Gemma 4 bridge maps dense checkpoints: one flag per layer, True = sliding.
+        window_size=(WINDOW - 1, 0),
+        window_attn_skip_freq=[True] * 5 + [False],
+        **overrides,
+    )
+    config.finalize()
+    return config
+
+
+def _dense_core_attention(config, layer_number):
+    """The core attention of the dense TE layer spec, as the model builds it."""
+    spec = get_gemma4_layer_spec(config, use_transformer_engine=True).submodules.self_attention
+    return build_module(spec, config=config, layer_number=layer_number).cuda().core_attention
+
+
 def _qkv(head_dim=HEAD_DIM):
     def tensor(heads):
         return torch.randn(
@@ -164,27 +198,7 @@ def test_dense_te_attention_replays(monkeypatch, backend, kind, layer_number, he
     """A dense model's layer built with TE: the core attention of its TE layer spec."""
     seeded()
     _select_deterministic_backend(monkeypatch, backend)
-    config = Gemma4DenseTransformerConfig(
-        num_layers=6,
-        hidden_size=HEADS * HEAD_DIM,
-        num_attention_heads=HEADS,
-        num_query_groups=KV_HEADS,
-        kv_channels=HEAD_DIM,
-        global_kv_channels=DENSE_GLOBAL_HEAD_DIM,
-        num_global_query_groups=KV_HEADS,
-        num_kv_shared_layers=0,
-        bf16=True,
-        params_dtype=torch.bfloat16,
-        attention_dropout=0.0,
-        hidden_dropout=0.0,
-        deterministic_mode=True,
-        # As the Gemma 4 bridge maps dense checkpoints: one flag per layer, True = sliding.
-        window_size=(WINDOW - 1, 0),
-        window_attn_skip_freq=[True] * 5 + [False],
-    )
-    config.finalize()
-    spec = get_gemma4_layer_spec(config, use_transformer_engine=True).submodules.self_attention
-    module = build_module(spec, config=config, layer_number=layer_number).cuda().core_attention
+    module = _dense_core_attention(_dense_config(), layer_number)
     assert module.window_size == window
 
     _replay_or_skip(
@@ -203,6 +217,18 @@ def _image_block_mask():
     return blocked[None, None].repeat(BATCH, 1, 1, 1)
 
 
+def _vision_language_mask(kind):
+    """The image-block mask, plus left padding of the second sequence for global layers."""
+    mask = _image_block_mask()
+    if kind == "global":
+        positions = torch.arange(SEQ, device="cuda")
+        padding = torch.zeros(BATCH, 1, SEQ, SEQ, dtype=torch.bool, device="cuda")
+        padding[1, 0] = (positions < 64)[None, :] & ~torch.eye(SEQ, dtype=torch.bool, device="cuda")
+        future = positions[None, :] > positions[:, None]
+        mask = stack_gemma4_layer_masks(mask, future | padding)
+    return mask
+
+
 @pytest.mark.parametrize("kind, layer_number", [("sliding", 1), ("global", 6)])
 def test_vision_language_attention_replays(monkeypatch, kind, layer_number):
     """A vision-language model's layer under an explicit mask, which TE runs unfused.
@@ -218,18 +244,34 @@ def test_vision_language_attention_replays(monkeypatch, kind, layer_number):
     module = Gemma4TEDotProductAttention(
         config, layer_number=layer_number, attn_mask_type=AttnMaskType.causal, attention_type="self"
     ).cuda()
-    mask = _image_block_mask()
-    if kind == "global":
-        positions = torch.arange(SEQ, device="cuda")
-        padding = torch.zeros(BATCH, 1, SEQ, SEQ, dtype=torch.bool, device="cuda")
-        padding[1, 0] = (positions < 64)[None, :] & ~torch.eye(SEQ, dtype=torch.bool, device="cuda")
-        future = positions[None, :] > positions[:, None]
-        mask = stack_gemma4_layer_masks(mask, future | padding)
+    mask = _vision_language_mask(kind)
 
     _replay_or_skip(
         lambda q, k, v: module(q, k, v, mask, AttnMaskType.causal),
         _qkv(),
         f"Gemma4TEDotProductAttention[vision-language,{kind}]",
+    )
+
+
+@pytest.mark.parametrize(
+    "kind, layer_number, head_dim", [("sliding", 1, HEAD_DIM), ("global", 6, DENSE_GLOBAL_HEAD_DIM)]
+)
+def test_dense_vision_language_attention_replays(monkeypatch, kind, layer_number, head_dim):
+    """A dense vision-language model's layer from its TE layer spec, under the same masks."""
+    seeded()
+    _select_deterministic_backend(monkeypatch, "unfused")
+    config = _dense_config(
+        Gemma4DenseVLTransformerConfig,
+        text_config=SimpleNamespace(use_bidirectional_attention="vision"),
+    )
+    module = _dense_core_attention(config, layer_number)
+    assert isinstance(module, Gemma4TEDotProductAttention)
+    mask = _vision_language_mask(kind)
+
+    _replay_or_skip(
+        lambda q, k, v: module(q, k, v, mask, AttnMaskType.causal),
+        _qkv(head_dim),
+        f"Gemma4TEDotProductAttention[dense vision-language,{kind}]",
     )
 
 

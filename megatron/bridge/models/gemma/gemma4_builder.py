@@ -116,6 +116,7 @@ class Gemma4DenseModelBuilder(GPTModelBuilder):
         if vp_stage is not None or config.pipeline_model_parallel_size != 1:
             raise NotImplementedError("Gemma 4 dense models currently support PP=1 only.")
         te_unavailable = gemma4_dense_te_attention_unavailable_reason(config, HAVE_TE)
+        vision_language = hasattr(config, "text_config")
         if config.context_parallel_size != 1 and te_unavailable is not None:
             # Without TE attention the layer spec uses the local DotProductAttention, which asserts
             # CP=1 deep inside layer construction; fail here with a message that names the reason.
@@ -123,6 +124,11 @@ class Gemma4DenseModelBuilder(GPTModelBuilder):
                 f"Gemma 4 dense models support CP > 1 only with Transformer Engine attention: "
                 f"{te_unavailable}, and the local DotProductAttention does not implement context "
                 "parallelism."
+            )
+        if config.context_parallel_size != 1 and vision_language:
+            raise NotImplementedError(
+                "Gemma 4 dense vision-language models support CP=1 only: Transformer Engine "
+                "attention with explicit masks does not implement context parallelism."
             )
         if model_config.vocab_size is None:
             raise ValueError("Gemma 4 vocab_size must be configured before model construction.")
@@ -161,7 +167,10 @@ class Gemma4DenseModelBuilder(GPTModelBuilder):
             _attach_ple_modules(model, config, config)
         wire_gemma4_kv_sharing(model)
         # TE causal attention ignores attention_mask, so refuse masks that need it applied.
-        _install_ple_forward(model, reject_document_masks=te_unavailable is None)
+        # Vision-language models apply theirs with Gemma4TEDotProductAttention.
+        _install_ple_forward(
+            model, reject_document_masks=te_unavailable is None and not vision_language
+        )
         install_gemma4_dense_load_state_aliases(model)
         _install_softcapped_output_layer(model, config)
         return model

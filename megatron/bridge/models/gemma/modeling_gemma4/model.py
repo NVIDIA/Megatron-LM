@@ -58,7 +58,6 @@ from megatron.core.models.common.embeddings.rotary_pos_embedding import RotaryEm
 from megatron.core.models.gpt.gpt_layer_specs import get_gpt_decoder_block_spec
 from megatron.core.packed_seq_params import PackedSeqParams
 from megatron.core.transformer.attention import SelfAttention, SelfAttentionSubmodules
-from megatron.core.transformer.dot_product_attention import DotProductAttention
 from megatron.core.transformer.enums import AttnBackend, AttnMaskType
 from megatron.core.transformer.identity_op import IdentityOp
 from megatron.core.transformer.mlp import MLP, MLPSubmodules
@@ -208,9 +207,6 @@ def gemma4_dense_te_attention_unavailable_reason(
     Context parallelism needs TE attention: the local DotProductAttention does not implement it.
     As in Megatron Core's GPT builder, the local attention is kept when ``transformer_impl`` is not
     ``transformer_engine`` or when ``attention_backend`` is ``local``, which turns TE attention off.
-    Vision-language configs stay on the local ``Gemma4DotProductAttention``, which applies the
-    attention masks their model passes (image blocks, padding, document boundaries). TE causal
-    attention would ignore those masks.
 
     Args:
         config: The dense transformer config, or None for the default spec.
@@ -226,8 +222,6 @@ def gemma4_dense_te_attention_unavailable_reason(
         return f"transformer_impl is {transformer_impl}"
     if getattr(config, "attention_backend", None) in (AttnBackend.local, "local"):
         return "attention_backend is local"
-    if hasattr(config, "text_config"):
-        return "vision-language models need the local attention for their attention masks"
     return None
 
 
@@ -578,94 +572,9 @@ def _gemma4_layer_mask(
     """
     if attention_mask is not None and attention_mask.dim() == 4 and attention_mask.size(1) == 2:
         index = 0 if image_bidirectional else 1
-        # Megatron Core's fused masked softmax reads the mask as a contiguous buffer.
+        # The fused masked softmax reads the mask as a contiguous buffer.
         return attention_mask[:, index : index + 1].contiguous(), True
     return attention_mask, False
-
-
-class Gemma4DotProductAttention(DotProductAttention):
-    """Gemma 4 dense core attention with Hugging Face's per-layer image masks.
-
-    With ``use_bidirectional_attention="vision"``, Hugging Face lets the tokens of an image
-    attend to each other only in sliding layers, inside the sliding window; global layers stay
-    causal. The VL model passes one mask that opens every image block, so global layers restore
-    causality here. Sliding layers apply the left window to that mask themselves, because
-    Megatron Core's softmax would OR its causal sliding-window mask into it and close the block.
-    When the caller restricts attention, the VL model passes per-pattern masks (see
-    ``stack_gemma4_layer_masks``); global layers then use the masked softmax for that call,
-    because the fused causal softmax would ignore the restrictions.
-    """
-
-    def __init__(
-        self,
-        config: TransformerConfig,
-        layer_number: int,
-        attn_mask_type: AttnMaskType,
-        attention_type: str,
-        attention_dropout: float | None = None,
-        **kwargs,
-    ):
-        text_config = getattr(config, "text_config", None)
-        uses_vision_bidirectional = (
-            getattr(text_config, "use_bidirectional_attention", None) == "vision"
-        )
-        is_sliding = _is_gemma4_sliding_layer(config, layer_number)
-        self._is_sliding = is_sliding
-        self._image_bidirectional_attention = uses_vision_bidirectional and is_sliding
-        self._causal_image_attention = uses_vision_bidirectional and not is_sliding
-        # window_size is (sliding_window - 1, 0); HF keeps keys with kv_idx > q_idx - sliding_window.
-        self._image_attention_window = (
-            config.window_size[0] + 1 if self._image_bidirectional_attention else None
-        )
-        if self._image_bidirectional_attention:
-            config = copy.copy(config)
-            config.window_size = None
-            # A causal mask type would let the fused softmax kernel ignore the explicit mask.
-            attn_mask_type = AttnMaskType.arbitrary
-        super().__init__(
-            config=config,
-            layer_number=layer_number,
-            attn_mask_type=attn_mask_type,
-            attention_type=attention_type,
-            attention_dropout=attention_dropout,
-            **kwargs,
-        )
-
-    def forward(
-        self,
-        query: Tensor,
-        key: Tensor,
-        value: Tensor,
-        attention_mask: Tensor | None,
-        attn_mask_type: AttnMaskType | None = None,
-        **kwargs,
-    ) -> Tensor:
-        """Apply this layer's mask: windowed image blocks when sliding, causal when global."""
-        attention_mask, caller_restricted = _gemma4_layer_mask(
-            attention_mask, self._image_bidirectional_attention
-        )
-        if self._image_bidirectional_attention or self._causal_image_attention or caller_restricted:
-            query_positions = (
-                torch.arange(query.size(0), device=query.device) + key.size(0) - query.size(0)
-            )
-            key_positions = torch.arange(key.size(0), device=key.device)
-            future = (key_positions[None, :] > query_positions[:, None])[None, None]
-            if attention_mask is None:
-                attention_mask = future
-            if self._image_bidirectional_attention:
-                outside_window = (
-                    key_positions[None, :]
-                    <= query_positions[:, None] - self._image_attention_window
-                )
-                attention_mask = attention_mask | outside_window[None, None]
-            else:
-                attention_mask = attention_mask | future
-        if not self._is_sliding:
-            # The fused causal softmax ignores the mask; caller restrictions need the masked one.
-            self.scale_mask_softmax.attn_mask_type = (
-                AttnMaskType.arbitrary if caller_restricted else self.attn_mask_type
-            )
-        return super().forward(query, key, value, attention_mask, attn_mask_type, **kwargs)
 
 
 # ---------------------------------------------------------------------------
@@ -948,6 +857,9 @@ def get_gemma4_layer_spec(
 ) -> ModuleSpec:
     """Return a ModuleSpec for a Gemma-4 Dense transformer layer.
 
+    Vision-language models apply their attention masks with ``Gemma4TEDotProductAttention``, so
+    they need Transformer Engine attention.
+
     Args:
         config: The dense transformer config, or None for the default spec.
         use_transformer_engine: Build the layer from Transformer Engine, which allows context
@@ -956,13 +868,22 @@ def get_gemma4_layer_spec(
 
     Returns:
         The layer spec.
+
+    Raises:
+        NotImplementedError: If a vision-language config cannot use Transformer Engine attention.
     """
-    if gemma4_dense_te_attention_unavailable_reason(config, use_transformer_engine) is None:
+    vision_language = hasattr(config, "text_config")
+    te_unavailable = gemma4_dense_te_attention_unavailable_reason(config, use_transformer_engine)
+    if te_unavailable is not None and vision_language:
+        raise NotImplementedError(
+            "Gemma 4 vision-language models need Transformer Engine attention for their "
+            f"attention masks, but {te_unavailable}."
+        )
+    if te_unavailable is None:
         backend = get_backend("transformer_engine")
-        core_attention = backend.core_attention()
     else:
         backend = LocalSpecProvider()
-        core_attention = Gemma4DotProductAttention
+    core_attention = Gemma4TEDotProductAttention if vision_language else backend.core_attention()
 
     submodules = Gemma4DenseTransformerLayerSubmodules(
         input_layernorm=RMSNorm,
@@ -2036,7 +1957,7 @@ class Gemma4SelfAttention(SelfAttention):
 
 
 class Gemma4TEDotProductAttention(TEDotProductAttention):
-    """Gemma 4 MoE core attention — switches between sliding and global window.
+    """Gemma 4 core attention for MoE models and dense vision-language models.
 
     Layers use TE's causal attention, with Gemma's left window in sliding layers; global layers
     stay causal over image tokens, as in Hugging Face. Sliding layers with bidirectional image
@@ -2060,7 +1981,14 @@ class Gemma4TEDotProductAttention(TEDotProductAttention):
         **kwargs,
     ):
         config = copy.deepcopy(config)
-        is_local = _is_local_attn_layer(layer_number, config.interleaved_attn_pattern)
+        if isinstance(config.window_size, int):
+            # MoE: window_size is the window length; interleaved_attn_pattern places the layers.
+            is_local = _is_local_attn_layer(layer_number, config.interleaved_attn_pattern)
+            window = config.window_size
+        else:
+            # Dense: window_size is (length - 1, 0); window_attn_skip_freq places the layers.
+            is_local = _is_gemma4_sliding_layer(config, layer_number)
+            window = config.window_size[0] + 1 if is_local else None
         text_config = getattr(config, "text_config", None)
         uses_vision_bidirectional = (
             getattr(text_config, "use_bidirectional_attention", None) == "vision"
@@ -2071,7 +1999,7 @@ class Gemma4TEDotProductAttention(TEDotProductAttention):
         # Image bidirectionality also applies to DiffusionGemma's global layers,
         # but only local layers have a finite left window. Keeping a window on a
         # global layer silently drops distant prompt context once S > window.
-        self._left_window = config.window_size if is_local else None
+        self._left_window = window if is_local else None
         if is_local:
             if self._image_bidirectional_attention:
                 # Compose the left window into the explicit mask. TE cannot express
@@ -2080,7 +2008,7 @@ class Gemma4TEDotProductAttention(TEDotProductAttention):
                 config.window_size = None
                 attn_mask_type = AttnMaskType.arbitrary
             else:
-                config.window_size = (config.window_size - 1, 0)
+                config.window_size = (window - 1, 0)
         else:
             config.window_size = None
             if self._image_bidirectional_attention:
