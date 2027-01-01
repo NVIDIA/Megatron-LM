@@ -46,7 +46,6 @@ class PackedSeqParams:
     total_tokens: int | None = None
     seq_idx: Tensor = None
     pad_between_seqs: Optional[bool] = None
-    cp_partition_mode: Literal["zigzag", "contiguous"] = "zigzag"
     tokens_per_sample: int = None
     cp_partition_route: Optional["ThdCpRoute"] = None
     cp_scatter_cache: object = None
@@ -677,7 +676,7 @@ def pad_sequence_for_thd(
         cp_size, _ = _resolve_thd_cp_geometry(
             packed_seq_params, cp_group=cp_group, cp_size=cp_size, cp_rank=cp_rank
         )
-        if cp_size > 1 and packed_seq_params.cp_partition_mode == "zigzag":
+        if cp_size > 1 and packed_seq_params.cp_partition_mode in (None, "zigzag"):
             assert dummy_seq_len % (2 * cp_size) == 0, (
                 f"THD dummy padding length ({dummy_seq_len}) must be divisible by "
                 f"2 * context_parallel_size ({2 * cp_size}) for zigzag partitioning. "

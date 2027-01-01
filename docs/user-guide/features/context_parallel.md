@@ -142,8 +142,14 @@ The user-facing controls are:
 | --- | --- | --- |
 | `linear_cp_mode` / `--linear-cp-mode` | `headwise`, `chunkwise` | `headwise`; no `auto` algorithm |
 | `linear_attention_cp_layout` / `--linear-attention-cp-layout` | `auto`, `contiguous`, `zigzag` | Headwise -> zigzag; chunkwise -> contiguous |
-| `attention_cp_layout` / `--attention-cp-layout` | `auto`, `contiguous`, `zigzag` | Zigzag, or contiguous for the configured DSv4 hybrid variant |
+| `attention_cp_layout` / `--attention-cp-layout` | `auto`, `contiguous`, `zigzag` | Zigzag |
 | `global_cp_layout` / `--global-cp-layout` | `auto`, `contiguous`, `zigzag` | The resolved linear layout |
+
+The DSv4 hybrid variant uses one CP layout for attention, linear attention and the
+residual boundary. Its unset linear and global layouts follow the resolved attention
+layout. With context parallelism or dynamic CP, a linear or global layout that differs
+from the attention layout is rejected. The check runs after aliases such as
+`linear_cp_layout` and `cp_partition_mode` resolve.
 
 All three layout defaults are resolved in `TransformerConfig.__post_init__`,
 before module construction. An explicit concrete value is never overwritten.

@@ -175,6 +175,10 @@ def prepare_module_cp_input(
     target_params = packed_seq_params
     if packed_seq_params is not None and packed_seq_params.qkv_format == "thd":
         views = packed_seq_params.cp_layout_views
+        if views is None and packed_seq_params.cp_partition_route is not None:
+            # The producer prebuilt a THD route instead of views; the compute module
+            # converts its own input and output with it.
+            return hidden_states, packed_seq_params, None
         if views is None:
             raise ValueError(
                 "THD module conversion requires producer-prebuilt CPLayoutViews; request both "

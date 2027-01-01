@@ -522,8 +522,8 @@ class TransformerLayerSchedulePlan:
 
         # Determine the last node in forward order. mHC post-processing runs after
         # the combine, so releasing forward-pass params at the combine would pull
-        # them out from under it.
-        if not isinstance(self.mhc_post, NoopScheduleNode):
+        # them out from under it. An unset mhc_post means no mHC node, as in release.
+        if self.mhc_post is not None and not isinstance(self.mhc_post, NoopScheduleNode):
             last_fwd_node = self.mhc_post
         elif isinstance(self.moe_combine, NoopScheduleNode):
             last_fwd_node = self.mlp
@@ -682,7 +682,8 @@ class TransformerLayerSchedulePlan:
             b_grad = b_layer.mtp_post_process.backward(b_grad)
             if b_layer.mhc_recompute is not None:
                 b_layer.mhc_recompute.forward()
-            b_grad = b_layer.mhc_post.backward(b_grad)
+            if b_layer.mhc_post is not None:
+                b_grad = b_layer.mhc_post.backward(b_grad)
             b_grad = b_layer.moe_combine.backward(b_grad)
 
         if fill_comm_window is not None:
@@ -724,7 +725,8 @@ class TransformerLayerSchedulePlan:
             with f_layer.get_low_precision_context():
                 f_input = f_layer.moe_combine.forward(f_input)
 
-        if f_layer is not None:
+        # An unset mhc_post means the layer has no mHC post-processing node.
+        if f_layer is not None and f_layer.mhc_post is not None:
             with f_layer.get_low_precision_context():
                 f_input = f_layer.mhc_post.forward(f_input)
 

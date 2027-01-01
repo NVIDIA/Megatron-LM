@@ -14,6 +14,7 @@ import torch
 from torch import Tensor, nn
 
 from megatron.core.context_parallel import ContextParallelLayoutManager, CPLayout, THDCPLayoutPlan
+from megatron.core.context_parallel.module import get_cp_boundary_layout
 from megatron.core.dist_checkpointing.mapping import ShardedStateDict
 from megatron.core.dist_checkpointing.utils import replace_prefix_for_sharding
 from megatron.core.enums import Fp8Recipe
@@ -243,14 +244,10 @@ class HybridStack(ChunkCudaGraphBlockMixin, GraphableMegatronModule):
         # MTP consumes the decoder readout and shifted-token embedding at hidden_size.
         # Its auxiliary stack therefore remains ordinary width when the decoder is wide.
         self.uses_wide_residual_stream = self.config.wide_residual is not None and not is_mtp_layer
+        # The producer builds each batch at the global boundary (get_cp_boundary_layout), so
+        # the stack-owned conversions start from that layout, as main's stack does.
         boundary_layout = (
-            (
-                self.config.linear_cp_layout
-                if uses_stack_cp_layout
-                else self.config.cp_partition_mode
-            )
-            if boundary_layout is None
-            else boundary_layout
+            get_cp_boundary_layout(self.config) if boundary_layout is None else boundary_layout
         )
         self.mtp_layer_number = mtp_layer_number
         self.boundary_layout = boundary_layout
@@ -511,7 +508,11 @@ class HybridStack(ChunkCudaGraphBlockMixin, GraphableMegatronModule):
                     f"layer {layer_number} constructed {type(layer).__name__}."
                 )
             # Keep caller-owned configs intact, including custom constructor side effects.
-            layer.cp_boundary_layout = self.boundary_layout
+            # A stack-owned CP layout converts each layer's input before the layer runs, so
+            # the module boundary already sees the layer's own layout and stays a no-op.
+            layer.cp_boundary_layout = (
+                self.layer_cp_layouts[i] if uses_stack_cp_layout else self.boundary_layout
+            )
             compute_layout = getattr(layer, "cp_input_layout", None)
             if compute_layout is None and layer_utils.get_custom_layer_type(layer_config):
                 compute_layout = layer_config.linear_attention_cp_layout
@@ -1012,6 +1013,7 @@ class HybridStack(ChunkCudaGraphBlockMixin, GraphableMegatronModule):
                     packed_seq_params=packed_seq_params,
                     padding_mask=padding_mask,
                     use_inner_quantization_context=(use_inner_fp8_context or use_fp4_context),
+                    cp_layout_state=cp_layout_state,
                     packed_sequence_cp_metadata=packed_sequence_cp_metadata,
                     input_ids=input_ids,
                     input_ids_by_layout=input_ids_by_layout,
@@ -1066,6 +1068,7 @@ class HybridStack(ChunkCudaGraphBlockMixin, GraphableMegatronModule):
                             packed_seq_params=layer_packed_seq_params,
                             padding_mask=padding_mask,
                             quant_context_factory=get_inner_quant_context,
+                            cp_layout_state=cp_layout_state,
                             packed_sequence_cp_metadata=layer_cp_metadata,
                             input_ids=input_ids,
                             input_ids_by_layout=input_ids_by_layout,
@@ -1075,9 +1078,17 @@ class HybridStack(ChunkCudaGraphBlockMixin, GraphableMegatronModule):
                         )
                         residual_stream_recompute_context = moe_recompute_context
                     else:
-                        # Computation branches restore the residual boundary before returning.
+                        if cp_layout_state is not None:
+                            hidden_states, layer_packed_seq_params = cp_layout_state.prepare_layer(
+                                physical_layer_idx, hidden_states
+                            )
+                        # Keep both residuals in the layer's layout, inside the CP conversions.
                         residual_accumulator = hidden_states
                         layer_padding_mask = padding_mask
+                        if cp_layout_state is not None:
+                            layer_padding_mask = cp_layout_state.get_layer_padding_mask(
+                                physical_layer_idx, padding_mask, padding_mask_by_layout
+                            )
                         # Layers have 1-indexed layer numbers attribute.
                         inner_quant_context = get_inner_quant_context(
                             layer_config, layer.layer_number - 1

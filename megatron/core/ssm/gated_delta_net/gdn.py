@@ -706,7 +706,6 @@ class GatedDeltaNet(SSMDynamicInferenceMixin, _GDNBase):
             )
         cp_size_chunkwise = cp_group_chunkwise.size() if cp_group_chunkwise is not None else 1
         cp_size_headwise = cp_group_headwise.size() if cp_group_headwise is not None else 1
-        cp_size_runtime = cp_group.size()
         back_to_input_converter = None
         if self.config.linear_cp_mode == "chunkwise":
             hidden_states, back_to_input_converter = convert_module_input_tensors_cp_partition_mode(
@@ -716,6 +715,7 @@ class GatedDeltaNet(SSMDynamicInferenceMixin, _GDNBase):
                 tp_group=self.tp_group,
                 tp_cp_group=getattr(active_pg_collection, "tp_cp", None),
                 target_partition_mode="contiguous",
+                source_partition_mode=self._cp_module_input_layout(packed_seq_params),
                 sequence_parallel=self.config.sequence_parallel,
                 config=self.config,
             )
@@ -780,11 +780,13 @@ class GatedDeltaNet(SSMDynamicInferenceMixin, _GDNBase):
             (
                 packed_seq_params is not None
                 and packed_seq_params.qkv_format == "thd"
-                and packed_seq_params.cp_partition_mode != "zigzag"
+                and packed_seq_params.cp_partition_mode not in (None, "zigzag")
             )
             or (
                 (packed_seq_params is None or packed_seq_params.qkv_format != "thd")
-                and self.config.cp_partition_mode != "zigzag"
+                # Non-THD inputs arrive in this layer's own layout: the stack or module
+                # boundary converts the residual (global_cp_layout) to it beforehand.
+                and self.config.linear_attention_cp_layout != "zigzag"
             )
         ):
             raise ValueError(
@@ -798,13 +800,14 @@ class GatedDeltaNet(SSMDynamicInferenceMixin, _GDNBase):
                 not self.config.deterministic_mode
             ), "Packed sequence does not support deterministic mode."
 
+            # Chunkwise shards may cut through a document; headwise all-to-all may not.
             # Resolve cu_seqlens with alignment padding handling.
             cu_seqlens_q = self._resolve_cu_seqlens(
                 packed_seq_params.cu_seqlens_q_padded,
                 packed_seq_params.cu_seqlens_q,
                 seq_len_global,
                 "cu_seqlens_q",
-                cp_size=cp_size_runtime,
+                cp_size=cp_size_headwise,
                 strict_runtime_validation=strict_runtime_validation,
             )
             cu_seqlens_kv = self._resolve_cu_seqlens(
@@ -812,7 +815,7 @@ class GatedDeltaNet(SSMDynamicInferenceMixin, _GDNBase):
                 packed_seq_params.cu_seqlens_kv,
                 seq_len_global,
                 "cu_seqlens_kv",
-                cp_size=cp_size_runtime,
+                cp_size=cp_size_headwise,
                 strict_runtime_validation=strict_runtime_validation,
             )
             if strict_runtime_validation:

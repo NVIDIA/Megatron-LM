@@ -777,7 +777,7 @@ def test_parse_step_keeps_its_matrix_definition_across_the_checkout_restore(
     assert json.loads(outputs[output]) == [{"bucket": case} for case in PRE_SHARD_BUCKETS]
 
 
-def _expression(text: str, **context) -> str:
+def _render_expression(text: str, **context) -> str:
     """Render a workflow string or a bare expression, such as a step's ``if``.
 
     Args:
@@ -824,14 +824,15 @@ def test_prepared_checkout_is_restored_by_the_workflow_or_else_by_the_action(
         # That workflow had no restore step and passed only the two inputs above.
         workflow_restores = False
     else:
-        workflow_restores = _expression(job[restore]["if"], inputs=inputs) == "True"
+        workflow_restores = _render_expression(job[restore]["if"], inputs=inputs) == "True"
         passed += [
             f"unit_testmon_{name}" for name in ("prepared_sha", "baseline_sha", "generation")
         ]
     assert workflow_restores == (caller == "current")
     steps = {"testmon-checkout": identity if workflow_restores else skipped}
     call = {
-        name: _expression(job[run]["with"][name], inputs=inputs, steps=steps) for name in passed
+        name: _render_expression(job[run]["with"][name], inputs=inputs, steps=steps)
+        for name in passed
     }
     # An action from before unit_testmon_prepared_sha ignores the new inputs. It checks out
     # sha, which must exist on the remote, and restores the artifact again itself.
@@ -849,9 +850,9 @@ def test_prepared_checkout_is_restored_by_the_workflow_or_else_by_the_action(
         "github": SimpleNamespace(sha=original, run_id="7", run_attempt="1"),
     }
     assert (
-        _expression(action_steps["Checkout repository"]["if"], **context) == "True"
+        _render_expression(action_steps["Checkout repository"]["if"], **context) == "True"
     ) == action_checks_out
-    assert (_expression(action_steps[restore]["if"], **context) == "True") == action_restores
+    assert (_render_expression(action_steps[restore]["if"], **context) == "True") == action_restores
     # Exactly one of the two restores a prepared checkout.
     assert [workflow_restores, action_restores].count(True) == (1 if artifact else 0)
     if action_restores:
@@ -859,18 +860,18 @@ def test_prepared_checkout_is_restored_by_the_workflow_or_else_by_the_action(
     environment = action_steps["Resolve unit Testmon mode"]["env"]
     cache = action_steps["Restore unit Testmon baseline"]["with"]
     resolved = {
-        "sha": _expression(environment["TESTED_SHA"], **context),
-        "baseline_sha": _expression(environment["TESTMON_BASE_SHA"], **context),
-        "generation": _expression(environment["TESTMON_GENERATION"], **context),
+        "sha": _render_expression(environment["TESTED_SHA"], **context),
+        "baseline_sha": _render_expression(environment["TESTMON_BASE_SHA"], **context),
+        "generation": _render_expression(environment["TESTMON_GENERATION"], **context),
     }
     if artifact:
         assert resolved == identity
-        assert _expression(cache["key"], **context) == f"key-{generation}"
-        assert _expression(cache["restore-keys"], **context) == ""
+        assert _render_expression(cache["key"], **context) == f"key-{generation}"
+        assert _render_expression(cache["restore-keys"], **context) == ""
     else:
         assert resolved == {**skipped, "sha": original}
-        assert _expression(cache["key"], **context) == "key-lookup-7-1"
-        assert _expression(cache["restore-keys"], **context) == "key-"
+        assert _render_expression(cache["key"], **context) == "key-lookup-7-1"
+        assert _render_expression(cache["restore-keys"], **context) == "key-"
 
 
 @pytest.mark.parametrize("tree", ["pre-shard", "current"])

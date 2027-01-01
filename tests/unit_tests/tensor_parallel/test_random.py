@@ -469,7 +469,7 @@ def test_checkpoint_backward_restores_fp8_state(fp8_enabled: bool) -> None:
         x = torch.arange(1, 9, dtype=torch.float32, device="cuda", requires_grad=True)
         ctx = CheckpointContext()
         with te.fp8_autocast(enabled=fp8_enabled, fp8_recipe=recipe):
-            output = CheckpointFunction.forward(ctx, record_and_square, False, x)
+            output = CheckpointFunction.forward(ctx, record_and_square, False, None, x)
         assert not FP8GlobalStateManager.is_fp8_enabled()
 
         # CUDA autograd callbacks may run on C++ threads that coverage cannot trace.
@@ -486,9 +486,9 @@ def test_checkpoint_backward_restores_fp8_state(fp8_enabled: bool) -> None:
             assert active_recipe is recipe
             assert grad_enabled == expected_grad_enabled
         assert not FP8GlobalStateManager.is_fp8_enabled()
-        assert grads[:2] == (None, None)
+        assert grads[:3] == (None, None, None)
         torch.testing.assert_close(output, x.square())
-        torch.testing.assert_close(grads[2], 2 * x * grad_output)
+        torch.testing.assert_close(grads[3], 2 * x * grad_output)
         assert x.grad is None
     finally:
         Utils.destroy_model_parallel()

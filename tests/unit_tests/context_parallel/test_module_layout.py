@@ -15,8 +15,10 @@ from megatron.core.context_parallel.module import (
     prepare_module_cp_input,
 )
 from megatron.core.models.common.embeddings.rotary_pos_embedding import RotaryEmbedding
+from megatron.core.models.gpt.gpt_model import _has_prebuilt_thd_cp_route
 from megatron.core.models.hybrid.hybrid_block import HybridStack
 from megatron.core.packed_seq_params import PackedSeqParams
+from megatron.core.ssm.gated_delta_net.common import _GDNBase
 from megatron.core.ssm.gated_delta_product import GatedDeltaProductMixer
 from megatron.core.transformer.module import TwoStageAttentionLayer
 from megatron.core.transformer.multi_token_prediction import MultiTokenPredictionBlock
@@ -244,6 +246,9 @@ def test_metadata_only_chunkwise_stack_uses_consumer_physical_lengths(monkeypatc
     stack._has_custom_layers = False
     stack._has_linear_layer_with_chunkwise_cp = True
     stack.cp_group = group
+    # Dev's HybridStack.__init__ sets the per-layer CP layout manager to None when
+    # the stack has no explicit per-layer CP layouts, as in this metadata-only stack.
+    stack._cp_layout_manager = None
     build_metadata = hybrid_block_module.build_packed_sequence_cp_metadata
 
     class ConsumerChecked(Exception):
@@ -281,9 +286,15 @@ def test_metadata_only_mtp_checks_the_actual_source_layout(
     mode, linear_layout, tag, cp_size, needs_batch
 ):
     """Missing batch views must not silently skip required MTP redistribution."""
+    # The merged TransformerConfig always carries dev's linear_cp_layout. An explicit one is
+    # the HybridStack boundary MTP receives, so it names the same layout as global_cp_layout.
+    boundary = mode or linear_layout
     block = SimpleNamespace(
         config=SimpleNamespace(
-            global_cp_layout=mode or linear_layout, attention_cp_layout="zigzag"
+            global_cp_layout=boundary,
+            linear_cp_layout=boundary,
+            _linear_cp_layout_explicit=True,
+            attention_cp_layout="zigzag",
         ),
         cp_group=_group(cp_size),
         tp_group=_group(1),
@@ -441,3 +452,77 @@ def test_conflicting_aliases_and_legacy_run_policy_fail_at_configuration():
         TransformerConfig(
             num_layers=1, hidden_size=32, num_attention_heads=2, cp_partition_mode="auto"
         )
+
+
+def _review_packed_params(packed, tag):
+    if packed == "sbhd":
+        return None
+    return SimpleNamespace(
+        qkv_format="thd",
+        cp_partition_mode=tag,
+        cp_layout_views=object() if packed == "thd_views" else None,
+        cp_partition_route=object() if packed == "thd_route" else None,
+    )
+
+
+@pytest.mark.parametrize(
+    "packed,admitted", [("sbhd", False), ("thd_views", False), ("thd_route", True)]
+)
+def test_gpt_mtp_layout_mismatch_admits_only_prebuilt_thd_routes(packed, admitted):
+    """A mismatched unpacked CP2 batch must fail before MTP rolls contiguous tokens as zigzag."""
+    # Global contiguous with zigzag attention and no linear layout: only a producer-prebuilt
+    # THD route reaches GPTModel's MTP in its own layout; every other batch raises.
+    assert _has_prebuilt_thd_cp_route(_review_packed_params(packed, "contiguous")) is admitted
+
+
+@pytest.mark.parametrize(
+    "packed,expected",
+    [("sbhd", "contiguous"), ("thd_views", "contiguous"), ("thd_route", "zigzag")],
+)
+def test_chunkwise_linear_attention_converts_from_its_arrival_layout(packed, expected):
+    """Chunkwise GDN/KDA convert once, from the layout their CP2 input arrives in."""
+    # With a zigzag global layout the layer boundary has already converted SBHD and
+    # view-backed THD input to contiguous. Converting again from the global layout would
+    # reorder rank 0's tokens from [0, 1, 2, 3] to [0, 1, 4, 5].
+    module = SimpleNamespace(
+        cp_input_layout="contiguous", config=SimpleNamespace(cp_partition_mode="zigzag")
+    )
+    params = _review_packed_params(packed, "zigzag")
+    assert _GDNBase._cp_module_input_layout(module, params) == expected
+
+
+@pytest.mark.parametrize("tag", [None, "zigzag"])
+def test_mtp_source_layout_follows_the_global_boundary_not_the_linear_alias(tag):
+    """An explicit linear_cp_layout alias must not change the CP2 layout MTP reads."""
+    # The producer builds the batch at global_cp_layout and the stack restores it there, so a
+    # contiguous linear alias under zigzag global and attention layouts needs no MTP
+    # redistribution and therefore no cp_batch.
+    block = SimpleNamespace(
+        config=SimpleNamespace(
+            global_cp_layout="zigzag",
+            linear_cp_layout="contiguous",
+            _linear_cp_layout_explicit=True,
+            attention_cp_layout="zigzag",
+        ),
+        cp_group=_group(2),
+        tp_group=_group(1),
+        tp_cp_group=None,
+        sequence_parallel=False,
+    )
+    hidden_states = torch.arange(8.0).reshape(4, 1, 2)
+    params = None if tag is None else PackedSeqParams(qkv_format="thd", cp_partition_mode=tag)
+    result = MultiTokenPredictionBlock.prepare_cp_layout(
+        block,
+        input_ids=torch.arange(4).reshape(1, 4),
+        position_ids=torch.arange(4).reshape(1, 4),
+        hidden_states=hidden_states,
+        decoder_input=None,
+        mhc_multistream=None,
+        labels=None,
+        loss_mask=None,
+        mtp_input_mask=None,
+        packed_seq_params=params,
+        cp_batch=None,
+    )
+    assert result.hidden_states is hidden_states
+    assert result.packed_seq_params is params

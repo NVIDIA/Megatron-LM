@@ -73,6 +73,17 @@ Download = "https://github.com/NVIDIA/Megatron-LM/releases"
 Homepage = "https://github.com/NVIDIA/Megatron-LM"
 
 [project.optional-dependencies]
+bridge = [
+    "accelerate",
+    "einops",
+    "omegaconf>=2.3.0",
+    "pydantic>=2,<2.14",
+    "pyyaml>=6.0.2",
+    "rich",
+    "safetensors>=0.4.5",
+    "transformers>=5.21.1,<5.25,!=5.24.0",
+]
+
 training = [
     "flask-restful",
     "sentencepiece",
@@ -97,7 +108,7 @@ mlm = [
 ]
 
 dev = [
-    "nvidia-modelopt[torch]>=0.47; sys_platform != 'darwin'",
+    "nvidia-modelopt[torch]>=0.49.0rc0; sys_platform != 'darwin'",
     "nvidia-resiliency-ext==0.7.1",
     "tqdm",
     "einops~=0.8",
@@ -197,6 +208,7 @@ linting = [
     "isort==5.13.2",
     "flake8==7.1.0",
     "pylint==3.2.6",
+    "mypy==2.4.1",
 ]
 ci = ["python-gitlab", "slack-sdk", "pandas"]
 batch_invariant = ["deep_gemm"]

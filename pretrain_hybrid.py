@@ -352,10 +352,6 @@ def forward_step(
             cp_batch, pg_collection=get_attr_wrapped_model(model, "pg_collection")
         )
 
-        prepare_cached_logits_batch(
-            cp_batch, pg_collection=get_attr_wrapped_model(model, "pg_collection")
-        )
-
     timers('batch-generator').stop()
 
     with stimer:

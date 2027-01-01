@@ -70,6 +70,7 @@ from megatron.core.models.gpt.experimental_attention_variant_module_specs import
     is_linear_attention_variant,
 )
 from megatron.core.models.hybrid.hybrid_model import HybridModel
+from megatron.core.models.hybrid.layers.utils import get_custom_layer_type
 from megatron.core.msc_utils import maybe_msc
 from megatron.core.num_microbatches_calculator import (
     destroy_num_microbatches_calculator,
@@ -849,10 +850,10 @@ def reset_seqlen_stats_in_iteration():
     The producers run inside ``get_batch`` / ``forward_step``, so they also fire during
     evaluation forwards and in every forward/backward attempt the rerun state machine
     repeats for one logical iteration, while :func:`consume_seqlen_stats_in_iteration`
-    drains the accumulator only once per training iteration. ``train_step`` calls this at
-    the start of every attempt and ``evaluate`` on entry and exit, so a training
-    iteration's FLOPs only ever see the micro-batches of its own, final attempt. The
-    tensor stays allocated.
+    drains the accumulator only once per training iteration. ``train_step`` calls this
+    before an iteration's first attempt and suspends recording for replayed attempts, and
+    ``evaluate`` calls it on entry and exit, so a training iteration's FLOPs see the
+    micro-batches of its first attempt exactly once. The tensor stays allocated.
     """
     global _seqlen_stats_in_iteration, _seqlen_stats_active, _seqlen_stats_are_global
     if _seqlen_stats_in_iteration is not None:
@@ -1826,17 +1827,6 @@ def num_floating_point_operations(
     from megatron.core.activations import situlu
     from megatron.training.vocab_utils import model_vocab_size
 
-    transformer_cfg = model_config.transformer
-    group_query_attention = transformer_cfg.num_query_groups != transformer_cfg.num_attention_heads
-    swiglu = transformer_cfg.gated_linear_unit and transformer_cfg.activation_func is torch.nn.functional.silu
-    situ_glu = transformer_cfg.gated_linear_unit and transformer_cfg.activation_func is situlu
-    vocab_size = model_vocab_size(
-        model_config.vocab_size,
-        should_pad_vocab=model_config.should_pad_vocab,
-        make_vocab_size_divisible_by=model_config.make_vocab_size_divisible_by,
-        tensor_model_parallel_size=transformer_cfg.tensor_model_parallel_size,
-    )
-
     # Defaults: BSHD layout assumption (full causal mask, every sample length =
     # llm_seq_length, no padding). For BSHD ``total_real_tokens = batch * s`` and
     # ``seqlen_squared_sum = batch * s^2`` recover the original closed-form.
@@ -1844,6 +1834,59 @@ def num_floating_point_operations(
         seqlen_squared_sum_in_batch = batch_size * llm_seq_length * llm_seq_length
     if total_real_tokens_in_batch is None:
         total_real_tokens_in_batch = batch_size * llm_seq_length
+
+    if hybrid_models:
+        # Constructed HybridModel chunks own their FLOP estimates; NaN means a layer has
+        # no estimator, so throughput is not reported.
+        group, contribute = hybrid_metrics_group(hybrid_models[0])
+        decoders = (
+            get_hybrid_decoder(chunk)
+            for chunk in hybrid_models
+            if not is_hybrid_encoder_stage(chunk, model_config)
+        )
+        hybrid_model_flops = _hybrid_model_flops(
+            decoders,
+            group,
+            contribute=contribute,
+            total_real_tokens_in_batch=total_real_tokens_in_batch,
+            seqlen_squared_sum_in_batch=seqlen_squared_sum_in_batch,
+        )
+        if math.isnan(hybrid_model_flops):
+            return hybrid_model_flops
+        return hybrid_model_flops + _num_multimodal_extra_floating_point_operations(
+            vision_args,
+            vision_total_tokens_in_batch=vision_total_tokens_in_batch,
+            vision_seqlen_squared_sum_in_batch=vision_seqlen_squared_sum_in_batch,
+            vision_merged_tokens_in_batch=vision_merged_tokens_in_batch,
+        )
+    if (
+        hybrid_models is not None
+        or getattr(model_config, "hybrid_layer_config_list", None) is not None
+        or (
+            hybrid_configured(model_config)
+            and get_custom_layer_type(getattr(model_config, "transformer", None)) is not None
+        )
+    ):
+        # Constructed chunks price config-list backbones and custom ``layer_type`` layers,
+        # which the closed-form estimate below cannot model. Core-only pattern configs,
+        # flat or HybridModelConfig, keep the closed-form estimate.
+        raise ValueError("Hybrid layer FLOP accounting requires constructed HybridModel chunks.")
+
+    # Constructed hybrid chunks read neither the transformer config nor the model-config
+    # vocabulary, so resolve both only for the closed-form estimate below, as main does.
+    transformer_cfg = model_config.transformer
+    group_query_attention = transformer_cfg.num_query_groups != transformer_cfg.num_attention_heads
+    swiglu = (
+        transformer_cfg.gated_linear_unit
+        and transformer_cfg.activation_func is torch.nn.functional.silu
+    )
+    situ_glu = transformer_cfg.gated_linear_unit and transformer_cfg.activation_func is situlu
+    vocab_size = model_vocab_size(
+        model_config.vocab_size,
+        should_pad_vocab=model_config.should_pad_vocab,
+        make_vocab_size_divisible_by=model_config.make_vocab_size_divisible_by,
+        tensor_model_parallel_size=transformer_cfg.tensor_model_parallel_size,
+    )
 
     def mlp_layer_flops(total_tokens, hidden_size, expansion=4.0, swiglu=False):
         """Calculate FLOPs for an MLP layer."""
@@ -5350,10 +5393,12 @@ def train_step(
         and (iteration + 1) % checkpoint.save_dgrads_interval == 0
     )
     while rerun_state_machine.should_run_forward_backward(rerun_data_iterator):
-        # Sequence statistics are attempt-scoped: a retried forward/backward replaces, not
-        # adds to, the statistics of the superseded attempt, and nothing accumulated outside
-        # train_step (e.g. by evaluation forwards) reaches this iteration's consumer.
-        reset_seqlen_stats_in_iteration()
+        if first_attempt:
+            # Start the iteration from empty sequence statistics so nothing accumulated
+            # outside train_step (e.g. by evaluation forwards) reaches its consumer. A
+            # replayed attempt keeps the first attempt's statistics because recording is
+            # suspended for it below.
+            reset_seqlen_stats_in_iteration()
         # Start D2H before zeroing gradients. In the MXFP8 staging path, updated masters
         # remain readable until their delayed D2H after the main-param copy below.
         if chunked_optimizer_state_offload and not pre_forward_param_sync_before_master_offload:

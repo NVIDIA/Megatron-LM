@@ -286,7 +286,12 @@ class _GDNBase(MegatronModule, TwoStageAttentionLayer):
         # Static/max CP size from model construction. Runtime dynamic CP paths must resolve
         # the effective group from packed_seq_params instead of using this value.
         self.cp_size = self.pg_collection.cp.size()
-        if self.cp_size > 1 or config.dynamic_context_parallel:
+        # dev picks linear_cp_mode per model when it is unset and keeps that implicit linear
+        # layout at zigzag; the chunkwise forwards convert their input to contiguous on entry.
+        # Only an explicitly requested layout has to match the kernel's declared layouts.
+        if (self.cp_size > 1 or config.dynamic_context_parallel) and getattr(
+            config, "_linear_cp_layout_explicit", True
+        ):
             supported = self.supported_cp_layouts[config.linear_cp_mode]
             if config.linear_attention_cp_layout not in supported:
                 raise ValueError(
@@ -471,6 +476,25 @@ class _GDNBase(MegatronModule, TwoStageAttentionLayer):
     def cp_input_layout(self):
         """Headwise kernels consume dual chunks; chunkwise kernels consume causal rank order."""
         return self.config.linear_attention_cp_layout
+
+    def _cp_module_input_layout(self, packed_seq_params) -> str:
+        """Name the CP layout this module's input arrives in, so one owner converts it.
+
+        The module or stack boundary converts the residual to cp_input_layout before the layer
+        runs. THD metadata without CPLayoutViews tags the layout its tensor is in: a boundary
+        hands the layer the leaf for its own layout, a producer-prebuilt route skips the
+        boundary, and a direct module call passes the producer's batch unchanged.
+        """
+        if (
+            packed_seq_params is not None
+            and packed_seq_params.qkv_format == "thd"
+            and getattr(packed_seq_params, "cp_layout_views", None) is None
+        ):
+            if packed_seq_params.cp_partition_mode is not None:
+                return packed_seq_params.cp_partition_mode
+            if getattr(packed_seq_params, "cp_partition_route", None) is not None:
+                return self.config.cp_partition_mode
+        return self.cp_input_layout
 
     def forward_post_core_attn(
         self, norm_out: torch.Tensor

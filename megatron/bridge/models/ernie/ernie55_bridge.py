@@ -60,7 +60,7 @@ from typing import Any
 import torch.nn.functional as F
 from transformers import PretrainedConfig
 
-from megatron.bridge.models.conversion.model_bridge import MegatronModelBridge
+from megatron.bridge.conversion.model_bridge import MegatronModelBridge
 from megatron.bridge.models.ernie.ernie55_config import (
     ERNIE55_D_COMPRESS_RATIO,
     ERNIE55_H_COMPRESS_RATIO,

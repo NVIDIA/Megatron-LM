@@ -24,7 +24,7 @@ Hugging Face ERNIE 5.5 checkpoint. Export writes every tensor in its ERNIE 5.5 d
 stores the keep-in-fp32 tensors in F32 round-trips bitwise; one that stores them in bf16, as the released
 checkpoints do, comes back with those tensors in F32 (values unchanged).
 :class:`Ernie55WeightConversionMixin` gives a
-:class:`~megatron.bridge.models.conversion.model_bridge.MegatronModelBridge` subclass this registry and a
+:class:`~megatron.bridge.conversion.model_bridge.MegatronModelBridge` subclass this registry and a
 strict import: the checkpoint must hold exactly the tensors the registry reads
 (:func:`check_ernie55_checkpoint_keys`), where Bridge alone would ignore a tensor no mapping reads.
 
@@ -101,17 +101,17 @@ import torch
 from torch import nn
 from torch.distributed._tensor import DTensor
 
-from megatron.bridge.models.conversion import quantization_utils
-from megatron.bridge.models.conversion.gtp import _is_gtp_param
-from megatron.bridge.models.conversion.mapping_registry import MegatronMappingRegistry
-from megatron.bridge.models.conversion.param_mapping import (
+from megatron.bridge.conversion import quantization_utils
+from megatron.bridge.conversion.gtp import _is_gtp_param
+from megatron.bridge.conversion.mapping_registry import MegatronMappingRegistry
+from megatron.bridge.conversion.param_mapping import (
     GatedMLPMapping,
     LocalHFParamSpec,
     MegatronParamMapping,
     ReplicatedMapping,
     RowParallelMapping,
 )
-from megatron.bridge.models.conversion.utils import unwrap_model
+from megatron.bridge.conversion.utils import unwrap_model
 from megatron.bridge.models.ernie.modeling_ernie55.configuration_ernie55 import (
     ERNIE55_ARCHITECTURE,
     check_ernie55_reference_key_spellings,
@@ -1391,7 +1391,7 @@ class Ernie55WeightConversionMixin:
         cpu: bool = True,
         show_progress: bool = True,
         conversion_tasks: Any = None,
-        weight_dtype: torch.dtype | None = None,
+        weight_dtype: torch.dtype | str = "source",
         with_megatron_names: bool = False,
         current_pp_stage_only: bool = False,
     ) -> Iterable[Any]:

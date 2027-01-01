@@ -142,7 +142,11 @@ def get_batch(
         # tests/unit_tests/data/test_get_batch.py::
         # test_gpt_scheduler_prebuilds_balanced_indexer_from_normalized_config asserts it
         # runs off the normalized TransformerConfig rather than raw args.
-        prepare_packed_seq_params(batch[5], cfg.model.transformer, cp_group=pg_collection.cp)
+        # return_context_parallel_batch=True makes ``batch`` a ContextParallelBatch, so read
+        # its boundary-layout metadata the same way pretrain_hybrid.get_batch does.
+        prepare_packed_seq_params(
+            batch.get_packed_seq_params(), cfg.model.transformer, cp_group=pg_collection.cp
+        )
         return batch
 
     # The data section's predicates and the dataset's fields; the packing path above needs

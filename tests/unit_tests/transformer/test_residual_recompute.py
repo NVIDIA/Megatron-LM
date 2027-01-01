@@ -1004,6 +1004,53 @@ class TestResidualStreamRecomputeIntegration:
         events = []
         # HybridStack reads the runtime CP fields, so the boundary metadata must be real.
         boundary_packed_seq_params = PackedSeqParams()
+        stack.layers[0].event_log = events
+
+        replay_inputs = []
+        original_finalize = ResidualStreamRecomputeContext.finalize
+
+        def record_replay_finalize(context, hidden_states):
+            events.append("replay_finalize")
+            replay_inputs.append(hidden_states)
+            return original_finalize(context, hidden_states)
+
+        monkeypatch.setattr(ResidualStreamRecomputeContext, "finalize", record_replay_finalize)
+
+        hidden_states = torch.randn(4, 3, config.hidden_size, device="cuda", requires_grad=True)
+        output = stack(
+            hidden_states=hidden_states,
+            attention_mask=None,
+            packed_seq_params=boundary_packed_seq_params,
+        )
+
+        expected = (
+            ["mamba_forward", "replay_finalize", "mamba_return"]
+            if block_size == 1
+            else ["mamba_forward", "mamba_return", "replay_finalize"]
+        )
+        assert events == expected
+        assert stack.layers[0].received_packed_seq_params is boundary_packed_seq_params
+        assert stack.layers[0].received_residual_recompute_context is not None
+        assert len(replay_inputs) == 1
+        assert replay_inputs[0] is stack.layers[0].returned_hidden_states
+        assert replay_inputs[0].shape[-1] == 3 * config.hidden_size
+        assert output.shape == hidden_states.shape
+
+    @pytest.mark.parametrize("block_size", [1, 2])
+    def test_hybrid_mamba_cp_layout_replay_finalization(self, monkeypatch, block_size):
+        config = _wide_recompute_config(num_layers=1)
+        config.residual_stream_recompute_num_layers = block_size
+        stack = HybridStack(
+            config,
+            HybridStackSubmodules(mamba_layer=_recording_mamba_spec()),
+            layer_type_list=[Symbols.MAMBA],
+            post_layer_norm=False,
+            pg_collection=_process_groups(),
+        ).cuda()
+
+        events = []
+        # HybridStack reads the runtime CP fields, so the boundary metadata must be real.
+        boundary_packed_seq_params = PackedSeqParams()
         layer_packed_seq_params = object()
 
         class _RecordingCPLayoutState:
@@ -1066,17 +1113,32 @@ class TestResidualStreamRecomputeIntegration:
             packed_seq_params=boundary_packed_seq_params,
         )
 
-        expected = (
-            ["mamba_forward", "replay_finalize", "mamba_return"]
-            if block_size == 1
-            else ["mamba_forward", "mamba_return", "replay_finalize"]
-        )
-        assert events == expected
-        assert stack.layers[0].received_packed_seq_params is boundary_packed_seq_params
+        assert stack.layers[0].received_packed_seq_params is layer_packed_seq_params
         assert stack.layers[0].received_residual_recompute_context is not None
         assert len(replay_inputs) == 1
-        assert replay_inputs[0] is stack.layers[0].returned_hidden_states
-        assert replay_inputs[0].shape[-1] == 3 * config.hidden_size
+        # NOTE(nightly-sync 29_12_2026): main's _RecordingMambaLayer now also logs
+        # "mamba_return" when the layer returns. The dev ordering is unchanged: the event
+        # sits where the layer returns, matching main's own Mamba replay-order test.
+        if block_size == 1:
+            assert events == [
+                "cp_build",
+                "cp_prepare",
+                "mamba_forward",
+                "replay_finalize",
+                "mamba_return",
+                "cp_finalize",
+            ]
+            assert replay_inputs[0] is cp_layout_state.input_hidden_states
+        else:
+            assert events == [
+                "cp_build",
+                "cp_prepare",
+                "mamba_forward",
+                "mamba_return",
+                "cp_finalize",
+                "replay_finalize",
+            ]
+            assert replay_inputs[0] is cp_layout_state.finalized_hidden_states
         assert output.shape == hidden_states.shape
 
     @pytest.mark.parametrize("block_size", [1, 2])

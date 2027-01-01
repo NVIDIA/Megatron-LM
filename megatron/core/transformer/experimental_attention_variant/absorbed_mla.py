@@ -1070,7 +1070,7 @@ class AbsorbedMLASelfAttention(Attention):
             thd_packed_seq
             and self.pg_collection.cp is not None
             and get_pg_size(self.pg_collection.cp) > 1
-            and packed_seq_params.cp_partition_mode != "zigzag"
+            and packed_seq_params.cp_partition_mode not in (None, "zigzag")
         ):
             raise ValueError(
                 "AbsorbedMLASelfAttention requires cp_partition_mode='zigzag'. "

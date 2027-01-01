@@ -1323,6 +1323,12 @@ def test_sbhd_get_batch_returns_dataset_padding_mask(monkeypatch):
         context_parallel_size=1,
         dynamic_context_parallel=False,
         pipeline_model_parallel_size=2,
+        # NOTE(nightly-sync 29_12_2026): main's #9599 get_batch resolves the CP boundary and
+        # the attention and linear-attention module layouts from the config.
+        global_cp_layout="contiguous",
+        attention_cp_layout="contiguous",
+        linear_attention_cp_layout="contiguous",
+        sequence_parallel=False,
     )
 
     monkeypatch.setattr(pretrain_gpt, "get_args", lambda: args)
@@ -1361,12 +1367,22 @@ def test_sbhd_get_batch_returns_dataset_padding_mask(monkeypatch):
         return source_batch.copy()
 
     monkeypatch.setattr(pretrain_gpt, "get_batch_on_this_tp_rank", get_batch_on_this_tp_rank)
-    monkeypatch.setattr(pretrain_gpt, "get_batch_on_this_cp_rank", lambda batch, **_kwargs: batch)
+    # NOTE(nightly-sync 29_12_2026): main's #9599 replaced get_batch_on_this_cp_rank with
+    # get_batches_on_this_cp_rank, which returns a ContextParallelBatch. The stub keeps dev's
+    # pass-through: with cp_size 1 the batch is wrapped unchanged in its boundary layout.
+    monkeypatch.setattr(
+        pretrain_gpt,
+        "get_batches_on_this_cp_rank",
+        lambda batch, *, boundary_layout, **_kwargs: (
+            pretrain_gpt.ContextParallelBatch.from_single_layout(boundary_layout, batch, None)
+        ),
+    )
     prebuild = MagicMock()
     monkeypatch.setattr(cp_balanced_indexer, "prebuild_balanced_layouts", prebuild)
 
     returned = pretrain_gpt.get_batch(iter(()))
-    returned_padding_mask = returned[pretrain_gpt.BATCH_KEYS.index("padding_mask")]
+    # #9599's get_batch returns the ContextParallelBatch; read the mask from its boundary batch.
+    returned_padding_mask = returned.get_batch()["padding_mask"]
     assert torch.equal(returned_padding_mask, padding_mask)
     prebuild.assert_not_called()
 

@@ -1033,7 +1033,7 @@ class HybridModel(LanguageModule, GraphableMegatronModule):
         if in_inference_mode:
             assert runtime_gather_output, "Inference must always gather TP logits"
 
-        mtp_decoder_input = decoder_input
+        use_precomputed_mtp_embeddings = decoder_input is not None
 
         # Decoder embedding. Under sequence parallelism the decoder gets the padding mask scattered
         # along the sequence like its hidden states; the post-process keeps the caller's full-length
@@ -1394,7 +1394,7 @@ class HybridModel(LanguageModule, GraphableMegatronModule):
                 input_ids=input_ids,
                 position_ids=position_ids,
                 hidden_states=hidden_states,
-                decoder_input=mtp_decoder_input,
+                decoder_input=decoder_input if use_precomputed_mtp_embeddings else None,
                 mhc_multistream=mhc_multistream,
                 attn_res_sources=attn_res_sources,
                 labels=labels,

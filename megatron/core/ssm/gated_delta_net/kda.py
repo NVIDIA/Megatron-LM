@@ -542,6 +542,7 @@ class KimiDeltaAttention(_GDNBase):
                 tp_group=self.tp_group,
                 tp_cp_group=getattr(active_pg_collection, "tp_cp", None),
                 target_partition_mode="contiguous",
+                source_partition_mode=self._cp_module_input_layout(packed_seq_params),
                 sequence_parallel=self.config.sequence_parallel,
                 config=self.config,
             )
@@ -581,11 +582,13 @@ class KimiDeltaAttention(_GDNBase):
             (
                 packed_seq_params is not None
                 and packed_seq_params.qkv_format == "thd"
-                and packed_seq_params.cp_partition_mode != "zigzag"
+                and packed_seq_params.cp_partition_mode not in (None, "zigzag")
             )
             or (
                 (packed_seq_params is None or packed_seq_params.qkv_format != "thd")
-                and self.config.cp_partition_mode != "zigzag"
+                # Non-THD inputs arrive in this layer's own layout: the stack or module
+                # boundary converts the residual (global_cp_layout) to it beforehand.
+                and self.config.linear_attention_cp_layout != "zigzag"
             )
         ):
             raise ValueError(

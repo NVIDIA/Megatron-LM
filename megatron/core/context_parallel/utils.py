@@ -195,8 +195,14 @@ def _get_batch_on_this_cp_rank_padded_zigzag(
         batch["padding_mask"] = padding.unsqueeze(0)
     batch['cu_seqlens_padded'] = target_cu_seqlens_padded.unsqueeze(0)
     if batch.get('max_seqlen') is not None:
-        max_seqlen = (target_cu_seqlens_padded[1:] - target_cu_seqlens_padded[:-1]).max()
-        batch['max_seqlen'] = max_seqlen.reshape_as(batch['max_seqlen'])
+        # Per-sequence CP padding can only grow sequences, so keep the caller's bound when it is
+        # larger: THD CUDA graphs size their static buffers (e.g. RoPE) from that fixed bound.
+        current_max_seqlen = batch['max_seqlen']
+        padded_max_seqlen = (target_cu_seqlens_padded[1:] - target_cu_seqlens_padded[:-1]).max()
+        padded_max_seqlen = padded_max_seqlen.to(
+            device=current_max_seqlen.device, dtype=current_max_seqlen.dtype
+        ).reshape_as(current_max_seqlen)
+        batch['max_seqlen'] = torch.maximum(padded_max_seqlen, current_max_seqlen)
     return batch
 
 

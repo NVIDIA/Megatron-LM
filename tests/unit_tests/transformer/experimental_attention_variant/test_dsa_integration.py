@@ -38,7 +38,12 @@ from megatron.training.arguments import _add_experimental_attention_variant_args
 
 def _index_share_config():
     return SimpleNamespace(
-        dsa_indexer_topk=8, dsa_indexer_topk_freq=4, dsa_indexer_skip_topk_offset=1, kv_channels=16
+        dsa_indexer_topk=8,
+        dsa_indexer_topk_freq=4,
+        dsa_indexer_skip_topk_offset=1,
+        kv_channels=16,
+        dynamic_context_parallel=False,
+        attention_cp_layout="zigzag",
     )
 
 
@@ -121,8 +126,10 @@ def test_mtp_layer_number_offsets_index_share_schedule():
         dsa_indexer_topk_freq=4,
         dsa_indexer_skip_topk_offset=1,
         kv_channels=16,
+        dynamic_context_parallel=False,
+        attention_cp_layout="zigzag",
     )
-    pg_collection = SimpleNamespace(tp=object(), cp=object())
+    pg_collection = SimpleNamespace(tp=None, cp=None)
 
     attention = DSAttention(
         config=config,
@@ -157,7 +164,7 @@ def test_index_share_skip_layer_uses_request_scoped_holders(monkeypatch):
         attn_mask_type=AttnMaskType.causal,
         attention_type="self",
         softmax_scale=1.0,
-        pg_collection=SimpleNamespace(),
+        pg_collection=SimpleNamespace(tp=None, cp=None),
     )
 
     assert attention.skip_topk

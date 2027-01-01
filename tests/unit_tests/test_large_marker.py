@@ -271,7 +271,7 @@ def test_large_case_must_run_on_every_rank_without_a_skip(tmp_path, ranks, repor
 
 def test_conftest_writes_each_case_ranks_from_its_marker(tmp_path, monkeypatch):
     """For the large scope's collection the conftest adds the Testmon selector's output plugin,
-    which gives each case its large marker's ranks, one by default."""
+    which gives each case its large marker's ranks, one by default, in collection order."""
 
     def item(nodeid, *marks, **kwargs):
         markers = {mark: SimpleNamespace(kwargs=kwargs) for mark in marks}
@@ -294,7 +294,7 @@ def test_conftest_writes_each_case_ranks_from_its_marker(tmp_path, monkeypatch):
         )
     )
     assert plan.read_text().splitlines() == [
-        "t.py::alone single_rank ranks=1",
         "t.py::one ranks=1",
         "t.py::pair ranks=2",
+        "t.py::alone single_rank ranks=1",
     ]

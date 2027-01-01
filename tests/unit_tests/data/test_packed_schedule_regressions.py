@@ -615,6 +615,8 @@ def test_dsv4_contiguous_cp_batch_pads_static_thd_metadata_before_slicing(
         config=SimpleNamespace(
             sequence_parallel=False,
             linear_cp_layout="contiguous",
+            global_cp_layout="contiguous",
+            linear_attention_cp_layout="contiguous",
             attention_cp_layout="contiguous",
             pad_packed_seq_alignment="max",
             max_seqlen_per_dp_cp_rank=8,

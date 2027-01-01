@@ -32,6 +32,7 @@ from tests.unit_tests.test_utilities import Utils
 GOLDEN_CONFIG: Dict[str, Any] = {
     "keep_mtp_in_bf16": False,
     "_cpu_offloading_context": None,
+    "_cp_partition_mode_explicit": False,
     "_linear_cp_layout_explicit": False,
     "_linear_cp_mode_was_default": True,
     "account_for_embedding_in_pipeline_split": False,

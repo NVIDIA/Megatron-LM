@@ -4964,6 +4964,8 @@ class TestDSAModuleSpecDispatch:
             calculate_per_token_loss=False,
             sequence_parallel=False,
             cp_comm_type="allgather",
+            dynamic_context_parallel=False,
+            attention_cp_layout="zigzag",
             num_layers=1,
             mtp_num_layers=None,
         )

@@ -14,6 +14,7 @@ from torch import Tensor
 
 from megatron.core import parallel_state, tensor_parallel
 from megatron.core.context_parallel import ContextParallelBatch, convert_cp_layout
+from megatron.core.context_parallel.module import get_cp_boundary_layout
 from megatron.core.context_parallel.sequence_roll import (
     exchange_neighbor_tokens,
     roll_contiguous,
@@ -476,7 +477,9 @@ def prepare_mtp_sequence_roll_context(
     if needs_no_context:
         return None
 
-    cp_partition_mode = getattr(packed_seq_params, 'cp_partition_mode', 'zigzag')
+    # Main's PackedSeqParams leaves cp_partition_mode unset (None) until a CP layout fills it;
+    # unset metadata keeps the zigzag default this helper always assumed.
+    cp_partition_mode = getattr(packed_seq_params, 'cp_partition_mode', None) or 'zigzag'
     if cp_partition_mode != 'contiguous':
         return None
 
@@ -972,7 +975,9 @@ def _roll_tensors_packed_seq(
                 result.masked_fill_(valid_end_mask, fill_value)
         return rolled
 
-    cp_partition_mode = getattr(packed_seq_params, 'cp_partition_mode', 'zigzag')
+    # Main's PackedSeqParams leaves cp_partition_mode unset (None) until a CP layout fills it;
+    # unset metadata keeps the zigzag default this helper always assumed.
+    cp_partition_mode = getattr(packed_seq_params, 'cp_partition_mode', None) or 'zigzag'
     if cp_partition_mode == 'zigzag':
         if roll_context is not None:
             raise ValueError(
@@ -4184,13 +4189,16 @@ class MultiTokenPredictionBlock(MegatronModule):
         attn_res_sources: Optional[tuple] = None,
     ) -> MultiTokenPredictionInputs:
         """Prepare MTP inputs, including the batch-major, optionally SP-sharded padding mask."""
+        # Without batch views, the microbatch's own cp_partition_mode tag names the layout its
+        # tensors are in (#9599), so a metadata-only call cannot skip a required redistribution.
+        # Untagged metadata falls back to the producer's global boundary, which HybridStack
+        # also uses, so an explicit linear_cp_layout alias cannot move it.
         source_layout = (
             cp_batch.boundary_layout
             if cp_batch is not None
             else (
-                self.config.linear_cp_layout
-                if getattr(self.config, "_linear_cp_layout_explicit", True)
-                else self.config.cp_partition_mode
+                getattr(packed_seq_params, "cp_partition_mode", None)
+                or get_cp_boundary_layout(self.config)
             )
         )
         target_layout = (

@@ -182,7 +182,9 @@ jobs:
       matrix:
         include: ${{ fromJSON(needs.select.outputs.matrix || inputs.buckets) }}
     runs-on: ${{ fromJSON(inputs.runner) }}
-    timeout-minutes: 60
+    # The full H100 tests/unit_tests/**/*.py bucket outgrew 60 minutes with the main-to-dev
+    # sync of 2026-12-29; 90 minutes leaves room for it.
+    timeout-minutes: 90
     env:
       PIP_DISABLE_PIP_VERSION_CHECK: 1
       PIP_NO_PYTHON_VERSION_WARNING: 1

@@ -282,7 +282,7 @@ def test_hybrid_stack_forwards_layout_specific_ids_only_to_hash_layers(monkeypat
     monkeypatch.setattr(
         tensor_parallel,
         "checkpoint",
-        lambda function, _distribute_saved_activations, *args: function(*args),
+        lambda function, _distribute_saved_activations, *args, tp_group=None: function(*args),
     )
     first_hash = RecordingTransformerLayer()
     second_hash = RecordingTransformerLayer(layer_number=2)

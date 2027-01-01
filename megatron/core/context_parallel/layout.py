@@ -715,6 +715,7 @@ def convert_cp_partition_mode(
     return converted.movedim(0, seq_dim).contiguous() if seq_dim != 0 else converted
 
 
+@dataclass(eq=False)
 class ContextParallelLayoutManager:
     """Manage CP layout transitions across a sequence of layers."""
 

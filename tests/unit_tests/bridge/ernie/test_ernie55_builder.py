@@ -27,6 +27,7 @@ from types import SimpleNamespace
 import pytest
 import torch
 
+from megatron.bridge.models.common.hybrid.hybrid_builder import BridgeHybridModelBuilder
 from megatron.bridge.models.ernie.ernie55_bridge import Ernie55Bridge
 from megatron.bridge.models.ernie.ernie55_builder import Ernie55ModelBuilder
 from megatron.bridge.models.ernie.ernie55_config import Ernie55ModelConfig
@@ -38,7 +39,6 @@ from megatron.bridge.models.ernie.modeling_ernie55 import (
     Ernie55LatentMQASelfAttention,
     check_ernie55_mtp_aliases,
 )
-from megatron.bridge.models.hybrid.hybrid_builder import BridgeHybridModelBuilder
 from megatron.core.models.hybrid.hybrid_layer_specs import (
     hybrid_stack_spec as mcore_hybrid_stack_spec,
 )
