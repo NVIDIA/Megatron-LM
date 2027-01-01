@@ -15,6 +15,7 @@ from megatron.core.datasets.data_schedule_utils import (
     align_sample_id_groups,
     get_global_real_seqlen_stats,
     get_packed_sequence_length,
+    next_dynamic_cp_group_packing_aware,
     pad_packed_batch_before_cp_slice,
 )
 from megatron.core.process_groups_config import ProcessGroupCollection
@@ -697,3 +698,42 @@ def test_real_seqlen_stats_cover_every_dp_rank(monkeypatch):
     assert real_tokens == sum(lengths)
     assert real_token_squares == sum(length * length for length in lengths)
     assert len(reduced_groups) == 1 and reduced_groups[0] is dp_group
+
+
+@pytest.mark.parametrize(
+    "world_size,seq_lengths", [(6, [12, 4, 4, 4, 1, 1, 1]), (8, [12, 4, 4, 4, 4, 4, 1, 1, 1])]
+)
+def test_dynamic_cp_packing_aligns_group_start_ranks_after_skipped_expansion(
+    world_size, seq_lengths
+):
+    """Expanding a later CP group when an earlier one cannot expand must keep start ranks aligned."""
+    samples = list(enumerate(seq_lengths))
+    micro_batches, leftovers, exec_times, sample_ids = next_dynamic_cp_group_packing_aware(
+        samples, total_gpus=world_size, max_seq_len_per_rank=7, pad_sequences=True
+    )
+    scheduler = DefaultDynamicCPScheduler(
+        7, 1, world_size, microbatch_group_size_per_vp_stage=None, pad_sequences=True
+    )
+    scheduled_groups = scheduler.get_groups_and_subsamples(samples)
+
+    assert leftovers == []
+    assert scheduled_groups == [sample_ids]
+    assert len(micro_batches) == len(exec_times) == len(sample_ids) == world_size
+
+    rank = 0
+    seen_ids = []
+    while rank < world_size:
+        ids = sample_ids[rank]
+        lengths = micro_batches[rank]
+        size = sample_ids.count(ids)
+        assert ids
+        assert rank % size == 0, f"CP group of size {size} starts at unaligned rank {rank}"
+        assert sample_ids[rank : rank + size] == [ids] * size
+        assert micro_batches[rank : rank + size] == [lengths] * size
+        assert exec_times[rank : rank + size] == [exec_times[rank]] * size
+        assert lengths == [seq_lengths[sid] for sid in ids]
+        assert sum(get_packed_sequence_length(length, size, True) for length in lengths) <= 7 * size
+        seen_ids.extend(ids)
+        rank += size
+
+    assert sorted(seen_ids) == list(range(len(seq_lengths)))
