@@ -1500,6 +1500,15 @@ def _issue_cold_starts(fwd: bool, consumer, nvtx_label=None) -> None:
         weight._prefetch_unless_resident(fwd, consumer, nvtx_label)
 
 
+def reset_gtp_gather_residency(cold_start: bool = True) -> None:
+    """Clear residency stamps and rewind prefetch cursors before capture / after validation."""
+    get_global_GTP_cache().clear_residency()
+    for chain in GTPShardedParam._chain_state.values():
+        for fwd in (True, False):
+            chain["fwd" if fwd else "bwd"].cursor = 0
+    _COLD_START_DUE["fwd"] = _COLD_START_DUE["bwd"] = cold_start
+
+
 def _end_gather_iteration() -> None:
     """At the fence, before the optimizer changes any shard: forget what every gather buffer
     holds, build the eager prefetch plans recorded since the previous fence (else start
@@ -1516,6 +1525,13 @@ def _end_gather_iteration() -> None:
                     plan.consumes = []
             plan.cursor = 0
     _COLD_START_DUE["fwd"] = _COLD_START_DUE["bwd"] = True
+
+
+def _needs_ag_event_wait(param, fwd: bool) -> bool:
+    """True unless a synchronous (on-demand) gather is resident and never recorded ag_event."""
+    residency = getattr(param, "_residency_enabled", None)
+    stamp = get_global_GTP_cache().stamp_of(param, fwd) if (residency and residency()) else None
+    return stamp is None or stamp.is_async
 
 
 class GTPShardedParam(torch.nn.Parameter):
@@ -1960,7 +1976,7 @@ class GTPShardedParam(torch.nn.Parameter):
         if not recompute and self._residency_enabled():
             # Residency: the buffers now hold this gather; a BF16 one serves both directions.
             direction = None if isinstance(dtypes[0], torch.dtype) else fwd
-            cache.stamp(out_buffers[0], self, direction, ordered=async_op)
+            cache.stamp(out_buffers[0], self, direction, is_async=async_op)
 
         # 3. Communicate.
         gtp_remat_group = self._cached_gtp_remat_group
@@ -2044,12 +2060,10 @@ class GTPShardedParam(torch.nn.Parameter):
         return result if self.is_routed_expert else result[0]
 
     def _residency_enabled(self) -> bool:
-        """Prefetch plans and residency apply: an eager (ungraphed) chain outside capture that the
-        fence has reached (it sets both directions' plans, so the forward one stands for both).
-        Residency trusts the fence to clear the stamps before any shard changes, so a loop that
-        never calls it keeps the default plan and re-gathers.
-        """
-        if _chain_is_graphed(self.chain_id) or torch.cuda.is_current_stream_capturing():
+        """True for eager chains or ``full_iteration`` CG chains once the first fence has run."""
+        if not _FULL_ITERATION and (
+            _chain_is_graphed(self.chain_id) or torch.cuda.is_current_stream_capturing()
+        ):
             return False
         chain = GTPShardedParam._chain_state.get(self.chain_id)
         return chain is not None and chain["fwd"].consumes is not None
@@ -2136,7 +2150,9 @@ class GTPShardedParam(torch.nn.Parameter):
         else:
             # Intra-graph or eager consume: drain inline.
             self._wait_param_gather()
-        self.ag_event.wait()
+        # Skip ag_event.wait() for sync (on-demand) gathers, which never record ag_event.
+        if _needs_ag_event_wait(self, fwd):
+            self.ag_event.wait()
 
         # Retrieve prefetched results from cache
         result = []
@@ -2187,7 +2203,8 @@ class GTPShardedParam(torch.nn.Parameter):
         if self._prefetch_handle is not None:
             self._wait_param_gather()
         self._already_ag_drained = True
-        self.ag_event.wait()
+        if _needs_ag_event_wait(self, fwd):
+            self.ag_event.wait()
 
         cache = get_global_GTP_cache()
         result = [cache.get(w._ag_ticket_fwd if fwd else w._ag_ticket_bwd) for w in self._weights]
@@ -3069,10 +3086,11 @@ class _TicketSlot:
 
 
 class _GatherStamp(NamedTuple):
-    """What a gather buffer holds: ``param``'s gather in ``direction`` (None: both, BF16)."""
+    """Buffer residency: ``param`` in ``direction`` (None: both, BF16); ``is_async`` iff async."""
 
     param: "GTPShardedParam"
     direction: Optional[bool]
+    is_async: bool = True
 
 
 def _holds_gather(stamp: Optional[_GatherStamp], param, fwd: bool) -> bool:
@@ -3251,15 +3269,15 @@ class GTPWeightCache:
     # grouped weight's tickets are always reserved, filled and released together, expert by
     # expert, and its cache keys differ only in expert_idx, so expert k's buffer is shared with
     # another group's exactly when the anchors' buffers are: the anchor's stamp stands for all.
-    def stamp(self, buffer, param, direction, ordered: bool) -> None:
+    def stamp(self, buffer, param, direction, is_async: bool) -> None:
         """Record that ``buffer`` now holds ``param``'s gather (``direction`` None: both).
-        Unless ``ordered`` (async: queued behind the previous gather on the chain's AG stream),
+        Unless ``is_async`` (queued behind the previous gather on the chain's AG stream),
         first wait for the previous holder's in-flight gather.
         """
         previous = self._stamps.get(id(buffer))
-        if not ordered and previous is not None:
+        if not is_async and previous is not None and previous.is_async:
             previous.param.ag_event.wait()
-        self._stamps[id(buffer)] = _GatherStamp(param, direction)
+        self._stamps[id(buffer)] = _GatherStamp(param, direction, is_async)
 
     def _slot(self, param, fwd: bool) -> Optional[_TicketSlot]:
         return self._slots.get(param._ag_ticket_fwd if fwd else param._ag_ticket_bwd)

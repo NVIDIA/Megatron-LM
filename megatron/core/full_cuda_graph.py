@@ -825,6 +825,7 @@ class FullCudaGraphWrapper:
             torch.cuda.synchronize()
             capture_stream = get_shared_capture_stream()
             symmetric_wgrad_pool.reset_completed_reuse_events()
+            self._reset_gtp_gather_residency(cold_start=training)
             rerun_state_machine = get_rerun_state_machine()
             with (
                 no_gc_during_capture(),
@@ -843,6 +844,8 @@ class FullCudaGraphWrapper:
                     *args, **kwargs
                 )
             torch.cuda.synchronize()
+            if not training:
+                self._reset_gtp_gather_residency(cold_start=False)
             torch.distributed.barrier()
             logger.info(f'CUDA graph capture done for {training_str}!!!')
         if FullCudaGraphWrapper.cuda_graph[training_str] is None:
@@ -856,6 +859,8 @@ class FullCudaGraphWrapper:
                     *args, **kwargs
                 )
             caller_stream.wait_stream(warmup_stream)
+            if not training:
+                self._reset_gtp_gather_residency(cold_start=False)
         else:
             FullCudaGraphWrapper.cuda_graph[training_str].replay()
             if self.batched_input_staging:
@@ -873,6 +878,16 @@ class FullCudaGraphWrapper:
         # Validate before returning to the training loop's rerun/update decision.
         get_rerun_state_machine().run_deferred_validations(training_str)
         return FullCudaGraphWrapper.result[training_str]
+
+    @staticmethod
+    def _reset_gtp_gather_residency(cold_start: bool) -> None:
+        """Clear GTP gather-buffer residency stamps when GTP is available."""
+        from megatron.core.tensor_parallel.gtp_api import HAVE_GTP
+
+        if HAVE_GTP:
+            from megatron.core.tensor_parallel.gtp_api import reset_gtp_gather_residency
+
+            reset_gtp_gather_residency(cold_start=cold_start)
 
     def curr_iter(self, stage):
         """Return current training/validation iteration."""

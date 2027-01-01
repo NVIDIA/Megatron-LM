@@ -188,3 +188,125 @@ def test_plan_cursor_follows_restarts_and_skips():
     assert plan.advance(b) == 1
     # The first weight out of turn restarts the list.
     assert plan.advance(a) == 0
+
+
+def test_residency_enabled_under_full_iteration_cg(monkeypatch):
+    """Residency is enabled for full-iteration CG after the first fence, disabled for partial CG."""
+    from types import SimpleNamespace
+
+    import torch
+
+    from megatron.core.tensor_parallel import generalized_tensor_parallelism as gtp
+
+    chain_id = gtp.GTPChain.GRAPHED.value
+    fake_param = SimpleNamespace(chain_id=chain_id)
+    plan_fwd = gtp._PrefetchPlan()
+    plan_fwd.consumes = []
+    monkeypatch.setitem(
+        gtp.GTPShardedParam._chain_state, chain_id, {"fwd": plan_fwd, "bwd": gtp._PrefetchPlan()}
+    )
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: True)
+
+    monkeypatch.setattr(gtp, "_FULL_ITERATION", False)
+    assert gtp.GTPShardedParam._residency_enabled(fake_param) is False
+
+    monkeypatch.setattr(gtp, "_FULL_ITERATION", True)
+    assert gtp.GTPShardedParam._residency_enabled(fake_param) is True
+
+    # Before the first fence (consumes is None), residency stays disabled even under full-iter CG.
+    plan_fwd.consumes = None
+    assert gtp.GTPShardedParam._residency_enabled(fake_param) is False
+
+
+def test_reset_gtp_gather_residency_clears_stamps_and_rewinds_cursors(monkeypatch):
+    """reset_gtp_gather_residency clears stamps, rewinds cursors, and gates cold starts."""
+    from types import SimpleNamespace
+
+    from megatron.core.tensor_parallel import generalized_tensor_parallelism as gtp
+
+    cache = gtp.get_global_GTP_cache()
+    buf = object()
+    param = SimpleNamespace(ag_event=SimpleNamespace(wait=lambda: None))
+    cache.stamp(buf, param, True, is_async=True)
+    assert id(buf) in cache._stamps
+
+    plan_fwd = gtp._PrefetchPlan()
+    plan_fwd.cursor = 3
+    plan_bwd = gtp._PrefetchPlan()
+    plan_bwd.cursor = 2
+    monkeypatch.setitem(
+        gtp.GTPShardedParam._chain_state, "test_chain", {"fwd": plan_fwd, "bwd": plan_bwd}
+    )
+
+    gtp.reset_gtp_gather_residency(cold_start=False)
+    assert id(buf) not in cache._stamps
+    assert plan_fwd.cursor == 0 and plan_bwd.cursor == 0
+    assert gtp._COLD_START_DUE == {"fwd": False, "bwd": False}
+
+    gtp.reset_gtp_gather_residency(cold_start=True)
+    assert gtp._COLD_START_DUE == {"fwd": True, "bwd": True}
+
+
+def test_stamp_is_async_skips_ag_event_wait_for_sync_gather():
+    """Sync overwrite waits on ag_event only when the previous stamp was async (is_async=True)."""
+    from types import SimpleNamespace
+
+    from megatron.core.tensor_parallel.generalized_tensor_parallelism import GTPWeightCache
+
+    cache = GTPWeightCache()
+    buf = object()
+
+    waits = []
+    p_sync = SimpleNamespace(ag_event=SimpleNamespace(wait=lambda: waits.append("sync")))
+    p_async = SimpleNamespace(ag_event=SimpleNamespace(wait=lambda: waits.append("async")))
+    p_next = SimpleNamespace(ag_event=SimpleNamespace(wait=lambda: waits.append("next")))
+
+    # Sync gather followed by sync overwrite: must NOT wait on p_sync.ag_event.
+    cache.stamp(buf, p_sync, True, is_async=False)
+    cache.stamp(buf, p_next, True, is_async=False)
+    assert waits == []
+
+    # Async gather followed by sync overwrite: MUST wait on p_async.ag_event.
+    cache.stamp(buf, p_async, True, is_async=True)
+    cache.stamp(buf, p_next, True, is_async=False)
+    assert waits == ["async"]
+
+
+def test_get_prefetched_weight_skips_ag_event_wait_for_sync_resident_read(monkeypatch):
+    """Resident read of a synchronous gather (is_async=False) must not wait on ag_event."""
+    from types import SimpleNamespace
+
+    import torch
+
+    from megatron.core.tensor_parallel import generalized_tensor_parallelism as gtp
+
+    waits = []
+    tensor = torch.ones(4)
+    cache = gtp.GTPWeightCache()
+    ticket = ("k", 0)
+    cache._slots[ticket] = gtp._TicketSlot(
+        param=None, dtype=torch.float32, reduce_scatter=False, fwd=True, key="k", buf=tensor
+    )
+    monkeypatch.setattr(gtp, "get_global_GTP_cache", lambda: cache)
+
+    fake_weight = SimpleNamespace(_ag_ticket_fwd=ticket, requires_grad=False)
+    fake_param = SimpleNamespace(
+        _already_ag_drained=False,
+        _wait_param_gather=lambda: None,
+        _residency_enabled=lambda: True,
+        ag_event=SimpleNamespace(wait=lambda: waits.append("wait")),
+        _weights=[fake_weight],
+        _strip_padding=lambda t: t,
+        is_routed_expert=False,
+        _ag_ticket_fwd=ticket,
+    )
+
+    cache.stamp(tensor, fake_param, True, is_async=False)
+    out = gtp.GTPShardedParam._get_prefetched_weight(fake_param, fwd=True)
+    assert torch.equal(out, tensor)
+    assert waits == []
+
+    cache.stamp(tensor, fake_param, True, is_async=True)
+    out = gtp.GTPShardedParam._get_prefetched_weight(fake_param, fwd=True)
+    assert torch.equal(out, tensor)
+    assert waits == ["wait"]
