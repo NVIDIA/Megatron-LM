@@ -15,6 +15,7 @@ from megatron.core.inference.contexts import BaseInferenceContext
 from megatron.core.models.gpt import GPTModel
 from megatron.core.models.hybrid.hybrid_model import HybridModel
 from megatron.core.models.multimodal.context_parallel import (
+    gather_dynamic_res_vision_tensors,
     gather_from_context_parallel_ranks,
     gather_from_context_parallel_ranks_dynamic_res,
     get_padding,
@@ -1628,30 +1629,29 @@ class LLaVAModel(MegatronModule):
                 image_embeddings = image_embeddings[:-vision_projection_padding]
 
             if dynamic_vision_cp:
-                image_embeddings = gather_from_context_parallel_ranks_dynamic_res(
-                    image_embeddings,
-                    cp_group=self.pg_collection.cp,
-                    num_padded_imgs=num_padded_vision_ranks,
-                )
                 if use_temporal:
-                    imgs_sizes = gather_from_context_parallel_ranks_dynamic_res(
-                        imgs_sizes,
+                    local_outputs: tuple[torch.Tensor, ...] = (image_embeddings, imgs_sizes)
+                    if tubelet_token_counts is not None:
+                        local_outputs += (tubelet_token_counts,)
+                    gathered_outputs = gather_dynamic_res_vision_tensors(
+                        local_outputs,
                         cp_group=self.pg_collection.cp,
                         num_padded_imgs=num_padded_vision_ranks,
                     )
+                    image_embeddings, imgs_sizes = gathered_outputs[:2]
                     if tubelet_token_counts is not None:
-                        tubelet_token_counts = gather_from_context_parallel_ranks_dynamic_res(
-                            tubelet_token_counts.unsqueeze(-1),
-                            cp_group=self.pg_collection.cp,
-                            num_padded_imgs=num_padded_vision_ranks,
-                        ).squeeze(-1)
                         media_token_counts = _align_temporal_token_counts_to_placeholders(
-                            tubelet_token_counts,
+                            gathered_outputs[2],
                             media_tubelet_counts,
                             input_ids,
                             self.image_token_index,
                         )
                 else:
+                    image_embeddings = gather_from_context_parallel_ranks_dynamic_res(
+                        image_embeddings,
+                        cp_group=self.pg_collection.cp,
+                        num_padded_imgs=num_padded_vision_ranks,
+                    )
                     imgs_sizes = global_imgs_sizes
                     if global_num_frames is not None and self.add_decoder:
                         if torch.is_tensor(imgs_sizes):

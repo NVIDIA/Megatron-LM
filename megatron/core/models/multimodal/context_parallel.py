@@ -247,20 +247,47 @@ def gather_from_context_parallel_ranks_dynamic_res(local_t, num_padded_imgs=0, c
             "gather_from_context_parallel_ranks_dynamic_res", "cp_group"
         )
         cp_group = get_context_parallel_group()
+    return gather_dynamic_res_vision_tensors((local_t,), num_padded_imgs, cp_group=cp_group)[0]
+
+
+def gather_dynamic_res_vision_tensors(
+    local_tensors: tuple[torch.Tensor, ...],
+    num_padded_imgs: int = 0,
+    *,
+    cp_group: torch.distributed.ProcessGroup,
+) -> tuple[torch.Tensor, ...]:
+    """Share one shape exchange for same-device tensors gathered along dimension zero.
+
+    Each nonempty tuple must describe the same sequence of tensors on every rank.
+    Payloads retain their own dtypes and autograd paths. The trailing dummy ranks
+    participate in the exchanges but are excluded from each result.
+    """
     cp_size = get_pg_size(cp_group)
-    shape = torch.as_tensor(local_t.shape, device=local_t.device)
-    shapes = [torch.empty_like(shape) for _ in range(cp_size)]
+    local_shapes = torch.tensor(
+        [dim for tensor in local_tensors for dim in tensor.shape],
+        dtype=torch.int64,
+        device=local_tensors[0].device,
+    )
+    all_shapes = local_shapes.new_empty((cp_size, local_shapes.numel()))
+    torch.distributed.all_gather(list(all_shapes.unbind()), local_shapes, group=cp_group)
+    # Materialize Python shape integers in one step before allocating receive buffers.
+    rank_shapes = all_shapes.tolist()
 
-    torch.distributed.all_gather(shapes, shape, group=cp_group)
+    gathered = []
+    offset = 0
+    for tensor in local_tensors:
+        end = offset + tensor.ndim
+        outputs = [
+            torch.empty(shape[offset:end], dtype=tensor.dtype, device=tensor.device)
+            for shape in rank_shapes
+        ]
+        torch.distributed.nn.functional.all_to_all(outputs, [tensor] * cp_size, group=cp_group)
+        if num_padded_imgs > 0:
+            outputs = outputs[:-num_padded_imgs]
+        gathered.append(torch.cat(outputs, dim=0))
+        offset = end
 
-    inputs = [local_t] * cp_size
-    outputs = [torch.empty(*s, dtype=local_t.dtype, device=local_t.device) for s in shapes]
-    torch.distributed.nn.functional.all_to_all(outputs, inputs, group=cp_group)
-
-    if num_padded_imgs > 0:
-        outputs = outputs[:-num_padded_imgs]
-
-    return torch.cat(outputs, dim=0)
+    return tuple(gathered)
 
 
 def _compute_tubelet_aware_split_points(num_frames, temporal_patch_size, cp_size, total_frames):

@@ -13,6 +13,7 @@ from megatron.core.models.multimodal.context_parallel import (
     _compute_tubelet_aware_split_points,
     _partition_contiguous_weights,
     _split_num_frames,
+    gather_dynamic_res_vision_tensors,
     gather_from_context_parallel_ranks,
     gather_from_context_parallel_ranks_dynamic_res,
     split_to_context_parallel_ranks,
@@ -281,6 +282,47 @@ class TestDynamicResCPDistributed:
         # With cp_size=2 and one padded rank, only rank 0's tensor survives.
         assert gathered.shape == (1, 2, 4)
         assert torch.all(gathered == 0.0)
+
+    @pytest.mark.internal
+    @pytest.mark.parametrize("num_padded_ranks", [0, 1])
+    def test_gather_dynamic_res_vision_tensors(self, num_padded_ranks):
+        """Embeddings and tubelet metadata retain rank order, dtypes and gradients."""
+        Utils.initialize_model_parallel(tensor_model_parallel_size=1, context_parallel_size=2)
+        cp_group = parallel_state.get_context_parallel_group()
+        rank = torch.distributed.get_rank(cp_group)
+        device = "cuda"
+        local_embeddings = torch.full(
+            (2 + 3 * rank, 1, 4), rank + 1, dtype=torch.bfloat16, device=device, requires_grad=True
+        )
+        sizes_by_rank = [[[28, 14]], [[14, 14], [28, 28]]]
+        counts_by_rank = [[2], [1, 4]]
+        local_sizes = torch.tensor(sizes_by_rank[rank], dtype=torch.int64, device=device)
+        local_counts = torch.tensor(counts_by_rank[rank], dtype=torch.int32, device=device)
+
+        embeddings, sizes, counts = gather_dynamic_res_vision_tensors(
+            (local_embeddings, local_sizes, local_counts), num_padded_ranks, cp_group=cp_group
+        )
+
+        real_ranks = 2 - num_padded_ranks
+        expected_embeddings = [1, 1] if num_padded_ranks else [1, 1, 2, 2, 2, 2, 2]
+        expected_embeddings = torch.tensor(
+            expected_embeddings, dtype=torch.bfloat16, device=device
+        )[:, None, None].expand(-1, 1, 4)
+        expected_sizes = [size for rows in sizes_by_rank[:real_ranks] for size in rows]
+        expected_counts = [count for rows in counts_by_rank[:real_ranks] for count in rows]
+        torch.testing.assert_close(embeddings, expected_embeddings, rtol=0, atol=0)
+        torch.testing.assert_close(
+            sizes, torch.tensor(expected_sizes, dtype=torch.int64, device=device)
+        )
+        torch.testing.assert_close(
+            counts, torch.tensor(expected_counts, dtype=torch.int32, device=device)
+        )
+
+        (embeddings.sum() * (rank + 1)).backward()
+        expected_grad = 3 if rank < real_ranks else 0
+        torch.testing.assert_close(
+            local_embeddings.grad, torch.full_like(local_embeddings, expected_grad), rtol=0, atol=0
+        )
 
     @pytest.mark.internal
     def test_split_dynamic_res_distributes_images_across_ranks(self):
