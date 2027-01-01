@@ -792,9 +792,20 @@ class MegatronOptimizer(ABC):
         for param_idx, param_state in state_dict['state'].items():
             param_state['step'] = copy.deepcopy(step)
 
+    def _reset_step_graph_for_offload(self) -> None:
+        """Retire the captured step before its parameter and state storage moves."""
+        from .optimizer_cuda_graph import OptimizerCudaGraphWrapper
+
+        if isinstance(self.step, OptimizerCudaGraphWrapper) and self.step.cuda_graph is not None:
+            # A replay may still be in flight. Restore can allocate at new addresses, so the
+            # next steps must warm up and capture again, even on ranks with no local state.
+            torch.cuda.synchronize()
+            self.step.reset_cuda_graph()
+
     def offload_to_cpu(self):
         """Function used for RL training.
         Move optimizer state tensors to CPU to free GPU memory during inference."""
+        self._reset_step_graph_for_offload()
         if getattr(self, 'optimizer', None) is not None and not getattr(
             self, 'is_stub_optimizer', False
         ):
@@ -2559,6 +2570,8 @@ class ChainedOptimizer(MegatronOptimizer):
 
     def offload_to_cpu(self):
         """Move optimizer state to CPU to free GPU memory during inference."""
+        # Training wraps the chain's step, so invalidate it before delegating to the children.
+        self._reset_step_graph_for_offload()
         for optimizer in self.chained_optimizers:
             optimizer.offload_to_cpu()
 
