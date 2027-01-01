@@ -1457,6 +1457,21 @@ class TestRLUtils:
             if sliced:
                 assert torch.all(grad[:, -1, :] == 0)
 
+    def test_vocab_parallel_selective_log_softmax_transposed_logits(self):
+        """A sequence-first projection can pass its batch-first view without a copy."""
+        logits = torch.randn(7, 2, 16, requires_grad=True)
+        targets = torch.randint(16, (2, 7))
+        weights = torch.randn(2, 7)
+        scores = rl_utils.vocab_parallel_selective_log_softmax(
+            logits.transpose(0, 1), targets, chunk_tokens=3
+        )
+        expected = logits.log_softmax(-1).gather(-1, targets.t().unsqueeze(-1)).squeeze(-1).t()
+        torch.testing.assert_close(scores, expected)
+        torch.testing.assert_close(
+            torch.autograd.grad(scores, logits, weights)[0],
+            torch.autograd.grad(expected, logits, weights)[0],
+        )
+
     @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
     def test_vocab_parallel_selective_log_softmax_writes_gradient_into_logits(
         self, dtype, monkeypatch
