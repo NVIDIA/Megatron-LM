@@ -14,7 +14,10 @@ from megatron.core.pipeline_parallel.fine_grained_activation_offload import (
     FineGrainedActivationOffloadingInterface as off_interface,
 )
 from megatron.core.pipeline_parallel.multimodule_communicator import MultiModulePipelineCommunicator
-from megatron.core.pipeline_parallel.p2p_communication import P2PCommunicator
+from megatron.core.pipeline_parallel.p2p_communication import (
+    P2PCommunicator,
+    fixed_packed_sequence_length,
+)
 from megatron.core.pipeline_parallel.utils import (
     is_pp_first_stage,
     is_pp_last_stage,
@@ -1220,8 +1223,15 @@ def forward_backward_pipelining_with_interleaving(
 
     model_type = get_model_type(model[0])
 
-    tensor_shape = [seq_length, micro_batch_size, _get_pipeline_hidden_size(config)]
-    tensor_shape[0] = tensor_shape[0] // cp_group.size()
+    packed_length = fixed_packed_sequence_length(config)
+    if packed_length is None:
+        tensor_shape = [
+            seq_length // cp_group.size(),
+            micro_batch_size,
+            _get_pipeline_hidden_size(config),
+        ]
+    else:
+        tensor_shape = [packed_length, 1, _get_pipeline_hidden_size(config)]
     if config.sequence_parallel:
         tensor_shape[0] = tensor_shape[0] // tp_group.size()
 
@@ -2186,15 +2196,15 @@ def get_tensor_shapes(
     or computed shapes for fixed sequence length mode.
     """
     tensor_shapes = []
-
-    if config.variable_seq_lengths:
-        # Shapes exchanged dynamically during P2P communication
-        tensor_shapes.append(())
-        return tensor_shapes
-
-    # Fixed sequence lengths - compute shape
-    effective_seq_length = decoder_seq_length if decoder_seq_length is not None else seq_length
-    effective_seq_length = effective_seq_length // cp_group.size()
+    packed_length = fixed_packed_sequence_length(config)
+    if packed_length is not None:
+        effective_seq_length = packed_length
+        micro_batch_size = 1
+    elif config.variable_seq_lengths:
+        return [()]
+    else:
+        effective_seq_length = decoder_seq_length if decoder_seq_length is not None else seq_length
+        effective_seq_length = effective_seq_length // cp_group.size()
 
     if config.sequence_parallel:
         effective_seq_length = effective_seq_length // tp_group.size()

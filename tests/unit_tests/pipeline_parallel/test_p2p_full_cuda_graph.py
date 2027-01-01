@@ -46,7 +46,8 @@ def test_batched_p2p_waits_requests_and_only_synchronizes_eagerly(capturing):
 
 @pytest.mark.launch_on_gb200
 @pytest.mark.skipif(Utils.world_size < 2, reason="Requires at least two GPUs")
-def test_batched_p2p_full_cuda_graph_replays_changed_inputs():
+@pytest.mark.parametrize("packed", [False, True])
+def test_batched_p2p_full_cuda_graph_replays_changed_inputs(packed):
     """Capture real NCCL sends/receives with the default eager race-condition fence enabled."""
     Utils.initialize_model_parallel(pipeline_model_parallel_size=2)
     with ExitStack() as cleanup:
@@ -58,6 +59,12 @@ def test_batched_p2p_full_cuda_graph_replays_changed_inputs():
             batch_p2p_comm=True,
             batch_p2p_sync=True,
         )
+        if packed:
+            config.cuda_graph_impl = "full_iteration"
+            config.sequence_packing_scheduler = "dp_balanced"
+            config.variable_seq_lengths = True
+            config.pad_packed_seq_alignment = "max"
+            config.max_seqlen_per_dp_cp_rank = 8
         communicator = P2PCommunicator(pp_group=group, config=config)
         inputs = torch.full((8, 1, 32), float(group.rank()), device="cuda")
 
@@ -87,3 +94,23 @@ def test_batched_p2p_full_cuda_graph_replays_changed_inputs():
             torch.cuda.synchronize()
             expected = torch.full_like(output, float((1 - group.rank() + iteration + 2) ** 2))
             torch.testing.assert_close(output, expected, rtol=0, atol=0)
+
+
+def test_fixed_packed_graph_uses_the_local_capacity():
+    """The configured capacity may exceed the nominal document length."""
+    from megatron.core.pipeline_parallel.schedules import get_tensor_shapes
+
+    config = ModelParallelConfig()
+    config.hidden_size = 64
+    config.cuda_graph_impl = "full_iteration"
+    config.sequence_packing_scheduler = "dp_balanced"
+    config.variable_seq_lengths = True
+    config.pad_packed_seq_alignment = "max"
+    config.max_seqlen_per_dp_cp_rank = 128
+    args = dict(seq_length=64, micro_batch_size=1, decoder_seq_length=None, config=config)
+    assert get_tensor_shapes(**args) == [(128, 1, 64)]
+    config.pad_packed_seq_alignment = 16
+    assert get_tensor_shapes(**args) == [()]
+    config.pad_packed_seq_alignment = "max"
+    config.cuda_graph_impl = "none"
+    assert get_tensor_shapes(**args) == [()]
