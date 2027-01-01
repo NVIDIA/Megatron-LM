@@ -56,4 +56,7 @@ class Qwen3OmniBuilder(BridgeHybridModelBuilder):
             scatter_embedding_sequence_parallel=False,
         )
 
+        # THD positions already follow the CP layout of the local decoder input.
+        # With CP=1 the rotary embedding has no partitioning to do.
+        model.rotary_pos_emb.is_thd_format = True
         return model

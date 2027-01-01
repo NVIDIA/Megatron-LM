@@ -76,8 +76,11 @@ class ThinkerLanguageModel(Qwen35VLHybridLanguageModel):
             raise ValueError("DeepStack requires both visual positions and features")
         if position_ids.shape != (3, *input_ids.shape):
             raise ValueError("Expected absolute mRoPE positions [3, batch, sequence]")
-        if packed_seq_params is not None or self.config.context_parallel_size > 1:
-            raise NotImplementedError("Thinker currently expects unpacked inputs without CP")
+        if (
+            self.config.context_parallel_size > 1
+            and getattr(packed_seq_params, "qkv_format", None) != "thd"
+        ):
+            raise NotImplementedError("Thinker CP requires pre-sharded THD positions")
         if self.config.sequence_parallel:
             group = self.pg_collection.tp
             if input_ids.size(1) % group.size():
