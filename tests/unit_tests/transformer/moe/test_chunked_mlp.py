@@ -1,8 +1,7 @@
 # Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 """Sequence-chunked MLP/MoE calls (``mlp_chunks_for_training`` / ``mlp_chunks_for_prefill``).
 
-``TransformerLayer._run_mlp_in_chunks`` only reads ``self.is_moe_layer`` and ``self.mlp``, so
-these tests drive it with a stand-in layer and a toy MoE on CPU.
+These tests drive ``TransformerLayer._run_mlp_in_chunks`` with a stand-in layer and a toy MoE.
 """
 
 from types import SimpleNamespace
@@ -10,6 +9,7 @@ from types import SimpleNamespace
 import pytest
 import torch
 
+from megatron.core import tensor_parallel
 from megatron.core.transformer.moe.router_replay import (
     ChunkedRouterReplay,
     RouterReplay,
@@ -84,8 +84,16 @@ class ToyMoE(torch.nn.Module):
         return out, None
 
 
-def _run_in_chunks(mlp, x, padding_mask, num_chunks, is_moe_layer=True, input_ids=None):
-    layer = SimpleNamespace(is_moe_layer=is_moe_layer, mlp=mlp, _call_mlp_forward_interface=mlp)
+def _run_in_chunks(
+    mlp, x, padding_mask, num_chunks, is_moe_layer=True, input_ids=None, recompute_per_chunk=False
+):
+    layer = SimpleNamespace(
+        is_moe_layer=is_moe_layer,
+        mlp=mlp,
+        _call_mlp_forward_interface=mlp,
+        config=SimpleNamespace(moe_recompute_per_chunk=recompute_per_chunk),
+        pg_collection=SimpleNamespace(tp=None),
+    )
     return TransformerLayer._run_mlp_in_chunks(layer, x, padding_mask, input_ids, None, num_chunks)
 
 
@@ -241,6 +249,33 @@ def test_routing_replay_with_moe_recompute(batch_size, seq_len):
     for rerun in mlp.calls:
         assert torch.equal(rerun["indices"], expected[tuple(rerun["x"].flatten().tolist())])
     assert rr.call_topk_idx is None
+
+
+@pytest.mark.parametrize("enabled", [False, True])
+def test_routing_replay_with_full_recompute(enabled):
+    """Inner checkpoints must reuse their chunk's indices and leave the next target queued."""
+    mlp = ToyMoE()
+    rr = mlp.router.router_replay
+    x = torch.randn(8, 1, H, requires_grad=True)
+    target = torch.randint(0, E, (8, K))
+    rr.set_target_indices(target)
+    rr.set_router_replay_action(RouterReplayAction.REPLAY_FORWARD)
+
+    def forward(x):
+        return _run_in_chunks(mlp, x, None, 4, recompute_per_chunk=enabled)[0]
+
+    out = tensor_parallel.checkpoint(forward, False, x)
+    assert len(mlp.calls) == 4
+    next_target = torch.randint_like(target, E)
+    rr.set_target_indices(next_target)
+    rr.set_router_replay_action(RouterReplayAction.REPLAY_BACKWARD)
+    out.sum().backward()
+
+    assert len(mlp.calls) == (12 if enabled else 8)
+    assert len(rr.replay_backward_list) == 1 and rr.replay_backward_list[0] is next_target
+    expected = _forward_calls_by_input(mlp.calls[:4])
+    for call in mlp.calls[4:]:
+        assert torch.equal(call["indices"], expected[tuple(call["x"].flatten().tolist())])
 
 
 def test_replay_slice_is_bound_to_its_call():
