@@ -85,7 +85,11 @@ except ImportError:
     HAVE_EINOPS = False
 
 try:
-    from fla.modules.l2norm import l2_norm
+    # FLA >= 0.6 moved l2norm to fla.modules.norm; FLA <= 0.5.x still uses the old path.
+    try:
+        from fla.modules.norm.l2norm import l2_norm
+    except ImportError:
+        from fla.modules.l2norm import l2_norm
     from fla.ops.gated_delta_product import chunk_gated_delta_product
 
     HAVE_FLA = True

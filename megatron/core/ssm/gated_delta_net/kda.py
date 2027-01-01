@@ -36,7 +36,11 @@ from megatron.core.transformer.spec_utils import ModuleSpec
 from megatron.core.utils import nvtx_range_pop, nvtx_range_push
 
 try:
-    from fla.modules.fused_norm_gate import rms_norm_gated
+    # FLA >= 0.6 moved fused_norm_gate to fla.modules.norm; FLA <= 0.5.x still uses the old path.
+    try:
+        from fla.modules.norm.fused_norm_gate import rms_norm_gated
+    except ImportError:
+        from fla.modules.fused_norm_gate import rms_norm_gated
     from fla.ops.kda import chunk_kda
 
     # KDA also relies on the shared FLA convolution, normalization, and CP helpers.

@@ -48,8 +48,15 @@ from megatron.core.transformer.utils import (
 from megatron.core.utils import get_pg_size, nvtx_range_pop, nvtx_range_push
 
 try:
-    from fla.modules.convolution import causal_conv1d
-    from fla.modules.l2norm import l2norm
+    # FLA >= 0.6 moved these modules; FLA <= 0.5.x still uses the old paths.
+    try:
+        from fla.modules.causal_conv1d import causal_conv1d
+    except ImportError:
+        from fla.modules.convolution import causal_conv1d
+    try:
+        from fla.modules.norm.l2norm import l2norm
+    except ImportError:
+        from fla.modules.l2norm import l2norm
     from fla.ops.gated_delta_rule import chunk_gated_delta_rule
 
     HAVE_FLA = True
