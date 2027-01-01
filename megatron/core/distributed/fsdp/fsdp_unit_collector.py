@@ -43,6 +43,8 @@ class _SelectiveRecompute(NamedTuple):
     recomputed_submodule_name: str | None
 
 
+_SMALL_1D_UNIT_MAX_BYTES = 16 << 20
+
 _SELECTIVE_RECOMPUTES = (
     _SelectiveRecompute("recompute_mlp", "mlp"),  # TransformerLayer, "mlp"
     _SelectiveRecompute("moe_layer_recompute", None),  # MoELayer or MoETransformerLayer, "moe"
@@ -98,6 +100,15 @@ class FsdpUnitCollector:
         count: their own hooks run during recomputation.
         """
         return unit in self._partially_recomputed_units
+
+    def is_small_1d_unit(self, unit: nn.Module) -> bool:
+        """Return whether this unit owns only <= 1D parameters within the small-unit byte limit."""
+        owned = self._collect_owned_parameters(unit)
+        return (
+            bool(owned)
+            and all(p.ndim <= 1 for p in owned)
+            and sum(p.numel() * p.element_size() for p in owned) <= _SMALL_1D_UNIT_MAX_BYTES
+        )
 
     def _collect_owned_parameters(self, unit: nn.Module) -> set[nn.Parameter]:
         """Collect this unit's parameters, excluding nested FSDP units."""

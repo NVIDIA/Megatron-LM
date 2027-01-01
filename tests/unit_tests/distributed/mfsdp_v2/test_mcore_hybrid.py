@@ -200,6 +200,9 @@ def test_hybrid_matches_zero3_reference(
     model, optimizer = _build_model_and_optimizer(
         config, outer_size, outer_strategy, inner_strategy, optimizer_name
     )
+    for group in model.module.parameter_groups:
+        assert all(placement.is_replicate() for placement in group.model_weight.placements)
+        assert not group.requires_inner_reduction
     actual = _train(model, optimizer, microbatches=microbatches)
     assert torch.isfinite(reference).all()
     torch.testing.assert_close(actual, reference, rtol=1e-2, atol=0)

@@ -461,6 +461,53 @@ def test_wraps_fsdp_unit_modules_before_root(process_group_collection):
     assert root_parameter_names == {"1.weight", "1.bias"}
 
 
+def test_small_1d_units_keep_replicated_weights(process_group_collection):
+    """Small 1D-only dense units stay replicated; oversized 1D and 2D units stay sharded."""
+    config = TransformerConfig(
+        num_layers=1,
+        hidden_size=16,
+        num_attention_heads=4,
+        ffn_hidden_size=32,
+        bf16=True,
+        params_dtype=torch.bfloat16,
+    )
+    model = torch.nn.Sequential(
+        torch.nn.LayerNorm(16),
+        torch.nn.LayerNorm(1 << 23),  # 32 MiB in BF16 (weight + bias) exceeds the 16 MiB cap.
+        torch.nn.Linear(16, 16),
+    ).to(device="cuda", dtype=config.params_dtype)
+    wrapped = FullyShardedDataParallel(
+        config=config,
+        ddp_config=DistributedDataParallelConfig(
+            use_megatron_fsdp=True,
+            megatron_fsdp_version=2,
+            use_distributed_optimizer=False,
+            data_parallel_sharding_strategy="optim_grads_params",
+        ),
+        module=model,
+        fsdp_unit_modules=[torch.nn.LayerNorm],
+        pg_collection=process_group_collection,
+    )
+    small_norm, large_norm = wrapped.module[0], wrapped.module[1]
+    assert all(
+        placement.is_replicate()
+        for group in small_norm.parameter_groups
+        for placement in group.model_weight.placements
+    )
+    assert all(
+        placement.is_partial()
+        for group in small_norm.parameter_groups
+        for placement in group.main_grad.placements
+    )
+    if dist.get_world_size() > 1:
+        for unit in (large_norm, wrapped.module):
+            assert all(
+                not placement.is_replicate()
+                for group in unit.parameter_groups
+                for placement in group.model_weight.placements
+            )
+
+
 def test_nccl_ub_enables_symmetric_memory(process_group_collection, monkeypatch):
     config = TransformerConfig(
         num_layers=1,

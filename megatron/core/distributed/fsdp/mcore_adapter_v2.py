@@ -238,25 +238,15 @@ class FullyShardedDataParallelV2(_BaseDataParallel):
             dp_mesh = _build_hybrid_dp_mesh(
                 pg_collection.inter_dist_opt, pg_collection.intra_dp_cp, device_type
             )
-            outer = _DATA_PARALLEL_PLACEMENTS[ddp_config.outer_dp_sharding_strategy]
-            inner = _DATA_PARALLEL_PLACEMENTS[ddp_config.data_parallel_sharding_strategy]
-            dense_placements = Placements(
-                dp_axes=[0, 1],
-                parameter=[outer.parameter, inner.parameter],
-                gradient=[outer.gradient, inner.gradient],
-                optimizer=[outer.optimizer, inner.optimizer],
+            dense_axes = (
+                _DATA_PARALLEL_PLACEMENTS[ddp_config.outer_dp_sharding_strategy],
+                _DATA_PARALLEL_PLACEMENTS[ddp_config.data_parallel_sharding_strategy],
             )
         else:
             dp_mesh = DeviceMesh.from_group(
                 pg_collection.dp_cp, device_type=device_type, mesh_dim_names=("dp",)
             )
-            axis = _DATA_PARALLEL_PLACEMENTS[ddp_config.data_parallel_sharding_strategy]
-            dense_placements = Placements(
-                dp_axes=[0],
-                parameter=[axis.parameter],
-                gradient=[axis.gradient],
-                optimizer=[axis.optimizer],
-            )
+            dense_axes = (_DATA_PARALLEL_PLACEMENTS[ddp_config.data_parallel_sharding_strategy],)
         expert_dp_mesh, expert_placements = _build_expert_mesh_and_placements(
             config, ddp_config, pg_collection, device_type
         )
@@ -310,10 +300,32 @@ class FullyShardedDataParallelV2(_BaseDataParallel):
                 is_expert = isinstance(submodule, (TEGroupedMLP, SequentialMLP))
                 if config.init_model_with_meta_device:
                     _materialize_owned_meta_modules(submodule, device)
+                if is_expert:
+                    placements = expert_placements
+                elif collector.is_small_1d_unit(submodule):
+                    # Small 1D-only dense FSDP units (such as standalone norms or a root
+                    # final_layernorm) hold only a few KiB of parameters, yet sharding them runs
+                    # full-group all-gather and reduce-scatter collectives on every microbatch and
+                    # blocks larger reductions queued behind them on the reduction stream. Keep
+                    # their compute weights replicated and accumulate gradients locally until the
+                    # step's last microbatch (preserving optimizer sharding).
+                    placements = Placements(
+                        dp_axes=list(range(len(dense_axes))),
+                        parameter=[Replicate()] * len(dense_axes),
+                        gradient=[Partial("avg")] * len(dense_axes),
+                        optimizer=[axis.optimizer for axis in dense_axes],
+                    )
+                else:
+                    placements = Placements(
+                        dp_axes=list(range(len(dense_axes))),
+                        parameter=[axis.parameter for axis in dense_axes],
+                        gradient=[axis.gradient for axis in dense_axes],
+                        optimizer=[axis.optimizer for axis in dense_axes],
+                    )
                 fully_shard(
                     submodule,
                     mesh=expert_dp_mesh if is_expert else dp_mesh,
-                    placements=expert_placements if is_expert else dense_placements,
+                    placements=placements,
                     grad_scale=expert_grad_scale if is_expert else dense_grad_scale,
                     schedule_policy=replace(
                         schedule_policy,
