@@ -1587,6 +1587,24 @@ class TestRLUtils:
         for name, want in expected.items():
             torch.testing.assert_close(outputs[name], torch.full_like(outputs[name], want))
 
+    def test_grpo_loss_disabled_kl_overflow(self):
+        current = torch.tensor([[-100.0]], requires_grad=True)
+        loss, kl_term, *_ = rl_utils.calculate_grpo_loss(
+            current_logprobs=current,
+            old_logprobs=current.detach(),
+            ref_logprobs=torch.tensor([[-1.0]]),
+            advantages=torch.ones(1),
+            clamp_eps_lower=0.1,
+            clamp_eps_upper=0.1,
+            kl_beta=0.0,
+            entropy_weight=0.0,
+        )
+        # Keep the diagnostic KL even when it does not contribute to the objective.
+        assert torch.isposinf(kl_term).all()
+        torch.testing.assert_close(loss, -torch.ones_like(current))
+        (grad,) = torch.autograd.grad(loss.sum(), current)
+        torch.testing.assert_close(grad, -torch.ones_like(current))
+
     @pytest.mark.parametrize(
         "current, old, expected_above, expected_below",
         [
