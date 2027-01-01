@@ -1,15 +1,18 @@
 # Copyright (c) 2022, NVIDIA CORPORATION. All rights reserved.
 
+import json
 import os
 import random
 import sys
 import tempfile
+from types import SimpleNamespace
 
 import nltk
 import numpy
 
 from megatron.core.datasets.indexed_dataset import IndexedDataset
 from tests.unit_tests.data.test_preprocess_data import dummy_jsonl, gpt2_merge, gpt2_vocab
+from tools import preprocess_mmdata
 from tools.merge_datasets import main as merge_main
 from tools.preprocess_mmdata import Encoder
 from tools.preprocess_mmdata import get_args as build_args
@@ -138,7 +141,7 @@ def do_test_preprocess_mmdata(temp_dir, extra_args=[]):
                 reader,
                 [
                     os.path.join(realpath_raw_img, basename)
-                    for basename in os.listdir(realpath_raw_img)
+                    for basename in sorted(os.listdir(realpath_raw_img))
                 ],
             ):
                 toks, image, length = encoder.encode((json_line, image_path))
@@ -190,6 +193,51 @@ def do_test_preprocess_mmdata(temp_dir, extra_args=[]):
         )
 
     print("INFO: Success!")
+
+
+class _InProcessPool:
+    def __init__(self, processes, initializer):
+        initializer()
+
+    def imap(self, func, iterable, chunksize):
+        return map(func, iterable)
+
+
+def test_images_follow_line_order(tmp_path, monkeypatch):
+    """Line i is stored with the i-th image by file name, whatever order os.listdir returns."""
+    num_lines = 5
+    image_dir = tmp_path / "images"
+    image_dir.mkdir()
+    for i in range(num_lines):
+        (image_dir / f"{i:04d}.img").write_bytes(bytes([i] * 4))
+    (tmp_path / "text.jsonl").write_text(
+        "".join(json.dumps({"text": str(i)}) + "\n" for i in range(num_lines))
+    )
+
+    tokenizer = SimpleNamespace(tokenize=lambda text: [int(text)], eod=99, vocab_size=100)
+    listdir = os.listdir
+    monkeypatch.setattr(preprocess_mmdata, "build_tokenizer", lambda args: tokenizer)
+    monkeypatch.setattr(preprocess_mmdata.multiprocessing, "Pool", _InProcessPool)
+    monkeypatch.setattr(os, "listdir", lambda path: sorted(listdir(path), reverse=True))
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "preprocess_mmdata.py",
+            f"--input={tmp_path / 'text.jsonl'}",
+            f"--input-image={image_dir}",
+            f"--output-prefix={tmp_path / 'out'}",
+            "--pad-length=1",
+            "--tokenizer-type=GPT2BPETokenizer",
+        ],
+    )
+    build_main()
+
+    dataset = IndexedDataset(str(tmp_path / "out"), multimodal=True)
+    pairs = [
+        (int(dataset[2 * i][0][0]), dataset[2 * i + 1][0][1:].tobytes()) for i in range(num_lines)
+    ]
+    assert pairs == [(i, bytes([i] * 4)) for i in range(num_lines)]
 
 
 def test_preprocess_mmdata():
