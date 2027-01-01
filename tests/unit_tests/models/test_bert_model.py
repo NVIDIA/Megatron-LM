@@ -53,6 +53,7 @@ def test_bert_loss_with_custom_tensor_parallel_group():
         assert model.embedding.word_embeddings.tp_group is groups.tp
         assert model.encoder.layers[0].self_attention.tp_group is groups.tp
         assert model.pooler.tp_group is groups.tp
+        assert model.lm_head.tp_group is groups.tp
 
         # Give the output shards distinct logits, independent of the encoder's hidden states.
         dense_logits = torch.arange(4, dtype=torch.float32, device='cuda')
