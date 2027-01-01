@@ -121,32 +121,45 @@ class PrefixCacheBlockState:
     def stamp_block_hashes(self, block_ids: List[int], block_hashes: List[int]) -> List[int]:
         """Write `block_hashes` into the per-block shadow tensor.
 
+        Duplicate `(block_id, hash)` pairs within the same call are treated
+        idempotently so callers never apply one-shot bookkeeping twice. Conflicting
+        hashes for the same `block_id` (against existing state or within the batch)
+        fail loudly without mutating `block_hashes`.
+
         Returns:
             Positions into the inputs of the blocks that were newly stamped, in input order.
         """
         if not block_ids:
             return []
+        assert len(block_ids) == len(block_hashes), (
+            f"block_ids ({len(block_ids)}) and block_hashes ({len(block_hashes)}) "
+            "must have the same length"
+        )
         device = self.block_hashes.device
         id_tensor = torch.tensor(block_ids, dtype=torch.int64, device=device)
-        hash_tensor = torch.tensor(block_hashes, dtype=torch.int64, device=device)
+        current_hashes = self.block_hashes[id_tensor].tolist()
 
-        # Hash each block holds right now; -1 means it is not registered.
-        current_hashes = self.block_hashes[id_tensor]
-        # Per-entry: this exact (block, hash) pair is already registered -> skip it.
-        already_registered = current_hashes == hash_tensor
-        # Per-entry: block is registered, but under some other hash -> illegal.
-        conflict_mask = (current_hashes != -1) & ~already_registered
-        conflicting = torch.nonzero(conflict_mask, as_tuple=True)[0].tolist()
-        assert not conflicting, "block re-registered under a different hash: " + ", ".join(
-            f"block {block_ids[i]} holds {int(current_hashes[i])}, given {block_hashes[i]}"
-            for i in conflicting
-        )
+        seen_in_batch: Dict[int, int] = {}
+        keep: List[int] = []
+        conflicts: List[str] = []
+        for i, (bid, bh, cur) in enumerate(zip(block_ids, block_hashes, current_hashes)):
+            expected = cur if cur != -1 else seen_in_batch.get(bid, -1)
+            if expected == bh:
+                continue
+            if expected != -1:
+                conflicts.append(f"block {bid} holds {expected}, given {bh}")
+                continue
+            seen_in_batch[bid] = bh
+            keep.append(i)
 
-        keep = torch.nonzero(~already_registered, as_tuple=True)[0]
-        if keep.numel() == 0:
+        assert not conflicts, "block re-registered under a different hash: " + ", ".join(conflicts)
+
+        if not keep:
             return []
-        self.block_hashes[id_tensor[keep]] = hash_tensor[keep]
-        return keep.tolist()
+        keep_idx = torch.tensor(keep, dtype=torch.int64, device=device)
+        hash_tensor = torch.tensor(block_hashes, dtype=torch.int64, device=device)
+        self.block_hashes[id_tensor[keep_idx]] = hash_tensor[keep_idx]
+        return keep
 
     def record_parent_chain(self, block_ids: List[int], parent_ids: List[int]) -> None:
         """Persist the LRU-eviction parent chain for freshly-registered blocks.

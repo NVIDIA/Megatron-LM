@@ -306,6 +306,14 @@ class KVBlockAllocator:
         overwrite its recorded parent while leaving the previous parent's child
         count raised, so that case is rejected rather than absorbed.
 
+        Hash ownership is strictly 1-to-1: if an unregistered block is offered
+        for a hash already owned by a different canonical block (already in the
+        registry or earlier in the same batch), the duplicate block and any
+        descendants chained off it in this batch are left unregistered so the
+        canonical owner stays intact, releasing the duplicate returns it to the
+        free pool without evicting the canonical entry, and no descendant is
+        attached to an ancestor this caller does not retain.
+
         This method never touches reference counts. New blocks are pinned at
         ``ref_count == 1`` by ``allocate_memory_blocks``, and additional owners
         of an already registered block are pinned by the caller that matched it.
@@ -320,27 +328,68 @@ class KVBlockAllocator:
 
         Returns:
             Newly registered block IDs, in input order. Already registered blocks
-            are excluded so callers can preserve their existing metadata.
+            and skipped duplicate-hash blocks are excluded so callers can preserve
+            existing metadata.
         """
         if not block_ids:
             return []
+        assert len(block_hashes) == len(block_ids)
         if parent_hashes is not None:
             assert len(parent_hashes) == len(block_ids)
 
-        # Stamp the per-block shadow;
-        # this filters already-registered blocks and rejects hash changes on live blocks.
+        effective_parents = parent_hashes if parent_hashes is not None else [0] * len(block_ids)
+        id_tensor = torch.tensor(
+            block_ids, dtype=torch.int64, device=self.pc_state.block_hashes.device
+        )
+        current_hashes = self.pc_state.block_hashes[id_tensor].tolist()
+        kv_map = self.registry.kv_hash_to_block_id
+
+        # Validate the batch atomically and select only canonical, non-duplicate entries
+        # before mutating either pc_state or registry.
+        seen_block_hash: dict[int, int] = {}
+        batch_hash_owner: dict[int, int] = {}
+        skipped_duplicate_hashes: set[int] = set()
+        selected: list[int] = []
+        conflicts: list[str] = []
+
+        for i, (bid, bh, ph, cur) in enumerate(
+            zip(block_ids, block_hashes, effective_parents, current_hashes)
+        ):
+            expected = cur if cur != -1 else seen_block_hash.get(bid, -1)
+            if expected != -1:
+                if expected != bh:
+                    conflicts.append(f"block {bid} holds {expected}, given {bh}")
+                continue
+            seen_block_hash[bid] = bh
+
+            owner = kv_map.get(bh, batch_hash_owner.get(bh))
+            if (owner is not None and owner != bid) or (ph != 0 and ph in skipped_duplicate_hashes):
+                skipped_duplicate_hashes.add(bh)
+                continue
+
+            batch_hash_owner[bh] = bid
+            selected.append(i)
+
+        assert not conflicts, "block re-registered under a different hash: " + ", ".join(conflicts)
+        if not selected:
+            return []
+
+        block_ids = [block_ids[i] for i in selected]
+        block_hashes = [block_hashes[i] for i in selected]
+        effective_parents = [effective_parents[i] for i in selected]
+
+        # Stamp the per-block shadow for the selected canonical blocks.
         keep = self.pc_state.stamp_block_hashes(block_ids, block_hashes)
+        if not keep:
+            return []
         if len(keep) != len(block_ids):
-            if not keep:
-                return []
             block_ids = [block_ids[i] for i in keep]
             block_hashes = [block_hashes[i] for i in keep]
-            if parent_hashes is not None:
-                parent_hashes = [parent_hashes[i] for i in keep]
+            effective_parents = [effective_parents[i] for i in keep]
 
         # Add the new blocks to the hash map first so that a block whose parent is
         # elsewhere in this same batch (block k's parent is block k-1) resolves.
-        # Skipped blocks are already in the map, so they resolve as parents too.
+        # Skipped canonical blocks are already in the map, so they resolve as parents too.
         self.registry.register_kv(block_ids, block_hashes)
 
         if self.pc_state.is_lru:
@@ -349,10 +398,7 @@ class KVBlockAllocator:
             # (a matched block or a prior chunk / earlier entry in this batch),
             # so a valid parent hash resolves; 0 marks a root and an unknown hash
             # falls back to -1.
-            if parent_hashes is None:
-                parent_hashes = [0] * len(block_ids)
-            kv_map = self.registry.kv_hash_to_block_id
-            parent_ids = [kv_map.get(ph, -1) if ph != 0 else -1 for ph in parent_hashes]
+            parent_ids = [kv_map.get(ph, -1) if ph != 0 else -1 for ph in effective_parents]
             self.pc_state.record_parent_chain(block_ids, parent_ids)
         return block_ids
 

@@ -785,3 +785,159 @@ def test_evict_lru_preserves_invariant_under_random_chains():
         assert retained == set(block_ids) - expected_evicted
         assert len(retained) == n - k_evict
         _assert_prefix_invariant(a)
+
+
+def test_register_duplicate_hash_keeps_canonical_owner_and_prevents_match_keyerror():
+    """Offering a second physical block for an already-registered hash must not
+    overwrite the canonical owner in the registry. Otherwise evicting the leaf
+    duplicate removes the parent hash while its child remains registered,
+    breaking the prefix invariant and causing KeyError in match_kv_prefix."""
+    a = _lru_allocator()
+    a.context.prefix_cache_lru_clock = 1
+    canon = a.allocate_memory_blocks(2).tolist()
+    assert a.register_kv_block_hashes(canon, [10, 20], [0, 10]) == canon
+    a.release_memory_blocks(torch.tensor(canon, dtype=torch.int32))
+
+    # A second block tries to register hash 10 with an older clock value.
+    a.context.prefix_cache_lru_clock = 0
+    dup = int(a.allocate_memory_blocks(1)[0])
+    assert a.register_kv_block_hashes([dup], [10], [0]) == []
+    assert a.pc_state.block_hashes[dup].item() == -1
+    assert a.registry.kv_hash_to_block_id == {10: canon[0], 20: canon[1]}
+
+    # Releasing the unregistered duplicate returns it straight to the free pool.
+    avail_before_release = a.pool_avail
+    a.release_memory_blocks(torch.tensor([dup], dtype=torch.int32))
+    assert a.pool_avail == avail_before_release + 1
+    assert int(a.get_evictable_block_count()) == 2
+
+    # Evicting one cached block peels leaf 20 and leaves root 10 intact.
+    assert a.evict_lru_blocks(1) is True
+    assert a.registry.match_kv_prefix([10, 20]) == ([canon[0]], 10)
+    _assert_prefix_invariant(a)
+
+
+def test_register_duplicate_hash_skips_private_descendants_under_lru():
+    """When a batch starts with a duplicate block for an already-registered hash,
+    descendants chained off that block must stay unregistered too: attaching an
+    active child to an unretained cached canonical parent leaves the parent
+    unevictable while ref_count == 0 and crashes find_lru_evictable."""
+    a = _lru_allocator()
+    a.context.prefix_cache_lru_clock = 1
+    canon_root = int(a.allocate_memory_blocks(1)[0])
+    a.register_kv_block_hashes([canon_root], [10], [0])
+    a.release_memory_blocks(torch.tensor([canon_root], dtype=torch.int32))
+
+    # Active request offers private duplicate [dup_root(10), priv_child(20), priv_grand(30)].
+    a.context.prefix_cache_lru_clock = 2
+    priv = a.allocate_memory_blocks(3).tolist()
+    assert a.register_kv_block_hashes(priv, [10, 20, 30], [0, 10, 20]) == []
+    assert all(a.pc_state.block_hashes[b].item() == -1 for b in priv)
+    assert a.registry.kv_hash_to_block_id == {10: canon_root}
+    assert a.pc_state.block_child_count[canon_root].item() == 0
+
+    # Canonical root remains cleanly evictable despite the active private request.
+    assert a.evict_lru_blocks(1) is True
+    assert a.registry.kv_hash_to_block_id == {}
+    a.release_memory_blocks(torch.tensor(priv, dtype=torch.int32))
+    assert a.pool_avail == a.pool_size - 1
+
+
+def test_register_duplicate_hash_preserves_live_owner_and_mamba_under_ref_zero():
+    """Under REF_ZERO, skipping a duplicate block and its descendants keeps the
+    live canonical block's KV and Mamba registrations intact when the duplicate
+    request finishes, and prevents orphaned children when the canonical owner finishes."""
+    a = _pc_allocator(
+        _make_context(), POOL_SIZE, PAUSED_LIMIT, PrefixCachingEvictionPolicy.REF_ZERO
+    )
+    evicted_mamba = []
+    a.registry.set_mamba_evict_callback(evicted_mamba.extend)
+
+    canon = int(a.allocate_memory_blocks(1)[0])
+    assert a.register_kv_block_hashes([canon], [10], [0]) == [canon]
+    a.registry.register_mamba([canon], [10])
+
+    dup_chain = a.allocate_memory_blocks(2).tolist()
+    assert a.register_kv_block_hashes(dup_chain, [10, 20], [0, 10]) == []
+    assert all(a.pc_state.block_hashes[b].item() == -1 for b in dup_chain)
+
+    # Releasing the duplicate request returns its blocks without disturbing canon.
+    a.release_memory_blocks(torch.tensor(dup_chain, dtype=torch.int32))
+    assert a.registry.kv_hash_to_block_id == {10: canon}
+    assert a.registry.mamba_hash_to_block_id == {10: canon}
+    assert evicted_mamba == []
+    assert a.registry.match_kv_prefix([10, 20]) == ([canon], 10)
+
+    # Releasing canon cleanly evicts both KV and Mamba state with no orphans left.
+    a.release_memory_blocks(torch.tensor([canon], dtype=torch.int32))
+    assert a.registry.kv_hash_to_block_id == {}
+    assert a.registry.mamba_hash_to_block_id == {}
+    assert evicted_mamba == [canon]
+
+
+def test_register_intra_batch_duplicate_hash_keeps_first_owner():
+    """When two distinct blocks in one batch carry the same hash, only the first
+    becomes the canonical owner and the second stays unregistered."""
+    a = _lru_allocator()
+    blocks = a.allocate_memory_blocks(2).tolist()
+    assert a.register_kv_block_hashes(blocks, [10, 10], [0, 0]) == [blocks[0]]
+    assert a.registry.kv_hash_to_block_id == {10: blocks[0]}
+    assert a.pc_state.block_hashes[blocks[0]].item() == 10
+    assert a.pc_state.block_hashes[blocks[1]].item() == -1
+
+    a.release_memory_blocks(torch.tensor(blocks, dtype=torch.int32))
+    assert int(a.get_evictable_block_count()) == 1
+    assert a.evict_lru_blocks(1) is True
+    assert a.pool_avail == a.pool_size - 1
+
+
+def test_register_intra_batch_duplicate_block_id_is_idempotent():
+    """Repeating an unregistered (block_id, hash) pair in one call must only
+    stamp it once and increment its parent's child count once."""
+    a = _lru_allocator()
+    parent, child = a.allocate_memory_blocks(2).tolist()
+    assert a.register_kv_block_hashes([parent], [10], [0]) == [parent]
+
+    assert a.register_kv_block_hashes([child, child], [20, 20], [10, 10]) == [child]
+    assert a.pc_state.block_child_count[parent].item() == 1
+    assert a.registry.kv_hash_to_block_id == {10: parent, 20: child}
+
+    a.release_memory_blocks(torch.tensor([parent, child], dtype=torch.int32))
+    assert a.evict_lru_blocks(2) is True
+    assert a.registry.kv_hash_to_block_id == {}
+    _assert_prefix_invariant(a)
+
+
+def test_register_rejects_intra_batch_and_existing_hash_conflicts_atomically():
+    """Conflicting hashes for the same block_id (within one batch or against an
+    already-registered block, even when the conflicting hash is owned elsewhere)
+    must raise AssertionError without mutating pc_state or registry."""
+    a = _lru_allocator()
+    b0, b1 = a.allocate_memory_blocks(2).tolist()
+
+    # Intra-batch conflict on an unregistered block leaves state untouched.
+    with pytest.raises(AssertionError, match="different hash"):
+        a.register_kv_block_hashes([b0, b0], [10, 20], [0, 0])
+    assert a.pc_state.block_hashes[b0].item() == -1
+    assert a.registry.kv_hash_to_block_id == {}
+
+    # Existing-block conflict must still raise even if target hash is already owned.
+    assert a.register_kv_block_hashes([b0, b1], [10, 20], [0, 0]) == [b0, b1]
+    with pytest.raises(AssertionError, match="different hash"):
+        a.register_kv_block_hashes([b1], [10], [0])
+    assert a.pc_state.block_hashes[b1].item() == 20
+    assert a.registry.kv_hash_to_block_id == {10: b0, 20: b1}
+
+
+def test_stamp_block_hashes_handles_intra_batch_duplicates_and_conflicts():
+    """Direct PrefixCacheBlockState.stamp_block_hashes deduplicates identical
+    (block_id, hash) repeats and rejects conflicting intra-batch hashes atomically."""
+    state = PrefixCacheBlockState(pool_size=8, eviction_policy=PrefixCachingEvictionPolicy.LRU)
+
+    with pytest.raises(AssertionError, match="different hash"):
+        state.stamp_block_hashes([2, 2], [100, 200])
+    assert state.block_hashes[2].item() == -1
+
+    assert state.stamp_block_hashes([2, 2, 3], [100, 100, 300]) == [0, 2]
+    assert state.block_hashes[2].item() == 100
+    assert state.block_hashes[3].item() == 300
