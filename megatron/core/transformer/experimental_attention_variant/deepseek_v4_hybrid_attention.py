@@ -605,6 +605,9 @@ class DSv4HybridAttention(Attention):
         forced_released_tensors = [query, key, value]
         if boundary_kv is not None:
             forced_released_tensors.append(boundary_kv)
+        if out_rope is not None:
+            # Fused output RoPE returns a view that linear_o_group_proj retains on GPU for wgrad.
+            off_interface.mark_not_offload(core_attn_out)
         core_attn_out = core_attn_manager.group_offload(
             core_attn_out, forced_released_tensors=forced_released_tensors
         )

@@ -901,11 +901,18 @@ class PipelineOffloadManager:
         return self._cur_backward_chunk
 
     def mark_not_offload(self, tensor: torch.Tensor):
-        """Mark the current forward chunk as not offloadable."""
-        if tensor is not None:
-            # TE marks some tensors with _TE_do_not_offload; this local flag
-            # gives Megatron-owned tensors the same opt-out path.
-            tensor._do_not_offload = True
+        """Mark a tensor and any pending saved views aliasing its storage as not offloadable."""
+        if tensor is None:
+            return
+        # TE marks some tensors with _TE_do_not_offload; this local flag
+        # gives Megatron-owned tensors the same opt-out path.
+        tensor._do_not_offload = True
+        chunk = self.cur_forward_chunk()
+        if chunk is not None and chunk.do_offload:
+            for group in chunk._groups_to_offload:
+                for saved in group._tensors.values():
+                    if torch._C._is_alias_of(saved, tensor):
+                        saved._do_not_offload = True
 
     def __enter__(self):
         """Enter context manager to enable activation offloading hooks."""
