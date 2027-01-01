@@ -304,24 +304,51 @@ def test_LinearWithFrozenWeight(tensor_parallel, allreduce_dgrad):
     Utils.destroy_model_parallel()
 
 
-def test_LinearWithFrozenWeight_3d_input_matches_torch_linear():
+@pytest.mark.parametrize("train_input", [False, True])
+def test_LinearWithFrozenWeight_3d_input_matches_torch_linear(train_input):
     Utils.initialize_model_parallel(1, 1)
 
-    input_data = torch.randn(4, 3, 8, device="cuda", requires_grad=True)
+    input_data = torch.randn(4, 3, 8, device="cuda", requires_grad=train_input)
     weight = torch.randn(6, 8, device="cuda")
-    bias = torch.randn(6, device="cuda")
+    bias = torch.randn(6, device="cuda", requires_grad=True)
 
-    expected_input = input_data.detach().clone().requires_grad_(True)
-    expected = torch.nn.functional.linear(expected_input, weight, bias)
-    expected.sum().backward()
+    expected_input = input_data.detach().clone().requires_grad_(train_input)
+    expected_bias = bias.detach().clone().requires_grad_(True)
+    expected = torch.nn.functional.linear(expected_input, weight, expected_bias)
+    grad_output = torch.randn_like(expected)
+    expected.backward(grad_output)
 
     actual = linear_with_frozen_weight(input_data, weight, bias, False, False, False, None, None)
-    actual.sum().backward()
+    actual.backward(grad_output)
 
-    assert torch.allclose(actual, expected)
-    assert torch.allclose(input_data.grad, expected_input.grad)
+    torch.testing.assert_close(actual, expected)
+    torch.testing.assert_close(input_data.grad, expected_input.grad)
+    torch.testing.assert_close(bias.grad, expected_bias.grad)
+    assert weight.grad is None
 
     Utils.destroy_model_parallel()
+
+
+@pytest.mark.skipif(
+    te_general_gemm is None, reason="Transformer Engine general_gemm is not available"
+)
+def test_frozen_weight_bias_gradient_uses_output_precision():
+    Utils.initialize_model_parallel(1, 1)
+    try:
+        x = torch.randn(4, 2, 16, device="cuda", dtype=torch.bfloat16)
+        weight = torch.randn(32, 16, device="cuda", dtype=torch.bfloat16)
+        bias = torch.zeros(32, device="cuda", dtype=torch.bfloat16, requires_grad=True)
+        output = linear_with_frozen_weight(
+            x, weight, bias, False, False, False, tp_group=None, output_dtype=torch.float32
+        )
+        # Casting each row to BF16 first would cancel the entire gradient.
+        grad_output = torch.zeros_like(output)
+        grad_output[0, 0] = 1.0 + 2**-10
+        grad_output[0, 1] = -1.0
+        output.backward(grad_output)
+        torch.testing.assert_close(bias.grad, torch.full_like(bias, 2**-10), rtol=0, atol=0)
+    finally:
+        Utils.destroy_model_parallel()
 
 
 @pytest.mark.skipif(

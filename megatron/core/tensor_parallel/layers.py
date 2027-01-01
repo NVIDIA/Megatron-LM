@@ -573,6 +573,7 @@ class LinearWithFrozenWeight(torch.autograd.Function):
     def forward(ctx, input, weight, bias, allreduce_dgrad, tp_group, output_dtype):
         """Forward with frozen weight."""
         ctx.save_for_backward(weight)
+        ctx.bias_shape = bias.shape if bias is not None else None
         ctx.allreduce_dgrad = allreduce_dgrad
         ctx.tp_group = tp_group
         ctx.input_dtype = input.dtype
@@ -583,6 +584,8 @@ class LinearWithFrozenWeight(torch.autograd.Function):
     def backward(ctx, grad_output):
         """Backward with frozen weight."""
         (weight,) = ctx.saved_tensors
+        # The bias can still be trainable. Reduce its local gradient before the dgrad cast.
+        grad_bias = grad_output.sum_to_size(ctx.bias_shape) if ctx.needs_input_grad[2] else None
         grad_output = grad_output.to(ctx.input_dtype)
         if grad_output.dim() > 2:
             # Work around PyTorch matmul not folding some size-1 leading dims to mm.
@@ -597,7 +600,7 @@ class LinearWithFrozenWeight(torch.autograd.Function):
             # All-reduce. Note: here async and sync are effectively the same.
             torch.distributed.all_reduce(grad_input, group=ctx.tp_group)
 
-        return grad_input, None, None, None, None, None
+        return grad_input, None, grad_bias, None, None, None
 
 
 def _linear_forward(
