@@ -571,7 +571,7 @@ def exchange_loaded_tensors_gather_rounds(
                                 shard_id,
                                 all_loaded_tensors.keys(),
                             )
-                            orig_device = all_loaded_tensors[shard_id]
+                            orig_device = all_loaded_tensors[shard_id].device
                             all_loaded_tensors[shard_id] = all_loaded_tensors[shard_id].cuda()
                             local_ten = all_loaded_tensors[shard_id]
                         else:
@@ -589,7 +589,8 @@ def exchange_loaded_tensors_gather_rounds(
                                 local_ten = local_ten.from_float8()
                             except Exception as e:
                                 local_ten = local_ten.dequantize()
-                            all_loaded_tensors[shard_id] = local_ten
+                            if rank == local_rank or orig_device is not None:
+                                all_loaded_tensors[shard_id] = local_ten
 
                     round_tensors.append(local_ten)
                     if orig_device is not None:
@@ -752,7 +753,8 @@ def exchange_loaded_tensors_broadcast(
                 local_ten = local_ten.from_float8()
             except Exception as e:
                 local_ten = local_ten.dequantize()
-            all_loaded_tensors[shard_id] = local_ten
+            if rank == local_rank or orig_device is not None:
+                all_loaded_tensors[shard_id] = local_ten
 
         global_src_rank = (
             rank
@@ -820,6 +822,7 @@ def _unpack_quantized_storage(buf: torch.Tensor, tensor: torch.Tensor) -> None:
         )
 
 
+@torch.no_grad()
 def exchange_loaded_tensors_broadcast_quantized(
     loaded_tensors: Dict[_ShardId, torch.Tensor],
     unloaded_shards: Dict[_ShardId, ShardedTensor],
@@ -842,20 +845,46 @@ def exchange_loaded_tensors_broadcast_quantized(
     local_rank = torch.distributed.get_rank(group=parallelization_group)
 
     # Ranks that do not need a shard still take part in its broadcast and must know the size of
-    # its packed storage, which only the loading rank knows: gather the sizes once up front.
+    # its packed storage, which only the loading rank knows: gather the sizes once up front, along
+    # with receiver destination sizes so mismatches fail in lockstep before any broadcast.
     local_nbytes = {
         shard_id: _quantized_storage_nbytes(tensor)
         for shard_id, tensor in loaded_tensors.items()
         if is_float8tensor(tensor)
     }
-    all_nbytes = [None] * torch.distributed.get_world_size(group=parallelization_group)
-    torch.distributed.all_gather_object(all_nbytes, local_nbytes, group=parallelization_group)
-    quantized_nbytes = {k: v for rank_nbytes in all_nbytes for k, v in rank_nbytes.items()}
+    local_recv_nbytes = {
+        shard_id: (
+            _quantized_storage_nbytes(sharded_tensor.data)
+            if sharded_tensor.data is not None and is_float8tensor(sharded_tensor.data)
+            else None
+        )
+        for shard_id, sharded_tensor in unloaded_shards.items()
+    }
+    all_gathered = [None] * torch.distributed.get_world_size(group=parallelization_group)
+    torch.distributed.all_gather_object(
+        all_gathered, (local_nbytes, local_recv_nbytes), group=parallelization_group
+    )
+    quantized_nbytes = {k: v for rank_nbytes, _ in all_gathered for k, v in rank_nbytes.items()}
 
     if not quantized_nbytes:
         return exchange_loaded_tensors_broadcast(
             loaded_tensors, unloaded_shards, shard_distribution, parallelization_group
         )
+
+    for shard_id, nbytes in quantized_nbytes.items():
+        if shard_id not in main_rank_for_shard or len(all_ranks_for_shard[shard_id]) == 1:
+            continue
+        loading_rank = main_rank_for_shard[shard_id]
+        for r_idx, (_, recv_nbytes) in enumerate(all_gathered):
+            if (
+                r_idx != loading_rank
+                and shard_id in recv_nbytes
+                and recv_nbytes[shard_id] != nbytes
+            ):
+                raise CheckpointingException(
+                    f'Shard {shard_id} was loaded as a quantized tensor on rank {loading_rank} but'
+                    f' its destination on rank {r_idx} does not have the same quantized storage'
+                )
 
     plain_loaded_tensors = {k: v for k, v in loaded_tensors.items() if k not in quantized_nbytes}
     plain_distribution = ShardDistribution(
@@ -882,13 +911,6 @@ def exchange_loaded_tensors_broadcast_quantized(
             buf = _pack_quantized_storage(quantized)
         else:
             quantized = unloaded_shards[shard_id].data if shard_id in unloaded_shards else None
-            if quantized is not None and (
-                not is_float8tensor(quantized) or _quantized_storage_nbytes(quantized) != nbytes
-            ):
-                raise CheckpointingException(
-                    f'Shard {shard_id} was loaded as a quantized tensor on rank {rank} but its'
-                    f' destination on rank {local_rank} does not have the same quantized storage'
-                )
             buf = torch.empty(nbytes, dtype=torch.uint8, device='cuda')
         global_src_rank = (
             rank
