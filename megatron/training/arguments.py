@@ -15,6 +15,7 @@ from megatron.core.config import set_experimental_flag
 from megatron.core.model_parallel_config import normalize_gtp_nccl_ub
 from megatron.core.optimizer.optimizer_config import (
     LAYER_WISE_PARAM_LAYOUTS,
+    OptimizerConfig,
     resolve_layer_wise_distributed_optimizer,
 )
 from megatron.core.transformer import TransformerConfig
@@ -1442,10 +1443,10 @@ def validate_args(args, defaults={}):
             "--dist-ckpt-optim-fully-reshardable)."
         )
 
-        # GTP with the mxfp8 recipe requires --fp8-param-gather: GTP keeps no bf16 weight and
+        # FP8 GTP with the mxfp8 recipe requires --fp8-param-gather: it keeps no bf16 weight and
         # relies on the optimizer maintaining the fp8 shard (the forward all-gathers fp8 and does
         # not re-quantize). Without fp8-param-gather the fp8 forward weight would never be updated.
-        if getattr(args, 'fp8_recipe', None) == 'mxfp8':
+        if args.fp8 and getattr(args, 'fp8_recipe', None) == 'mxfp8':
             assert getattr(args, 'fp8_param_gather', False), (
                 "GTP + mxfp8 requires --fp8-param-gather (the optimizer maintains the fp8 shard; "
                 "GTP does not keep or re-quantize a bf16 weight)."
@@ -2379,8 +2380,6 @@ def _add_network_size_args(parser):
         "activation_func_fp8_input_store",
         "memory_efficient_layer_norm",
         "fused_single_qkv_rope",
-        "fp8_dot_product_attention",
-        "fp8_multi_head_attention",
         "tp_only_amax_red",
         "use_kitchen",
         "moe_token_dropping",
@@ -2424,6 +2423,7 @@ def _add_network_size_args(parser):
         "gtp_weight_remat_size",
         # internal/derived: controlled only via --expert-tensor-parallel-num-weight-shards
         "expert_gtp_weight_remat_size",
+        "gtp_storage_placement",
         # Constructed from the dedicated flat CLI arguments below.
         "wide_residual",
         # Parsed manually as a JSON object below.
@@ -2803,6 +2803,19 @@ def _add_regularization_args(parser):
                        choices=['adam', 'lion'],
                        help='Optimizer for scalar parameters (embeddings, biases, norms) '
                        'when using muon. Defaults to adam.')
+    group.add_argument(
+        "--muon-h-eps",
+        type=float,
+        default=OptimizerConfig.muon_h_eps,
+        help="Minimum norm used for numerical stability by muon_h and muon_ht",
+    )
+    group.add_argument(
+        "--muon-h-radius",
+        type=float,
+        default=OptimizerConfig.muon_h_radius,
+        help="Optional common Frobenius radius for muon_h/muon_ht; by default use fan-in "
+        "Gaussian initialization and preserve each matrix's sampled norm",
+    )
     group.add_argument('--lion-beta1', type=float, default=0.95,
                        help='First beta coefficient for Lion optimizer '
                        '(used in sign update). Default: 0.95.')
@@ -2886,11 +2899,25 @@ def _add_training_args(parser):
     group.add_argument('--use-flash-attn', action='store_true',
                        help='use FlashAttention implementation of attention. '
                        'https://arxiv.org/abs/2205.14135')
-    group.add_argument('--optimizer', type=str, default='adam',
-                       choices=['adam', 'sgd', 'muon', 'dist_muon', 'lion', 'soap', 'adaptive_muon'],
-                       help='Optimizer function. '
-                            'Note: dist_muon is deprecated; use --optimizer muon '
-                            'with --use-distributed-optimizer instead.')
+    group.add_argument(
+        '--optimizer',
+        type=str,
+        default='adam',
+        choices=[
+            "adam",
+            "sgd",
+            "muon",
+            "muon_h",
+            "muon_ht",
+            "dist_muon",
+            "lion",
+            "soap",
+            "adaptive_muon",
+        ],
+        help='Optimizer function. '
+        'Note: dist_muon is deprecated; use --optimizer muon '
+        'with --use-distributed-optimizer instead.',
+    )
     group.add_argument('--optimizer-cpu-offload', action='store_true',
                        help='Offload optimizer state to CPU')
     group.add_argument('--optimizer-cuda-graph', action='store_true',
@@ -3101,6 +3128,12 @@ def _add_distributed_args(parser):
                        default=False, help='If set, use a reduce-scatter implementation which sends lower-precision '
                        'values over the wire (using an all-to-all to keep total communication overhead in line '
                        'with the standard ring implementation) but performs accumulation locally in FP32.')
+    group.add_argument('--gtp-storage-placement', choices=['row_shard', 'whole_matrix'],
+                       default='row_shard', help='GTP weight storage placement. whole_matrix currently '
+                       'applies only to routed-expert grouped weights across EGTP ranks; dense GTP '
+                       'weights remain row-sharded. It stores complete matrices on owner ranks so '
+                       'Muon updates them locally. whole_matrix requires BF16 or native MXFP8, '
+                       'TP=ETP=PP=CP=1 and eager execution.')
     group.add_argument('--gtp-remat-reduce-scatter-with-fp32-accumulation', action='store_true',
                        default=False, help='Same trade as --ddp-reduce-scatter-with-fp32-accumulation, but for '
                        'the wgrad reduce-scatter GTP weight-remat performs over the gtp_remat axis: send '

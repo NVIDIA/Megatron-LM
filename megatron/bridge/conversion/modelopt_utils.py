@@ -1244,11 +1244,13 @@ def build_modelopt_export_plan(
         # Keep source-checkpoint hooks for key/padding fixes, but opt out of their
         # requantization: ModelOpt packs the logical weight after HF conversion.
         weight_dtype = task.weight_dtype
-        if weight_dtype == "source" and source is not None:
-            # Integer buffers (e.g. DeepSeek-V4's hash-routing table) can't be cast; keep them.
+        if weight_dtype == "source":
+            # Only packed weights need the source dtype. Keep the converted dtype for passthroughs.
             weight_dtype = (
                 source.weight_dtype
-                if source.weight_dtype in (torch.bfloat16, torch.float16, torch.float32)
+                if source is not None
+                and source.state is not None
+                and source.weight_dtype in (torch.bfloat16, torch.float16, torch.float32)
                 else "megatron"
             )
         export_tasks.append(

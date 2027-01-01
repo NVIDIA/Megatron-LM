@@ -2271,3 +2271,89 @@ def test_te_row_parallel_linear_batch_invariant_replays(tp, shards, sequence_par
                     )
     finally:
         Utils.destroy_model_parallel()
+
+
+@pytest.mark.launch_on_gb200
+@pytest.mark.usefixtures("run_config")
+@pytest.mark.parametrize("mode", ["padded", "one_shot_rs", "symmetric_buffers"])
+@pytest.mark.parametrize("storage", ["bf16", "mxfp8"])
+def test_whole_matrix_lm_loss(mode, monkeypatch, storage):
+    """whole_matrix matches row_shard across padded shapes, one-shot RS, and symmetric buffers."""
+    import megatron.core.distributed.reduce_scatter_with_fp32_accumulation as rs_fp32
+    from megatron.core.tensor_parallel import gtp_symmetric_memory
+    from tests.unit_tests.generalized_tensor_parallel.gtp_test_utils import _requires_mxfp8
+    from tests.unit_tests.generalized_tensor_parallel.gtp_whole_matrix_test_utils import (
+        _assert_state_close,
+        _case_kwargs,
+        _expert_state,
+        _owner_harness,
+    )
+
+    if Utils.world_size != 4:
+        pytest.skip("requires four ranks")
+    if storage == "mxfp8":
+        _requires_mxfp8()
+
+    mode_overrides = {
+        "padded": (
+            dict(hidden_size=384, ffn_hidden_size=1280, moe_ffn_hidden_size=1280)
+            if storage == "mxfp8"
+            else dict(
+                hidden_size=144, num_attention_heads=9, ffn_hidden_size=80, moe_ffn_hidden_size=80
+            )
+        ),
+        "one_shot_rs": dict(
+            expert_tensor_parallel_num_weight_shards=4,
+            tensor_parallel_num_weight_shards=2,
+            gtp_remat_reduce_scatter_with_fp32_accumulation=True,
+            grad_reduce_in_bf16=True,
+        ),
+        "symmetric_buffers": dict(
+            gtp_expert_remat_nccl_ub=["ag", "rs"],
+            num_layers=6,
+            hybrid_layer_pattern="*E*E*E",
+            hidden_size=1024,
+            ffn_hidden_size=1024,
+            moe_ffn_hidden_size=1024,
+            num_experts=16,
+        ),
+    }[mode]
+
+    hook_hits = []
+    if mode == "one_shot_rs":
+        orig = rs_fp32.reduce_scatter_with_fp32_accumulation
+        monkeypatch.setattr(
+            rs_fp32,
+            "reduce_scatter_with_fp32_accumulation",
+            lambda *a, **k: hook_hits.append(1) or orig(*a, **k),
+        )
+    elif mode == "symmetric_buffers":
+        orig_ctx = gtp_symmetric_memory.gtp_symm_pool_ctx
+        monkeypatch.setattr(
+            gtp_symmetric_memory,
+            "gtp_symm_pool_ctx",
+            lambda group: hook_hits.append(group.size()) or orig_ctx(group),
+        )
+
+    losses, states, norms = [], [], []
+    fields = ("gradient", "master", "momentum") if mode == "one_shot_rs" else ("master", "momentum")
+    for placement in ("row_shard", "whole_matrix"):
+        hook_hits.clear()
+        kwargs = _case_kwargs(
+            placement, expert_model_parallel_size=1 if mode == "one_shot_rs" else 2, storage=storage
+        )
+        kwargs.update(mode_overrides)
+        with _owner_harness() as harness:
+            losses.append(harness._run_test_helper(1, "mxfp8", num_steps=4, **kwargs))
+            if mode != "symmetric_buffers":
+                states.append(_expert_state(harness, fields=fields))
+                norms.append(torch.tensor(harness.step_norms))
+        if mode != "padded":
+            assert hook_hits, f"{placement} did not exercise {mode}"
+
+    if mode == "symmetric_buffers":
+        torch.testing.assert_close(losses[0], losses[1], rtol=1e-3, atol=1e-3)
+        return
+    torch.testing.assert_close(losses[0], losses[1], rtol=0, atol=0)
+    torch.testing.assert_close(norms[0], norms[1], rtol=1e-6, atol=0)
+    _assert_state_close(states[0], states[1])

@@ -687,6 +687,7 @@ KERNELS: Tuple[KernelEntry, ...] = (
         name="moe_experts",
         sources=("megatron/core/transformer/moe/experts.py",),
         tests=(
+            "tests/unit_tests/test_custom_recipe_numerics.py",
             "tests/unit_tests/inference/test_moe_dispatching_and_routing.py",
             K + "test_moe_kernels.py",
             K + "test_inference_kernels.py",
@@ -1312,6 +1313,7 @@ KERNELS: Tuple[KernelEntry, ...] = (
             K + "test_optimizer_kernels.py",
             K + "test_ordered_reduce_kernels.py",
             K + "test_te_wrappers.py",
+            "tests/unit_tests/test_custom_recipe_numerics.py",
         ),
         kind="dispatch",
         notes="TE cast_master_weights_to_fp8 / cast_to_fp8 (covered at model level by "
@@ -1401,6 +1403,20 @@ KERNELS: Tuple[KernelEntry, ...] = (
         exempt_reason="Inference-only TP layers composing tex.rmsnorm_fwd (the TE norm kernel is "
         "replayed in test_te_wrappers.py), FlashInfer MXFP8 GEMM (Blackwell only) and TE "
         "gather / reduce-scatter collectives.",
+    ),
+    KernelEntry(
+        name="gtp_whole_matrix_transport",
+        sources=(
+            "megatron/core/tensor_parallel/gtp_placements.py",
+            "megatron/core/tensor_parallel/generalized_tensor_parallelism.py",
+            "megatron/core/extensions/transformer_engine.py",
+        ),
+        tests=(K + "test_gtp_capture_collectives.py", K + "test_te_wrappers.py"),
+        kind="dispatch",
+        notes="Whole-matrix expert layout: bit-exact dense BF16 values and native MXFP8 data/scales "
+        "after the packed expert-stack all-gather, and owner gradients after the expert-stack "
+        "reduce-scatter, under stream contention. Connected TE initialization and training "
+        "are covered by test_te_wrappers.py.",
     ),
     KernelEntry(
         name="te_tp_collectives",
