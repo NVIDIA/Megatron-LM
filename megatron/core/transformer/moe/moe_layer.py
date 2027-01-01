@@ -322,6 +322,10 @@ class MoELayer(TEPartialCaptureMoEMixin, BaseMoELayer, LayerInterface):
             config.recompute_granularity == 'selective'
             and "shared_experts" in config.recompute_modules
         )
+        self.routed_experts_recompute = (
+            config.recompute_granularity == 'selective'
+            and "routed_experts" in config.recompute_modules
+        )
 
         self.tp_group = pg_collection.tp
 
@@ -430,6 +434,23 @@ class MoELayer(TEPartialCaptureMoEMixin, BaseMoELayer, LayerInterface):
             pg_collection=pg_collection,
             name=(name + ".experts") if name is not None else None,
         )
+        if self.routed_experts_recompute:
+            from megatron.core.transformer.moe.experts import TEGroupedMLP
+
+            if self.moe_layer_recompute:
+                raise ValueError(
+                    "'routed_experts' and 'moe' in recompute_modules cannot be used together."
+                )
+            self.config._validate_routed_experts_recompute()
+            if self.token_dispatcher is None:
+                raise ValueError(
+                    "Selective 'routed_experts' recompute requires a native token dispatcher."
+                )
+            if not isinstance(self.experts, TEGroupedMLP):
+                raise ValueError(
+                    "Selective 'routed_experts' recompute is only supported with TEGroupedMLP, "
+                    f"got {type(self.experts).__name__}."
+                )
 
         comm_manager = getattr(self.token_dispatcher, "_comm_manager", None)
         if isinstance(comm_manager, VirtualExpertLoadBalancer):
@@ -692,7 +713,12 @@ class MoELayer(TEPartialCaptureMoEMixin, BaseMoELayer, LayerInterface):
         shared_expert_output = None
         if self.use_shared_expert and not self.shared_expert_overlap:
             # Compute the shared expert separately when not overlapped with communication.
-            if self.shared_experts_recompute:
+            if (
+                self.shared_experts_recompute
+                and self.training
+                and torch.is_grad_enabled()
+                and hidden_states.requires_grad
+            ):
                 shared_expert_output = precision_aware_checkpoint(
                     apply_module(self.shared_experts), self.config, self.tp_group, hidden_states
                 )
@@ -726,14 +752,48 @@ class MoELayer(TEPartialCaptureMoEMixin, BaseMoELayer, LayerInterface):
             # dispatch symm buffers. Passed only when set (non-TEGroupedMLP experts don't accept
             # these kwargs).
             output_buffer, grad_input_buffer = self.token_dispatcher.get_expert_zero_copy_buffers()
+            if self.routed_experts_recompute and (
+                output_buffer is not None or grad_input_buffer is not None
+            ):
+                raise ValueError(
+                    "Selective 'routed_experts' recompute does not support zero-copy expert "
+                    "buffers."
+                )
             expert_kwargs = {}
             if output_buffer is not None:
                 expert_kwargs["output_buffer"] = output_buffer
             if grad_input_buffer is not None:
                 expert_kwargs["grad_input_buffer"] = grad_input_buffer
-            expert_output, mlp_bias = apply_module(self.experts)(
-                dispatched_input, tokens_per_expert, permuted_probs, **expert_kwargs
-            )
+            expert_fn = apply_module(self.experts)
+            if (
+                self.routed_experts_recompute
+                and self.training
+                and torch.is_grad_enabled()
+                and (
+                    dispatched_input.requires_grad
+                    or (isinstance(permuted_probs, torch.Tensor) and permuted_probs.requires_grad)
+                )
+            ):
+                if not isinstance(tokens_per_expert, torch.Tensor) or not isinstance(
+                    permuted_probs, torch.Tensor
+                ):
+                    raise TypeError(
+                        "Selective 'routed_experts' recompute requires Tensor "
+                        "'tokens_per_expert' and 'permuted_probs'."
+                    )
+                expert_output, mlp_bias = precision_aware_checkpoint(
+                    expert_fn,
+                    self.config,
+                    self.experts.tp_group,
+                    dispatched_input,
+                    tokens_per_expert,
+                    permuted_probs,
+                    distribute_saved_activations=False,
+                )
+            else:
+                expert_output, mlp_bias = expert_fn(
+                    dispatched_input, tokens_per_expert, permuted_probs, **expert_kwargs
+                )
         assert mlp_bias is None, f"mlp_bias is not supported for {type(self.token_dispatcher)}"
         output = self.token_dispatcher.combine_preprocess(expert_output)
 

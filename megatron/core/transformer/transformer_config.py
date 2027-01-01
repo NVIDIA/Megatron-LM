@@ -732,7 +732,7 @@ class TransformerConfig(ModelParallelConfig):
     recompute_modules: Optional[List[str]] = None
     """The submodules to recompute.
     choices: "core_attn", "moe_act", "layernorm", "mla_up_proj", "mlp", "moe",
-    "shared_experts", "gdn", "gdn_norm_out", "gdp_in_proj", "gdp_qkv", "mhc",
+    "routed_experts", "shared_experts", "gdn", "gdn_norm_out", "gdp_in_proj", "gdp_qkv", "mhc",
     "shortcut_pre_mlp_layernorm", "residual_stream", "dsa_simple_routing",
     "dsa_indexer_k", "dsa_selected_scores".
     default: ["core_attn"].
@@ -742,6 +742,9 @@ class TransformerConfig(ModelParallelConfig):
     "mla_up_proj": recompute the MLA up projection and RoPE applying parts.
     "mlp": recompute the dense MLP submodule.
     "moe": recompute the MoE layer.
+    "routed_experts": recompute the routed experts computation in the MoE layer (between
+            dispatch postprocess and combine preprocess), avoiding forward router and
+            expert-parallel dispatch/combine replay.
     "shared_experts": recompute the shared experts in the MoE layer.
     "gdn": recompute the full GDN-family layer, including gated norm.
     "gdn_norm_out": recompute the GatedDeltaNet output norm and HP-to-CP all-to-all.
@@ -768,7 +771,8 @@ class TransformerConfig(ModelParallelConfig):
             dsa_indexer_use_sparse_loss.
     "moe_act", "layernorm", "mla_up_proj", "gdn_norm_out", "gdp_in_proj", "gdp_qkv", "mhc",
     "shortcut_pre_mlp_layernorm", and "residual_stream" use output-discarding checkpointing;
-    "core_attn", "mlp", "moe", "shared_experts", and "gdn" use normal checkpointing.
+    "core_attn", "mlp", "moe", "routed_experts", "shared_experts", and "gdn" use normal
+    checkpointing.
     """
 
     #########################
@@ -3969,6 +3973,7 @@ class TransformerConfig(ModelParallelConfig):
                     "mla_up_proj",
                     "mlp",
                     "moe",
+                    "routed_experts",
                     "shared_experts",
                     "gdn",
                     "gdn_norm_out",
@@ -4085,6 +4090,9 @@ class TransformerConfig(ModelParallelConfig):
                 "The TE MoE backend manages its expert activation internally. "
                 "Use 'moe' instead of 'moe_act' in recompute_modules."
             )
+
+        if self.recompute_granularity == "selective" and "routed_experts" in self.recompute_modules:
+            self._validate_routed_experts_recompute()
 
         # Validation for "mhc" in recompute_modules
         if self.recompute_granularity == "selective" and "mhc" in self.recompute_modules:
@@ -6273,6 +6281,67 @@ class TransformerConfig(ModelParallelConfig):
         found = [name for name, bad in unsupported.items() if bad]
         if found:
             raise ValueError("moe_fuse_input_grad is not supported with: " + ", ".join(found) + ".")
+
+    def _validate_routed_experts_recompute(self):
+        """Validate configuration constraints for selective 'routed_experts' recomputation."""
+        recompute_modules = set(self.recompute_modules or ())
+        if "moe" in recompute_modules:
+            raise ValueError(
+                "'routed_experts' and 'moe' in recompute_modules cannot be used together; "
+                "'moe' already checkpoints the entire MoE layer."
+            )
+        if "moe_act" in recompute_modules:
+            raise ValueError(
+                "'routed_experts' and 'moe_act' in recompute_modules cannot be used together; "
+                "'routed_experts' already checkpoints the routed experts."
+            )
+        if self.num_moe_experts is None:
+            raise ValueError(
+                "'routed_experts' in recompute_modules requires num_moe_experts to be set."
+            )
+        if not self.moe_grouped_gemm:
+            raise ValueError(
+                "'routed_experts' in recompute_modules is only supported with moe_grouped_gemm."
+            )
+        if self.moe_token_dispatcher_type not in ("alltoall", "allgather"):
+            raise ValueError(
+                "'routed_experts' in recompute_modules only supports 'alltoall' and 'allgather' "
+                f"token dispatchers, got {self.moe_token_dispatcher_type!r}."
+            )
+        unsupported = {
+            "moe_megakernel_backend": self.moe_megakernel_backend is not None,
+            "moe_ncclep_zero_copy": self.moe_ncclep_zero_copy,
+            "moe_use_grouped_tensor": self.moe_use_grouped_tensor,
+            "use_transformer_engine_op_fuser": self.use_transformer_engine_op_fuser,
+            "overlap_moe_expert_parallel_comm": self.overlap_moe_expert_parallel_comm,
+            "overlap_dispatch_backward_with_experts_wgrad": (
+                self.overlap_dispatch_backward_with_experts_wgrad
+            ),
+            "delay_wgrad_compute": self.delay_wgrad_compute,
+            "moe_training_matches_inference": self.moe_training_matches_inference,
+            f"cuda_graph_impl={self.cuda_graph_impl!r}": self.cuda_graph_impl != "none",
+            "enable_cuda_graph": bool(self.enable_cuda_graph),
+            "external_cuda_graph": bool(self.external_cuda_graph),
+            "fine_grained_activation_offloading": self.fine_grained_activation_offloading,
+            "moe_paged_stash": self.moe_paged_stash,
+            "moe_virtual_expert_load_balance": self.moe_virtual_expert_load_balance,
+            "mlp_chunks_for_training > 1": self.mlp_chunks_for_training > 1,
+            "moe_shared_expert_overlap": bool(
+                self.moe_shared_expert_overlap
+                and (
+                    self.moe_shared_expert_intermediate_size is not None
+                    or self.moe_latent_size is not None
+                )
+            ),
+            "fp4": bool(self.fp4),
+        }
+        found = [name for name, bad in unsupported.items() if bad]
+        if found:
+            raise ValueError(
+                "'routed_experts' in recompute_modules is not supported with: "
+                + ", ".join(found)
+                + "."
+            )
 
 
 @dataclass
