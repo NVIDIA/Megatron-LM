@@ -1,5 +1,9 @@
 # Copyright (c) 2026, NVIDIA CORPORATION. All rights reserved.
 
+import os
+import sys
+from types import ModuleType, SimpleNamespace
+
 import pytest
 import torch
 
@@ -162,3 +166,110 @@ def test_bf16_width_keeps_grid_values_and_breaks_bf16_ties():
     a = narrow_offset_shard(w.flatten()[:half], scale, rows, cols, 0, block)
     b = narrow_offset_shard(w.flatten()[half:], scale, rows, cols, half, block)
     assert torch.equal(torch.cat([a, b]), narrow_offset_shard(w.flatten(), scale, rows, cols, 0, block))
+
+
+@pytest.mark.parametrize("rounding", ["fixed_threshold", "fixed_threshold_bf16"])
+def test_fixed_threshold_dispatch_preserves_fp32_partial_master(monkeypatch, rounding):
+    from megatron.core import fp8_utils
+
+    class Float8BlockQuantizer:
+        block_scaling_dim = 2
+
+    class Weight:
+        dtype = torch.bfloat16
+
+        def __init__(self, quantizer):
+            self.quantizer = quantizer
+            self.init_cleared = False
+
+        def _get_quantizer(self):
+            return self.quantizer
+
+        def clear_high_precision_init_val(self):
+            self.init_cleared = True
+
+    model = Weight(Float8BlockQuantizer())
+    remote = Weight(Float8BlockQuantizer())
+    other = Weight(object())
+    shard = torch.tensor([0.03131, -0.02931, 0.0337, -0.0314])
+    assert not torch.equal(shard, shard.bfloat16().float())
+    group, fragment = object(), object()
+    amax = []
+    casts = []
+    fallback = []
+
+    def partial_cast(shard, out, scale, rows, cols, start, block_len, fp8_dtype):
+        casts.append(shard.dtype)
+        assert out is fragment and start == 17
+
+    def blockwise_cast(records, process_group, sharded, manual_post_gather):
+        assert process_group is group and sharded and manual_post_gather
+        (weight, master, offset, dest), (remote_weight, remote_master, _, _) = records
+        assert weight is model and master is shard and offset == 17 and dest is fragment
+        assert remote_weight is remote and remote_master is None
+        amax.append(master.abs().amax())
+        te.tex.fp8_block_scaling_partial_cast(
+            master, dest, torch.tensor([[448.0]]) / amax[-1], 128, 128, offset, 128, None
+        )
+
+    def stock_cast(models, masters, offsets, process_group, fsdp):
+        (model,) = models
+        (master,) = masters
+        assert process_group is group and offsets == [17] and fsdp == [fragment]
+        fallback.append((model, master.dtype))
+
+    modules = {}
+    for name in (
+        "transformer_engine",
+        "transformer_engine.pytorch",
+        "transformer_engine.pytorch.tensor",
+    ):
+        modules[name] = ModuleType(name)
+    te = ModuleType("transformer_engine.pytorch.tensor.utils")
+    te.tex = SimpleNamespace(fp8_block_scaling_partial_cast=partial_cast)
+    te._cast_master_weights_to_fp8_blockwise_scaling = blockwise_cast
+    blockwise = ModuleType("transformer_engine.pytorch.tensor.float8_blockwise_tensor")
+    blockwise.Float8BlockQuantizer = Float8BlockQuantizer
+    modules.update({te.__name__: te, blockwise.__name__: blockwise})
+    for name, module in modules.items():
+        monkeypatch.setitem(sys.modules, name, module)
+
+    monkeypatch.setattr(fp8_utils, "HAVE_TE", True)
+    monkeypatch.setattr(fp8_utils, "is_te_min_version", lambda version: version == "2.21")
+    monkeypatch.setattr(fp8_utils, "te_post_all_gather_processing", object())
+    monkeypatch.setattr(fp8_utils, "_quantize_param_shard_impl", stock_cast)
+
+    fp8_utils.quantize_param_shard(
+        [model, remote, other],
+        [shard, None, shard],
+        [17, 0, 17],
+        group,
+        [fragment, None, fragment],
+        rounding=rounding,
+        rounding_seed=36000,
+    )
+    assert model.init_cleared and remote.init_cleared
+    assert amax == [shard.abs().amax()] and casts == [torch.float32]
+    fp8_utils.quantize_param_shard([model], [shard], [17], group, [fragment])
+    assert fallback == [(other, torch.float32), (model, torch.float32)]
+    assert te.tex.fp8_block_scaling_partial_cast is partial_cast
+
+
+def test_qwen3_fp8_master_replay(monkeypatch):
+    from pathlib import Path
+
+    harness = os.getenv("G83D_CPU_HARNESS")
+    inputs = os.getenv("G83D_INPUTS")
+    te_source = os.getenv("G83D_TE_UTILS")
+    if not (harness and inputs and te_source):
+        pytest.skip("Set G83D_CPU_HARNESS, G83D_INPUTS and G83D_TE_UTILS for the Qwen3 replay")
+    monkeypatch.syspath_prepend(harness)
+    from g83d_cpu_check import replay
+
+    counts = replay(Path(inputs), Path(te_source))
+    print(counts, flush=True)
+    assert counts["fixed_threshold_load"] == 1_447
+    assert counts["fixed_threshold_step1"] == 744_149
+    assert counts["staged_fixed_load"] == 4_299_329
+    assert counts["staged_fixed_step1"] == 1_528_150
+    assert counts["amax_nearest_load"] == 0

@@ -686,6 +686,44 @@ def modify_underlying_storage(tensor: torch.Tensor, new_raw_data: torch.Tensor):
     _modify_underlying_storage_impl(tensor, new_raw_data)
 
 
+def _quantize_fp32_blockwise_shards(
+    model_params, main_params, start_offsets, data_parallel_group, fsdp_shard_model_params
+):
+    from transformer_engine.pytorch.tensor.float8_blockwise_tensor import Float8BlockQuantizer
+    from transformer_engine.pytorch.tensor.utils import (
+        _cast_master_weights_to_fp8_blockwise_scaling,
+    )
+
+    sharded = fsdp_shard_model_params is not None
+    fragments = fsdp_shard_model_params if sharded else [None] * len(model_params)
+    blockwise, other = [], []
+    for model, master, offset, fragment in zip(
+        model_params, main_params, start_offsets, fragments, strict=True
+    ):
+        quantizer = model._get_quantizer()
+        if isinstance(quantizer, Float8BlockQuantizer) and quantizer.block_scaling_dim == 2:
+            if master is not None and master.dtype != torch.float32:
+                master = master.to(model.dtype)
+            blockwise.append((model, master, offset, fragment))
+        else:
+            other.append((model, master, offset, fragment))
+
+    if other:
+        models, masters, offsets, fragments = map(list, zip(*other))
+        _quantize_param_shard_impl(
+            models, masters, offsets, data_parallel_group, fragments if sharded else None
+        )
+    if blockwise:
+        # TE 2.21's dispatcher casts to the model dtype before computing amax. Bypass that
+        # staging so the existing TE amax and Megatron rounding both see the FP32 master.
+        for model, _, _, _ in blockwise:
+            if hasattr(model, "clear_high_precision_init_val"):
+                model.clear_high_precision_init_val()
+        _cast_master_weights_to_fp8_blockwise_scaling(
+            blockwise, data_parallel_group, sharded, te_post_all_gather_processing is not None
+        )
+
+
 # Interface Function
 def quantize_param_shard(
     model_params,
@@ -698,19 +736,22 @@ def quantize_param_shard(
 ):
     """Cast shard fp32 main params to fp8 model params.
 
-    ``rounding="fixed_threshold"`` applies fixed-threshold rounding to the blockwise recipe (see
-    ``megatron.core.fp8_param_rounding``). Other recipes always round to nearest.
+    The fixed-threshold modes preserve the FP32 master for 2D blockwise weights on TE 2.21+
+    (see ``megatron.core.fp8_param_rounding``).
     """
     context = nullcontext()
+    cast_shards = _quantize_param_shard_impl
     if rounding in ("fixed_threshold", "fixed_threshold_bf16"):
         from megatron.core.fp8_param_rounding import fixed_threshold_blockwise_cast
 
         width = "e4m3" if rounding == "fixed_threshold" else "bf16"
         context = fixed_threshold_blockwise_cast(rounding_seed, width=width)
+        if HAVE_TE and is_te_min_version("2.21"):
+            cast_shards = _quantize_fp32_blockwise_shards
     elif rounding != "nearest":
         raise ValueError(f"Unknown fp8 param rounding: {rounding}")
     with context:
-        _quantize_param_shard_impl(
+        cast_shards(
             model_params, main_params, start_offsets, data_parallel_group, fsdp_shard_model_params
         )
 
