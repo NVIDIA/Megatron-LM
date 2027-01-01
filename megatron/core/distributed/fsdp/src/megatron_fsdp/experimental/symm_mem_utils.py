@@ -14,7 +14,15 @@
 
 """Symmetric-memory addressing helpers shared by the uneven DBuffer collectives."""
 
+import logging
+
 import torch
+import torch.distributed as dist
+import torch.distributed._symmetric_memory as symm_mem
+
+logger = logging.getLogger(__name__)
+
+_GROUP_FULL_LSA: dict[str, bool] = {}
 
 
 def view_offset(tensor: torch.Tensor) -> int:
@@ -31,11 +39,25 @@ def window_offset(handle, tensor: torch.Tensor, start: int) -> int:
     return handle.offset // tensor.element_size() + view_offset(tensor) + start
 
 
-def has_full_lsa_coverage(handle) -> bool:
-    """Whether every peer in ``handle``'s process group is LSA (Load/Store Accessible).
+def group_has_full_lsa_coverage(tensor: torch.Tensor, group: dist.ProcessGroup) -> bool:
+    """Return whether every peer in ``group`` is LSA-accessible via symmetric memory.
 
-    The handle maps a peer's buffer only if this rank can reach it with memory loads and
-    stores, as over NVLink; peers in another NVLink domain have a null ``buffer_ptrs`` entry.
+    Probes once per process group via ``symm_mem.rendezvous`` and caches the result so
+    subsequent uneven buffers on a non-LSA group skip window registration and fall back
+    directly to standard NCCL collectives.
     """
+    group_name = group.group_name
+    cached = _GROUP_FULL_LSA.get(group_name)
+    if cached is not None:
+        return cached
+    handle = symm_mem.rendezvous(tensor, group=group_name)
     peers = getattr(handle, "buffer_ptrs", None)
-    return peers is not None and len(peers) == handle.world_size and all(peers)
+    full_lsa = peers is not None and len(peers) == handle.world_size and all(peers)
+    if not full_lsa and dist.get_rank() == 0:
+        logger.warning(
+            "Process group %s does not have full LSA coverage; falling back to standard "
+            "NCCL collectives for uneven symmetric-memory operations.",
+            getattr(group, "group_desc", None) or group_name,
+        )
+    _GROUP_FULL_LSA[group_name] = full_lsa
+    return full_lsa

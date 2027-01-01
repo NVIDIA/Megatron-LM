@@ -18,7 +18,7 @@ import torch
 import torch.distributed as dist
 import torch.distributed._symmetric_memory as symm_mem
 
-from .symm_mem_utils import has_full_lsa_coverage, view_offset, window_offset
+from .symm_mem_utils import view_offset, window_offset
 
 
 class _DevicePointer:
@@ -103,11 +103,6 @@ def symmetric_all_gather(
             groups, so groups that gather into the same allocation need different channels.
     """
     handle = symm_mem.rendezvous(out, group=group.group_name)
-    if not has_full_lsa_coverage(handle):
-        raise NotImplementedError(
-            "Symmetric-memory uneven allgather() requires all peers in the process group "
-            "to be LSA-accessible (within one NVLink domain)."
-        )
     handle.barrier(channel=channel)
     # Multicast sends the shard once whatever the group size, but multicast_ptr is null
     # without NVLS (no NVLS-capable NVSwitch, or NVLS disabled in NCCL), and a one-rank
