@@ -14,6 +14,8 @@
 
 # Adapted from https://github.com/NVIDIA-NeMo/Megatron-Bridge/blob/98c67c6336235e790d7cd3c5b48b58f8b57baf32/src/megatron/bridge/models/muse_glimmer/muse_glimmer_bridge.py
 # Source license: Apache-2.0.
+# Glimmer 1.5 changes adapted under Apache-2.0 from
+# https://github.com/b8zhong/Megatron-Bridge/blob/7ec93daf3a741398b2b74901e3bfab01bd210b44/src/megatron/bridge/models/muse_glimmer/muse_glimmer_bridge.py
 
 """Hugging Face ↔ Megatron conversion bridge for Muse Glimmer."""
 
@@ -134,6 +136,10 @@ class MuseGlimmerBridge(MegatronModelBridge):
     MODEL_CONFIG_CLASS = MuseGlimmerModelConfig
 
     @staticmethod
+    def _use_ij_pos_encoding(hf_config: PretrainedConfig | None) -> bool | None:
+        return getattr(getattr(hf_config, "vision_config", None), "use_ij_pos_encoding", None)
+
+    @staticmethod
     def _validate_architecture(hf_config: PretrainedConfig) -> tuple[Any, Any]:
         text_config = getattr(hf_config, "text_config", None)
         vision_config = getattr(hf_config, "vision_config", None)
@@ -181,6 +187,10 @@ class MuseGlimmerBridge(MegatronModelBridge):
         text_config, vision_config = self._validate_architecture(hf_config)
         params_dtype = self.dtype_from_hf(hf_config, default=torch.bfloat16)
         head_dim = int(text_config.head_dim)
+        use_ij = self._use_ij_pos_encoding(hf_config)
+        # Glimmer 1.5 checkpoints opt into ij positions and explicit decoder scaling.
+        is_glimmer_15 = use_ij is True
+        query_gain = float(text_config.qk_scale_factor)
         rope_parameters = getattr(text_config, "rope_parameters", {})
         rotary_base = float(rope_parameters.get("rope_theta", 500_000.0))
         layer_types = list(text_config.layer_types)
@@ -200,6 +210,7 @@ class MuseGlimmerBridge(MegatronModelBridge):
             layernorm_epsilon=float(text_config.rms_norm_eps),
             post_norm_epsilon=float(text_config.post_norm_eps),
             layernorm_zero_centered_gamma=True,
+            final_norm_zero_centered_gamma=not is_glimmer_15,
             gated_linear_unit=True,
             activation_func=F.silu,
             add_bias_linear=False,
@@ -208,7 +219,9 @@ class MuseGlimmerBridge(MegatronModelBridge):
             attention_dropout=float(text_config.attention_dropout),
             qk_layernorm=True,
             attention_output_gate=True,
-            softmax_scale=float(text_config.qk_scale_factor) / math.sqrt(head_dim),
+            qk_scale_factor=query_gain if is_glimmer_15 else None,
+            softmax_scale=(1.0 if is_glimmer_15 else query_gain) / math.sqrt(head_dim),
+            fp32_logit_postprocessing=is_glimmer_15,
             attention_softmax_in_fp32=True,
             window_size=(sliding_window - 1, 0),
             window_attn_skip_freq=[layer == "sliding_attention" for layer in layer_types],
@@ -237,6 +250,8 @@ class MuseGlimmerBridge(MegatronModelBridge):
             hidden_activation=str(vision_config.hidden_act),
             rotary_base=float(vision_rope.get("rope_theta", 10_000.0)),
             layer_types=list(vision_config.layer_types),
+            use_ij_pos_encoding=use_ij,
+            video_compression_ratio=getattr(vision_config, "video_compression_ratio", None),
         )
         return MuseGlimmerModelConfig(
             transformer=transformer,
@@ -312,7 +327,11 @@ class MuseGlimmerBridge(MegatronModelBridge):
             "layer_types": layer_types,
             "layer_rope_theta": layer_rope_theta,
             "rope_parameters": {"rope_theta": model_config.rotary_base, "rope_type": "default"},
-            "qk_scale_factor": transformer.softmax_scale * math.sqrt(transformer.kv_channels),
+            "qk_scale_factor": (
+                transformer.qk_scale_factor
+                if transformer.qk_scale_factor is not None
+                else transformer.softmax_scale * math.sqrt(transformer.kv_channels)
+            ),
             "output_multiplier": transformer.output_multiplier,
             "final_logit_softcapping": transformer.final_logit_softcapping,
             "tie_word_embeddings": model_config.share_embeddings_and_output_weights,
@@ -337,6 +356,10 @@ class MuseGlimmerBridge(MegatronModelBridge):
             "layer_types": list(vision.layer_types),
             "rope_parameters": {"rope_theta": vision.rotary_base, "rope_type": "default"},
         }
+        if vision.use_ij_pos_encoding is not None:
+            vision_config["use_ij_pos_encoding"] = vision.use_ij_pos_encoding
+        if vision.video_compression_ratio is not None:
+            vision_config["video_compression_ratio"] = vision.video_compression_ratio
         return {
             "architectures": ["MuseGlimmerForConditionalGeneration"],
             "model_type": "muse_glimmer",
@@ -354,13 +377,18 @@ class MuseGlimmerBridge(MegatronModelBridge):
     def mapping_registry(self) -> MegatronMappingRegistry:
         """Return complete text, vision, adapter, and projection mappings."""
         text_prefix = "model.language_model"
+        # Subtracting one from the absolute gain in BF16 can discard low bits.
+        is_glimmer_15 = self._use_ij_pos_encoding(getattr(self, "hf_config", None)) is True
+        final_norm_mapping = (
+            ReplicatedMapping if is_glimmer_15 else RMSNorm2ZeroCenteredRMSNormMapping
+        )
         mappings: list[MegatronParamMapping[Any]] = [
             AutoMapping(
                 megatron_param="embedding.word_embeddings.weight",
                 hf_param=f"{text_prefix}.embed_tokens.weight",
             ),
             AutoMapping(megatron_param="output_layer.weight", hf_param="lm_head.weight"),
-            RMSNorm2ZeroCenteredRMSNormMapping(
+            final_norm_mapping(
                 megatron_param="decoder.final_norm.weight", hf_param=f"{text_prefix}.norm.weight"
             ),
             ReplicatedMapping(

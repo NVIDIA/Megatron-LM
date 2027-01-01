@@ -36,10 +36,11 @@ def _deterministic_mode():
 
 
 @pytest.mark.parametrize("deterministic", [False, True], ids=("default", "deterministic_mode"))
-def test_patch_embedder_replay(deterministic):
+@pytest.mark.parametrize("use_ij", [True, False], ids=("ij", "xy"))
+def test_patch_embedder_replay(deterministic: bool, use_ij: bool) -> None:
     """Outputs and the patch-projection and position-table gradients, for images and a video."""
     seeded()
-    config = MuseGlimmerVisionModelConfig()
+    config = MuseGlimmerVisionModelConfig(use_ij_pos_encoding=use_ij)
     embedder = MuseGlimmerVisionPatchEmbedder(config).cuda().bfloat16()
     # (frames, height, width) in patches: an image larger than the table, a smaller one, and a
     # two-frame video whose frames read the same rows.
