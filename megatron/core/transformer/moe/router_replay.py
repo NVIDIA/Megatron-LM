@@ -43,6 +43,45 @@ class RouterReplay:
         return [instance for instance in instances if instance.is_mtp_layer == is_mtp_layer]
 
     @staticmethod
+    def get_model_instances(model: torch.nn.Module | list[torch.nn.Module]) -> list['RouterReplay']:
+        """Find replay instances attached to a model or its local pipeline chunks.
+
+        Call after layer numbers have been assigned. Base routers are ordered by
+        one-based decoder layer number. MTP routers follow in traversal order so
+        callers can release them without treating them as decoder replay columns.
+        A stage with no replay instances returns an empty list.
+
+        Discovery neither reads nor modifies the process-wide registry.
+        """
+        return [replay for _, replay in RouterReplay._model_routers(model)]
+
+    @staticmethod
+    def _model_routers(
+        model: torch.nn.Module | list[torch.nn.Module],
+    ) -> list[tuple[torch.nn.Module, "RouterReplay"]]:
+        """Keep the owning module available for inspecting its checkpoint policy."""
+        chunks = [model] if isinstance(model, torch.nn.Module) else model
+        by_layer = {}
+        mtp = []
+        seen = set()
+        for chunk in chunks:
+            for module in chunk.modules():
+                replay = getattr(module, "router_replay", None)
+                if not isinstance(replay, RouterReplay) or replay in seen:
+                    continue
+                seen.add(replay)
+                if replay.is_mtp_layer:
+                    mtp.append((module, replay))
+                    continue
+                layer = replay.layer_number
+                if not isinstance(layer, int) or isinstance(layer, bool) or layer < 1:
+                    raise ValueError(f"Expected a positive decoder layer number, got {layer!r}")
+                if layer in by_layer:
+                    raise ValueError(f"Multiple replay routers for decoder layer {layer}")
+                by_layer[layer] = (module, replay)
+        return [by_layer[layer] for layer in sorted(by_layer)] + mtp
+
+    @staticmethod
     def set_replay_data(all_layers_topk_indices: List[torch.Tensor]):
         """
         Distributes the topk indices for all layers to their respective RouterReplay instances.
@@ -55,6 +94,8 @@ class RouterReplay:
                 f"The number of replay tensors ({len(all_layers_topk_indices)}) "
                 f"does not match instances ({len(RouterReplay.global_router_replay_instances)})."
             )
+        for router in RouterReplay.global_router_replay_instances:
+            router.check_replay_supported()
         for i, router_instance in enumerate(RouterReplay.global_router_replay_instances):
             router_instance.set_target_indices(all_layers_topk_indices[i])
 
@@ -90,7 +131,10 @@ class RouterReplay:
             is_mtp_layer (bool | None): Select MTP routers when true, base-model routers
                 when false, or all routers when unset.
         """
-        for router in RouterReplay.get_instances(is_mtp_layer):
+        instances = RouterReplay.get_instances(is_mtp_layer)
+        for router in instances:
+            router.check_replay_supported()
+        for router in instances:
             router.set_router_replay_action(router_replay_action)
 
     @staticmethod
@@ -171,20 +215,31 @@ class RouterReplay:
         self.static_buffer_index: Optional[torch.Tensor] = None
         self.static_layer_index: Optional[torch.Tensor] = None
         self.layer_number: Optional[int] = None
+        self.replay_guard: Callable[[int | None], None] | None = None
         RouterReplay.global_router_replay_instances.append(self)
 
-    def set_target_indices(self, topk_indices: torch.Tensor):
-        """Sets the target topk indices for replay."""
+    def check_replay_supported(self) -> None:
+        """Reject unsupported routing paths before changing any layer's replay state."""
+        if self.replay_guard is not None:
+            self.replay_guard(self.layer_number)
+
+    def set_target_indices(
+        self, topk_indices: torch.Tensor, *, queue_for_backward: bool = True
+    ) -> None:
+        """Install a forward target and enqueue it only if the router will be recomputed."""
+        self.check_replay_supported()
         self.target_topk_idx = topk_indices
-        self.replay_backward_list.append(topk_indices)
+        if queue_for_backward:
+            self.replay_backward_list.append(topk_indices)
 
     def get_recorded_indices(self) -> Optional[torch.Tensor]:
         """Returns the recorded topk indices."""
         return self.recorded_topk_idx
 
-    def clear_indices(self):
-        """Clears the recorded and target topk indices."""
-        self.recorded_topk_idx = None
+    def clear_indices(self, *, preserve_recorded: bool = False) -> None:
+        """Drop replay targets and the backward queue, optionally retaining the last record."""
+        if not preserve_recorded:
+            self.recorded_topk_idx = None
         self.target_topk_idx = None
         self.replay_backward_list = []
 
@@ -207,6 +262,7 @@ class RouterReplay:
         if router_replay is None or topk_indices is None:
             yield
             return
+        router_replay.check_replay_supported()
         router_replay.call_topk_idx = topk_indices
         try:
             yield
@@ -215,6 +271,7 @@ class RouterReplay:
 
     def set_router_replay_action(self, router_replay_action: RouterReplayAction):
         """Sets the router replay action for this layer."""
+        self.check_replay_supported()
         self.router_replay_action = router_replay_action
 
     def clear_router_replay_action(self):
@@ -310,6 +367,7 @@ class RouterReplay:
         Args:
             topk_indices (torch.Tensor): Selected expert indices for this layer's tokens.
         """
+        self.check_replay_supported()
         if self.static_buffer_index is not None:
             rows = torch.arange(topk_indices.shape[0], device=topk_indices.device)
             # Keep the compiled input contiguous: per-layer views can trigger
@@ -330,6 +388,111 @@ class RouterReplay:
             self.recorded_topk_idx = self.static_buffer[:num_tokens]
         else:
             self.recorded_topk_idx = topk_indices
+
+
+class ModelRouterReplay:
+    """Layer-keyed replay for the local decoder routers of one model or pipeline chunk.
+
+    Construct once after layer numbering and rebuild if the model changes. Use a separate
+    instance for each independently scheduled chunk. MTP routers have their own numbering
+    and are excluded. An empty pipeline stage imports and exports an empty dictionary.
+    """
+
+    def __init__(self, model: torch.nn.Module | list[torch.nn.Module]) -> None:
+        self._routers: dict[int, RouterReplay] = {}
+        self._needs_recompute_layers = False
+        for module, router in RouterReplay._model_routers(model):
+            if not router.is_mtp_layer:
+                assert router.layer_number is not None
+                self._routers[router.layer_number] = router
+                # A partial checkpoint may still rerun some routers. The schedule's
+                # per-microbatch boolean alone cannot identify which layers they are.
+                config = getattr(module, "config", None)
+                if getattr(config, "num_microbatches_with_partial_activation_checkpoints", None):
+                    self._needs_recompute_layers = True
+
+    def set_action(self, action: RouterReplayAction) -> None:
+        """Set the chunk's action. Start a fresh RECORD window before each eager forward."""
+        for router in self._routers.values():
+            router.check_replay_supported()
+        for router in self._routers.values():
+            if action == RouterReplayAction.RECORD:
+                router.recorded_topk_idx = None
+            router.set_router_replay_action(action)
+
+    def clear(self, *, preserve_recorded: bool = False) -> None:
+        """Return to native routing at schedule exit, after all recomputations or on abort."""
+        for router in self._routers.values():
+            router.clear_indices(preserve_recorded=preserve_recorded)
+            router.clear_router_replay_action()
+
+    def get_recorded_data(self) -> dict[int, torch.Tensor]:
+        """Borrow the last forward's local indices keyed by one-based decoder layer number.
+
+        Call after each complete forward. Copy any tensors that must outlive buffer reuse.
+        """
+        recorded = {}
+        for layer, router in self._routers.items():
+            indices = router.get_recorded_indices()
+            if indices is None:
+                raise RuntimeError(f"No routing recorded for decoder layer {layer}")
+            recorded[layer] = indices
+        return recorded
+
+    def set_replay_data(
+        self,
+        indices: dict[int, torch.Tensor],
+        *,
+        num_tokens: int,
+        topk: int,
+        recompute_layers: set[int] | frozenset[int] | None = None,
+    ) -> None:
+        """Install one microbatch's targets, leaving action changes to the caller.
+
+        Supply valid, device-local expert IDs for every token and layer. Keep the tensors
+        unchanged until recomputation finishes. No token rearrangement or value scan is done.
+
+        Pass the local decoder layer numbers whose routers will rerun for this microbatch,
+        or an empty set if none will. Omission queues every layer for compatibility and
+        is unsafe when checkpoint coverage changes between microbatches.
+        """
+        if num_tokens < 0 or topk < 1:
+            raise ValueError("Expected nonnegative num_tokens and positive topk")
+        if indices.keys() != self._routers.keys() or any(type(k) is not int for k in indices):
+            raise ValueError(f"Expected decoder layers {list(self._routers)}, got {list(indices)}")
+        if recompute_layers is None:
+            if self._needs_recompute_layers:
+                raise ValueError(
+                    "Specify recompute_layers for every microbatch when using partial checkpoints"
+                )
+        elif not isinstance(recompute_layers, (set, frozenset)) or any(
+            type(k) is not int or k not in self._routers for k in recompute_layers
+        ):
+            raise ValueError("recompute_layers must be a subset of the local decoder layers")
+        # The setter also appends to the backward queue. Check every layer before the
+        # first write so a malformed later layer cannot shift earlier layers by one batch.
+        device = None
+        for layer, router in self._routers.items():
+            router.check_replay_supported()
+            tensor = indices[layer]
+            if (
+                not isinstance(tensor, torch.Tensor)
+                or tensor.layout != torch.strided
+                or tensor.dtype != torch.long
+                or tensor.shape != (num_tokens, topk)
+            ):
+                raise ValueError(
+                    f"Expected int64 indices of shape ({num_tokens}, {topk}) for layer {layer}"
+                )
+            if device is not None and tensor.device != device:
+                raise ValueError(f"Expected indices on {device} for decoder layer {layer}")
+            device = tensor.device
+
+        for layer, router in self._routers.items():
+            router.set_target_indices(
+                indices[layer],
+                queue_for_backward=recompute_layers is None or layer in recompute_layers,
+            )
 
 
 class ChunkedRouterReplay:
@@ -379,6 +542,8 @@ class ChunkedRouterReplay:
         """
         self.replay = router_replay
         self.action = router_replay.router_replay_action if router_replay is not None else None
+        if router_replay is not None and self.action is not None:
+            router_replay.check_replay_supported()
         self.bounds = [0]
         for n in chunk_tokens:
             self.bounds.append(self.bounds[-1] + n)

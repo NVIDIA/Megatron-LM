@@ -356,6 +356,13 @@ class TopKRouter(Router):
         self.router_replay = None
         if self.config.moe_enable_routing_replay:
             self.router_replay = RouterReplay(is_mtp_layer=self.is_mtp_layer)
+            if self.routing_type == "sinkhorn":
+                self.router_replay.replay_guard = self._check_sinkhorn_replay
+
+    @staticmethod
+    def _check_sinkhorn_replay(layer_number: int | None) -> None:
+        # The global registry holds replay objects. A bound method would retain the model.
+        raise ValueError(f"Sinkhorn routing does not support router replay at layer {layer_number}")
 
     def set_layer_number(self, layer_number: int):
         """Set the layer number and initialize hash routing for eligible layers."""
@@ -376,6 +383,11 @@ class TopKRouter(Router):
         )
         if self.is_hash_layer:
             self._initialize_hash_routing()
+        if self.router_replay is not None and self.routing_type == "sinkhorn":
+            # Hash routing takes precedence over the balancing algorithm.
+            self.router_replay.replay_guard = (
+                None if self.is_hash_layer else self._check_sinkhorn_replay
+            )
 
     def _initialize_hash_routing(self) -> None:
         """Initialize the hash lookup table and disable learned-routing expert bias."""
@@ -1359,6 +1371,12 @@ class TopKRouter(Router):
             )
             probs, routing_map = self._hash_routing(logits, input_ids, dense_output=dense_output)
         elif self.routing_type == "sinkhorn":
+            # A request made in inference mode may outlive the inference-only top-k path.
+            if (
+                self.router_replay is not None
+                and self.router_replay.router_replay_action is not None
+            ):
+                TopKRouter._check_sinkhorn_replay(self.layer_number)
             probs, routing_map = self.sinkhorn_load_balancing(logits)
         elif self.routing_type == "quantile_balancing":
             assert (
@@ -1652,6 +1670,11 @@ class InferenceTopKRouter(TopKRouter):
             is_mtp_layer=is_mtp_layer,
             hash_moe_layer_threshold=hash_moe_layer_threshold,
         )
+
+    @staticmethod
+    def _check_sinkhorn_replay(layer_number: int | None) -> None:
+        if not InferenceMode.is_active():
+            TopKRouter._check_sinkhorn_replay(layer_number)
 
     @staticmethod
     @torch.compile

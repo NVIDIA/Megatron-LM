@@ -39,9 +39,9 @@ The design follows the principles of being non-intrusive and on-demand, with the
         *   **Forward Pass**:
             *   For each micro-batch, the `topk_routing_with_score_function` checks the `router_replay_action`.
             *   **In `record` mode**: The dynamically computed `top-k` expert indices are captured and stored.
-            *   **In `forward_replay` mode**: The function retrieves pre-loaded expert indices from `target_topk_idx`. These indices are used for the forward computation and are also appended to the `replay_backward_list` to prepare for the backward pass.
+            *   **In `forward_replay` mode**: The function retrieves pre-loaded expert indices from `target_topk_idx`. The caller queues the indices needed for recomputation when installing the targets.
         *   **Backward Pass**:
-            *   For each micro-batch (processed in reverse order in pipeline parallelism), the `router_replay_action` is checked again.
+            *   Each router must recompute its queued microbatches in the same order as their forward passes.
             *   **In `backward_replay` mode**: The function retrieves the expert indices for the corresponding micro-batch by popping them from the `replay_backward_list`. This mode is intended for training recomputation (e.g., activation checkpointing and pipeline recompute) so the same routing decisions are used during recompute/backward as in forward, ensuring determinism and correctness.
 
 ## 4. Implementation Details
@@ -82,6 +82,81 @@ The implementation cleanly separates the replay logic from the router's core com
     - Per micro‑batch indices are consumed from `replay_backward_list` in FIFO order.
 5.  **Cleanup**
     - Use `RouterReplay.clear_global_indices()`, `RouterReplay.clear_global_router_replay_action()`, and `RouterReplay.clear_global_router_replay_instances()` to restore default behavior and prevent memory leaks.
+
+### Replay by model and decoder layer
+
+Use `RouterReplay.get_model_instances(model)` to inspect native replay instances attached
+to a model or its local chunks. It returns base routers in ascending one-based decoder
+layer order, then MTP routers. Unrelated instances in the global registry are ignored.
+
+For training, construct one `ModelRouterReplay` per independently scheduled pipeline
+chunk after layer numbering. Rebuild it when replacing the chunk. Each key is a **global
+Megatron decoder layer number**, including gaps for dense layers. MTP is excluded.
+An empty stage uses `{}` and still participates in the caller's pipeline collectives.
+When migrating a patched backend, confirm the expected local layers have native
+`RouterReplay` instances. A replacement class is invisible to native discovery.
+
+Sinkhorn chooses experts outside the replayable top-k path. Native Sinkhorn routing
+still works with replay enabled and no action set. Requests to record or replay
+Sinkhorn routes raise `ValueError` with the layer number. Model and global setters
+check all selected routers before changing actions, clearing recordings or queuing
+targets. A layer excluded from recomputation still needs a supported forward route.
+Hash layers and the inference-only top-k path of `InferenceTopKRouter` can still
+use replay. For that inference path, set the action and targets in inference mode
+and clear them before returning to training.
+
+The following example records and replays one eager microbatch with identical local
+token order and full activation checkpointing. The caller supplies the forward
+function, local token count and router top-k.
+
+```python
+import torch
+
+from megatron.core.transformer.moe.router_replay import ModelRouterReplay, RouterReplayAction
+
+replay = ModelRouterReplay(chunk)
+try:
+    replay.set_action(RouterReplayAction.RECORD)
+    with torch.no_grad():
+        forward_loss(chunk, batch)
+    routes = replay.get_recorded_data()
+    targets = {layer: ids.long() for layer, ids in routes.items()}
+    replay.set_replay_data(
+        targets, num_tokens=local_tokens, topk=topk, recompute_layers=set(targets)
+    )
+    replay.set_action(RouterReplayAction.REPLAY_FORWARD)
+    loss = forward_loss(chunk, batch)
+    replay.set_action(RouterReplayAction.REPLAY_BACKWARD)
+    loss.backward()
+finally:
+    replay.clear()
+```
+
+- Begin each recording with `set_action(RECORD)` and read before the next forward.
+  Reading fails if a local layer did not record. Returned tensors retain their dtype and
+  may alias reusable storage. Clone before reuse if keeping a snapshot.
+- Supply one dense int64 tensor of shape `[local_tokens, topk]` per local MoE layer,
+  all on the same device. The caller maps external layer IDs and handles packing,
+  padding, parallel sharding and valid expert IDs. The API checks the complete layer set
+  and tensor metadata before enqueueing. It does not inspect expert values.
+- Pass `recompute_layers` on each forward when checkpoint coverage varies. Supply
+  the **global decoder layer numbers** of local routers that will run again in backward.
+  All layers receive forward targets. Only the selected routers queue targets for
+  recomputation, in forward order per router. For example, if the first microbatch
+  recomputes layer 2 only and the next recomputes both layers, pass `{2}` then
+  `{2, 5}`. Pass `set()` for no recomputation. The schedule's
+  `checkpoint_activations_microbatch=False` can mean partial checkpointing, so
+  derive this set from the actual checkpoint policy in your forward step.
+- Omitting `recompute_layers` keeps the previous queue-all behavior. A positive
+  `num_microbatches_with_partial_activation_checkpoints` on a local decoder router's
+  config requires an explicit set. Custom schedules must also pass the set when
+  coverage varies. Recompute each router's queued microbatches in FIFO order.
+  The global `RouterReplay.set_replay_data()` always queues every router.
+- Install targets once before each chunk forward. Keep their contents stable until
+  recomputation consumes them. For multiple outstanding microbatches, switch actions in
+  the schedule and clear only at schedule exit or on abort. Use
+  `clear(preserve_recorded=True)` to retain the latest recording. Clearing leaves the
+  global registry and static buffers in place.
 
 ### Quick usage with `topk_routing_with_score_function`
 
