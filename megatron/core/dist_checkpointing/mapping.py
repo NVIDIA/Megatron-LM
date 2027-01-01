@@ -256,7 +256,8 @@ class ShardedTensor(ShardedBase):
                 elements varies depending on `dim` and on overlap, because flat
                 tensors must be contiguous. In particular the list can be empty.
         """
-        prepended_dim = dim + self.prepend_axis_num
+        # Negative dimensions count from the end, unaffected by prepended axes.
+        prepended_dim = dim if dim < 0 else dim + self.prepend_axis_num
         local_length_along_dim = self.local_shape[dim]
 
         def _update_tuple(x, ind, val):
