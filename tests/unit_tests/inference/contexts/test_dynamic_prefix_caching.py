@@ -100,6 +100,7 @@ class PrefixCachingTestBase:
     def _ctx(
         self,
         *,
+        shared_cache=None,
         buffer_size_gb=0.1,
         block_size_tokens=32,
         max_sequence_length=512,
@@ -159,7 +160,9 @@ class PrefixCachingTestBase:
             disaggregation_shards=disaggregation_shards,
         )
         return DynamicInferenceContext(
-            model_config=transformer_config, inference_config=inference_config
+            model_config=transformer_config,
+            inference_config=inference_config,
+            shared_cache=shared_cache,
         )
 
     @staticmethod
