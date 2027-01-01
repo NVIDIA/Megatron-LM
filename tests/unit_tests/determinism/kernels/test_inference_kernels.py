@@ -1698,3 +1698,36 @@ def test_dsa_gqa_batch_invariant_rows_replay(query_lengths, kv_lengths, num_deco
         return captured
 
     assert_replays_bit_exact(replay, (), backward=False, what="BI DSA graph")
+
+
+@pytest.mark.launch_on_gb200
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] < 10,
+    reason="MXFP8 GEMMs require Blackwell",
+)
+@pytest.mark.parametrize("backend", ["triton", "flashinfer"])
+def test_row_padded_mm_mxfp8_replays(backend):
+    """Replay weight conversion, refit and the logical GEMM output under contention."""
+    from megatron.core.inference.quantization.mxfp8_tensor import MXFP8Tensor
+    from megatron.core.inference.quantization.utils import (
+        HAVE_FLASHINFER,
+        HAVE_TORCH_SCALED_MM,
+        mm_mxfp8,
+    )
+
+    if backend == "flashinfer" and not HAVE_FLASHINFER:
+        pytest.skip("requires FlashInfer")
+    if backend == "triton" and not HAVE_TORCH_SCALED_MM:
+        pytest.skip("requires scaled_mm")
+    seeded()
+    x = torch.randn(128, 1, 512, device="cuda", dtype=torch.bfloat16)
+    w = torch.randn(72, 512, device="cuda", dtype=torch.bfloat16)
+
+    def fn(x, w):
+        weight = MXFP8Tensor.from_weight(w, backend=backend)
+        y = mm_mxfp8(x, weight)
+        weight.copy_(-w)
+        out = x.new_empty(x.size(0), w.size(0))
+        return weight.gemm_data.view(torch.uint8), y, mm_mxfp8(x, weight, out=out)
+
+    assert_replays_bit_exact(fn, (x, w), backward=False, contention=True, what="row-padded MXFP8")

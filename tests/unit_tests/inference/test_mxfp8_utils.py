@@ -1376,3 +1376,89 @@ def test_model_conversion_rejects_mixed_expert_precision():
 
     assert model.linear_fc1.weight0 is original_weights[0]
     assert model.linear_fc2.weight0 is original_weights[1]
+
+
+@pytest.mark.launch_on_gb200
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] < 10,
+    reason="MXFP8 GEMMs require Blackwell",
+)
+@pytest.mark.parametrize("backend,alignment", [("triton", 16), ("flashinfer", 32)])
+@pytest.mark.parametrize("rows", [72, 136, 144, 160])
+def test_mxfp8_weight_alignment_and_refit(backend, alignment, rows):
+    """The GEMM may use extra rows, but refit and callers see only the logical weight."""
+    from megatron.core.inference.quantization.utils import HAVE_TORCH_SCALED_MM, mm_mxfp8
+
+    if backend == "flashinfer" and not FLASHINFER_MXFP8_QUANTIZE:
+        pytest.skip("requires FlashInfer")
+    if backend == "triton" and not HAVE_TORCH_SCALED_MM:
+        pytest.skip("requires scaled_mm")
+
+    x = torch.randn(12, 1, 512, dtype=torch.bfloat16, device="cuda")
+    w = torch.randn(rows, 512, dtype=x.dtype, device=x.device)
+    q = MXFP8Tensor.from_weight(w, backend=backend)
+    padded_rows = ceil_div(rows, alignment) * alignment
+    if backend == "flashinfer":
+        padded_rows = max(128, padded_rows)
+    assert q.shape == w.shape
+    assert q.gemm_data.shape == (padded_rows, 512)
+    assert (q.padded_data is None) == (padded_rows == rows)
+    pointers = (q.gemm_data.data_ptr(), q.scale.data_ptr())
+    out = x.new_empty(x.size(0), rows)
+
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(stream):
+        mm_mxfp8(x, q)
+    torch.cuda.current_stream().wait_stream(stream)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        result = mm_mxfp8(x, q)
+
+    for value in (w, torch.randn_like(w)):
+        if value is not w:
+            q.copy_(value)
+        graph.replay()
+        assert (q.data.data_ptr(), q.scale.data_ptr()) == pointers
+        assert torch.count_nonzero(q.gemm_data[rows:].view(torch.uint8)) == 0
+        ref = MXFP8Tensor.from_bf16(
+            torch.nn.functional.pad(value, (0, 0, 0, padded_rows - rows)), backend=backend
+        )
+        expected = mm_mxfp8(x, ref)[..., :rows]
+        assert result.stride(0) == padded_rows
+        assert torch.equal(result, expected)
+        written = mm_mxfp8(x, q, out=out)
+        assert written.data_ptr() == out.data_ptr()
+        assert torch.equal(written, expected)
+
+
+@pytest.mark.launch_on_gb200
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] < 10,
+    reason="MXFP8 parameter storage requires Blackwell",
+)
+@pytest.mark.parametrize("refit", [False, True])
+def test_mxfp8_unaligned_checkpoint_conversion(refit):
+    """TE owns parameter selection and checkpoint shapes until inference conversion."""
+    import transformer_engine.pytorch as te
+    from transformer_engine.common.recipe import MXFP8BlockScaling
+
+    from megatron.core.inference.quantization.utils import (
+        quantize_model_to_mxfp8,
+        quantize_params_to_mxfp8,
+    )
+    from megatron.core.utils import is_te_min_version
+
+    if not is_te_min_version("2.22.0"):
+        pytest.skip("older TE requires 32-aligned parameter rows")
+
+    with torch.no_grad(), te.quantized_model_init(enabled=True, recipe=MXFP8BlockScaling()):
+        model = te.Linear(512, 72, bias=False, params_dtype=torch.bfloat16, device="cuda")
+    checkpoint = torch.randn(72, 512, dtype=torch.bfloat16, device="cuda")
+    model.load_state_dict({"weight": checkpoint}, strict=False)
+    expected = MXFP8Tensor.from_bf16(model.weight.dequantize(), backend="triton")
+    convert = quantize_params_to_mxfp8 if refit else quantize_model_to_mxfp8
+    convert(model, backend="triton")
+    assert model.weight.shape == checkpoint.shape
+    assert model.weight.gemm_data.shape == (80, 512)
+    assert torch.equal(model.weight.data.view(torch.uint8), expected.data.view(torch.uint8))

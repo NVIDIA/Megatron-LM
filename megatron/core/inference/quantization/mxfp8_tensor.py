@@ -135,6 +135,35 @@ class MXFP8Tensor:
     writeback: Optional[Callable[[torch.Tensor], None]] = field(
         default=None, kw_only=True, repr=False, compare=False
     )
+    # When a TP shard needs extra output rows, data is the logical view into this storage.
+    padded_data: Optional[torch.Tensor] = field(
+        default=None, kw_only=True, repr=False, compare=False
+    )
+
+    @classmethod
+    def from_weight(cls, weight: torch.Tensor, *, backend: MXFP8Backend) -> "MXFP8Tensor":
+        """Quantize a weight once, aligning its rows for the dense GEMM backend."""
+        rows = weight.size(0)
+        # scaled_mm requires N divisible by 16. FlashInfer CUTLASS also requires
+        # N >= 128 and divisibility by 32.
+        # Both divide the 128-row scale tile, so refits can update the logical view
+        # and its scales in place without changing the padding or graph addresses.
+        if backend == "flashinfer":
+            padding = max(128 - rows, -rows % 32)
+        else:
+            padding = -rows % 16
+        if padding:
+            weight = torch.nn.functional.pad(weight, (0, 0, 0, padding))
+        result = cls.from_bf16(weight, backend=backend)
+        if padding:
+            result.padded_data = result.data
+            result.data = result.data[:rows]
+        return result
+
+    @property
+    def gemm_data(self) -> torch.Tensor:
+        """Weight storage including any output rows required by the GEMM."""
+        return self.data if self.padded_data is None else self.padded_data
 
     @property
     def shape(self) -> torch.Size:

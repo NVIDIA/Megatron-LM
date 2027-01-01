@@ -221,6 +221,35 @@ class _FakeSSM(SSMDynamicInferenceMixin):
         return y, None
 
 
+@requires_cuda
+def test_mixed_ssm_row_padded_projection():
+    """The prefill gather must skip the physical tail of every projection row."""
+
+    class MixedSSM(_FakeSSM):
+        def ssm_decode(self, *args, **kwargs):
+            return super().ssm_decode(*args, **kwargs).contiguous()
+
+        def ssm_prefill(self, x, *args):
+            return x[:3, :, :2].contiguous()
+
+    data = torch.arange(5 * 16, device="cuda", dtype=torch.float32).reshape(5, 1, 16)
+    data[..., 12:] = float("nan")
+    mixer = MixedSSM(data[..., :12])
+    context = types.SimpleNamespace(
+        mamba_states_cache=lambda _: (None, None),
+        num_speculative_tokens=0,
+        padded_batch_dimensions=InferenceBatchDimensions(
+            token_count=5, prefill_req_count=1, decode_req_count=2
+        ),
+        mamba_metadata=types.SimpleNamespace(
+            batch_indices_decode=torch.arange(2, device="cuda"),
+            device_decode_prefill=torch.tensor([2, 3], device="cuda", dtype=torch.int32),
+        ),
+    )
+    output, _ = mixer.ssm_dynamic_inference(None, context)
+    assert torch.equal(output, data[..., :2])
+
+
 @pytest.mark.parametrize(
     ("batch_invariant_mode", "global_batch_invariant_mode"),
     [(False, False), (False, True), (True, False), (True, True)],
@@ -642,6 +671,20 @@ class TestGDPSpeculativeDecode:
     # ------------------------------------------------------------------
     # Tests
     # ------------------------------------------------------------------
+
+    @torch.inference_mode()
+    def test_decode_row_padded_projection(self):
+        """Row padding must not change decode outputs or convolution and SSM states."""
+        dense = self._projected(seq_len=3)
+        padded = torch.nn.functional.pad(dense, (0, 8), value=float("nan"))[..., :-8]
+        indices = torch.tensor([4, -1, 2], device="cuda", dtype=torch.int32)
+        conv, ssm = self._caches()
+        ref_conv, ref_ssm = conv.clone(), ssm.clone()
+        expected = self.mixer.ssm_decode(dense, ref_conv, ref_ssm, batch_indices=indices)
+        actual = self.mixer.ssm_decode(padded, conv, ssm, batch_indices=indices)
+        assert torch.equal(actual, expected)
+        assert torch.equal(conv, ref_conv)
+        assert torch.equal(ssm, ref_ssm)
 
     @torch.inference_mode()
     @pytest.mark.parametrize("seq_len", [2, 3, 4])

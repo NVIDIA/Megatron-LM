@@ -178,7 +178,7 @@ def quantize_model_to_mxfp8(
                 # Note that this introduces a one-time overhead but avoids any
                 # numerical differences between TE and mcore MXFP8 formats
                 te_dequantized = val.dequantize()
-                mcore_quantized = MXFP8Tensor.from_bf16(te_dequantized, backend=backend)
+                mcore_quantized = MXFP8Tensor.from_weight(te_dequantized, backend=backend)
                 validate_mxfp8_tensor(
                     mcore_quantized,
                     expected_backend=backend,
@@ -296,7 +296,7 @@ def quantize_params_to_mxfp8(
                 mcore_tensor = persistent_tensor
             else:
                 # First call: create new MXFP8Tensor
-                mcore_tensor = MXFP8Tensor.from_bf16(bf16_data, backend=backend)
+                mcore_tensor = MXFP8Tensor.from_weight(bf16_data, backend=backend)
 
                 # Verify correctness for TEMXFP8Tensor inputs
                 if HAVE_TE and isinstance(val, TEMXFP8Tensor):
@@ -320,15 +320,20 @@ def quantize_params_to_mxfp8(
 def _mm_mxfp8_flashinfer(x_mxfp8: MXFP8Tensor, weight: MXFP8Tensor, out=None):
     """MXFP8 matmul via FlashInfer."""
     return flashinfer_mm_mxfp8(
-        x_mxfp8.data, weight.data.T, x_mxfp8.scale, weight.scale, out_dtype=torch.bfloat16, out=out
+        x_mxfp8.data,
+        weight.gemm_data.T,
+        x_mxfp8.scale,
+        weight.scale,
+        out_dtype=torch.bfloat16,
+        out=out,
     )
 
 
-def _mm_mxfp8_torch(x_mxfp8: MXFP8Tensor, weight: MXFP8Tensor, out=None):
+def _mm_mxfp8_torch(x_mxfp8: MXFP8Tensor, weight: MXFP8Tensor):
     """MXFP8 matmul via torch.nn.functional.scaled_mm."""
-    result = torch_scaled_mm(
+    return torch_scaled_mm(
         x_mxfp8.data,
-        weight.data.t(),
+        weight.gemm_data.t(),
         x_mxfp8.scale_2d(),
         ScalingType.BlockWise1x32,
         weight.scale,
@@ -337,17 +342,14 @@ def _mm_mxfp8_torch(x_mxfp8: MXFP8Tensor, weight: MXFP8Tensor, out=None):
         swizzle_b=SwizzleType.SWIZZLE_32_4_4,
         output_dtype=torch.bfloat16,
     )
-    if out is not None:
-        out.copy_(result)
-        return out
-    return result
 
 
 def mm_mxfp8(x: torch.Tensor | MXFP8Tensor, weight: MXFP8Tensor, out: torch.Tensor = None):
     """Compute a matmul in MXFP8.
 
     Reuses rowwise MXFP8 activations and quantizes BF16 inputs on the fly. Weight must be
-    pre-quantized. Dispatches to FlashInfer or torch based on weight.backend.
+    pre-quantized. A row-padded weight yields a column slice of the GEMM output
+    unless the caller supplies a logical-sized output buffer.
     """
     backend = weight.backend
     assert (
@@ -379,13 +381,20 @@ def mm_mxfp8(x: torch.Tensor | MXFP8Tensor, weight: MXFP8Tensor, out: torch.Tens
 
     if backend == "flashinfer":
         assert HAVE_FLASHINFER, "FlashInfer not available for MXFP8 matmul"
-        result = _mm_mxfp8_flashinfer(x_mxfp8, weight, out=out)
+        if weight.padded_data is None:
+            return _mm_mxfp8_flashinfer(x_mxfp8, weight, out=out).unsqueeze(1)
+        result = _mm_mxfp8_flashinfer(x_mxfp8, weight)
     elif backend == "triton":
         assert (
             HAVE_TORCH_SCALED_MM
         ), "torch.nn.functional.scaled_mm with ScalingType/SwizzleType not available"
-        result = _mm_mxfp8_torch(x_mxfp8, weight, out=out)
+        result = _mm_mxfp8_torch(x_mxfp8, weight)
     else:
         raise ValueError(f"Unknown MXFP8 backend: '{backend}'")
 
+    if weight.padded_data is not None:
+        result = result[:, : weight.shape[0]]
+    if out is not None:
+        out.copy_(result)
+        return out.unsqueeze(1)
     return result.unsqueeze(1)

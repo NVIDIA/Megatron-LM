@@ -261,6 +261,8 @@ class SSMDynamicInferenceMixin:
         if prefill_req_count > 0:
             if decode_req_count > 0:
                 # Mixed batch: gather the prefill tokens out of the packed tensor.
+                # The gather kernel assumes dense rows. A padded MXFP8 GEMM returns a view.
+                zxBCdt = zxBCdt.contiguous()
                 zxBCdt_prefill = torch.empty_like(zxBCdt)
                 tensor_get_slice_after(
                     zxBCdt,
