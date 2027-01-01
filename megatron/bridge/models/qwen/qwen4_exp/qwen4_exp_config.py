@@ -63,6 +63,9 @@ class Qwen4ExpTransformerConfig(TransformerConfig):
     # TP preserves existing checkpoint layouts; EP distributes the frozen table
     # independently of attention tensor parallelism.
     ple_embedding_sharding: str = "tp"
+    ple_offload_ngram_embeddings: bool = False
+    ple_offload_pin_memory: bool = True
+    qwen4_fused_ops: bool = False
     # Keep the vision builder on the qualified no-recompute path.
     vision_recompute_granularity: str | None = None
 
@@ -107,6 +110,13 @@ class Qwen4ExpModelConfig(ModelConfigOverrideMixin, HybridModelConfig, ModelConf
                 raise NotImplementedError(
                     "EP-sharded PLE currently requires expert_tensor_parallel_size=1."
                 )
+        if self.ple_offload_ngram_embeddings and (
+            self.ple_embedding_sharding != "ep" or not self.ple_freeze_ngram_embeddings
+        ):
+            raise ValueError(
+                "ple_offload_ngram_embeddings requires ple_embedding_sharding='ep' "
+                "and ple_freeze_ngram_embeddings=True."
+            )
         if self.enable_mhc_connections:
             raise ValueError(
                 "Disable Core mHC expansion/contraction for the local Qwen4-Exp model."

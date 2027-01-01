@@ -250,6 +250,8 @@ class NGramEmbedding(MegatronModule):
                 init_method=config.init_method,
                 ep_group=pg_collection.ep,
                 expt_dp_group=pg_collection.expt_dp,
+                offload_to_cpu=bool(getattr(config, "ple_offload_ngram_embeddings", False)),
+                pin_memory=bool(getattr(config, "ple_offload_pin_memory", True)),
             )
         else:
             self.ngram_embedding = VocabParallelEmbedding(

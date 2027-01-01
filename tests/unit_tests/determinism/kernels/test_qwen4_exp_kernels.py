@@ -13,11 +13,12 @@ of width 256, a 4-head indexer of width 128, a 2048-token budget and 4-token blo
 
 import contextlib
 import math
+import types
 
 import pytest
 import torch
 
-from megatron.bridge.models.qwen.qwen4_exp.modeling import norms, qsa
+from megatron.bridge.models.qwen.qwen4_exp.modeling import fused_ops, norms, qsa
 from megatron.bridge.models.qwen.qwen4_exp.modeling.qsa_selection import select_document_blocks
 from megatron.core.packed_seq_params import PackedSeqParams
 from tests.unit_tests.determinism.kernels.harness import (
@@ -185,3 +186,116 @@ def test_qsa_sparse_attention_replay(packed):
         what=f"QSA compiled FlexAttention packed={packed}",
     )
     assert set(grads) == {"in.query", "in.key", "in.value"}
+
+
+@pytest.mark.skipif(not fused_ops.HAVE_TRITON, reason="needs Triton")
+@pytest.mark.parametrize("activation", ["sigmoid", "silu"])
+def test_fused_gdn_gated_norm_replay(activation):
+    """Fused Triton GDN output RMSNorm + sigmoid/SiLU gate forward and gradients."""
+    seeded()
+    x = torch.randn(1, CONTENTION_TOKENS, 4, 128, device="cuda", dtype=torch.bfloat16)
+    gate = torch.randn_like(x)
+    weight = torch.randn(128, device="cuda", dtype=torch.bfloat16) * 0.1
+    x.requires_grad_()
+    gate.requires_grad_()
+    weight.requires_grad_()
+
+    _, grads = assert_replays_bit_exact(
+        lambda x, gate, weight: fused_ops.fused_gdn_gated_norm(
+            x, gate, weight, 1e-6, zero_centered=False, activation=activation
+        ),
+        {"x": x, "gate": gate, "weight": weight},
+        grad_outputs={"out": torch.randn_like(x)},
+        contention=True,
+        what=f"Qwen4-Exp fused GDN gated norm ({activation})",
+    )
+    assert set(grads) == {"in.x", "in.gate", "in.weight"}
+
+
+@pytest.mark.skipif(not fused_ops.HAVE_TRITON, reason="needs Triton")
+@pytest.mark.parametrize(
+    ("hidden", "use_lookahead"),
+    [(1024, True), (HIDDEN, False)],
+    ids=("lookahead_1024", "no_lookahead_2560"),
+)
+def test_fused_gated_residual_replay(hidden, use_lookahead):
+    """Fused Triton GatedResidual full mix + inject (with and without lookahead norm) replay."""
+    seeded()
+    width, rank = STREAMS * hidden, 320
+    x = torch.randn(
+        CONTENTION_TOKENS, 1, width, device="cuda", dtype=torch.bfloat16
+    ).requires_grad_()
+    w_norm = (torch.randn(width, device="cuda", dtype=torch.bfloat16) * 0.1).requires_grad_()
+    w_down = (torch.randn(rank, width, device="cuda", dtype=torch.bfloat16) * 0.02).requires_grad_()
+    w_up = (torch.randn(width, rank, device="cuda", dtype=torch.bfloat16) * 0.02).requires_grad_()
+    w_inj = (
+        torch.randn(STREAMS, width, device="cuda", dtype=torch.bfloat16) * 0.02
+    ).requires_grad_()
+    sub_out = torch.randn(
+        CONTENTION_TOKENS, 1, hidden, device="cuda", dtype=torch.bfloat16
+    ).requires_grad_()
+
+    def _make_next_hc(w_norm_next):
+        return types.SimpleNamespace(
+            config=types.SimpleNamespace(qwen4_fused_ops=True),
+            n=STREAMS,
+            hidden_size=hidden,
+            rank=rank,
+            norm_eps=1e-6,
+            hc_norm=types.SimpleNamespace(weight=w_norm_next),
+        )
+
+    inputs = {
+        "x": x,
+        "w_norm": w_norm,
+        "w_down": w_down,
+        "w_up": w_up,
+        "w_inj": w_inj,
+        "sub_out": sub_out,
+    }
+    if use_lookahead:
+        w_norm2 = (torch.randn(width, device="cuda", dtype=torch.bfloat16) * 0.1).requires_grad_()
+        w_down2 = (
+            torch.randn(rank, width, device="cuda", dtype=torch.bfloat16) * 0.02
+        ).requires_grad_()
+        w_up2 = (
+            torch.randn(width, rank, device="cuda", dtype=torch.bfloat16) * 0.02
+        ).requires_grad_()
+        assert (
+            fused_ops._get_fused_next_hc_norm(
+                _make_next_hc(w_norm2), STREAMS, hidden, x.dtype, x.device
+            )
+            is not None
+        )
+        inputs.update({"w_norm2": w_norm2, "w_down2": w_down2, "w_up2": w_up2})
+        grad_out = torch.randn(CONTENTION_TOKENS, 1, hidden, device="cuda", dtype=torch.bfloat16)
+
+        def run_gr(x, w_norm, w_down, w_up, w_inj, sub_out, w_norm2, w_down2, w_up2):
+            block_in, inject, res = fused_ops.fused_gr_full_mix(
+                x, w_norm, w_down, w_up, w_inj, STREAMS, 1e-6, return_residual=True
+            )
+            h = fused_ops.fused_gr_inject(
+                res, inject, block_in + sub_out, STREAMS, next_hc=_make_next_hc(w_norm2)
+            )
+            out, _, _ = fused_ops.fused_gr_full_mix(
+                h, w_norm2, w_down2, w_up2, None, STREAMS, 1e-6, return_residual=False
+            )
+            return out
+
+    else:
+        grad_out = torch.randn_like(x)
+
+        def run_gr(x, w_norm, w_down, w_up, w_inj, sub_out):
+            block_in, inject, res = fused_ops.fused_gr_full_mix(
+                x, w_norm, w_down, w_up, w_inj, STREAMS, 1e-6, return_residual=True
+            )
+            return fused_ops.fused_gr_inject(res, inject, block_in + sub_out, STREAMS)
+
+    _, grads = assert_replays_bit_exact(
+        run_gr,
+        inputs,
+        grad_outputs={"out": grad_out},
+        contention=True,
+        what=f"Qwen4-Exp fused GatedResidual (hidden={hidden}, lookahead={use_lookahead})",
+    )
+    assert set(grads) == {f"in.{name}" for name in inputs}
