@@ -136,7 +136,11 @@ class _MoKAutograd(torch.autograd.Function):
         schedule = functional.build_schedule(
             workspace, module.mok_config, top_experts, num_local_experts=module.num_local_experts
         )
-        fc1_weight_view, fc2_weight_view = module.quantized_routed_weights()
+        # With FSDP, backward rebuilds the views from the weights it regathers, so the forward
+        # views need only the rowwise planes; otherwise backward reuses these views.
+        fc1_weight_view, fc2_weight_view = module.quantized_routed_weights(
+            columnwise=not module.use_mfsdp_v2
+        )
         if module.use_mxfp8_weights and module.native_single_grouped_weights:
             # Single-weight MXFP8 forward consumes only rowwise data and scale.
             fc1_forward = fc1_weight_view[:2]
@@ -182,7 +186,11 @@ class _MoKAutograd(torch.autograd.Function):
 
         # Shared FC1 stays saved for autograd's version check; MOK reads it through cached views.
         x, router_weights, shared_output_gate_weight, _, shared_fc2 = ctx.saved_tensors
-        fc1_weight_view, fc2_weight_view = ctx.routed_weight_views
+        if ctx.module.use_mfsdp_v2:
+            # FSDP released the forward gather and regathered the routed weights for backward.
+            fc1_weight_view, fc2_weight_view = ctx.module.quantized_routed_weights()
+        else:
+            fc1_weight_view, fc2_weight_view = ctx.routed_weight_views
         if ctx.module.use_mxfp8_weights and ctx.module.native_single_grouped_weights:
             # FC1 backward may need rowwise weights for recompute and columnwise weights for
             # dgrad, while FC2 only needs columnwise weights for dgrad.
@@ -219,14 +227,18 @@ class _MoKAutograd(torch.autograd.Function):
             **_backward_options(functional.backward),
         )
 
-        routed_parameter_grads = ctx.module.finish_routed_weight_gradients()
-        d_shared_fc1 = _finish_weight_gradient(ctx.module.shared_fc1_weight)
-        d_shared_fc2 = _finish_weight_gradient(ctx.module.shared_fc2_weight)
-        d_output_gate = (
-            _finish_weight_gradient(ctx.module.shared_output_gate_weight)
-            if shared_output_gate_weight is not None
-            else None
-        )
+        if ctx.module.use_mfsdp_v2:
+            routed_parameter_grads = (None,) * len(ctx.module.autograd_routed_parameters)
+            d_shared_fc1 = d_shared_fc2 = d_output_gate = None
+        else:
+            routed_parameter_grads = ctx.module.finish_routed_weight_gradients()
+            d_shared_fc1 = _finish_weight_gradient(ctx.module.shared_fc1_weight)
+            d_shared_fc2 = _finish_weight_gradient(ctx.module.shared_fc2_weight)
+            d_output_gate = (
+                _finish_weight_gradient(ctx.module.shared_output_gate_weight)
+                if shared_output_gate_weight is not None
+                else None
+            )
 
         ctx.module = None
         ctx.workspace = None

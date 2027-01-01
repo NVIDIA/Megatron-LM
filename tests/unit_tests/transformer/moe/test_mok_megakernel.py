@@ -20,6 +20,14 @@ from megatron.core.transformer.moe.megakernel.mok import weights as mok_weights
 from megatron.core.transformer.transformer_layer import TransformerLayer
 
 
+def _empty_mok_backend():
+    """Build a non-sharded module without importing the optional MoK package."""
+    module = mok_backend.MoKMegakernel.__new__(mok_backend.MoKMegakernel)
+    torch.nn.Module.__init__(module)
+    module.use_mfsdp_v2 = False
+    return module
+
+
 @pytest.mark.parametrize("recompute", [False, True])
 def test_megakernel_forward_preserves_packed_routing_metadata(monkeypatch, recompute):
     from megatron.core.packed_seq_params import PackedSeqParams
@@ -40,8 +48,7 @@ def test_megakernel_forward_preserves_packed_routing_metadata(monkeypatch, recom
     probs = torch.ones(4, 2)
     routes = torch.ones(4, 2, dtype=torch.bool)
     layer.route = Mock(return_value=(probs, routes))
-    layer.megakernel_experts = mok_backend.MoKMegakernel.__new__(mok_backend.MoKMegakernel)
-    torch.nn.Module.__init__(layer.megakernel_experts)
+    layer.megakernel_experts = _empty_mok_backend()
     layer.megakernel_experts.forward = Mock(return_value=hidden)
     checkpoint = Mock(side_effect=lambda fn, config, group, *args: fn(*args))
     monkeypatch.setattr(backend, "precision_aware_checkpoint", checkpoint)
@@ -213,8 +220,7 @@ def test_aliased_parameter_metadata_survives_dtype_conversion():
     )
     owner = torch.nn.Module()
     owner.register_parameter("weight", parameter)
-    backend = mok_backend.MoKMegakernel.__new__(mok_backend.MoKMegakernel)
-    torch.nn.Module.__init__(backend)
+    backend = _empty_mok_backend()
     backend.register_parameter("routed_fc1_weight", parameter)
     derived_state = (
         "_routed_weight_view_cache",
@@ -369,8 +375,7 @@ def test_single_grouped_mxfp8_view_builds_and_refreshes_scales(monkeypatch):
 
 
 def test_mxfp8_scale_layout_cache_refreshes_once_per_optimizer_iteration(monkeypatch):
-    module = mok_backend.MoKMegakernel.__new__(mok_backend.MoKMegakernel)
-    torch.nn.Module.__init__(module)
+    module = _empty_mok_backend()
     module.native_single_grouped_weights = True
     module.use_mxfp8_weights = True
     module._reset_derived_state()
@@ -405,8 +410,7 @@ def test_mxfp8_scale_layout_cache_refreshes_once_per_optimizer_iteration(monkeyp
 def test_mxfp8_weight_views_refresh_outside_moe_cuda_graph(monkeypatch):
     """With the moe TE CUDA graph scope a capture records no scale refresh and keeps the flag;
     the eager refresh_weight_views() before replay refreshes once per optimizer iteration."""
-    module = mok_backend.MoKMegakernel.__new__(mok_backend.MoKMegakernel)
-    torch.nn.Module.__init__(module)
+    module = _empty_mok_backend()
     module.native_single_grouped_weights = True
     module.use_mxfp8_weights = True
     module._reset_derived_state()
@@ -461,7 +465,8 @@ def test_bf16_weight_views_are_built_once_outside_moe_cuda_graph(monkeypatch):
     module._weight_views_captured = False
     view_calls = []
 
-    def fake_split(params, *, rows, columns, use_mxfp8, cached_view=None):
+    def fake_split(params, *, rows, columns, use_mxfp8, columnwise, cached_view=None):
+        assert columnwise
         del params, rows, columns, use_mxfp8
         view_calls.append(cached_view)
         return object()
@@ -585,8 +590,7 @@ def test_cuda_graphs_deleted_hooks_default_to_noop():
 
 
 def _split_module(*, use_mxfp8_weights):
-    module = mok_backend.MoKMegakernel.__new__(mok_backend.MoKMegakernel)
-    torch.nn.Module.__init__(module)
+    module = _empty_mok_backend()
     module.native_single_grouped_weights = False
     module.use_mxfp8_weights = use_mxfp8_weights
     module._reset_derived_state()
@@ -619,7 +623,8 @@ def test_bf16_split_descriptors_are_cached(monkeypatch):
     module = _split_module(use_mxfp8_weights=False)
     calls = []
 
-    def fake_split(params, *, rows, columns, use_mxfp8, cached_view=None):
+    def fake_split(params, *, rows, columns, use_mxfp8, columnwise, cached_view=None):
+        assert columnwise
         calls.append((params, rows, columns, use_mxfp8, cached_view))
         return object()
 
@@ -640,7 +645,8 @@ def test_mxfp8_split_scale_and_descriptor_cache_refreshes_per_iteration(monkeypa
     module = _split_module(use_mxfp8_weights=True)
     view_calls = []
 
-    def fake_split(params, *, rows, columns, use_mxfp8, cached_view=None):
+    def fake_split(params, *, rows, columns, use_mxfp8, columnwise, cached_view=None):
+        assert columnwise
         view_calls.append((params, rows, columns, use_mxfp8, cached_view))
         return object() if cached_view is None else cached_view
 
@@ -674,8 +680,7 @@ def test_register_shared_weights_rejects_non_bf16_parameters():
     fc1 = torch.nn.Parameter(torch.randn((4, 3), dtype=torch.float32))
     fc2 = torch.nn.Parameter(torch.randn((3, 2), dtype=torch.float32))
     shared = _shared_module(fc1, fc2)
-    module = mok_backend.MoKMegakernel.__new__(mok_backend.MoKMegakernel)
-    torch.nn.Module.__init__(module)
+    module = _empty_mok_backend()
     module.intermediate_size = 2
     module.hidden_size = 3
 
@@ -712,8 +717,7 @@ def test_checkpoint_uses_only_canonical_mcore_parameters(single_grouped, gated):
     gate_weight = torch.nn.Parameter(torch.zeros((1, 8), dtype=torch.bfloat16)) if gated else None
     shared = _shared_module(shared_fc1, shared_fc2, gate_weight)
 
-    mok = mok_backend.MoKMegakernel.__new__(mok_backend.MoKMegakernel)
-    torch.nn.Module.__init__(mok)
+    mok = _empty_mok_backend()
     mok.native_single_grouped_weights = single_grouped
     mok.intermediate_size = 4
     mok.hidden_size = 8
@@ -794,7 +798,10 @@ def test_output_gate_autograd_preserves_native_main_grad(monkeypatch, gated, mai
     monkeypatch.setattr(
         module,
         "quantized_routed_weights",
-        lambda: (module.routed_fc1_parameters[0], module.routed_fc2_parameters[0]),
+        lambda *, columnwise=True: (
+            module.routed_fc1_parameters[0],
+            module.routed_fc2_parameters[0],
+        ),
     )
 
     def check_weight_arguments(arguments):
@@ -1320,7 +1327,7 @@ def test_gate_autograd_accumulation_and_ddp_hooks(
     gate_contribution = torch.full((1, 8), 0.1234, dtype=torch.float32)
     # Placeholder views support MXFP8 slicing; this test checks gate wiring, not routed math.
     view = (None,) * 4
-    monkeypatch.setattr(module, "quantized_routed_weights", lambda: (view, view))
+    monkeypatch.setattr(module, "quantized_routed_weights", lambda *, columnwise=True: (view, view))
     functional.get_workspace = functional.build_schedule = lambda *args, **kwargs: object()
     gate_keys = {"shared_output_gate_weight"} if gated else set()
 
@@ -1405,7 +1412,7 @@ def test_runtime_passes_supported_backward_options(monkeypatch):
     for parameter in module.parameters():
         parameter.main_grad = torch.zeros_like(parameter, dtype=torch.float32)
     view = object()
-    monkeypatch.setattr(module, "quantized_routed_weights", lambda: (view, view))
+    monkeypatch.setattr(module, "quantized_routed_weights", lambda *, columnwise=True: (view, view))
     functional.get_workspace = functional.build_schedule = lambda *args, **kwargs: object()
     seen = []
 

@@ -3666,7 +3666,8 @@ class TransformerConfig(ModelParallelConfig):
                 raise ValueError("MOK does not support moe_router_dtype='fp64'; use 'fp32' instead")
             if self.use_transformer_engine_op_fuser:
                 raise ValueError("MOK requires use_transformer_engine_op_fuser=False")
-            if not self.gradient_accumulation_fusion:
+            use_mfsdp_v2 = (self.moe_megakernel_backend_config or {}).get("mfsdp_v2_eager") is True
+            if not use_mfsdp_v2 and not self.gradient_accumulation_fusion:
                 raise ValueError("MOK currently requires gradient_accumulation_fusion=True")
             if not self.moe_grouped_gemm:
                 raise ValueError("MOK currently requires moe_grouped_gemm=True")

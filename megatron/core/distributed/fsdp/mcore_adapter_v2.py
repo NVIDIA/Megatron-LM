@@ -317,7 +317,10 @@ class FullyShardedDataParallelV2(_BaseDataParallel):
                     grad_scale=expert_grad_scale if is_expert else dense_grad_scale,
                     schedule_policy=replace(
                         schedule_policy,
-                        unshard_all_planes_in_backward=collector.is_partially_recomputed(submodule),
+                        unshard_all_planes_in_backward=(
+                            collector.is_partially_recomputed(submodule)
+                            or (is_expert and config.moe_megakernel_backend == "mok")
+                        ),
                     ),
                     **common_fully_shard_kwargs,
                 )

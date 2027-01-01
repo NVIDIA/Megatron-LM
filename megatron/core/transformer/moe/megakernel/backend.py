@@ -30,7 +30,19 @@ class MegakernelBackend(nn.Module, ABC):
                 replay_topk_idx=replay_topk_idx,
             )
             # Call the module so the expert forward hooks also run during recompute.
-            return apply_module(self)(hidden_states, probs, routing_map, padding_mask)
+            megakernel = apply_module(self)
+            if getattr(self, "use_mfsdp_v2", False):
+                # Megatron-FSDP v2 shards the routed weights with the experts module, so
+                # run the megakernel inside that module's call to get its unshard and
+                # gradient-reduction hooks.
+                output, _ = layer.experts(
+                    hidden_states,
+                    probs,
+                    routing_map,
+                    megakernel=lambda h, p, r: megakernel(h, p, r, padding_mask),
+                )
+                return output
+            return megakernel(hidden_states, probs, routing_map, padding_mask)
 
         if layer.moe_layer_recompute and layer.training:
             output = precision_aware_checkpoint(

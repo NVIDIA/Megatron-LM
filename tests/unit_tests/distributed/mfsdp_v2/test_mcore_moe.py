@@ -1,10 +1,11 @@
 # Copyright (c) 2026, NVIDIA CORPORATION. All rights reserved.
 
-"""MoE training and gradient clipping tests for the MFSDP v2 adapter."""
+"""MoE training, gradient clipping and MoK numerics tests for the MFSDP v2 adapter."""
 
 import logging
 from copy import deepcopy
 from dataclasses import replace
+from unittest.mock import patch
 
 import pytest
 import torch
@@ -19,8 +20,14 @@ from megatron.core.distributed.fsdp.src.megatron_fsdp.experimental import (
     fully_shard_optimizer,
 )
 from megatron.core.distributed.fsdp.src.megatron_fsdp.experimental.module import FsdpModule
+from megatron.core.distributed.fsdp.src.megatron_fsdp.experimental.uneven_dtensor import (
+    chunk_metadata_by_fqn,
+)
 from megatron.core.fp8_utils import HAVE_TE, get_fp8_context, is_mxfp8tensor
-from megatron.core.models.gpt.gpt_layer_specs import get_gpt_decoder_block_spec
+from megatron.core.models.gpt.gpt_layer_specs import (
+    get_gpt_decoder_block_spec,
+    get_gpt_layer_with_transformer_engine_submodules,
+)
 from megatron.core.models.gpt.gpt_model import GPTModel
 from megatron.core.models.gpt.moe_module_specs import get_moe_module_spec
 from megatron.core.models.hybrid.hybrid_layer_specs import (
@@ -35,8 +42,9 @@ from megatron.core.pipeline_parallel.schedules import forward_backward_no_pipeli
 from megatron.core.process_groups_config import ProcessGroupCollection
 from megatron.core.tensor_parallel.random import model_parallel_cuda_manual_seed
 from megatron.core.transformer.enums import AttnBackend
-from megatron.core.transformer.moe.experts import SequentialMLP
+from megatron.core.transformer.moe.experts import SequentialMLP, TEGroupedMLP
 from megatron.core.transformer.moe.moe_layer import MoELayer
+from megatron.core.transformer.spec_utils import get_submodules
 from megatron.core.transformer.transformer_config import TransformerConfig, WideResidualConfig
 from megatron.core.utils import is_te_min_version
 from tests.unit_tests.distributed.mfsdp_v2.mcore_training_utils import (
@@ -52,6 +60,11 @@ from tests.unit_tests.grouped_mlp_test_utils import (  # noqa: F401
     traced_canonical_glu,
 )
 from tests.unit_tests.test_utilities import Utils, require_canonical_grouped_glu
+from tests.unit_tests.transformer.moe.test_mok_numerics import (
+    _assert_numerics,
+    _reference,
+    _reference_backward,
+)
 
 if HAVE_TE:
     import transformer_engine.pytorch as te
@@ -468,6 +481,174 @@ def test_shortcut_moe_training_and_clipping(process_group_collections, distribut
     assert torch.isfinite(reference_losses).all()
     assert losses[-1] < losses[0]
     torch.testing.assert_close(losses, reference_losses)
+
+
+class _MoELayerWithGivenRoutes(torch.nn.Module):
+    def __init__(self, layer):
+        super().__init__()
+        self.layer = layer
+        layer.router.requires_grad_(False)
+
+    def forward(self, x, probs):
+        routing_map = torch.ones_like(probs, dtype=torch.bool)
+        with patch.object(self.layer, "route", return_value=(probs, routing_map)):
+            return self.layer(x.unsqueeze(1))[0].squeeze(1)
+
+
+@pytest.mark.launch_on_gb200
+@pytest.mark.parametrize("gated", [False, True], ids=["shared", "gated-shared"])
+def test_mok_matches_reference_with_sharded_experts(distributed_setup, gated):
+    """MoK with sharded routed experts matches a dense oracle across two microbatches and a step."""
+    world_size, rank = distributed_setup.world_size, distributed_setup.rank
+    if (
+        world_size < 2
+        or not torch.cuda.is_available()
+        or torch.cuda.get_device_capability() not in ((10, 0), (10, 3))
+    ):
+        pytest.skip("Requires >=2 supported GPUs")
+    functional = pytest.importorskip("mok.functional")
+    pytest.importorskip("transformer_engine.pytorch")
+
+    Utils.initialize_model_parallel(1, 1)
+    old_tf32 = torch.backends.cuda.matmul.allow_tf32
+    torch.backends.cuda.matmul.allow_tf32 = False
+    try:
+        model_parallel_cuda_manual_seed(123)
+        config = TransformerConfig(
+            num_layers=1,
+            hidden_size=256,
+            num_attention_heads=4,
+            num_moe_experts=2,
+            moe_ffn_hidden_size=256,
+            moe_shared_expert_intermediate_size=256,
+            moe_router_topk=2,
+            moe_router_load_balancing_type="none",
+            moe_router_dtype="fp32",
+            moe_grouped_gemm=True,
+            gated_linear_unit=True,
+            activation_func=F.silu,
+            gradient_accumulation_fusion=False,
+            moe_megakernel_backend="mok",
+            moe_shared_expert_gate=gated,
+            add_bias_linear=False,
+            bf16=True,
+            params_dtype=torch.bfloat16,
+            hidden_dropout=0.0,
+            attention_dropout=0.0,
+            moe_megakernel_backend_config=dict(
+                fwd_num_comm_sms=2,
+                bwd_num_comm_sms=2,
+                minibatch_size=256,
+                macrobatch_size=256,
+                schedule_capacity_multiplier=2.0,
+                mfsdp_v2_eager=True,
+            ),
+        )
+        groups = ProcessGroupCollection.use_mpu_process_groups()
+        submodules = get_submodules(
+            get_gpt_layer_with_transformer_engine_submodules(
+                num_experts=2, moe_grouped_gemm=True
+            ).mlp
+        )
+        model = _MoELayerWithGivenRoutes(
+            MoELayer(config, submodules, layer_number=1, pg_collection=groups).cuda()
+        )
+        generator = torch.Generator(device="cuda").manual_seed(9123)
+        with torch.no_grad():
+            for p in model.parameters():
+                p.copy_(torch.randn(p.shape, generator=generator, device="cuda") / 16)
+        original = {
+            n.removeprefix("layer."): p.detach().clone()
+            for n, p in model.named_parameters()
+            if p.requires_grad
+        }
+        model = FullyShardedDataParallel(
+            config=config,
+            ddp_config=DistributedDataParallelConfig(
+                use_megatron_fsdp=True,
+                megatron_fsdp_version=2,
+                use_distributed_optimizer=False,
+                data_parallel_sharding_strategy="optim_grads_params",
+                megatron_fsdp_main_grads_dtype=torch.float32,
+                suggested_communication_unit_size=0,
+            ),
+            module=model,
+            fsdp_unit_modules=[TEGroupedMLP],
+            pg_collection=groups,
+        )
+        assert isinstance(model.module.layer.experts, FsdpModule)
+
+        batches = [
+            [
+                (
+                    torch.randn(512, 256, generator=generator, device="cuda", dtype=torch.bfloat16),
+                    torch.randn(512, 2, generator=generator, device="cuda").softmax(-1),
+                    torch.randn(512, 256, generator=generator, device="cuda", dtype=torch.bfloat16)
+                    / 16,
+                )
+                for _ in range(world_size)
+            ]
+            for _ in range(2)
+        ]
+        expected = {n: torch.zeros_like(v, dtype=torch.float32) for n, v in original.items()}
+        refs = []
+        for mb in batches:
+            for r, (x, probs, upstream) in enumerate(mb):
+                out, dx, dp, dw = _reference_backward(x, probs, original, upstream)
+                for n, g in dw.items():
+                    expected[n].add_(g, alpha=1 / world_size)
+                if r == rank:
+                    refs.append((out, dx, dp))
+
+        inputs, outputs = [], []
+
+        def forward():
+            x, probs, upstream = batches[len(outputs)][rank]
+            x, probs = x.clone().requires_grad_(), probs.clone().requires_grad_()
+            out = model(x, probs)
+            inputs.append((x, probs))
+            outputs.append(out.detach())
+            return (out.float() * upstream.float()).sum()
+
+        run_forward_backward_on_microbatches(model, forward, num_microbatches=2)
+        for (x, probs), out, (ref, dx, dp) in zip(inputs, outputs, refs):
+            _assert_numerics(out, ref, "output")
+            _assert_numerics(x.grad, dx, "input gradient")
+            _assert_numerics(probs.grad, dp, "router probability gradient")
+
+        chunks = chunk_metadata_by_fqn(model.module)
+        params = dict(model.module.named_parameters())
+        for name, grad in expected.items():
+            chunk = chunks[f"layer.{name}"]
+            local_ref = grad[tuple(slice(o, o + s) for o, s in zip(chunk.offsets, chunk.sizes))]
+            if local_ref.numel() > 0:
+                _assert_numerics(params[f"layer.{name}"].grad.to_local(), local_ref, name)
+
+        lr = 0.03
+        optimizer = get_megatron_optimizer(
+            OptimizerConfig(
+                optimizer="sgd",
+                lr=lr,
+                sgd_momentum=0.0,
+                weight_decay=0.0,
+                use_distributed_optimizer=False,
+                clip_grad=0.0,
+            ),
+            [model],
+        )
+        assert optimizer.step()[0]
+        updated_weights = {
+            n: (v.float() - lr * expected[n]).to(v.dtype) for n, v in original.items()
+        }
+        x, probs, _ = batches[0][rank]
+        with torch.no_grad():
+            updated = model(x, probs)
+        _assert_numerics(updated, _reference(x, probs, updated_weights), "post-update output")
+        assert not torch.equal(updated, outputs[0])
+    finally:
+        functional.clear_workspace_cache()
+        torch.backends.cuda.matmul.allow_tf32 = old_tf32
+        destroy_model_parallel()
 
 
 @pytest.mark.launch_on_gb200

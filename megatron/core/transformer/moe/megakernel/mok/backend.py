@@ -12,6 +12,7 @@ import operator
 from dataclasses import dataclass
 from types import MethodType
 from typing import TYPE_CHECKING, Optional
+from weakref import ref
 
 import torch
 from torch import nn
@@ -89,7 +90,9 @@ class MoKMegakernel(MegakernelBackend):
                 "megatron/core/transformer/moe/README.md"
             ) from exc
 
-        if not config.gradient_accumulation_fusion:
+        mok_options = dict(config.moe_megakernel_backend_config or {})
+        self.use_mfsdp_v2 = mok_options.pop("mfsdp_v2_eager", False) is True
+        if not self.use_mfsdp_v2 and not config.gradient_accumulation_fusion:
             raise ValueError("MOK currently requires gradient_accumulation_fusion=True")
         if config.moe_mlp_glu_interleave_size is not None:
             raise ValueError("MOK requires non-interleaved native MCore routed FC1 weights")
@@ -118,7 +121,7 @@ class MoKMegakernel(MegakernelBackend):
         )
         self.native_single_grouped_weights = bool(config.moe_single_grouped_weight)
         try:
-            self.mok_config = MoKConfig(**(config.moe_megakernel_backend_config or {}))
+            self.mok_config = MoKConfig(**mok_options)
         except TypeError as exc:
             raise ValueError(f"Invalid MOK option in moe_megakernel_backend_config: {exc}") from exc
 
@@ -137,7 +140,17 @@ class MoKMegakernel(MegakernelBackend):
                 "MOK routed weight layout does not match config.moe_single_grouped_weight"
             )
 
-        if self.native_single_grouped_weights:
+        if self.use_mfsdp_v2:
+            # Megatron-FSDP swaps the routed experts' Parameter objects between their sharded
+            # and gathered forms, and a parameter has one owning FSDP unit, so keep no aliases.
+            self._routed_experts_ref = ref(routed_experts)
+            # Opt MOK's parameter owners into MFSDP v2's fused-wgrad path so pre_backward binds
+            # each parameter's main_grad directly to the reduce-scatter input (or main_grad).
+            for owner in (fc1, fc2, shared_experts.linear_fc1, shared_experts.linear_fc2):
+                owner.fuse_wgrad_accumulation = True
+            if config.moe_shared_expert_gate:
+                shared_experts.fuse_wgrad_accumulation = True
+        elif self.native_single_grouped_weights:
             # Register aliases of the same Parameter objects so DDP's MOK forward
             # pre-hook waits for their overlap-param-gather buckets. named_parameters
             # deduplicates them; no additional payload storage is allocated.
@@ -193,6 +206,18 @@ class MoKMegakernel(MegakernelBackend):
 
     def _routed_parameter_groups(self) -> tuple[tuple[nn.Parameter, ...], ...]:
         """Return the (FC1, FC2, FC1 + FC2) routed parameter aliases, resolved once."""
+        if self.use_mfsdp_v2:
+            # Resolved on every call: FSDP binds different Parameter objects per phase.
+            routed_experts = self._routed_experts_ref()
+            fc1 = tuple(
+                routed_experts.linear_fc1.get_parameter(f"weight{index}")
+                for index in range(self.num_local_experts)
+            )
+            fc2 = tuple(
+                routed_experts.linear_fc2.get_parameter(f"weight{index}")
+                for index in range(self.num_local_experts)
+            )
+            return (fc1, fc2, fc1 + fc2)
         groups = self._routed_parameter_cache
         if groups is None:
             if self.native_single_grouped_weights:
@@ -239,7 +264,7 @@ class MoKMegakernel(MegakernelBackend):
 
     def _current_main_grad_arguments(self) -> _MainGradArguments:
         cached = self._main_grad_arguments_cache
-        if cached is not None and cached.is_current():
+        if not self.use_mfsdp_v2 and cached is not None and cached.is_current():
             return cached
 
         routed = self.autograd_routed_parameters
@@ -264,7 +289,8 @@ class MoKMegakernel(MegakernelBackend):
             arguments=arguments,
             mok_arguments=_gate_up_main_grad_arguments(*arguments, self.intermediate_size),
         )
-        self._main_grad_arguments_cache = cached
+        if not self.use_mfsdp_v2:
+            self._main_grad_arguments_cache = cached
         return cached
 
     def shared_fc1_gate_up(self) -> tuple[torch.Tensor, torch.Tensor]:
@@ -376,7 +402,7 @@ class MoKMegakernel(MegakernelBackend):
         self._weight_views_captured = False
 
     @torch.no_grad()
-    def quantized_routed_weights(self):
+    def quantized_routed_weights(self, *, columnwise: bool = True):
         """Alias native payloads and refresh the converted scales after parameter sync.
 
         With overlapped parameter gathering, DDP's pre-hook on our aliases finishes
@@ -386,6 +412,8 @@ class MoKMegakernel(MegakernelBackend):
         Scale conversion still needs to run after each optimizer update, in place
         so descriptors keep their addresses. It does not requantize the weights.
         """
+        if self.use_mfsdp_v2:
+            return self._build_routed_weight_views(columnwise=columnwise)
         if (
             getattr(self, "_weight_views_refreshed_outside_graph", False)
             and torch.cuda.is_current_stream_capturing()
@@ -405,24 +433,30 @@ class MoKMegakernel(MegakernelBackend):
                 if self._routed_weight_view_cache is None
                 else self._routed_weight_view_cache
             )
-            fc1_weight_view = self._routed_weight_view(
-                self.routed_fc1_parameters,
-                rows=2 * self.intermediate_size,
-                columns=self.hidden_size,
-                cached_view=cached_fc1,
-            )
-            fc2_weight_view = self._routed_weight_view(
-                self.routed_fc2_parameters,
-                rows=self.hidden_size,
-                columns=self.intermediate_size,
-                cached_view=cached_fc2,
-            )
-            self._routed_weight_view_cache = (fc1_weight_view, fc2_weight_view)
+            self._routed_weight_view_cache = self._build_routed_weight_views(cached_fc1, cached_fc2)
 
         self.is_first_microbatch = False
         return self._routed_weight_view_cache
 
-    def _routed_weight_view(self, parameters, *, rows, columns, cached_view):
+    def _build_routed_weight_views(self, cached_fc1=None, cached_fc2=None, *, columnwise=True):
+        return (
+            self._routed_weight_view(
+                self.routed_fc1_parameters,
+                rows=2 * self.intermediate_size,
+                columns=self.hidden_size,
+                cached_view=cached_fc1,
+                columnwise=columnwise,
+            ),
+            self._routed_weight_view(
+                self.routed_fc2_parameters,
+                rows=self.hidden_size,
+                columns=self.intermediate_size,
+                cached_view=cached_fc2,
+                columnwise=columnwise,
+            ),
+        )
+
+    def _routed_weight_view(self, parameters, *, rows, columns, cached_view, columnwise=True):
         """Select the storage adapter using this backend's layout and precision."""
         if self.native_single_grouped_weights:
             return _native_single_grouped_weight_view(
@@ -439,6 +473,7 @@ class MoKMegakernel(MegakernelBackend):
             columns=columns,
             use_mxfp8=self.use_mxfp8_weights,
             cached_view=cached_view,
+            columnwise=columnwise,
         )
 
     # Checkpoint contract: native MCore expert modules own the canonical parameters,
