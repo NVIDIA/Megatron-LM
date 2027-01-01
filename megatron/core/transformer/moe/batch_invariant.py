@@ -43,25 +43,43 @@ def build_inverse_permutation_map(
     assert isinstance(
         num_out_tokens, int
     ), "batch-invariant graph unpermute requires static num_out_tokens"
+    if num_tokens == 0:
+        assert num_out_tokens == 0, "batch-invariant graph unpermute expects fixed top-k per token"
+        empty = torch.empty((0, 0), device=routing_map.device, dtype=torch.long)
+        return torch.stack((empty, empty), dim=0)
+
     assert (
         num_out_tokens % num_tokens == 0
     ), "batch-invariant graph unpermute expects fixed top-k per token"
 
     topk = num_out_tokens // num_tokens
-    row_ids = torch.arange(num_out_tokens, device=routing_map.device, dtype=torch.long)
+    num_entries = flat_sorted.numel()
+    assert sorted_indices.numel() == num_entries
+    assert num_entries <= num_out_tokens
+
+    row_ids = torch.arange(num_entries, device=routing_map.device, dtype=torch.long)
     expert_ids = torch.div(flat_sorted, num_tokens, rounding_mode='floor').to(torch.long)
     token_ids = sorted_indices.to(torch.long)
 
-    slots_by_token_expert = routing_map.bool().to(torch.long).cumsum(dim=1) - 1
+    routing_mask = routing_map.bool()
+    slots_by_token_expert = routing_mask.to(torch.long).cumsum(dim=1) - 1
     row_slots = slots_by_token_expert[token_ids, expert_ids]
-    linear_slots = token_ids * topk + row_slots
+    active = routing_mask[token_ids, expert_ids]
 
-    inverse_rows = torch.full((num_tokens, topk), -1, device=routing_map.device, dtype=torch.long)
+    total_slots = num_tokens * topk
+    safe_row_slots = torch.where(active, row_slots, 0)
+    linear_slots = torch.where(active, token_ids * topk + safe_row_slots, total_slots)
+
+    # Redirect inactive entries to a trailing trash slot so they never wrap negative
+    # indices or overwrite active (token, slot) entries.
+    inverse_rows = torch.full((total_slots + 1,), -1, device=routing_map.device, dtype=torch.long)
     inverse_experts = torch.full(
-        (num_tokens, topk), -1, device=routing_map.device, dtype=torch.long
+        (total_slots + 1,), -1, device=routing_map.device, dtype=torch.long
     )
-    inverse_rows.view(-1).scatter_(0, linear_slots, row_ids)
-    inverse_experts.view(-1).scatter_(0, linear_slots, expert_ids)
+    inverse_rows.scatter_(0, linear_slots, row_ids)
+    inverse_experts.scatter_(0, linear_slots, expert_ids)
+    inverse_rows = inverse_rows[:total_slots].view(num_tokens, topk)
+    inverse_experts = inverse_experts[:total_slots].view(num_tokens, topk)
     return torch.stack((inverse_rows, inverse_experts), dim=0)
 
 
