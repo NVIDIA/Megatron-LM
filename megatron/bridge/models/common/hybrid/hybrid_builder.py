@@ -78,6 +78,14 @@ def get_default_hybrid_stack_spec(config: "HybridModelConfig") -> ModuleSpec:
     transformer = getattr(config, "transformer", config)
     if transformer.transformer_impl == "inference_optimized":
         return default_hybrid_inference_stack_spec
+    if getattr(config, "transformations", None) is not None:
+        options = config.transformations
+        return get_hybrid_stack_modelopt_spec(
+            local_core_attention=options.force_local_attention,
+            remap_te_layernorm=not options.default_te_spec,
+            use_default_te_spec=options.default_te_spec,
+            moe_grouped_gemm=options.moe_grouped_gemm,
+        )
     if config.restore_modelopt_state:
         return modelopt_hybrid_stack_spec(config)
     return transformer_engine_hybrid_stack_spec()

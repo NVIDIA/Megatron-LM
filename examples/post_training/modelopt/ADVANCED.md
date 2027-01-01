@@ -54,40 +54,6 @@ Other variables are not passed through `sbatch` and `srun` automatically.
 - `MLM_MODEL_SAVE`: Path to save Megatron-LM checkpoint
 - `MLM_EXTRA_ARGS`: Additional Megatron-LM arguments (e.g., for uneven PP)
 
-## Slurm Examples
-
-For models that require multi-node, our scripts in Megatron-LM examples also support `slurm` with a sbatch wrapper.
-Start with the example `slurm/sbatch.sh` with some minor modification or use your existing `sbatch`
-script.
-
-Different from local environment, we only allow passing variables through a shell script (default: `env_setup_template.sh`).
-Commandline variable passthrough is not supported.
-
-<br>
-
-### ⭐ BF16 Kimi-K2-Instruct EAGLE3 Training
-
- `conf/moonshotai/kimi_k2_instruct.sh` is a config that has been tested
-with 8 nodes of DGX H100 (TP=8, ETP=1, EP=64, overall 64 H100 GPUs in total). Update `HF_MODEL_CKPT` and `MLM_MODEL_CKPT` (the
-Megatron-Core checkpoint imported with Megatron-Bridge) to the exact paths in the container to start:
-
-```sh
-export USER_FSW=<path_to_scratch_space>
-export CONTAINER_IMAGE=<path_to_container_image>
-export SANDBOX_ENV_SETUP=./conf/moonshotai/kimi_k2_instruct.sh
-sbatch --nodes=8 slurm/sbatch.sh "eagle3.sh moonshotai/Kimi-K2-Instruct"
-```
-
-To export the trained EAGLE3 model, switch to `kimi_k2_instruct_export.sh`.
-**We only support pipeline-parallel (PP) export.** In this case, 2 nodes are used (PP=16).
-
-```sh
-export USER_FSW=<path_to_scratch_space>
-export CONTAINER_IMAGE=<path_to_container_image>
-export SANDBOX_ENV_SETUP=./conf/moonshotai/kimi_k2_instruct_export.sh
-sbatch --nodes=2 slurm/sbatch.sh "export.sh moonshotai/Kimi-K2-Instruct"
-```
-
 ## Checkpoint Resume
 
 WIP

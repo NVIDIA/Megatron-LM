@@ -12,6 +12,7 @@ from megatron.bridge.conversion import checkpoint
 from megatron.bridge.models.common.hybrid.model_config import BridgeHybridModelConfig
 from megatron.core.transformer.transformer_config import TransformerConfig
 from megatron.training.models.gpt import GPTModelConfig
+from megatron.training.models.transforms import ModelTransformConfig
 
 
 def _config(**kwargs):
@@ -220,8 +221,56 @@ def test_tracker_requires_modelopt_state_save(
     assert not config.restore_modelopt_state
 
 
-def test_modelopt_training_hybrid_builder_rejected_before_save(tmp_path, modelopt_checkpointing):
-    config = BridgeHybridModelConfig(transformer=_config().transformer)
+@pytest.mark.parametrize(
+    "initial_transformations,expected_default_te_spec",
+    [
+        (None, True),
+        (ModelTransformConfig(default_te_spec=False), False),
+        (ModelTransformConfig(default_te_spec=True), True),
+    ],
+)
+def test_modelopt_training_hybrid_builder_preserves_transformations(
+    tmp_path, monkeypatch, modelopt_checkpointing, initial_transformations, expected_default_te_spec
+):
+    config = BridgeHybridModelConfig(
+        transformer=_config().transformer, transformations=initial_transformations
+    )
+    config.builder = "megatron.training.models.hybrid.HybridModelBuilder"
+    model = torch.nn.Module()
+    model.converted = True
+    wrapper = SimpleNamespace(model_config=config)
+    monkeypatch.setattr(checkpoint, "unwrap_model", lambda models: [model])
+    monkeypatch.setattr(checkpoint.dist, "is_initialized", lambda: True)
+    monkeypatch.setattr(checkpoint.parallel_state, "is_initialized", lambda: True)
+    monkeypatch.setattr(checkpoint.dist, "barrier", lambda: None)
+    monkeypatch.setattr(checkpoint, "_rank_zero_action", lambda action: action())
+    monkeypatch.setattr(checkpoint, "_model_state_dict", lambda models: {})
+    monkeypatch.setattr(checkpoint.dist_checkpointing, "save", lambda *args: None)
+    saved_config = []
+    monkeypatch.setattr(
+        checkpoint.InferenceConfigContainer,
+        "to_yaml",
+        lambda self, path: saved_config.append(self.model),
+    )
+
+    checkpoint.save_megatron_model([wrapper], tmp_path)
+
+    restored_config = BridgeHybridModelConfig.from_dict(saved_config[0].as_dict())
+    assert restored_config.restore_modelopt_state is True
+    assert restored_config.transformations is not None
+    assert restored_config.transformations.default_te_spec is expected_default_te_spec
+    # Caller's config must not be mutated.
+    assert config.transformations is initial_transformations
+    assert not config.restore_modelopt_state
+    modelopt_checkpointing.save_sharded_modelopt_state.assert_called_once()
+
+
+def test_modelopt_training_hybrid_builder_legacy_restore_rejected_before_save(
+    tmp_path, modelopt_checkpointing
+):
+    config = BridgeHybridModelConfig(
+        transformer=_config().transformer, restore_modelopt_state=True, transformations=None
+    )
     config.builder = "megatron.training.models.hybrid.HybridModelBuilder"
     model = torch.nn.Module()
     model.model_config = config

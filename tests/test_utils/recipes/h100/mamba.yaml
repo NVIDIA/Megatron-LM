@@ -121,7 +121,8 @@ products:
 
   - test_case: [hybrid_nemotron_v3_pico_7b_a1b_tp1_ep8_QAD_dgx_h100_1N8G]
     products:
-      # Disabled while the deterministic total-loss mismatch is investigated.
+      # Kept in mr-broken until golden_values_dev_dgx_h100.json is refreshed for
+      # --export-default-te-spec and the prior deterministic total-loss mismatch is verified fixed.
       - environment: [dev]
         scope: [mr-broken, mr-github-broken]
         platforms: [dgx_h100]

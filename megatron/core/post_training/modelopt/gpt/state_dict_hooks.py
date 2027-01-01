@@ -49,6 +49,9 @@ def mcore_gpt_load_te_state_dict_pre_hook(
         ("mlp.linear_fc1.layer_norm_weight", "pre_mlp_layernorm.weight"),
         ("mlp.linear_fc1.layer_norm_bias", "pre_mlp_layernorm.bias"),
         ("mixer.in_proj.layer_norm_weight", "norm.weight"),
+        ("mixer.in_proj.layer_norm_bias", "norm.bias"),
+        ("self_attention.in_proj.layer_norm_weight", "input_layernorm.weight"),
+        ("self_attention.in_proj.layer_norm_bias", "input_layernorm.bias"),
     ]
 
     key_rewrite_list = []
