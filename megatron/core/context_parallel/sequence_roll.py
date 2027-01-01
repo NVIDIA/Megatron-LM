@@ -1,6 +1,8 @@
 # Copyright (c) 2026, NVIDIA CORPORATION. All rights reserved.
 """Contiguous packed sequence rolls with explicit groups and differentiable boundary exchange."""
 
+from typing import List, Optional, Sequence
+
 import torch
 import torch.distributed as dist
 
@@ -25,34 +27,100 @@ def _continuation_mask(tensor, packed_seq_params, cp_group, dims, sp_group=None)
     return valid
 
 
-def exchange_neighbor_tokens(tokens, group, directions, *, wrap=False):
-    """Batch boundary exchanges, preserving each token's shape and dtype.
+def exchange_neighbor_tokens(
+    tokens: Sequence[torch.Tensor],
+    group: Optional[torch.distributed.ProcessGroup],
+    directions: Sequence[int],
+    *,
+    wrap: bool = False,
+) -> List[Optional[torch.Tensor]]:
+    """Exchange boundary tokens with neighbors, preserving each token's shape and dtype.
 
     Each direction is -1 (send left, receive right) or +1 (send right, receive left).
     Missing neighbors return None unless wrap is enabled. Callers own boundary fills
     and autograd; this helper only performs communication on the supplied group.
+
+    All tokens go out in one all-to-all on the group instead of batched point-to-point
+    sends. Those would be the only P2P ops on the CP communicator, so NCCL would connect
+    them lazily inside the first roll, which can deadlock when the group spans nodes.
+    Each rank sends only to and receives only from the neighbors its directions name,
+    so the buffers hold just the exchanged tokens. Every rank of the group must pass
+    the same token shapes and dtypes.
+
+    For example, three ranks, one token each, ``directions=(-1,)`` (send left, receive
+    from the right neighbor)::
+
+        rank                    0          1          2
+        tokens                 [a]        [b]        [c]
+        sends to (rank - 1)    None         0          1
+        source (rank + 1)       1          2          3 -> None (no right neighbor)
+        returned               [b]        [c]       [None]
+
+    With ``wrap=True`` rank 0 also sends to rank 2, whose source wraps to rank 0, so
+    rank 2 returns ``[a]``.
+
+    Several tokens of mixed dtypes share the one all-to-all as raw bytes. A rank's
+    message to a peer holds the tokens bound there, in token order; ``all_to_all_single``
+    lays messages out by peer rank, and every rank uses the same token order, so each
+    received token is found from its source rank and the tokens before it::
+
+        send = [ bytes for rank 0 | bytes for rank 1 | ... ]   # input_split_sizes
+        recv = [ bytes from rank 0 | bytes from rank 1 | ... ] # output_split_sizes
+        returned[i] = recv[start of sources[i]'s bytes + bytes of the earlier tokens
+                      from that source : ... + nbytes_i], viewed back as tokens[i]
     """
     rank = group.rank() if group is not None else 0
     size = group.size() if group is not None else 1
-    received, ops = [], []
-    for token, direction in zip(tokens, directions):
-        send_rank, recv_rank = rank + direction, rank - direction
+
+    def neighbor(offset):
+        peer = rank + offset
         if wrap:
-            send_rank, recv_rank = send_rank % size, recv_rank % size
-        if 0 <= send_rank < size:
-            ops.append(
-                dist.P2POp(
-                    dist.isend, token.contiguous(), dist.get_global_rank(group, send_rank), group
-                )
-            )
-        recv = None
-        if 0 <= recv_rank < size:
-            recv = torch.empty_like(token, memory_format=torch.contiguous_format)
-            ops.append(dist.P2POp(dist.irecv, recv, dist.get_global_rank(group, recv_rank), group))
-        received.append(recv)
-    # P2POp retains each contiguous send buffer until the batch completes.
-    for work in dist.batch_isend_irecv(ops) if ops else []:
-        work.wait()
+            peer %= size
+        return peer if 0 <= peer < size else None
+
+    destinations = [neighbor(direction) for direction in directions]
+    sources = [neighbor(-direction) for direction in directions]
+    if size == 1 or not tokens:
+        return [
+            None if source is None else token.detach().clone(memory_format=torch.contiguous_format)
+            for token, source in zip(tokens, sources)
+        ]
+
+    # Exchange raw bytes so tokens of different dtypes (bool included) share one collective.
+    # Copy into fresh buffers: a size-1 slice can be "contiguous" with a non-unit stride.
+    payload = [
+        token.detach().clone(memory_format=torch.contiguous_format).view(-1).view(torch.uint8)
+        for token in tokens
+    ]
+    send_splits, recv_splits = [0] * size, [0] * size
+    for data, destination, source in zip(payload, destinations, sources):
+        if destination is not None:
+            send_splits[destination] += data.numel()
+        if source is not None:
+            recv_splits[source] += data.numel()
+    # Sort by destination rank; the stable sort keeps token order within a peer's message.
+    outgoing = sorted(
+        (index for index, destination in enumerate(destinations) if destination is not None),
+        key=lambda index: destinations[index],
+    )
+    send = torch.cat([payload[index] for index in outgoing]) if outgoing else payload[0][:0]
+    recv = send.new_empty(sum(recv_splits))
+    dist.all_to_all_single(
+        recv, send, output_split_sizes=recv_splits, input_split_sizes=send_splits, group=group
+    )
+    cursor, start = [], 0
+    for split in recv_splits:
+        cursor.append(start)
+        start += split
+    received = []
+    for token, source, data in zip(tokens, sources, payload):
+        out = None
+        if source is not None:
+            # Clone first so the dtype view starts at an aligned storage offset.
+            out = recv[cursor[source] : cursor[source] + data.numel()].clone()
+            out = out.view(token.dtype).view(token.shape)
+            cursor[source] += data.numel()
+        received.append(out)
     return received
 
 
