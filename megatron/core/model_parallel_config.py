@@ -342,6 +342,13 @@ class ModelParallelConfig:
        gradient into main_grad in its backward.
     """
 
+    symmetric_memory_embedding: bool = False
+    """If true and GTP rematerialization is active on VocabParallelEmbedding, perform token-routed
+       peer-shard embedding lookup and remote FP32 gradient scatter over symmetric memory instead of
+       full-table all-gather and reduce-scatter. Automatically falls back to all-gather /
+       reduce-scatter when Triton or torch.distributed._symmetric_memory is unavailable.
+    """
+
     use_te_rng_tracker: bool = field(
         default=False, metadata={"argparse_meta": {"arg_names": ["--te-rng-tracker"]}}
     )
