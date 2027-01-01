@@ -9,7 +9,11 @@
 
 # models package
 
-This package contains most of the popular LLMs . Currently we have support for GPT, Bert, and T5 . This is an ever growing list so keep an eye out.
+Megatron Core provides model implementations for BERT, T5, and autoregressive language models.
+For new autoregressive models, use `HybridModel`, which lets you specify the order of
+attention, state-space, and feed-forward layers. `GPTModel` is deprecated and receives
+only critical bug fixes. For existing models and checkpoints, see
+[Migrate from GPTModel to HybridModel](../../user-guide/hybrid-model-migration.md).
 
 ## Subpackages
 
