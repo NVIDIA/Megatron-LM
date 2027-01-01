@@ -4,7 +4,6 @@ from typing import Optional, Tuple
 
 from torch import Tensor
 
-from megatron.core.extensions.te_cuda_graphs import replay_in_forward
 from megatron.core.inference.contexts import BaseInferenceContext
 from megatron.core.inference.utils import InferenceMode
 from megatron.core.models.hybrid.layers import utils as layer_utils
@@ -30,6 +29,7 @@ from megatron.core.transformer.module import (
     estimate_layer_flops,
 )
 from megatron.core.transformer.transformer_layer import TransformerLayer
+from megatron.core.typed_torch import copy_signature
 
 
 class HyperConnectionHybridLayer(
@@ -234,8 +234,7 @@ class HyperConnectionHybridLayer(
         )
         return output, LayerAuxOutputs()
 
-    @replay_in_forward
-    def forward(
+    def _eager_forward(
         self,
         hidden_states: Tensor,
         attention_mask: Optional[Tensor] = None,
@@ -302,6 +301,13 @@ class HyperConnectionHybridLayer(
             mhc_recompute_manager=mhc_recompute_manager,
         )
         return hidden_states, context
+
+    @copy_signature(_eager_forward)
+    def forward(self, *args, **kwargs) -> Tuple[Tensor, Optional[Tensor]]:
+        """Keep the layer's sharding hooks around graph replay."""
+        if self._should_replay_in_forward():
+            return self._te_cuda_graph_replay(*args, **kwargs)
+        return self._eager_forward(*args, **kwargs)
 
     def _apply_mhc_post(
         self,

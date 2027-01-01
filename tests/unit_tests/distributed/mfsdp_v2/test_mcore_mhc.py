@@ -344,20 +344,20 @@ def test_mhc_attention_graph_matches_eager(
             assert optimizer.step()[0]
             return losses, grads, [p.to_local().detach().clone() for p in model.parameters()]
 
-        if not graphs:
-            return [step() for _ in range(5)]
-
-        results = []
-        for count in (2, 1):
-            results.append(step())  # Eager warmup, then eager again after deletion.
+        def replay(count):
             helper = TECudaGraphHelper(
                 [model], config, 32, 1, [optimizer], process_group_collection
             )
             helper.create_cudagraphs()
             with torch.profiler.profile() as prof:
-                results.extend(step() for _ in range(count))
+                results = [step() for _ in range(count)]
             helper.delete_cuda_graphs()
-            assert any(event.name == "cudaGraphLaunch" for event in prof.events())
-        return results
+            # Three attention layers, two microbatches, forward and backward.
+            assert sum(e.name == "cudaGraphLaunch" for e in prof.events()) == 3 * 2 * 2 * count
+            return results
+
+        if graphs:
+            return [step(), *replay(2), step(), *replay(1)]
+        return [step() for _ in range(5)]
 
     torch.testing.assert_close(train(True), train(False), rtol=0, atol=0)

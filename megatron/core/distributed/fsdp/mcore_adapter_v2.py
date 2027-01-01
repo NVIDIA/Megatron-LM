@@ -520,15 +520,13 @@ class FullyShardedDataParallelV2(_BaseDataParallel):
             or CudaGraphModule.mamba in config.cuda_graph_modules
             or config.pipeline_model_parallel_size != 1
             or config.fine_grained_activation_offloading
-            or config.cuda_graph_pair_hybrid_layers
             or config.overlap_moe_expert_parallel_comm
-            or config.recompute_granularity == "full"
             or ddp_config.nccl_ub
             or not is_te_min_version("2.10.0")
         ):
             raise ValueError(
                 "MFSDP v2 requires TE >= 2.10, BF16 or MXFP8 partial graphs and PP=1, without "
-                "offload, layer pairing, expert overlap, full recompute or NCCL UB."
+                "offload, expert overlap or NCCL UB."
             )
 
         if ddp_config.fsdp_db_use_persist_buf_on_alloc_fail:
@@ -569,8 +567,8 @@ class FullyShardedDataParallelV2(_BaseDataParallel):
         capture.callback(setattr, context, "suspend_gradient_hooks", context.suspend_gradient_hooks)
         context.suspend_gradient_hooks = True
         for layer in layers:
-            layer.te_cuda_graph_use_module_hooks = True
-            buffers.callback(setattr, layer, "te_cuda_graph_use_module_hooks", False)
+            layer.te_replay_in_forward = True
+            buffers.callback(setattr, layer, "te_replay_in_forward", False)
             capture.callback(layer.reshard)
             layer.unshard()
             # Keep the Parameter bindings for TE, but let the next layer reuse the slot.

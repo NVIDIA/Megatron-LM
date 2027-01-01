@@ -4,7 +4,7 @@
 
 from __future__ import annotations
 
-from functools import partial, wraps
+from functools import partial
 from weakref import WeakKeyDictionary, proxy
 
 import torch
@@ -135,22 +135,6 @@ class TECudaGraphBackwardReloadSyncFunction(torch.autograd.Function):
         return (grad_output,)
 
 
-def replay_in_forward(forward):
-    """Keep module hooks around a replay when the layer owns sharded parameters."""
-
-    @wraps(forward)
-    def wrapped(self, *args, **kwargs):
-        if (
-            getattr(self, "te_cuda_graph_use_module_hooks", False)
-            and self.training
-            and self.te_cuda_graphs
-        ):
-            return self._te_cuda_graph_replay(*args, **kwargs)
-        return forward(self, *args, **kwargs)
-
-    return wrapped
-
-
 class TECudaGraphMixin:
     """Run a Megatron module through Transformer Engine CUDA graphs.
 
@@ -201,7 +185,11 @@ class TECudaGraphMixin:
         call's state cannot leak into another.
     """
 
-    te_cuda_graph_use_module_hooks = False
+    te_replay_in_forward = False
+
+    def _should_replay_in_forward(self):
+        """Replay within module hooks only when a sharded layer has a live graph."""
+        return self.te_replay_in_forward and self.training and self.te_cuda_graphs
 
     def __init__(self, *args, **kwargs) -> None:
         super().__init__(*args, **kwargs)
@@ -233,7 +221,7 @@ class TECudaGraphMixin:
 
     def __call__(self, *args, **kwargs):
         """Capture or replay the TE graph when this module owns the scope."""
-        if not self.te_cuda_graph_use_module_hooks and self._should_call_te_cudagraph():
+        if not self.te_replay_in_forward and self._should_call_te_cudagraph():
             if not self.te_cuda_graphs:
                 # Do CUDA Graphs capture.
                 cuda_graph_func = self._te_cuda_graph_capture

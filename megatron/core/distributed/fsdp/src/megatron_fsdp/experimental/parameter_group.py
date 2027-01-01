@@ -584,11 +584,7 @@ class FsdpParameterGroup:
                 fsdp_parameter.unsharded.data = tensor_view
             else:
                 update_mxfp8_tensor(
-                    tensor_view,
-                    fsdp_parameter.unsharded,
-                    rowwise=rowwise,
-                    columnwise=columnwise,
-                    keep_scale_addresses=self.retain_unsharded_storage,
+                    tensor_view, fsdp_parameter.unsharded, rowwise=rowwise, columnwise=columnwise
                 )
 
     def gathered_weight_planes(self) -> tuple[DBuffer, ...]:
@@ -610,9 +606,9 @@ class FsdpParameterGroup:
             buffers = (unsharded_model_weight,)
         else:
             buffers = unsharded_model_weight.planes_for(rowwise=rowwise, columnwise=columnwise)
-        with self._symmetric_memory_context():
-            for buffer in buffers:
-                if not self.retain_unsharded_storage:
+        if not self.retain_unsharded_storage:
+            with self._symmetric_memory_context():
+                for buffer in buffers:
                     buffer.reallocate_storage()
 
         # This buffer backs unsharded Parameters whose views may be saved by autograd.

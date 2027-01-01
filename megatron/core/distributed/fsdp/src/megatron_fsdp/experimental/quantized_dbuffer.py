@@ -108,13 +108,20 @@ def _pad_columnwise_scale(scale: torch.Tensor) -> torch.Tensor:
     return F.pad(scale, (0, shape[1] - scale.shape[1], 0, shape[0] - scale.shape[0]))
 
 
+def _refresh_scale(compact, installed, pad):
+    """Reuse a live padded copy. Unpadded scales already alias the gather."""
+    if (
+        installed is None
+        or installed.shape == compact.shape
+        or not installed.untyped_storage().nbytes()
+    ):
+        return pad(compact)
+    installed[: compact.shape[0], : compact.shape[1]].copy_(compact)
+    return installed
+
+
 def update_mxfp8_tensor(
-    src: MXFP8Tensor,
-    dst: MXFP8Tensor,
-    *,
-    rowwise: bool = True,
-    columnwise: bool = True,
-    keep_scale_addresses: bool = False,
+    src: MXFP8Tensor, dst: MXFP8Tensor, *, rowwise: bool = True, columnwise: bool = True
 ) -> None:
     """Update ``dst`` in place from ``src``, a compact view of the allocated planes.
 
@@ -123,7 +130,6 @@ def update_mxfp8_tensor(
     as installed on ``dst``, and planes absent from ``src`` are cleared. ``src`` is
     not modified.
     """
-
     # Work around TE rejecting compact MXFP8 scales in GEMM:
     # https://github.com/NVIDIA/TransformerEngine/issues/3518
     # Pad only newly installed planes. Repadding the other phase's scales
@@ -131,18 +137,6 @@ def update_mxfp8_tensor(
     # TODO: Remove update_mxfp8_tensor once TE accepts compact scales.
     # Callers can assign dst.data = src directly; there will be
     # no padded copies to preserve across phases.
-    def refresh_scale(compact, installed, pad):
-        # Unpadded scales already alias the gather. Refresh only the padded copies.
-        if (
-            keep_scale_addresses
-            and installed is not None
-            and installed.shape != compact.shape
-            and installed.untyped_storage().nbytes()
-        ):
-            installed[: compact.shape[0], : compact.shape[1]].copy_(compact)
-            return installed
-        return pad(compact)
-
     # Planes installed earlier for the other phase; dst.data = src replaces them.
     rowwise_planes = (dst._rowwise_data, dst._rowwise_scale_inv)
     columnwise_planes = (dst._columnwise_data, dst._columnwise_scale_inv)
@@ -154,7 +148,7 @@ def update_mxfp8_tensor(
     dst.data = src
     if src._rowwise_data is not None:
         if rowwise:
-            dst._rowwise_scale_inv = refresh_scale(
+            dst._rowwise_scale_inv = _refresh_scale(
                 src._rowwise_scale_inv, rowwise_planes[1], _pad_rowwise_scale
             )
         else:
@@ -163,7 +157,7 @@ def update_mxfp8_tensor(
             dst._rowwise_data, dst._rowwise_scale_inv = rowwise_planes
     if src._columnwise_data is not None:
         if columnwise:
-            dst._columnwise_scale_inv = refresh_scale(
+            dst._columnwise_scale_inv = _refresh_scale(
                 src._columnwise_scale_inv, columnwise_planes[1], _pad_columnwise_scale
             )
         else:

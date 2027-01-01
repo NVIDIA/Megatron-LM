@@ -31,7 +31,6 @@ from megatron.core import parallel_state, tensor_parallel
 from megatron.core.dist_checkpointing.mapping import ShardedStateDict
 from megatron.core.dist_checkpointing.utils import apply_prefix_mapping
 from megatron.core.enums import Fp8Recipe
-from megatron.core.extensions.te_cuda_graphs import replay_in_forward
 from megatron.core.inference.utils import InferenceMode
 from megatron.core.ops.norm.torch_norm import LayerNormBuilder
 from megatron.core.packed_seq_params import PackedSeqParams
@@ -1180,12 +1179,8 @@ class _TransformerLayer(GraphableMegatronModule, BaseTransformerLayer, TwoStageA
             or (mhc_recompute_manager is not None and self.mhc_checkpoint_input_layernorm)
         )
         if self._input_layernorm_checkpoint_active:
-            # During eager warmup, replay the split graph's norm at attention backward,
-            # not at the block boundary before the owning layer unshards its weights.
-            if (
-                mhc_recompute_manager is not None
-                and self.config.mhc_recompute_attn_cuda_graph_split
-            ):
+            # Recompute the split norm only after attention has gathered its weights.
+            if self.config.mhc_recompute_attn_cuda_graph_split:
                 mhc_recompute_manager = None
             self.input_layernorm_checkpoint = tensor_parallel.CheckpointWithoutOutput(
                 ckpt_manager=(
@@ -1327,7 +1322,6 @@ class _TransformerLayer(GraphableMegatronModule, BaseTransformerLayer, TwoStageA
         return hidden_states, context
 
     @copy_signature(_forward_attention)
-    @replay_in_forward
     def forward(self, hidden_states: Tensor, /, *args, **kwargs):
         """
         Perform a forward pass through the transformer layer.
@@ -1335,6 +1329,8 @@ class _TransformerLayer(GraphableMegatronModule, BaseTransformerLayer, TwoStageA
         This method calls the core computation of a transformer layer, including
         self-attention, cross-attention (if applicable), and feed-forward operations.
         """
+        if self._should_replay_in_forward():
+            return self._te_cuda_graph_replay(hidden_states, *args, **kwargs)
         with _otel_managed_span(
             'layer', 'megatron.layer.forward', **{'megatron.layer_number': self.layer_number}
         ):

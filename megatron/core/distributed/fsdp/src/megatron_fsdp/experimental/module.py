@@ -19,7 +19,7 @@ from __future__ import annotations
 
 from collections import defaultdict
 from collections.abc import Callable, Iterator, Sequence
-from contextlib import ExitStack, contextmanager
+from contextlib import contextmanager
 from functools import cached_property
 from typing import cast
 from weakref import ref
@@ -55,41 +55,36 @@ class _WeightSlot:
 
 @contextmanager
 def share_weight_buffer(modules: Sequence[FsdpModule]) -> Iterator[None]:
-    """Keep gather addresses fixed across training steps for sequential FSDP units.
-
-    Enter and exit with the units resharded. Use separate scopes for units that
-    need to overlap, e.g. alternating layers for one-step prefetch.
-    """
+    """Share fixed gather addresses across sequential units. Enter and exit resharded."""
     slot = _WeightSlot()
     planes: dict[tuple[torch.dtype, bool, int], list[DBuffer]] = defaultdict(list)
-    for module in modules:
-        for group in module.parameter_groups:
-            for index, plane in enumerate(group.gathered_weight_planes()):
-                planes[group.dtype, group.requires_grad, index].append(plane)
-
-    with ExitStack() as buffers:
+    original: dict[DBuffer, torch.Tensor] = {}
+    try:
+        for module in modules:
+            for group in module.parameter_groups:
+                group.retain_unsharded_storage = True
+                gathered = group.gathered_weight_planes()
+                if gathered:
+                    module._weight_slot = slot
+                for index, plane in enumerate(gathered):
+                    original[plane] = plane.local_buffer
+                    planes[group.dtype, group.requires_grad, index].append(plane)
         for views in planes.values():
-            largest = max(views, key=lambda plane: plane.local_buffer.numel())
+            largest = max((original[plane] for plane in views), key=torch.Tensor.numel)
             with torch.cuda.stream(modules[0].context.allgather_stream):
-                shared = torch.empty_like(largest.local_buffer)
+                shared = torch.empty_like(largest)
             for plane in views:
-                buffers.callback(setattr, plane, "local_buffer", plane.local_buffer)
                 plane.local_buffer = shared[: plane.local_buffer.numel()]
-
-        try:
-            for module in modules:
-                for group in module.parameter_groups:
-                    group.retain_unsharded_storage = True
-                    if group.gathered_weight_planes():
-                        module._weight_slot = slot
-            yield
-        finally:
-            # Release Parameter aliases before restoring the original gather buffers.
-            for module in modules:
-                module._weight_slot = None
-                for group in module.parameter_groups:
-                    group.retain_unsharded_storage = False
-                module.reshard()
+        yield
+    finally:
+        # Drop Parameter aliases before restoring the original gather buffers.
+        for module in modules:
+            module._weight_slot = None
+            for group in module.parameter_groups:
+                group.retain_unsharded_storage = False
+            module.reshard()
+        for plane, buffer in original.items():
+            plane.local_buffer = buffer
 
 
 class FsdpModule:
@@ -378,11 +373,9 @@ class FsdpModule:
             slot = self._weight_slot
             if slot is not None:
                 if slot.owner is not None and slot.owner is not self:
-                    if not wait:
-                        return  # Skip this prefetch; the hook gathers on demand.
-                    raise RuntimeError(
-                        f"{self.name} needs the slot still used by {slot.owner.name}."
-                    )
+                    if wait:
+                        raise RuntimeError(f"{slot.owner.name} still owns the gather buffer.")
+                    return  # A speculative prefetch can wait until the module runs.
                 slot.owner = self
             # Recomputation that does not re-enter this module's pre_forward reads MXFP8 rowwise
             # planes in backward, so gather them together with columnwise ones. Other dtype
