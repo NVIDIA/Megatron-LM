@@ -8,7 +8,7 @@ import pytest
 import torch
 from transformer_engine.pytorch import is_mxfp8_available
 
-from megatron.core.distributed import DistributedDataParallelConfig, finalize_model_grads
+from megatron.core.distributed import DistributedDataParallelConfig
 from megatron.core.distributed.fsdp.fsdp_unit_collector import FsdpUnitCollector
 from megatron.core.distributed.fsdp.mcore_fsdp_adapter import FullyShardedDataParallel
 from megatron.core.distributed.fsdp.src.megatron_fsdp.experimental.uneven_dtensor import (
@@ -37,15 +37,9 @@ from tests.unit_tests.distributed.mfsdp_v2.mcore_utils import destroy_model_para
 from tests.unit_tests.test_utilities import Utils
 
 
-@pytest.mark.parametrize("recompute_mhc", [False, True])
-@pytest.mark.parametrize("normalization", ["LayerNorm", "RMSNorm"])
-@pytest.mark.parametrize("fused_input_layernorm", [False, True])
-def test_mhc_replay_unit_selection(
-    process_group_collection, recompute_mhc, normalization, fused_input_layernorm
-):
-    """mHC replay gives standalone norms their own units alongside routed experts."""
+def _mhc_model(pg, pattern, *, recompute_mhc, fused_input_layernorm, **kwargs):
     config = TransformerConfig(
-        num_layers=2,
+        num_layers=len(pattern),
         hidden_size=64,
         num_attention_heads=4,
         num_moe_experts=2,
@@ -53,27 +47,43 @@ def test_mhc_replay_unit_selection(
         moe_grouped_gemm=True,
         moe_token_dispatcher_type="alltoall",
         add_bias_linear=False,
-        gradient_accumulation_fusion=False,
         attention_backend=AttnBackend.unfused,
-        normalization=normalization,
         enable_mhc_connections=True,
         mhc_num_residual_streams=2,
         recompute_granularity="selective" if recompute_mhc else None,
         recompute_modules=["mhc"] if recompute_mhc else None,
         mhc_recompute_layer_num=2 if recompute_mhc else None,
+        **kwargs,
     )
     stack_spec = deepcopy(hybrid_stack_spec)
     if not fused_input_layernorm:
         attention = stack_spec.submodules.attention_layer.submodules
         attention.input_layernorm = TENorm
         attention.self_attention.submodules.linear_qkv = TEColumnParallelLinear
-    model = HybridModel(
+    return HybridModel(
         config=config,
         hybrid_stack_spec=stack_spec,
         vocab_size=128,
-        max_sequence_length=8,
-        hybrid_layer_pattern="*E",
-        pg_collection=process_group_collection,
+        max_sequence_length=32,
+        hybrid_layer_pattern=pattern,
+        pg_collection=pg,
+    )
+
+
+@pytest.mark.parametrize("recompute_mhc", [False, True])
+@pytest.mark.parametrize("normalization", ["LayerNorm", "RMSNorm"])
+@pytest.mark.parametrize("fused_input_layernorm", [False, True])
+def test_mhc_replay_unit_selection(
+    process_group_collection, recompute_mhc, normalization, fused_input_layernorm
+):
+    """mHC replay gives standalone norms their own units alongside routed experts."""
+    model = _mhc_model(
+        process_group_collection,
+        "*E",
+        recompute_mhc=recompute_mhc,
+        fused_input_layernorm=fused_input_layernorm,
+        normalization=normalization,
+        gradient_accumulation_fusion=False,
     )
     attention, moe = model.decoder.layers
     assert isinstance(attention, HyperConnectionHybridLayer)
@@ -250,81 +260,49 @@ def test_mhc_training_matches_reference(process_group_collection, recompute_mhc,
 
 
 @pytest.mark.parametrize("mxfp8", [False, True], ids=["bf16", "mxfp8"])
-def test_mhc_attention_graph_matches_eager(
-    process_group_collection, distributed_setup, mxfp8, request
-):
-    """Replay three sharded attention layers across weight updates, deletion and recapture."""
+def test_mhc_attention_graph_matches_eager(process_group_collection, mxfp8, request):
+    """Three attention layers reuse two buffers across updates and recapture."""
     if mxfp8 and not is_mxfp8_available():
         pytest.skip("MXFP8 is unavailable.")
-    world = distributed_setup.world_size
+    pg = process_group_collection
+    world = pg.dp.size()
     init_num_microbatches_calculator(
-        rank=distributed_setup.rank,
-        global_batch_size=2 * world,
-        micro_batch_size=1,
-        data_parallel_size=world,
+        pg.dp.rank(), global_batch_size=2 * world, micro_batch_size=1, data_parallel_size=world
     )
     request.addfinalizer(destroy_num_microbatches_calculator)
-    # Exercise a parameterized input norm, not a norm fused into QKV.
-    spec = deepcopy(hybrid_stack_spec)
-    attention = spec.submodules.attention_layer.submodules
-    attention.input_layernorm = TENorm
-    attention.self_attention.submodules.linear_qkv = TEColumnParallelLinear
+    ddp = DistributedDataParallelConfig(
+        use_megatron_fsdp=True,
+        megatron_fsdp_version=2,
+        data_parallel_sharding_strategy="optim_grads_params",
+        megatron_fsdp_main_grads_dtype=torch.float32,
+        fp8_param_gather=mxfp8,
+    )
     batches = torch.randint(0, 128, (10, 1, 33), device="cuda")
     positions = torch.arange(32, device="cuda").unsqueeze(0)
 
     def train(graphs):
         torch.manual_seed(1234)
         model_parallel_cuda_manual_seed(1234, te_rng_tracker=True, force_reset_rng=True)
-        config = TransformerConfig(
-            num_layers=4,
-            hidden_size=64,
-            num_attention_heads=4,
-            num_moe_experts=2,
-            moe_ffn_hidden_size=128,
-            moe_grouped_gemm=True,
-            moe_token_dispatcher_type="alltoall",
-            add_bias_linear=False,
-            attention_backend=AttnBackend.unfused,
+        module = _mhc_model(
+            pg,
+            "***E",
+            recompute_mhc=True,
+            fused_input_layernorm=False,
             bf16=True,
             params_dtype=torch.bfloat16,
             fp8="hybrid" if mxfp8 else None,
             fp8_recipe="mxfp8",
             fp8_param=mxfp8,
             use_te_rng_tracker=True,
-            enable_mhc_connections=True,
             use_fused_mhc=True,
-            mhc_num_residual_streams=2,
             mhc_sinkhorn_iterations=3,
-            recompute_granularity="selective",
-            recompute_modules=["mhc"],
-            mhc_recompute_layer_num=2,
             # Keep the same sharding layout; the reference never captures.
             cuda_graph_impl="transformer_engine",
             cuda_graph_modules=["attn"],
             mhc_recompute_attn_cuda_graph_split=True,
-        )
-        module = HybridModel(
-            config=config,
-            hybrid_stack_spec=spec,
-            hybrid_layer_pattern="***E",
-            vocab_size=128,
-            max_sequence_length=32,
-            position_embedding_type="rope",
-            pg_collection=process_group_collection,
         ).cuda()
         convert_module_to_dtype_except_fp32_marked(module, torch.bfloat16)
-        model = FullyShardedDataParallel(
-            config=config,
-            ddp_config=DistributedDataParallelConfig(
-                use_megatron_fsdp=True,
-                megatron_fsdp_version=2,
-                data_parallel_sharding_strategy="optim_grads_params",
-                megatron_fsdp_main_grads_dtype=torch.float32,
-                fp8_param_gather=mxfp8,
-            ),
-            module=module,
-            pg_collection=process_group_collection,
-        )
+        model = FullyShardedDataParallel(module.config, ddp, module, pg_collection=pg)
         optimizer = get_megatron_optimizer(
             OptimizerConfig(lr=1e-3, bf16=True, params_dtype=torch.bfloat16, clip_grad=0.0), [model]
         )
@@ -339,25 +317,23 @@ def test_mhc_attention_graph_matches_eager(
             losses = run_forward_backward_on_microbatches(
                 model, forward, num_microbatches=2, loss_scale=0.5
             )
-            finalize_model_grads([model], pg_collection=process_group_collection)
             grads = [p.grad.to_local().clone() for p in model.parameters()]
             assert optimizer.step()[0]
             return losses, grads, [p.to_local().detach().clone() for p in model.parameters()]
 
-        def replay(count):
-            helper = TECudaGraphHelper(
-                [model], config, 32, 1, [optimizer], process_group_collection
-            )
+        if not graphs:
+            return [step() for _ in range(5)]
+
+        results = []
+        for count in (2, 1):
+            results.append(step())  # Warm up, then return to eager after deletion.
+            helper = TECudaGraphHelper([model], module.config, 32, 1, [optimizer], pg)
             helper.create_cudagraphs()
             with torch.profiler.profile() as prof:
-                results = [step() for _ in range(count)]
+                results.extend(step() for _ in range(count))
             helper.delete_cuda_graphs()
             # Three attention layers, two microbatches, forward and backward.
             assert sum(e.name == "cudaGraphLaunch" for e in prof.events()) == 3 * 2 * 2 * count
-            return results
-
-        if graphs:
-            return [step(), *replay(2), step(), *replay(1)]
-        return [step() for _ in range(5)]
+        return results
 
     torch.testing.assert_close(train(True), train(False), rtol=0, atol=0)

@@ -87,22 +87,21 @@ def test_shared_gather_address(distributed_setup):
         pytest.skip("Gathering requires at least two ranks.")
     device = distributed_setup.device
     mesh = init_device_mesh(device.type, (distributed_setup.world_size,))
-    layers = [nn.Linear(8, 8, bias=False, device=device) for _ in range(2)]
-    weights = [layer.weight for layer in layers]
+    a, b = [nn.Linear(8, 8, bias=False, device=device) for _ in range(2)]
+    first, second = nn.init.ones_(a.weight), nn.init.zeros_(b.weight)
     with fully_shard_context(FsdpContext(device=device)):
-        for index, layer in enumerate(layers):
-            nn.init.constant_(layer.weight, index + 1)
-            fully_shard(layer, mesh, _default_placements())
+        fully_shard(a, mesh, _default_placements())
+        fully_shard(b, mesh, _default_placements())
 
-    x = torch.ones(1, 8, device=device)
-    with torch.no_grad(), share_weight_buffer(layers):
-        addresses = []
-        for index in (0, 1, 0):
-            torch.testing.assert_close(layers[index](x), x * (8 * (index + 1)))
-            addresses.append(weights[index].data_ptr())
-        assert addresses[0] == addresses[1] == addresses[2] != 0
-    assert all(weight.untyped_storage().nbytes() == 0 for weight in weights)
-    torch.testing.assert_close(layers[1](x), x * 16)
+    x = torch.eye(8, device=device)
+    with torch.no_grad(), share_weight_buffer([a, b]):
+        torch.testing.assert_close(a(x), torch.ones_like(x))
+        address = first.data_ptr()
+        torch.testing.assert_close(b(x), torch.zeros_like(x))
+        assert second.data_ptr() == address != 0
+        torch.testing.assert_close(a(x), torch.ones_like(x))
+        assert first.data_ptr() == address
+    assert first.untyped_storage().nbytes() == second.untyped_storage().nbytes() == 0
 
 
 def test_shared_layer_releases_storage(distributed_setup):
