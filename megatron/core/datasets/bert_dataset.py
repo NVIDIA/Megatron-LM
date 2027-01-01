@@ -142,11 +142,11 @@ class BERTMaskedWordPieceDataset(MaskedWordPieceDataset):
         tokens = numpy.pad(tokens, (0, length_pads), constant_values=self._pad_token_id)
 
         assignments = numpy.array(assignments, dtype=numpy.int64)
-        assignments = numpy.pad(assignments, (0, length_pads), constant_values=self._pad_token_id)
+        assignments = numpy.pad(assignments, (0, length_pads), constant_values=0)
 
         # Get the padding mask
         mask_pads = numpy.ones(self.config.sequence_length, dtype=numpy.int64)
-        mask_pads[tokens == self._pad_token_id] = self._pad_token_id
+        mask_pads[tokens == self._pad_token_id] = 0
 
         # Mask the labels
         labels = numpy.zeros(self.config.sequence_length, dtype=numpy.int64) - 1
