@@ -1134,8 +1134,8 @@ def _dsa_sparse_attention_forward_kernel(
         scores = tl.where(valid, scores, -float("inf"))
         block_max = tl.max(scores, axis=0)
         new_max = tl.maximum(running_max, block_max)
-        old_scale = tl.exp(running_max - new_max)
-        block_probs = tl.exp(scores - new_max)
+        old_scale = tl.where(running_max > -float("inf"), tl.exp(running_max - new_max), 0.0)
+        block_probs = tl.where(valid, tl.exp(scores - new_max), 0.0)
         block_sum = tl.sum(block_probs, axis=0)
         running_sum = running_sum * old_scale + block_sum
         running_max = new_max
@@ -1164,7 +1164,9 @@ def _dsa_sparse_attention_forward_kernel(
         ).to(tl.float32)
         scores = tl.sum(k * q_block, axis=1) * softmax_scale
         scores = tl.where(valid, scores, -float("inf"))
-        probs = tl.exp(scores - running_max) / running_sum
+        probs = tl.where(
+            valid & (running_sum > 0.0), tl.exp(scores - running_max) / running_sum, 0.0
+        )
         v = tl.load(
             value_ptr
             + selected[:, None] * v_stride_s
@@ -1332,8 +1334,8 @@ def _dsa_sparse_attention_backward_kernel(
         scores = tl.where(valid, scores, -float("inf"))
         block_max = tl.max(scores, axis=0)
         new_max = tl.maximum(running_max, block_max)
-        old_scale = tl.exp(running_max - new_max)
-        block_probs = tl.exp(scores - new_max)
+        old_scale = tl.where(running_max > -float("inf"), tl.exp(running_max - new_max), 0.0)
+        block_probs = tl.where(valid, tl.exp(scores - new_max), 0.0)
         block_sum = tl.sum(block_probs, axis=0)
         v = tl.load(
             value_ptr
@@ -1350,7 +1352,7 @@ def _dsa_sparse_attention_backward_kernel(
         running_sum = running_sum * old_scale + block_sum
         running_max = new_max
 
-    delta = dprob_acc / running_sum
+    delta = tl.where(running_sum > 0.0, dprob_acc / running_sum, 0.0)
     grad_q = tl.zeros((BLOCK_D,), dtype=tl.float32)
 
     for support_start in range(0, topk, BLOCK_K):
@@ -1376,7 +1378,9 @@ def _dsa_sparse_attention_backward_kernel(
         ).to(tl.float32)
         scores = tl.sum(k * q_block, axis=1) * softmax_scale
         scores = tl.where(valid, scores, -float("inf"))
-        probs = tl.exp(scores - running_max) / running_sum
+        probs = tl.where(
+            valid & (running_sum > 0.0), tl.exp(scores - running_max) / running_sum, 0.0
+        )
         v = tl.load(
             value_ptr
             + selected[:, None] * v_stride_s
@@ -1591,12 +1595,10 @@ def _dsa_sparse_attention_backward_pair_kernel(
         block_max1 = tl.max(score1, axis=0)
         new_max0 = tl.maximum(running_max0, block_max0)
         new_max1 = tl.maximum(running_max1, block_max1)
-        old_scale0 = tl.exp(running_max0 - new_max0)
-        old_scale1 = tl.exp(running_max1 - new_max1)
-        block_probs0 = tl.exp(score0 - new_max0)
-        block_probs1 = tl.exp(score1 - new_max1)
-        block_probs0 = tl.where(valid, block_probs0, 0.0)
-        block_probs1 = tl.where(valid, block_probs1, 0.0)
+        old_scale0 = tl.where(running_max0 > -float("inf"), tl.exp(running_max0 - new_max0), 0.0)
+        old_scale1 = tl.where(running_max1 > -float("inf"), tl.exp(running_max1 - new_max1), 0.0)
+        block_probs0 = tl.where(valid, tl.exp(score0 - new_max0), 0.0)
+        block_probs1 = tl.where(valid, tl.exp(score1 - new_max1), 0.0)
         v = tl.load(
             value_ptr
             + selected[:, None] * v_stride_s
@@ -1615,8 +1617,8 @@ def _dsa_sparse_attention_backward_pair_kernel(
         running_max0 = new_max0
         running_max1 = new_max1
 
-    delta0 = dprob_acc0 / running_sum0
-    delta1 = dprob_acc1 / running_sum1
+    delta0 = tl.where(running_sum0 > 0.0, dprob_acc0 / running_sum0, 0.0)
+    delta1 = tl.where(running_sum1 > 0.0, dprob_acc1 / running_sum1, 0.0)
     grad_q0 = tl.zeros((BLOCK_D,), dtype=tl.float32)
     grad_q1 = tl.zeros((BLOCK_D,), dtype=tl.float32)
 
@@ -1645,10 +1647,12 @@ def _dsa_sparse_attention_backward_pair_kernel(
         score1 = tl.sum(k * q1_block, axis=1) * softmax_scale
         score0 = tl.where(valid, score0, -float("inf"))
         score1 = tl.where(valid, score1, -float("inf"))
-        prob0 = tl.exp(score0 - running_max0) / running_sum0
-        prob1 = tl.exp(score1 - running_max1) / running_sum1
-        prob0 = tl.where(valid, prob0, 0.0)
-        prob1 = tl.where(valid, prob1, 0.0)
+        prob0 = tl.where(
+            valid & (running_sum0 > 0.0), tl.exp(score0 - running_max0) / running_sum0, 0.0
+        )
+        prob1 = tl.where(
+            valid & (running_sum1 > 0.0), tl.exp(score1 - running_max1) / running_sum1, 0.0
+        )
         v = tl.load(
             value_ptr
             + selected[:, None] * v_stride_s
@@ -1800,8 +1804,8 @@ def _dsa_teacher_scores_kernel(
         scores = tl.where(valid, scores, -float("inf"))
         block_max = tl.max(scores, axis=0)
         new_max = tl.maximum(running_max, block_max)
-        old_scale = tl.exp(running_max - new_max)
-        block_sum = tl.sum(tl.exp(scores - new_max), axis=0)
+        old_scale = tl.where(running_max > -float("inf"), tl.exp(running_max - new_max), 0.0)
+        block_sum = tl.sum(tl.where(valid, tl.exp(scores - new_max), 0.0), axis=0)
         running_sum = running_sum * old_scale + block_sum
         running_max = new_max
 
@@ -1828,7 +1832,9 @@ def _dsa_teacher_scores_kernel(
         ).to(tl.float32)
         scores = tl.sum(k * q_block, axis=1) * softmax_scale
         scores = tl.where(valid, scores, -float("inf"))
-        probs = tl.exp(scores - running_max) / running_sum
+        probs = tl.where(
+            valid & (running_sum > 0.0), tl.exp(scores - running_max) / running_sum, 0.0
+        )
         tl.atomic_add(
             teacher_ptr
             + batch_idx * teacher_stride_b

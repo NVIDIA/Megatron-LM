@@ -39,6 +39,10 @@ from megatron.core.transformer.experimental_attention_variant.dsa_min_memory_tri
     triton_simplified_selected_index_scores,
     triton_simplified_selected_index_scores_backward,
     triton_simplified_selected_index_scores_backward_qk,
+    triton_sparse_attention_backward_accumulate,
+    triton_sparse_attention_backward_path,
+    triton_sparse_attention_tile,
+    triton_teacher_scores_tile,
 )
 
 pytestmark = pytest.mark.single_rank
@@ -1064,3 +1068,165 @@ def test_min_memory_sequence_parallel_gathers_sharded_hidden_states(monkeypatch)
         (sp_indexer.linear_k.weight.grad, ref_indexer.linear_k.weight.grad),
     ):
         assert torch.equal(a, b)
+
+
+def _ref_sparse_attention_and_teacher(query, key, value, topk_indices, softmax_scale, q_start):
+    query_len, batch_size, num_heads, _ = query.shape
+    num_groups = key.size(2)
+    repeat_factor = num_heads // num_groups
+    value_dim = value.size(-1)
+    query_positions = q_start + torch.arange(query_len, device=query.device)
+    invalid = topk_indices > query_positions.view(1, query_len, 1)
+    all_masked = invalid.all(dim=-1, keepdim=True).unsqueeze(1)
+    batch_indices = torch.arange(batch_size, device=query.device).view(batch_size, 1, 1)
+
+    output = value.new_empty((query_len, batch_size, num_heads, value_dim))
+    teacher = torch.zeros(
+        (batch_size, query_len, topk_indices.size(-1)), device=query.device, dtype=torch.float32
+    )
+    for group_idx in range(num_groups):
+        head_start = group_idx * repeat_factor
+        head_end = head_start + repeat_factor
+        q_group = query[:, :, head_start:head_end, :].permute(1, 2, 0, 3)
+        selected_k = key[topk_indices.long(), batch_indices, group_idx, :]
+        selected_v = value[topk_indices.long(), batch_indices, group_idx, :]
+        scores = torch.einsum("brqd,bqkd->brqk", q_group.float(), selected_k.float()) * softmax_scale
+        scores = scores.masked_fill(invalid.unsqueeze(1), float("-inf"))
+        safe_scores = scores.masked_fill(all_masked, 0.0)
+        probs = torch.softmax(safe_scores, dim=-1, dtype=torch.float32)
+        probs = probs.masked_fill(all_masked, 0.0)
+        group_out = torch.einsum("brqk,bqkd->brqd", probs.to(selected_v.dtype), selected_v)
+        output[:, :, head_start:head_end, :] = group_out.permute(2, 0, 1, 3)
+        teacher = teacher + probs.sum(dim=1)
+    return output, teacher
+
+
+@pytest.mark.skipif(not torch.cuda.is_available() or not HAVE_TRITON, reason="CUDA Triton only")
+@pytest.mark.parametrize(
+    ("num_heads", "num_groups", "expected_path"),
+    [(2, 2, "row"), (4, 2, "pair")],
+)
+def test_triton_sparse_attention_leading_masked_tiles_match_reference(
+    num_heads, num_groups, expected_path
+):
+    torch.manual_seed(42)
+    device = torch.device("cuda")
+    query_len, key_len, batch_size, head_dim, value_dim = 4, 1024, 1, 64, 64
+    q_start = 256
+    topk = 512
+    softmax_scale = head_dim**-0.5
+
+    query = torch.randn(
+        query_len, batch_size, num_heads, head_dim, device=device, dtype=torch.bfloat16
+    )
+    key = torch.randn(
+        key_len, batch_size, num_groups, head_dim, device=device, dtype=torch.bfloat16
+    )
+    value = torch.randn(
+        key_len, batch_size, num_groups, value_dim, device=device, dtype=torch.bfloat16
+    )
+    grad_output = torch.randn(
+        query_len, batch_size, num_heads, value_dim, device=device, dtype=torch.bfloat16
+    )
+
+    future_indices = torch.arange(
+        q_start + query_len, q_start + query_len + 384, device=device, dtype=torch.int32
+    )
+    valid_indices = torch.arange(0, 128, device=device, dtype=torch.int32)
+    topk_indices = (
+        torch.cat([future_indices, valid_indices], dim=0)
+        .view(1, 1, topk)
+        .expand(batch_size, query_len, topk)
+        .contiguous()
+    )
+
+    assert triton_sparse_attention_backward_path(query, key, value, topk_indices) == expected_path
+
+    q_ref = query.detach().clone().requires_grad_(True)
+    k_ref = key.detach().clone().requires_grad_(True)
+    v_ref = value.detach().clone().requires_grad_(True)
+    out_ref, teacher_ref = _ref_sparse_attention_and_teacher(
+        q_ref, k_ref, v_ref, topk_indices, softmax_scale, q_start
+    )
+    out_ref.backward(grad_output)
+
+    out_tri = triton_sparse_attention_tile(query, key, value, topk_indices, softmax_scale, q_start)
+    assert out_tri is not None
+    assert not torch.isnan(out_tri).any()
+    torch.testing.assert_close(out_tri, out_ref, rtol=2e-2, atol=2e-2)
+
+    grad_q = torch.empty_like(query)
+    grad_k = torch.zeros_like(key, dtype=torch.float32)
+    grad_v = torch.zeros_like(value, dtype=torch.float32)
+    assert triton_sparse_attention_backward_accumulate(
+        query, key, value, topk_indices, grad_output, grad_q, grad_k, grad_v, softmax_scale, q_start
+    )
+    for actual, expected in (
+        (grad_q.float(), q_ref.grad.float()),
+        (grad_k, k_ref.grad.float()),
+        (grad_v, v_ref.grad.float()),
+    ):
+        assert not torch.isnan(actual).any()
+        torch.testing.assert_close(actual, expected, rtol=2e-2, atol=2e-2)
+
+    teacher_tri = triton_teacher_scores_tile(query, key, topk_indices, softmax_scale, q_start)
+    assert teacher_tri is not None
+    assert not torch.isnan(teacher_tri).any()
+    torch.testing.assert_close(teacher_tri, teacher_ref, rtol=1e-3, atol=1e-3)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available() or not HAVE_TRITON, reason="CUDA Triton only")
+@pytest.mark.parametrize(
+    ("num_heads", "num_groups", "expected_path"),
+    [(2, 2, "row"), (4, 2, "pair")],
+)
+def test_triton_sparse_attention_all_masked_topk_produces_zeros(
+    num_heads, num_groups, expected_path
+):
+    torch.manual_seed(7)
+    device = torch.device("cuda")
+    query_len, key_len, batch_size, head_dim, value_dim = 4, 1024, 1, 64, 64
+    q_start = 256
+    topk = 512
+    softmax_scale = head_dim**-0.5
+
+    query = torch.randn(
+        query_len, batch_size, num_heads, head_dim, device=device, dtype=torch.bfloat16
+    )
+    key = torch.randn(
+        key_len, batch_size, num_groups, head_dim, device=device, dtype=torch.bfloat16
+    )
+    value = torch.randn(
+        key_len, batch_size, num_groups, value_dim, device=device, dtype=torch.bfloat16
+    )
+    grad_output = torch.randn(
+        query_len, batch_size, num_heads, value_dim, device=device, dtype=torch.bfloat16
+    )
+    topk_indices = (
+        torch.arange(
+            q_start + query_len, q_start + query_len + topk, device=device, dtype=torch.int32
+        )
+        .view(1, 1, topk)
+        .expand(batch_size, query_len, topk)
+        .contiguous()
+    )
+
+    assert triton_sparse_attention_backward_path(query, key, value, topk_indices) == expected_path
+
+    out_tri = triton_sparse_attention_tile(query, key, value, topk_indices, softmax_scale, q_start)
+    assert out_tri is not None
+    assert torch.equal(out_tri, torch.zeros_like(out_tri))
+
+    grad_q = torch.empty_like(query)
+    grad_k = torch.zeros_like(key, dtype=torch.float32)
+    grad_v = torch.zeros_like(value, dtype=torch.float32)
+    assert triton_sparse_attention_backward_accumulate(
+        query, key, value, topk_indices, grad_output, grad_q, grad_k, grad_v, softmax_scale, q_start
+    )
+    assert torch.equal(grad_q, torch.zeros_like(grad_q))
+    assert torch.equal(grad_k, torch.zeros_like(grad_k))
+    assert torch.equal(grad_v, torch.zeros_like(grad_v))
+
+    teacher_tri = triton_teacher_scores_tile(query, key, topk_indices, softmax_scale, q_start)
+    assert teacher_tri is not None
+    assert torch.equal(teacher_tri, torch.zeros_like(teacher_tri))
