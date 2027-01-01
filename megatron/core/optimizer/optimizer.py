@@ -1074,6 +1074,10 @@ class MixedPrecisionOptimizer(MegatronOptimizer):
                 # copy is manually called in the training loop
                 if not self.config.overlap_param_gather:
                     self._copy_main_params_to_param_buffer()
+                # NVFP4 params keep persistent param_data (not aliased with grad_data), so
+                # quantize them inside optimizer.step() so --optimizer-cuda-graph captures them.
+                if hasattr(self, "_quantize_nvfp4_main_params_to_model_params"):
+                    self._quantize_nvfp4_main_params_to_model_params()
             else:
                 self._copy_main_params_to_model_params()
 
@@ -2094,6 +2098,10 @@ class ChainedOptimizer(MegatronOptimizer):
         for optimizer in dist_optimizers:
             if not getattr(optimizer, 'is_stub_optimizer', False):
                 optimizer._copy_main_params_to_param_buffer()
+                # Explicit resync paths must also re-quantize NVFP4 params in case main params
+                # were modified outside optimizer.step().
+                if hasattr(optimizer, '_quantize_nvfp4_main_params_to_model_params'):
+                    optimizer._quantize_nvfp4_main_params_to_model_params()
 
     @torch.no_grad()
     def prepare_grads(self) -> bool:
