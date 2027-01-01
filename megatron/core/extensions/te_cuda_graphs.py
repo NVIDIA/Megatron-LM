@@ -470,7 +470,9 @@ def set_te_cuda_graph_current_microbatch(model, microbatch_id):
         if not hasattr(model_with_mtp, 'mtp'):
             # A VLM keeps the MTP block in its language model, where TECudaGraphHelper finds it.
             model_with_mtp = getattr(model_with_mtp, 'language_model', None)
-        if hasattr(model_with_mtp, 'mtp'):
+        # A model builds Megatron's MTP block only under mtp_num_layers; without it, a module of the
+        # model's own may hold the name.
+        if hasattr(model_with_mtp, 'mtp') and model_with_mtp.config.mtp_num_layers:
             for layer in model_with_mtp.mtp.layers:
                 assert hasattr(
                     layer, 'mtp_model_layer'

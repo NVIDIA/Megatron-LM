@@ -3917,6 +3917,7 @@ class TestHybridLayerPairCudaGraph:
 
         mtp_block = module(layers=[module(), module()])
         language_model = SimpleNamespace(
+            config=SimpleNamespace(mtp_num_layers=1),
             decoder=SimpleNamespace(layers=[module()]),
             mtp=SimpleNamespace(layers=[SimpleNamespace(mtp_model_layer=mtp_block)]),
         )
@@ -3924,6 +3925,22 @@ class TestHybridLayerPairCudaGraph:
         set_te_cuda_graph_current_microbatch(vlm, 3)
         layers = [*language_model.decoder.layers, mtp_block, *mtp_block.layers]
         assert [layer.te_cuda_graph_current_microbatch for layer in layers] == [3] * len(layers)
+
+    @pytest.mark.single_rank
+    def test_set_current_microbatch_skips_an_mtp_module_without_mtp_num_layers(self):
+        """Megatron builds its MTP block only when mtp_num_layers is set.
+
+        Without it, a VLM's language model may hold a module of its own under the name mtp.
+        """
+        layer = SimpleNamespace(config=SimpleNamespace(cuda_graph_impl="transformer_engine"))
+        language_model = SimpleNamespace(
+            config=SimpleNamespace(mtp_num_layers=None),
+            decoder=SimpleNamespace(layers=[layer]),
+            mtp=torch.nn.Linear(2, 2),
+        )
+        vlm = SimpleNamespace(decoder=language_model.decoder, language_model=language_model)
+        set_te_cuda_graph_current_microbatch(vlm, 3)
+        assert layer.te_cuda_graph_current_microbatch == 3
 
 
 class _SimpleModule(MegatronModule):

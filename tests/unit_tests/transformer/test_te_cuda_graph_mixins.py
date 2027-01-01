@@ -25,6 +25,7 @@ def _config(backend="transformer_engine"):
         fine_grained_activation_offloading=False,
         delay_offload_until_cuda_graph=False,
         sequence_packing_scheduler=None,
+        mtp_num_layers=1,
     )
 
 
