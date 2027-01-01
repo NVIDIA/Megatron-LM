@@ -380,6 +380,28 @@ def test_quantized_dbuffer_allgathers_every_plane(distributed_setup, use_out, sh
             assert chunk.eq(index * mesh.size() + rank).all()
 
 
+@pytest.mark.parametrize("shard_layout", [ShardLayout.PADDED, ShardLayout.UNPADDED])
+def test_redistribute_preserves_gathered_planes(distributed_setup, shard_layout):
+    """Exercise the unshard path, including padding and unpacking skewed shards."""
+    size = distributed_setup.world_size
+    if size < 2:
+        pytest.skip("Needs a sharded mesh.")
+    mesh = init_device_mesh(distributed_setup.device.type, (size,))
+    shapes = [(32 * (2 * size - 1), 64)]
+    source = QuantizedDBuffer.empty(
+        mesh, [BlockAtomic(32)], shapes, distributed_setup.device, shard_layout=shard_layout
+    )
+    for i, plane in enumerate(source.planes):
+        plane.local_buffer.fill_(1 + i * size + mesh.get_local_rank())
+    expected = source.allgather(0)
+    actual = QuantizedDBuffer.empty(
+        mesh, [Replicate()], shapes, distributed_setup.device, shard_layout=shard_layout
+    )
+    source.redistribute([Replicate()], out=actual)
+    for result, reference in zip(actual.planes, expected.planes):
+        torch.testing.assert_close(result.local_buffer, reference.local_buffer, rtol=0, atol=0)
+
+
 @pytest.mark.parametrize("use_out", [False, True])
 @pytest.mark.parametrize(
     "shard_layout", [ShardLayout.PADDED, ShardLayout.UNPADDED], ids=["padded", "unpadded"]

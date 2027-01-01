@@ -16,6 +16,7 @@
 
 import functools
 from collections.abc import Iterable
+from contextlib import nullcontext
 
 import torch
 import torch.distributed as dist
@@ -51,6 +52,14 @@ def _get_quantizer(*, rowwise: bool, columnwise: bool) -> MXFP8Quantizer:
 def effective_dtype(tensor: torch.Tensor) -> torch.dtype:
     """Return MFSDP's storage dtype for a parameter."""
     return torch.uint8 if isinstance(tensor, MXFP8Tensor) else tensor.dtype
+
+
+def _has_equal_peer_sizes(plane: DBuffer, axis: int) -> bool:
+    """Check the group being gathered, including intermediate views on a 2D mesh."""
+    if plane.layout.has_equal_shard_sizes:
+        return True
+    peers = plane.layout.get_peer_ranges(plane.mesh, plane.placements, axis)
+    return all(peer.numel == peers[0].numel for peer in peers)
 
 
 def _rowwise_scale_layout(data_layout: GlobalLayout) -> GlobalLayout:
@@ -419,7 +428,14 @@ class QuantizedDBuffer:
             inps = list(selected_in)
             placements = [list(plane.placements) for plane in selected_in]
             for axis in axes:
-                with dist._coalescing_manager(self.mesh.get_group(axis), async_ops=False):
+                # Uneven gathers unpack their staging buffer immediately. Deferring
+                # the collective until context exit would copy uninitialized data.
+                uniform = all(_has_equal_peer_sizes(plane, axis) for plane in inps)
+                with (
+                    dist._coalescing_manager(self.mesh.get_group(axis), async_ops=False)
+                    if uniform
+                    else nullcontext()
+                ):
                     for idx, (inp, out_plane, pl) in enumerate(zip(inps, selected_out, placements)):
                         pl[axis] = Replicate()
                         inps[idx] = inp.allgather(axis, out=out_plane.view(pl))
