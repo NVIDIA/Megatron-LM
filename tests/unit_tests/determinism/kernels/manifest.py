@@ -672,6 +672,7 @@ KERNELS: Tuple[KernelEntry, ...] = (
             "tests/unit_tests/transformer/moe/test_moe_ep_invariant_combine.py",
             K + "test_moe_kernels.py",
             K + "test_te_fused_moe_op.py",
+            K + "test_inference_rmsnorm.py",
         ),
         kind="torch-op",
         notes="MoELayer replay through the allgather / alltoall dispatchers (EP=1, EP=2) and flex+DeepEP when available; "
@@ -1398,10 +1399,13 @@ KERNELS: Tuple[KernelEntry, ...] = (
     KernelEntry(
         name="inference_tp_layers",
         sources=("megatron/core/tensor_parallel/inference_layers.py",),
+        tests=(K + "test_inference_rmsnorm.py",),
         kind="dispatch",
         training_path=False,
-        exempt_reason="Inference-only TP layers composing tex.rmsnorm_fwd (the TE norm kernel is "
-        "replayed in test_te_wrappers.py), FlashInfer MXFP8 GEMM (Blackwell only) and TE "
+        notes="Inference-only TP layers composing FlashInfer RMSNorm (replayed eager, under "
+        "contention and from a CUDA graph in test_inference_rmsnorm.py, with the norm modules "
+        "and DSA indexer input norm that share it), tex.rmsnorm_fwd fallback (the TE norm kernel "
+        "is replayed in test_te_wrappers.py), FlashInfer MXFP8 GEMM (Blackwell only) and TE "
         "gather / reduce-scatter collectives.",
     ),
     KernelEntry(
@@ -1562,7 +1566,11 @@ KERNELS: Tuple[KernelEntry, ...] = (
             "megatron/core/transformer/experimental_attention_variant/dsa_gqa_inference.py",
             "megatron/core/transformer/experimental_attention_variant/dsa_gqa_inference_kernels.py",
         ),
-        tests=(K + "test_inference_kernels.py", K + "test_dsa_gqa_sp_replay.py"),
+        tests=(
+            K + "test_inference_kernels.py",
+            K + "test_dsa_gqa_sp_replay.py",
+            K + "test_inference_rmsnorm.py",
+        ),
         kind="triton",
         training_path=False,
         notes="Deterministic mode routes decode rows, like prefill rows, through Triton scores "

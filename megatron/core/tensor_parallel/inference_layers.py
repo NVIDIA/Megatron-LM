@@ -8,6 +8,7 @@ from megatron.core.extensions.transformer_engine import (
     TEColumnParallelLinear,
     TELayerNormColumnParallelLinear,
     TELinear,
+    TENorm,
     TERowParallelLinear,
 )
 from megatron.core.inference.communication.torch_symm_triton import (
@@ -41,6 +42,7 @@ from megatron.core.transformer.transformer_config import TransformerConfig
 from megatron.core.utils import get_tensor_model_parallel_group_if_none
 
 try:
+    import transformer_engine as te
     import transformer_engine.pytorch.cpp_extensions as tex
     from transformer_engine.pytorch.constants import TE_DType
     from transformer_engine.pytorch.distributed import (
@@ -53,8 +55,50 @@ except ImportError:
     HAVE_TE = False
 
 
-def _te_rms_norm_kernel(x: torch.Tensor, weight: torch.Tensor, eps: float):
-    # Use the same RMSNorm kernel as the training recompute.
+try:
+    from flashinfer.norm import rmsnorm as flashinfer_rmsnorm
+
+    HAVE_FLASHINFER_RMSNORM = True
+except ImportError:
+    HAVE_FLASHINFER_RMSNORM = False
+
+
+def _flashinfer_rms_norm_eligible(x: torch.Tensor, weight: torch.Tensor) -> bool:
+    """Whether FlashInfer's RMSNorm computes exactly what the TE path would.
+
+    The checks read tensor metadata only (no device synchronization), so they are safe inside
+    CUDA-graph capture. FlashInfer's kernel takes one dtype for input, weight and output, so an
+    input in another dtype than the weight (an fp32 residual stream) keeps the TE path, which
+    normalizes in the input's precision. Batch-invariant mode keeps its own kernels.
+    """
+    return (
+        HAVE_FLASHINFER_RMSNORM
+        and not is_batch_invariant_mode_enabled()
+        and x.is_cuda
+        and x.dtype in (torch.bfloat16, torch.float16)
+        and weight.dtype == x.dtype
+        and x.is_contiguous()
+        and weight.is_contiguous()
+        # 16-byte vector loads.
+        and x.size(-1) % 8 == 0
+    )
+
+
+def _flashinfer_rms_norm(x: torch.Tensor, weight: torch.Tensor, eps: float) -> torch.Tensor:
+    """FlashInfer RMSNorm over the last dimension of ``x`` (any leading shape)."""
+    x_shape = x.shape
+    out = flashinfer_rmsnorm(x.view(-1, x_shape[-1]), weight, eps=eps)
+    return out.view(x_shape)
+
+
+def _inference_rms_norm_kernel(x: torch.Tensor, weight: torch.Tensor, eps: float):
+    """RMSNorm (no zero-centered gamma) of the inference-optimized layers.
+
+    FlashInfer's kernel when it applies (about 3x faster than TE's at decode row counts),
+    otherwise the TE kernel the training recompute uses. Batch-invariant mode keeps its kernels.
+    """
+    if _flashinfer_rms_norm_eligible(x, weight):
+        return _flashinfer_rms_norm(x, weight, eps)
     if is_batch_invariant_mode_enabled() and get_batch_invariant_backend() != "te_native":
         # te_native keeps the native TE RMSNorm: the 64-multiple alignment
         # discipline holds its M%32 reduction bit-class constant, so kernel
@@ -67,6 +111,53 @@ def _te_rms_norm_kernel(x: torch.Tensor, weight: torch.Tensor, eps: float):
     )
     out = out.view(*x_shape[:-1], -1)
     return out.to(x.dtype)
+
+
+if HAVE_TE:
+
+    class _InferenceTERMSNorm(te.pytorch.RMSNorm):
+        """TE RMSNorm that runs FlashInfer's RMSNorm outside training when it applies.
+
+        Only created by `InferenceTENorm`, which re-classes a constructed ``te.pytorch.RMSNorm``,
+        so its parameters, attributes and state dict are exactly TENorm's. Training, and inputs
+        FlashInfer does not cover (e.g. an fp32 residual stream with bf16 weights), run TE.
+        """
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            """Forward pass."""
+            if not self.training and _flashinfer_rms_norm_eligible(x, self.weight):
+                return _flashinfer_rms_norm(x, self.weight, self.inference_eps)
+            return super().forward(x)
+
+
+class InferenceTENorm:
+    """TENorm for the inference-optimized layers.
+
+    Builds exactly the module TENorm builds. A plain TE RMSNorm (no zero-centered gamma, no
+    fused residual) runs FlashInfer's RMSNorm outside training (`_InferenceTERMSNorm`); any
+    other norm is returned unchanged.
+    """
+
+    def __new__(
+        cls,
+        config: TransformerConfig,
+        hidden_size: int,
+        eps: float = 1e-5,
+        has_residual: bool = False,
+    ):
+        instance = TENorm(
+            config=config, hidden_size=hidden_size, eps=eps, has_residual=has_residual
+        )
+        if (
+            HAVE_TE
+            and HAVE_FLASHINFER_RMSNORM
+            and type(instance) is te.pytorch.RMSNorm
+            and not config.layernorm_zero_centered_gamma
+            and not getattr(instance, "returns_residual", False)
+        ):
+            instance.__class__ = _InferenceTERMSNorm
+            instance.inference_eps = eps
+        return instance
 
 
 def _apply_linear(
@@ -269,7 +360,7 @@ class InferenceLayerNormColumnParallelLinear(TELayerNormColumnParallelLinear):
             x = x.to(self.layer_norm_weight.dtype)
 
         if self.tp_size == 1:
-            x = _te_rms_norm_kernel(x=x, weight=self.layer_norm_weight, eps=self.eps)
+            x = _inference_rms_norm_kernel(x=x, weight=self.layer_norm_weight, eps=self.eps)
             x = _apply_linear(x, self.weight, self.config)
             return x, None
 
@@ -282,7 +373,7 @@ class InferenceLayerNormColumnParallelLinear(TELayerNormColumnParallelLinear):
         if is_in_fused_mode:
             x = symm_mem_buffer["tensor"]
         else:
-            x = _te_rms_norm_kernel(x=x, weight=self.layer_norm_weight, eps=self.eps)
+            x = _inference_rms_norm_kernel(x=x, weight=self.layer_norm_weight, eps=self.eps)
             x = self._all_gather(x, symm_mem_buffer)
 
         x = _apply_linear(x, self.weight, self.config)

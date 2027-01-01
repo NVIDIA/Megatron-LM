@@ -93,6 +93,7 @@ def _replicated(cfg, replicas, readers, h):
 def _inference_config(m, h, streams, readers, bf16_residual, outputs):
     """GB300 inference tuned over 1–8192 rows, H=2048–16384 and 1–6 residual streams.
 
+    The sweep used multiples of 1024; any multiple of 32 gets a schedule whose tiling fits it.
     Small batches can use multiple CTAs per row. Once the grid fills, row traffic and reader
     formats determine the schedule. Above 1024 rows all tuned widths use the prefill rule.
     """
@@ -108,12 +109,16 @@ def _inference_config(m, h, streams, readers, bf16_residual, outputs):
         mxfp8 = m < 128 and any(fmt != "bf16" for fmt in outputs)
         if m * readers <= 192 or mxfp8:
             widths = (512, 1024, 2048) if h <= 4096 else (2048, 1024)
+            # A cluster CTA owns one WIDTH-column slice, so only widths that tile H qualify. The
+            # MXFP8 decode preference applies when one of its widths tiles H; otherwise the
+            # default widths are tried, then a replicated row.
+            preferred = (1024, 2048)
             if (
                 mxfp8
-                and h % 1024 == 0
+                and any(h % width == 0 for width in preferred)
                 and ((m >= 32 and h <= 4096) or (m * readers <= 16 and 4096 < h <= 8192))
             ):
-                widths = (1024, 2048)
+                widths = preferred
             elif mxfp8 and h >= 12288 and m * (h // 2048) >= 512:
                 widths = (4096, 2048, 1024)
             for width in widths:
