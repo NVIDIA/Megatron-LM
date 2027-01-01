@@ -328,7 +328,23 @@ class FullCudaGraphWrapper:
                 )
             torch.distributed.barrier()
             assert FullCudaGraphWrapper.cuda_graph[training_str] is None
-            FullCudaGraphWrapper.cuda_graph[training_str] = torch.cuda.CUDAGraph()
+            graph = torch.cuda.CUDAGraph()
+            FullCudaGraphWrapper.cuda_graph[training_str] = graph
+            chunks = model if isinstance(model, list) else [model]
+            if training and any(
+                getattr(
+                    getattr(chunk, "ddp_config", None),
+                    "megatron_fsdp_offload_optimizer_state",
+                    False,
+                )
+                for chunk in chunks
+            ):
+                # Retain the allocator object so the eager optimizer can borrow graph
+                # scratch on the capture stream after each forward/backward replay.
+                graph.offload_pool = torch.cuda.MemPool()
+                pool = graph.offload_pool.id
+            else:
+                pool = get_graph_pool(self.use_single_mempool)
             if cudagraph_needs_generator_registration():
                 for _, state in get_all_rng_states().items():
                     FullCudaGraphWrapper.cuda_graph[training_str].register_generator_state(state)
@@ -342,7 +358,7 @@ class FullCudaGraphWrapper:
                 torch.cuda.graph(
                     FullCudaGraphWrapper.cuda_graph[training_str],
                     stream=capture_stream,
-                    pool=get_graph_pool(self.use_single_mempool),
+                    pool=pool,
                     capture_error_mode="thread_local",
                 ),
                 rerun_state_machine.capture_deferred_validations(training_str),
