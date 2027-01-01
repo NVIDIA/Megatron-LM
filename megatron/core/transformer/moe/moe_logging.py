@@ -162,8 +162,8 @@ class MoEMetricsTracker:
             wandb_writer: Weights & Biases run object (optional).
             per_layer_logging: Whether to also write per-layer values.
             force_initialize: If True, pre-create metric entries for *track_names*
-                that don't exist yet.  Required for PP ranks without MoE layers
-                whose tensor sizes must match ranks that do have MoE layers.
+                that don't exist yet. With the same explicit names and layer count
+                on every stage, this avoids exchanging metric metadata across PP.
             track_names: Metric name(s) to report.  ``None`` reports all.
             num_layers: Total transformer layers (required when *force_initialize*).
             num_moe_layers: Number of MoE aux-loss contributors to average over.
@@ -204,7 +204,11 @@ class MoEMetricsTracker:
             for name in metric_names:
                 self.ensure_initialized(name, init_size)
 
-        self._sync_metrics(metric_names, pg_collection)
+        preinitialized = force_initialize and track_names is not None
+        synced_names = self._sync_metrics(metric_names, pg_collection, preinitialized)
+        if track_names is None:
+            # Include metrics recorded only on other stages.
+            metric_names = synced_names
 
         scalars = self._aggregate(
             loss_scale, num_moe_layers, metric_names, percentiles, num_hash_layers
@@ -266,13 +270,38 @@ class MoEMetricsTracker:
             return [track_names]
         return track_names
 
-    def _sync_metrics(
-        self, metric_names: List[str], pg_collection: Optional[ProcessGroupCollection] = None
-    ) -> None:
-        """All-reduce metrics across distributed ranks.
+    def _align_pipeline_metrics(
+        self, metric_names: List[str], pp_group: torch.distributed.ProcessGroup
+    ) -> List[str]:
+        """Agree on the order and size of reductions, including stages with no MoE layers."""
+        pp_size = torch.distributed.get_world_size(pp_group)
+        if pp_size == 1:
+            return metric_names
 
-        Reduction order: PP collect → reduce_group sum → avg_group avg → DP avg.
-        """
+        local_sizes = {
+            name: self._metrics[name].values.numel()
+            for name in metric_names
+            if name in self._metrics
+        }
+        stage_sizes: List[Dict[str, int]] = [{} for _ in range(pp_size)]
+        torch.distributed.all_gather_object(stage_sizes, local_sizes, group=pp_group)
+
+        sizes: Dict[str, int] = {}
+        for stage in stage_sizes:
+            for name, size in stage.items():
+                if sizes.setdefault(name, size) != size:
+                    raise ValueError(f"Inconsistent layer counts for MoE metric {name!r} across PP")
+        for name, size in sizes.items():
+            self.ensure_initialized(name, size)
+        return list(sizes)
+
+    def _sync_metrics(
+        self,
+        metric_names: List[str],
+        pg_collection: Optional[ProcessGroupCollection] = None,
+        preinitialized: bool = False,
+    ) -> List[str]:
+        """Apply each stage's reductions before sharing the results across the pipeline."""
         if pg_collection is None:
             pp_group = parallel_state.get_pipeline_model_parallel_group()
             dp_group = None
@@ -287,15 +316,18 @@ class MoEMetricsTracker:
                 with_context_parallel=False, partial_data_parallel=False
             )
 
-        for name in metric_names:
+        if not preinitialized:
+            metric_names = self._align_pipeline_metrics(metric_names, pp_group)
+
+        # Match collectives by name, independent of the caller's display order.
+        for name in sorted(set(metric_names)):
             if name not in self._metrics:
                 continue
 
             entry = self._metrics[name]
             v = entry.values
 
-            torch.distributed.all_reduce(v, group=pp_group)
-
+            # Only the producing stage knows how to reduce its router's values.
             if entry.reduce_group is not None:
                 torch.distributed.all_reduce(v, group=entry.reduce_group)
 
@@ -306,6 +338,10 @@ class MoEMetricsTracker:
 
             if entry.needs_dp_avg:
                 torch.distributed.all_reduce(v, group=dp_group, op=torch.distributed.ReduceOp.AVG)
+
+            torch.distributed.all_reduce(v, group=pp_group)
+
+        return metric_names
 
     @staticmethod
     def _count_moe_layers(
