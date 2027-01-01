@@ -183,6 +183,7 @@ def run_fused_dsa_attention(
     key: Tensor,
     value: Optional[Tensor],
     up_v_weight: Optional[Tensor],
+    return_latent: bool = False,
     q_indexer: Tensor,
     k_indexer: Tensor,
     indexer_weights: Tensor,
@@ -251,7 +252,7 @@ def run_fused_dsa_attention(
     latent_v_channels = int(getattr(config, "kv_lora_rank", 0) or 0)
     if latent_v_channels <= 0:
         return None
-    if up_v_weight is None:
+    if up_v_weight is None and not return_latent:
         return None
     if not _supports_flash_mla_value_layout(key.size(-1), latent_v_channels):
         return None
@@ -300,7 +301,8 @@ def run_fused_dsa_attention(
     )
 
     output = output.view(sq, b, num_heads, latent_v_channels)
-    output = torch.einsum("sbhc,hdc->sbhd", output, up_v_weight).contiguous()
+    if not return_latent:
+        output = torch.einsum("sbhc,hdc->sbhd", output, up_v_weight).contiguous()
     return output.view(sq, b, -1), indexer_loss
 
 

@@ -211,6 +211,7 @@ def _run_sparse_attention(
     varlen_ends: Optional[torch.Tensor],
     key_positions: Optional[torch.Tensor],
     topk_length: Optional[torch.Tensor] = None,
+    return_latent: bool = False,
 ) -> torch.Tensor:
     """Run sparse attention for absorbed and non-absorbed MLA paths."""
     if absorbed_mla:
@@ -219,7 +220,7 @@ def _run_sparse_attention(
             raise RuntimeError(
                 "Invalid kv_lora_rank for absorbed-MLA DSAttention sparse attention."
             )
-        if up_v_weight is None:
+        if up_v_weight is None and not return_latent:
             raise RuntimeError(
                 "Absorbed DSAttention requires up_v_weight for latent-to-value projection."
             )
@@ -254,7 +255,8 @@ def _run_sparse_attention(
                 key_positions=key_positions,
             )
         assert output is not None
-        output = torch.einsum("sbhc,hdc->sbhd", output, up_v_weight).contiguous()
+        if not return_latent:
+            output = torch.einsum("sbhc,hdc->sbhd", output, up_v_weight).contiguous()
         output = output.view(output.size(0), output.size(1), -1)
         return output
 
@@ -2925,6 +2927,7 @@ class DSAttention(MegatronModule):
         return flops
 
     consumes_absorbed_v_up_projection = True
+    supports_absorbed_latent_output = True
     requires_dsa_inputs = True
     _HOLDER_ATTR = "_dsa_index_share_topk_holder"
     _LENGTH_HOLDER_ATTR = "_dsa_index_share_topk_length_holder"
@@ -3056,6 +3059,7 @@ class DSAttention(MegatronModule):
         attention_bias: torch.Tensor = None,
         packed_seq_params: PackedSeqParams = None,
         up_v_weight: Optional[torch.Tensor] = None,
+        return_latent: bool = False,
     ):
         """
         Forward pass for Sparse Attention.
@@ -3071,10 +3075,14 @@ class DSAttention(MegatronModule):
             attn_mask_type: Type of attention mask.
             attention_bias: Optional attention bias.
             packed_seq_params: Packed sequence parameters.
+            return_latent: Return flattened per-head latent values for caller-side V projection.
+                Requires absorbed MLA with both value and up_v_weight omitted.
 
         Returns:
             output: Output tensor [sq, b, hidden_size]
         """
+        if return_latent and (value is not None or up_v_weight is not None):
+            raise ValueError("Latent DSA output requires value=None and up_v_weight=None.")
         query, _ = dsa_layout.ensure_sbhd(query, "query")
         key, _ = dsa_layout.ensure_sbhd(key, "key")
         if value is not None:
@@ -3479,6 +3487,7 @@ class DSAttention(MegatronModule):
                 key=key,
                 value=value,
                 up_v_weight=up_v_weight,
+                return_latent=return_latent,
                 q_indexer=q,
                 k_indexer=k,
                 indexer_weights=weights,
@@ -3689,6 +3698,7 @@ class DSAttention(MegatronModule):
             key=key,
             value=value,
             up_v_weight=up_v_weight,
+            return_latent=return_latent,
             topk_indices=topk_indices,
             topk_length=topk_length,
             softmax_scale=self.softmax_scale,

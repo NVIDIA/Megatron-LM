@@ -58,8 +58,10 @@ from megatron.core.transformer.experimental_attention_variant.csa_utils.csa_teac
 )
 from megatron.core.transformer.moe.moe_utils import pad_routing_map
 from tests.unit_tests.determinism.kernels.harness import (
+    assert_module_replays_bit_exact,
     assert_replays_bit_exact,
     bytes_equal,
+    deterministic_algorithms,
     seeded,
 )
 
@@ -159,6 +161,32 @@ def test_csa_teacher_lse_replays():
         what="CSA teacher LSE",
     )
     assert torch.isfinite(outputs["out"]).all()
+
+
+@pytest.mark.parametrize("consumes_v", [False, True], ids=["caller", "dsa"])
+def test_packed_absorbed_adapter_replays(consumes_v):
+    """Replay the routed K and V projections, including repeated adapter indices."""
+    from tests.unit_tests.transformer.experimental_attention_variant.test_absorbed_mla_adapters import (
+        _MLA,
+        _pack,
+    )
+
+    seeded()
+    model = _MLA(consumes_v).cuda()
+    hidden = torch.randn(8, 1, 6, device="cuda", requires_grad=True)
+    inputs = dict(hidden_states=hidden, attention_mask=None, packed_seq_params=_pack(hidden.device))
+    with deterministic_algorithms(True):
+        _, gradients = assert_module_replays_bit_exact(
+            model,
+            inputs,
+            grad_output=torch.randn_like(hidden),
+            contention=True,
+            what="packed absorbed MLA adapter gradients",
+        )
+    for factor in ("a", "b"):
+        grad = gradients[f"chunk0.linear_kv_up_proj.{factor}"]
+        assert torch.isfinite(grad).all()
+        assert (grad.flatten(1).norm(dim=1) > 0).all()
 
 
 def test_dsa_weights_projection_replays():
