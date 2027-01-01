@@ -519,6 +519,22 @@ class TestFP8Param:
                 )
                 torch.testing.assert_close(loss_list, loss_list_ref, atol=1e-4, rtol=1e-4)
 
+    def run_test_with_cpu_offload(
+        self, tp_size, recipe, offload_fraction, atol=1e-4, rtol=1e-4, **kwargs
+    ):
+        """Compare optimizer CPU offload with the GPU optimizer, both with FP8 params."""
+        loss_list = self._run_test_helper(
+            tp_size,
+            recipe,
+            fp8_param_gather=True,
+            use_precision_aware_optimizer=True,
+            optimizer_cpu_offload=True,
+            optimizer_offload_fraction=offload_fraction,
+            **kwargs,
+        )
+        loss_list_ref = self._run_test_helper(tp_size, recipe, fp8_param_gather=True, **kwargs)
+        torch.testing.assert_close(loss_list, loss_list_ref, atol=atol, rtol=rtol)
+
     def run_test_with_cuda_graph(self, tp_size, recipe, **kwargs):
         loss = self._run_test_helper(
             tp_size, recipe, fp8_param_gather=True, use_cuda_graph=True, **kwargs
@@ -544,6 +560,29 @@ class TestFP8Param:
     def test_delayed_scaling(self, tp_size, dp_overlap):
         kwargs = {"overlap_param_gather": dp_overlap[0], "overlap_grad_reduce": dp_overlap[1]}
         self.run_test(tp_size=tp_size, recipe="delayed", **kwargs)
+
+    @pytest.mark.skipif(not fp8_available, reason=reason_for_no_fp8)
+    @pytest.mark.parametrize("tp_size", [2])
+    @pytest.mark.parametrize("offload_fraction", [1.0, 0.5])
+    def test_delayed_scaling_with_cpu_offload(self, tp_size, offload_fraction):
+        """Delayed-scaling FP8 params with optimizer CPU offload.
+
+        With one bucket for all params and a data-parallel size above 1, some FP8 params have
+        no shard on some ranks. Those ranks must still update the params' scale_inv.
+
+        The offloaded optimizer starts from FP32 copies of the FP8 params rather than the
+        high-precision init values, and runs a different Adam, so the losses match the GPU
+        optimizer to about 1e-3 (relative). Before the scale_inv fix, they differed by up to 10%
+        after 100 steps.
+        """
+        kwargs = {
+            "overlap_param_gather": True,
+            "overlap_grad_reduce": True,
+            "ddp_bucket_size": 100_000_000,
+        }
+        self.run_test_with_cpu_offload(
+            tp_size, "delayed", offload_fraction, atol=0, rtol=5e-3, **kwargs
+        )
 
     @pytest.mark.skipif(not fp8_available, reason=reason_for_no_fp8)
     @pytest.mark.parametrize("tp_size", [2])
