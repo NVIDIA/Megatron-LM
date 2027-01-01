@@ -9,7 +9,11 @@ from typing import Callable
 import torch
 
 from megatron.core.extensions.te_cuda_graphs import _TECudaGraphBackwardDWWrapperMixin
-from megatron.core.pipeline_parallel.utils import ScheduleNode, make_viewless
+from megatron.core.pipeline_parallel.utils import (
+    ScheduleNode,
+    StructuredScheduleOutput,
+    make_viewless,
+)
 from megatron.core.quantization.utils import is_custom_recipe_selected, is_quantization_enabled
 from megatron.core.transformer.enums import CudaGraphModule
 from megatron.core.transformer.module import float16_to_fp32
@@ -168,6 +172,11 @@ class PostProcessNode(ScheduleNode):
     layernorm — applied only when this rank holds an empty decoder shard
     (early stage of pipeline parallel) — is handled here so the chunk plan
     does not need a separate node for it.
+
+    With a combined 1F1B training loss, a custom output processor may return nested
+    dicts, lists, tuples or named tuples of tensors and scalar metadata. Only the
+    final-stage loss consumes this structure; pipeline sends still use tensors.
+    A flat tuple of tensors and None, including a named tuple, still supplies positional arguments.
     """
 
     def __init__(self, model, chunk_state, event, stream):
@@ -207,6 +216,19 @@ class PostProcessNode(ScheduleNode):
             output_processor=self.chunk_state.output_processor,
             output_processor_context=self.chunk_state.output_processor_context,
         )
+
+        return self.prepare_output_for_loss(loss)
+
+    def prepare_output_for_loss(self, loss):
+        """Prepare the output of a final-stage scheduled output processor."""
+        # The legacy converter does not traverse dictionaries and erases namedtuple types.
+        if self.chunk_state.output_processor is not None and isinstance(loss, (dict, list, tuple)):
+            # Existing flat tuples are positional arguments to the scheduled loss.
+            legacy_tuple = isinstance(loss, tuple) and all(
+                item is None or isinstance(item, torch.Tensor) for item in loss
+            )
+            if not legacy_tuple:
+                return StructuredScheduleOutput(loss, float16_to_fp32)
 
         # combined-1F1B currently expects fp32 loss output.
         return float16_to_fp32(loss)
