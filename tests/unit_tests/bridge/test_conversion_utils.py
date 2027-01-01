@@ -16,6 +16,7 @@
 # Follow-up fixes from https://github.com/NVIDIA-NeMo/Megatron-Bridge/blob/b57951ad292e43209f1cc7d4b5500768365a20ac/tests/unit_tests/models/test_conversion_utils.py
 
 from collections import namedtuple
+from dataclasses import dataclass
 
 import pytest
 
@@ -364,3 +365,20 @@ def test_remove_non_pickleables_preserves_namedtuple_fields(max_depth):
     assert restored.values.head_dim == 8
     assert restored.values.callback is None
     assert original.values.callback is hook
+
+
+@dataclass(frozen=True)
+class FrozenMetadata:
+    num_heads: int
+    callback: object
+
+
+def test_remove_non_pickleables_cleans_frozen_metadata_without_mutation():
+    import pickle
+
+    metadata = FrozenMetadata(num_heads=8, callback=lambda: None)
+    cleaned = remove_non_pickleables({"attention": metadata})
+
+    restored = pickle.loads(pickle.dumps(cleaned))
+    assert restored["attention"] == FrozenMetadata(num_heads=8, callback=None)
+    assert callable(metadata.callback)
