@@ -1008,6 +1008,68 @@ class TestDSv4HybridGroupedOutput:
         if attn._uses_te_batched_linear:
             assert attn.linear_o_group_proj.save_original_input
 
+    def test_linear_proj_uses_default_quantized_saved_input(self):
+        if _get_te_batched_linear() is None:
+            pytest.skip("Requires TE BatchedLinear")
+        config = _make_config(fp8="e4m3", fp8_recipe="mxfp8")
+        attention = _build_attention(config, 1, ProcessGroupCollection.use_mpu_process_groups())
+        assert attention.linear_o_group_proj.save_original_input
+        assert not attention.linear_proj.save_original_input
+
+    @pytest.mark.launch_on_gb200
+    def test_output_projection_saved_wgrad_operand_matches_after_host_reload(self):
+        available, reason = te_pytorch.is_mxfp8_available(return_reason=True)
+        if not available:
+            pytest.skip(reason)
+        torch.manual_seed(92)
+        recipe = te_recipe.MXFP8BlockScaling(fp8_format=te_recipe.Format.E4M3)
+        with te_pytorch.quantized_model_init(enabled=True, recipe=recipe):
+            linear = te_pytorch.Linear(
+                256,
+                384,
+                bias=False,
+                device="cuda",
+                params_dtype=torch.bfloat16,
+                fuse_wgrad_accumulation=True,
+            )
+        linear.weight.main_grad = torch.zeros(384, 256, device="cuda", dtype=torch.float32)
+        linear.weight.overwrite_main_grad = True
+        inputs = torch.randn(128, 1, 256, device="cuda", dtype=torch.bfloat16, requires_grad=True)
+        incoming = torch.randn(128, 1, 384, device="cuda", dtype=inputs.dtype)
+
+        def run(save_original_input):
+            packed = []
+            linear.save_original_input = save_original_input
+            linear.weight.main_grad.zero_()
+            inputs.grad = None
+
+            def pack(tensor):
+                if type(tensor) is torch.Tensor and tensor.numel() in (
+                    inputs.numel(),
+                    inputs.numel() // 32,
+                ):
+                    packed.append(tensor.dtype)
+                    return tensor.cpu(), tensor.device
+                return tensor
+
+            def unpack(saved):
+                return saved[0].to(saved[1]) if isinstance(saved, tuple) else saved
+
+            with (
+                torch.autograd.graph.saved_tensors_hooks(pack, unpack),
+                te_pytorch.fp8_autocast(enabled=True, fp8_recipe=recipe),
+            ):
+                output = linear(inputs)
+            output.backward(incoming)
+            return packed, (output, inputs.grad.clone(), linear.weight.main_grad.clone())
+
+        native_storage, native = run(True)
+        actual_storage, actual = run(False)
+        assert native_storage == [torch.bfloat16]
+        assert actual_storage == [torch.uint8, torch.uint8]
+        for restored, expected in zip(actual, native):
+            torch.testing.assert_close(restored, expected, rtol=0, atol=0)
+
     @pytest.mark.parametrize(
         "quantized_weight", [False, True], ids=["bf16", "mxfp8_quantized_weight"]
     )

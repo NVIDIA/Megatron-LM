@@ -35,7 +35,7 @@ from megatron.core.transformer.experimental_attention_variant.dsa_kernels import
 from megatron.core.transformer.spec_utils import ModuleSpec, build_module, name_kwarg_if_accepted
 from megatron.core.transformer.transformer_config import MLATransformerConfig
 from megatron.core.typed_torch import apply_module, not_none
-from megatron.core.utils import get_pg_size, is_te_min_version
+from megatron.core.utils import get_pg_size
 
 try:
     from megatron.core.fusions.fused_mla_yarn_rope_apply import (
@@ -375,24 +375,6 @@ class DSv4HybridAttention(Attention):
             tp_group=self.pg_collection.tp,
             pg_collection=self.pg_collection,
         )
-
-        if (
-            HAVE_TE
-            and isinstance(self.linear_proj, TELinear)
-            and (
-                (
-                    self.config.fp8
-                    and self.config.fp8_recipe != 'delayed'
-                    and is_te_min_version("2.6.0dev0")
-                )
-                or (self.config.fp4 and is_te_min_version("2.7.0.dev0"))
-            )
-        ):
-            # For fp8/fp4 training, the output of the fused core_attn is saved by itself, and
-            # linear_proj also saves the quantized tensor of this output. Here we set the
-            # linear_proj to save the original input tensors to avoid the extra memory usage of
-            # the quantized tensor.
-            set_save_original_input(self.linear_proj)
 
     @property
     def _linear_o_group_proj_weight(self) -> torch.nn.Parameter:
