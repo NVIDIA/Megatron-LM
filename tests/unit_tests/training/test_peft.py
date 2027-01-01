@@ -4,7 +4,7 @@
 
 from copy import deepcopy
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 import pytest
 import torch
@@ -22,7 +22,7 @@ from megatron.core.optimizer import HAVE_EMERGING_OPTIMIZERS, get_megatron_optim
 from megatron.core.optimizer.distrib_optimizer import DistributedOptimizer
 from megatron.core.optimizer.optimizer_config import is_muon_parameter
 from megatron.core.process_groups_config import ProcessGroupCollection
-from megatron.core.tensor_parallel import ColumnParallelLinear, RowParallelLinear
+from megatron.core.tensor_parallel import ColumnParallelLinear, RowParallelLinear, mappings
 from megatron.core.tensor_parallel.random import model_parallel_cuda_manual_seed
 from megatron.core.transformer.attention_layer_config import AttentionLayerConfig
 from megatron.core.transformer.module import Float16Module
@@ -825,11 +825,29 @@ def test_tied_output_adapter_matches_base_plus_one_delta(gather, runtime_gather,
             wrapper.adapter.linear_in.weight.fill_(0.125)
             wrapper.adapter.linear_out.weight.fill_(0.25)
         weight = base if external_weight else wrapper.weight
-        output = wrapper(x, weight=weight, runtime_gather_output=runtime_gather)[0]
+        with patch.object(
+            mappings, "dist_all_gather_func", wraps=mappings.dist_all_gather_func
+        ) as ag:
+            if external_weight:
+                output = wrapper(x, weight, runtime_gather)[0]
+            else:
+                output = wrapper(x, weight=weight, runtime_gather_output=runtime_gather)[0]
+        # LoRA-A gathers the narrow bottleneck separately. Only count vocabulary shards.
+        vocab_gathers = sum(call.args[1].size(-1) == base.size(0) for call in ag.call_args_list)
+        assert vocab_gathers == int(gather if runtime_gather is None else runtime_gather)
         expected_delta = x.sum(dim=-1, keepdim=True) * 0.0625
         torch.testing.assert_close(output, expected_base + expected_delta)
         output.sum().backward()
         assert wrapper.adapter.linear_out.weight.grad.abs().sum() > 0
+
+        # A hook on the base must still observe the requested layout, without the delta.
+        observed = []
+        with wrapper.to_wrap.register_forward_hook(
+            lambda _, args, result: observed.append(result[0])
+        ):
+            hooked = wrapper(x, weight=weight, runtime_gather_output=runtime_gather)[0]
+        torch.testing.assert_close(observed[0], expected_base)
+        torch.testing.assert_close(hooked, output)
     finally:
         torch.set_float32_matmul_precision(previous_precision)
         Utils.destroy_model_parallel()

@@ -25,6 +25,7 @@ import torch
 from torch import nn
 
 from megatron.core.dist_checkpointing.mapping import ShardedStateDict
+from megatron.core.tensor_parallel import ColumnParallelLinear
 
 from .wrappers import AdapterWrapper
 
@@ -62,7 +63,29 @@ class LoRALinear(AdapterWrapper):
             drop-in replacement in simple (non-parallel) models.
         """
         # pylint: disable=C0115,C0116
-        linear_output, bias, layernorm_output = self.base_linear_forward(x, *args, **kwargs)
+        # The base and LoRA-B own the same output columns. Add their local
+        # shards before gathering, unless a hook needs the original base output.
+        gather_after_add = False
+        if (
+            self._adapter_enabled
+            and isinstance(self.to_wrap, ColumnParallelLinear)
+            and not self.to_wrap._forward_hooks
+            and not self.to_wrap._forward_pre_hooks
+            and not self.to_wrap._backward_hooks
+            and not self.to_wrap._backward_pre_hooks
+        ):
+            runtime_gather = kwargs.get("runtime_gather_output", args[1] if len(args) > 1 else None)
+            gather_after_add = self.gather_output if runtime_gather is None else runtime_gather
+        base_args, base_kwargs = args, kwargs
+        if gather_after_add:
+            # ColumnParallelLinear accepts (input, weight, runtime_gather_output, ...).
+            if len(args) > 1:
+                base_args = (args[0], False, *args[2:])
+            else:
+                base_kwargs = dict(kwargs, runtime_gather_output=False)
+        linear_output, bias, layernorm_output = self.base_linear_forward(
+            x, *base_args, **base_kwargs
+        )
         if not self._adapter_enabled:
             return linear_output if not self._base_returns_tuple else (linear_output, bias)
         # Serialize full-width branch buffers to keep long-context peak at two outputs.
@@ -71,9 +94,16 @@ class LoRALinear(AdapterWrapper):
         adapter_output = self.adapter_forward(
             self.adapter, layernorm_output.contiguous(), *args, **kwargs
         )
-        adapter_output = self.gather_adapter_output(adapter_output, *args, **kwargs)
+        if not gather_after_add:
+            adapter_output = self.gather_adapter_output(adapter_output, *args, **kwargs)
         adapter_output = adapter_output.reshape(combined_output.shape)
         combined_output.add_(adapter_output)
+        if gather_after_add:
+            del adapter_output
+            barrier = kwargs.get("inference_tp_ag_barrier", args[2] if len(args) > 2 else False)
+            combined_output = self.to_wrap.gather_tensor_parallel_output(
+                combined_output, barrier_before=barrier
+            )
         if not self._base_returns_tuple:
             return combined_output
         return combined_output, bias
