@@ -139,15 +139,20 @@ def _ref_proj_rms_compute_h(
     n: int,
     eps: float = 1e-6,
     compute_h_eps: float = 1e-6,
+    eps_inside_sqrt: bool = False,
 ):
     """Reference: fused proj_rms + compute_h."""
     proj = torch.matmul(x, weight.t())
     norm = x.norm(dim=-1, keepdim=True)
     K = x.shape[-1]
-    r = norm / math.sqrt(K)  # [M, 1]
+    r = (
+        torch.sqrt(x.square().mean(dim=-1, keepdim=True) + eps)
+        if eps_inside_sqrt
+        else norm / math.sqrt(K)
+    )  # [M, 1]
     N = proj.shape[-1]
     alpha = torch.cat([alpha_pre.expand(n), alpha_post.expand(n), alpha_res.expand(N - 2 * n)])
-    h = proj * alpha.unsqueeze(0) / (r + eps) + bias.unsqueeze(0)
+    h = proj * alpha.unsqueeze(0) / (r if eps_inside_sqrt else r + eps) + bias.unsqueeze(0)
     h_pre = h[..., :n].sigmoid() + compute_h_eps
     h_post = h[..., n : 2 * n].sigmoid() * 2
     h_res = h[..., 2 * n :]
@@ -189,10 +194,16 @@ class TestNativeSinkhorn:
 class TestFusedSinkhorn:
     """Public fused sinkhorn dispatch/fallback plus numerical correctness."""
 
-    @pytest.mark.flaky_in_dev
     @_require_cutile
-    @pytest.mark.parametrize("s,b,n,iters", [(2, 4, 4, 5), (1, 1, 2, 10)])
-    def test_fwd_bwd_vs_reference(self, s, b, n, iters):
+    @pytest.mark.parametrize(
+        "s,b,n,iters,backend",
+        [
+            pytest.param(2, 4, 4, 5, "auto", marks=pytest.mark.flaky_in_dev),
+            pytest.param(1, 1, 2, 10, "auto", marks=pytest.mark.flaky_in_dev),
+            (4, 1, 4, 20, "cutile"),
+        ],
+    )
+    def test_fwd_bwd_vs_reference(self, s, b, n, iters, backend):
         """E2E: public fused fwd output and bwd grad must match the PyTorch reference."""
         from megatron.core.fusions.fused_mhc_kernels import fused_sinkhorn
 
@@ -203,7 +214,7 @@ class TestFusedSinkhorn:
 
         # -- fused path --
         inp_f = data.clone().requires_grad_(True)
-        out_f = fused_sinkhorn(inp_f, iters, eps)
+        out_f = fused_sinkhorn(inp_f, iters, eps, backend=backend)
         out_f.backward(grad_out)
         grad_f = inp_f.grad.clone()
 
@@ -832,6 +843,221 @@ class TestFusedProjRmsComputeH:
             arf.grad, arr.grad, COSINE_SIM_THRESH, msg="backward mismatch on alpha_res"
         )
         _assert_cosine_similar(bf.grad, br.grad, COSINE_SIM_THRESH, msg="backward mismatch on bias")
+
+    def test_eps_inside_sqrt_promotes_bf16_weight_under_autocast(self):
+        from megatron.core.fusions.fused_mhc_kernels import fused_proj_rms_compute_h
+
+        torch.manual_seed(42)
+        n, k = 4, 512
+        out_size = n * n + 2 * n
+        eps = 1e-5
+        x = torch.randn(32, k, device=DEVICE, dtype=torch.float32) * 0.001
+        weight = (torch.randn(out_size, k, device=DEVICE) * 0.02).to(torch.bfloat16)
+        alpha = torch.full((1,), 0.1, device=DEVICE)
+        bias = torch.zeros(out_size, device=DEVICE)
+
+        with torch.autocast(device_type="cuda", dtype=torch.bfloat16):
+            actual = fused_proj_rms_compute_h(
+                x, weight, alpha, alpha, alpha, bias, n, eps, backend="native", eps_inside_sqrt=True
+            )
+        expected = _ref_proj_rms_compute_h(
+            x, weight.float(), alpha, alpha, alpha, bias, n, eps, eps_inside_sqrt=True
+        )
+        torch.testing.assert_close(actual, expected, atol=1e-6, rtol=1e-5)
+
+    @pytest.mark.parametrize("backend", ["native", "cutile"])
+    @pytest.mark.parametrize(
+        "input_scale,m,k", [(1.0, 32, 512), (0.001, 32, 512), (0.001, 129, 8192)]
+    )
+    def test_eps_inside_sqrt_fwd_bwd(self, input_scale, m, k, backend):
+        """The stabilized RMS branch must match its FP32 reference, including r's gradient."""
+        from megatron.core.fusions.fused_mhc_kernels import fused_proj_rms_compute_h
+
+        if backend == "cutile" and not is_cutile_available():
+            pytest.skip("cuTile unavailable for current device")
+        torch.manual_seed(42)
+        n = 4
+        out_size = n * n + 2 * n
+        eps = 1e-5
+        x_data = torch.randn(m, k, device=DEVICE, dtype=torch.float32) * input_scale
+        w_data = torch.randn(out_size, k, device=DEVICE, dtype=torch.float32) * 0.02
+        alpha_data = [torch.tensor([0.1], device=DEVICE) for _ in range(3)]
+        bias_data = torch.zeros(out_size, device=DEVICE)
+        grad_h = [torch.randn(m, width, device=DEVICE) for width in (n, n, n * n)]
+        grad_r = torch.randn(m, 1, device=DEVICE)
+
+        def run(fn, *, check_r_grad=False):
+            inputs = [
+                t.detach().clone().requires_grad_()
+                for t in (x_data, w_data, *alpha_data, bias_data)
+            ]
+            if check_r_grad:
+                r_only = fn(*inputs, n, eps, eps_inside_sqrt=True)[-1]
+                (r_grad,) = torch.autograd.grad(r_only.sum(), inputs[0])
+                expected_r_grad = x_data / (k * r_only.detach())
+                torch.testing.assert_close(r_grad, expected_r_grad, atol=1e-8, rtol=1e-5)
+            outputs = fn(*inputs, n, eps, eps_inside_sqrt=True)
+            sum((out * grad).sum() for out, grad in zip(outputs, (*grad_h, grad_r))).backward()
+            return outputs, [t.grad for t in inputs]
+
+        actual, actual_grads = run(
+            lambda *args, **kwargs: fused_proj_rms_compute_h(*args, backend=backend, **kwargs),
+            check_r_grad=True,
+        )
+        expected, expected_grads = run(_ref_proj_rms_compute_h)
+        for name, got, want in zip(("pre", "post", "res", "r"), actual, expected):
+            torch.testing.assert_close(got, want, atol=2e-3, rtol=2e-3, msg=name)
+        for name, got, want in zip(
+            ("x", "weight", "alpha_pre", "alpha_post", "alpha_res", "bias"),
+            actual_grads,
+            expected_grads,
+        ):
+            torch.testing.assert_close(got, want, atol=2e-2, rtol=2e-2, msg=name)
+
+
+class TestCutileProjRmsEpsInsideSqrt:
+    """cuTile projection and RMS with epsilon inside the square root.
+
+    ``eps_inside_sqrt=True`` returns r = sqrt(mean(x^2) + eps) as its fourth output.
+    The kernels use TF32 MMAs, so results are compared with an FP64 evaluation of the same
+    formula at TF32/BF16-level tolerances; a misplaced eps, scale or segment fails them by
+    orders of magnitude.
+    """
+
+    @staticmethod
+    def _truth(x, weight, alphas, bias, n, eps, compute_h_eps, probes):
+        """FP64 outputs, gradients and per-segment alpha-gradient scales."""
+        leaves = [t.detach().double().requires_grad_() for t in (x, weight, *alphas, bias)]
+        x64, w64, ap, apo, ar, b64 = leaves
+        r = torch.sqrt(x64.square().mean(-1, keepdim=True) + eps)
+        normalized = (x64 @ w64.t()) / r
+        N = normalized.shape[-1]
+        alpha = torch.cat([ap.expand(n), apo.expand(n), ar.expand(N - 2 * n)])
+        logits = normalized * alpha + b64
+        outputs = (
+            logits[:, :n].sigmoid() + compute_h_eps,
+            logits[:, n : 2 * n].sigmoid() * 2,
+            logits[:, 2 * n :],
+            r,
+        )
+        loss = sum((output * probe.double()).sum() for output, probe in zip(outputs, probes))
+        grads = torch.autograd.grad(loss, leaves)
+        # Each alpha gradient is one sum of these summands; bound its error by their magnitude.
+        with torch.no_grad():
+            s_pre, s_post = logits[:, :n].sigmoid(), logits[:, n : 2 * n].sigmoid()
+            dlogits = torch.cat(
+                (
+                    probes[0].double() * s_pre * (1 - s_pre),
+                    probes[1].double() * 2 * s_post * (1 - s_post),
+                    probes[2].double(),
+                ),
+                dim=-1,
+            )
+            summands = (dlogits * normalized).abs()
+            scales = (
+                summands[:, :n].sum(),
+                summands[:, n : 2 * n].sum(),
+                summands[:, 2 * n :].sum(),
+            )
+        return [o.detach() for o in outputs], grads, scales
+
+    @_require_cutile
+    @pytest.mark.parametrize("M,n,K", [(256, 4, 8192), (2048, 4, 16384)])
+    def test_fwd_bwd_vs_fp64_reference(self, M, n, K):
+        """Outputs and all gradients follow the V4.1 formula (split-K backward, K >= 8192)."""
+        from megatron.core.fusions.fused_mhc_kernels import fused_proj_rms_compute_h
+
+        torch.manual_seed(1301)
+        N = n * n + 2 * n
+        eps, compute_h_eps = 1e-6, 1e-6
+        x = _rand(M, K)
+        weight = _rand(N, K).float()
+        alphas = [torch.tensor([value], device=DEVICE) for value in (0.3, -0.2, 0.1)]
+        bias = _rand(N).float()
+        probes = [
+            torch.randn(M, n, device=DEVICE),
+            torch.randn(M, n, device=DEVICE),
+            torch.randn(M, N - 2 * n, device=DEVICE),
+            torch.randn(M, 1, device=DEVICE),
+        ]
+        leaves = [t.clone().requires_grad_() for t in (x, weight, *alphas, bias)]
+        outputs = fused_proj_rms_compute_h(
+            *leaves[:2],
+            *leaves[2:5],
+            leaves[5],
+            n,
+            eps,
+            compute_h_eps,
+            backend="cutile",
+            eps_inside_sqrt=True,
+        )
+        loss = sum((output.float() * probe).sum() for output, probe in zip(outputs, probes))
+        grads = torch.autograd.grad(loss, leaves)
+        truth_outputs, truth_grads, alpha_scales = self._truth(
+            x, weight, alphas, bias, n, eps, compute_h_eps, probes
+        )
+
+        def relative(actual, expected):
+            return ((actual.double() - expected).norm() / expected.norm()).item()
+
+        names = ("h_pre", "h_post", "h_res", "r")
+        for name, actual, expected in zip(names, outputs, truth_outputs):
+            assert actual.dtype == torch.float32, name
+            assert relative(actual, expected) < 2e-3, name
+        assert relative(grads[0], truth_grads[0]) < 5e-3, "x (BF16 gradient)"
+        assert relative(grads[1], truth_grads[1]) < 2e-3, "weight"
+        assert relative(grads[5], truth_grads[5]) < 2e-3, "bias"
+        for name, actual, expected, scale in zip(
+            ("alpha_pre", "alpha_post", "alpha_res"), grads[2:5], truth_grads[2:5], alpha_scales
+        ):
+            assert abs(actual.double().item() - expected.item()) <= 2e-3 * scale.item(), name
+
+    @_require_cutile
+    @pytest.mark.parametrize("eps_inside_sqrt", [False, True])
+    def test_static_launch_shapes_change_only_for_single_pass(self, monkeypatch, eps_inside_sqrt):
+        """Only single-pass launches with M >= 2048 use split-K 8 (forward) and TILE_K 64
+        (split-K backward); every multi-pass cuTile user keeps its static configuration."""
+        from megatron.core.fusions import fused_mhc_kernels as kernels
+
+        for M in (64, 1024, 2048, 4096):
+            for K in (512, 4096, 8192, 16384, 20480):
+                *_, split_k = kernels._default_proj_rms_fwd_config(M, K, 32)
+                assert split_k == (16 if K >= 16384 else 8 if K >= 8192 else 1), (M, K)
+                *_, split_k = kernels._default_proj_rms_fwd_config(M, K, 32, True)
+                wide = M >= 2048
+                expected = 16 if K >= 16384 and not wide else 8 if K >= 8192 else 1
+                assert split_k == expected, (M, K)
+        if kernels._CUTILE_EXPERIMENTAL_AVAILABLE:
+            pytest.skip("autotuned launch shapes replace the static fallback")
+
+        launches = []
+        launch = kernels.ct.launch
+
+        def recording_launch(stream, grid, kernel, *args, **kwargs):
+            launches.append((kernel, tuple(grid)))
+            return launch(stream, grid, kernel, *args, **kwargs)
+
+        monkeypatch.setattr(kernels.ct, "launch", recording_launch)
+        M, n, K = 2048, 4, 16384
+        leaves = [
+            t.requires_grad_()
+            for t in (
+                _rand(M, K),
+                _rand(n * n + 2 * n, K).float(),
+                torch.full((1,), 0.3, device=DEVICE),
+                torch.full((1,), -0.2, device=DEVICE),
+                torch.full((1,), 0.1, device=DEVICE),
+                _rand(n * n + 2 * n).float(),
+            )
+        ]
+        outputs = kernels.fused_proj_rms_compute_h(
+            *leaves, n, backend="cutile", eps_inside_sqrt=eps_inside_sqrt
+        )
+        sum(output.float().sum() for output in outputs).backward()
+        grids = {kernel: grid for kernel, grid in launches}
+        assert grids[kernels._ct_proj_rms_fwd_kernel][1] == (8 if eps_inside_sqrt else 16)
+        tile_k = 64 if eps_inside_sqrt else 128
+        assert grids[kernels._ct_fused_grad_x_weight_kernel] == (math.ceil(K / tile_k),)
 
 
 # ============================================================================
