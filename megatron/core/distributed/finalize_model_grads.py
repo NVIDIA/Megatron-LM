@@ -580,6 +580,10 @@ def _allreduce_non_tensor_model_parallel_grads(
     average_gradients_across_tp_domain=True, and gradients of parameters with
     sum_gradients_across_tp_domain=True (e.g. GatedDeltaNet's out_norm) across
     tensor-model-parallel ranks.
+
+    With qk_layernorm, parameters named q_layernorm or k_layernorm are summed too, unless
+    they set sum_gradients_across_tp_domain=False because their gradient is already
+    complete on every rank (e.g. MLA's query-latent norm without sequence parallelism).
     """
     tp_group = get_tensor_model_parallel_group_if_none(tp_group)
     if tp_group.size() <= 1:
@@ -610,7 +614,11 @@ def _allreduce_non_tensor_model_parallel_grads(
                 # or sum_gradients_across_tp_domain)
                 elif (
                     (config.sequence_parallel and getattr(param, "sequence_parallel", False))
-                    or (config.qk_layernorm and ("q_layernorm" in name or "k_layernorm" in name))
+                    or (
+                        config.qk_layernorm
+                        and ("q_layernorm" in name or "k_layernorm" in name)
+                        and getattr(param, "sum_gradients_across_tp_domain", None) is not False
+                    )
                     or getattr(param, "sum_gradients_across_tp_domain", False)
                 ):
                     grad_attr = _get_main_grad_attr(param)

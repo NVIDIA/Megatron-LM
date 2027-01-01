@@ -513,6 +513,20 @@ class _TPGradSumModel(torch.nn.Module):
             setattr(self.summed, "sequence_parallel", True)
 
 
+class _QKNormGradModel(torch.nn.Module):
+    """Two parameters that the Q/K norm name rule matches; one opts out of the TP sum."""
+
+    def __init__(self):
+        super().__init__()
+        device = torch.cuda.current_device()
+        self.q_layernorm = torch.nn.Module()
+        self.q_layernorm.weight = torch.nn.Parameter(torch.zeros(4, device=device))
+        self.latent_q_layernorm = torch.nn.Module()
+        self.latent_q_layernorm.weight = torch.nn.Parameter(torch.zeros(4, device=device))
+        # MLA marks its query-latent norm like this without SP: its gradient is already complete.
+        setattr(self.latent_q_layernorm.weight, "sum_gradients_across_tp_domain", False)
+
+
 class TestSumGradientsAcrossTPDomain:
 
     def setup_method(self, method):
@@ -551,4 +565,39 @@ class TestSumGradientsAcrossTPDomain:
         # Untagged parameters must keep their local gradient.
         torch.testing.assert_close(
             model.untouched.grad, torch.full_like(model.untouched, local_value)
+        )
+
+    def test_qk_layernorm_opt_out_is_not_summed(self):
+        tp_size = 2
+        Utils.initialize_model_parallel(tensor_model_parallel_size=tp_size)
+        config = TransformerConfig(
+            num_layers=1,
+            hidden_size=8,
+            num_attention_heads=2,
+            tensor_model_parallel_size=tp_size,
+            qk_layernorm=True,
+        )
+        model = _QKNormGradModel()
+        model.ddp_config = DistributedDataParallelConfig()
+
+        tp_rank = parallel_state.get_tensor_model_parallel_rank()
+        local_value = float(tp_rank + 1)
+        model.q_layernorm.weight.grad = torch.full_like(model.q_layernorm.weight, local_value)
+        model.latent_q_layernorm.weight.grad = torch.full_like(
+            model.latent_q_layernorm.weight, local_value
+        )
+
+        _allreduce_non_tensor_model_parallel_grads(
+            [model], config, parallel_state.get_tensor_model_parallel_group()
+        )
+
+        # The name rule still sums an unmarked Q norm across TP.
+        expected_sum = float(sum(range(1, tp_size + 1)))
+        torch.testing.assert_close(
+            model.q_layernorm.weight.grad, torch.full_like(model.q_layernorm.weight, expected_sum)
+        )
+        # An explicit False keeps the gradient as it is.
+        torch.testing.assert_close(
+            model.latent_q_layernorm.weight.grad,
+            torch.full_like(model.latent_q_layernorm.weight, local_value),
         )
