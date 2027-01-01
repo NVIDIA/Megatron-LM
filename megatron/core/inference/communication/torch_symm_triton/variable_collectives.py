@@ -153,6 +153,14 @@ def _multimem_all_gather_v_kernel(
 
 
 @triton.jit
+def _pack_bf16(a, b):
+    """Round two FP32 registers from ld_128 to BF16 in their original lane order."""
+    lo = a.to(tl.float32, bitcast=True).to(tl.bfloat16).to(tl.uint16, bitcast=True)
+    hi = b.to(tl.float32, bitcast=True).to(tl.bfloat16).to(tl.uint16, bitcast=True)
+    return lo.to(tl.uint32) | (hi.to(tl.uint32) << 16)
+
+
+@triton.jit
 def _multimem_reduce_scatter_v_kernel(
     local_ptr,
     multicast_ptr,
@@ -166,6 +174,7 @@ def _multimem_reduce_scatter_v_kernel(
     NUMEL_PER_THREAD: tl.constexpr,
     RANK: tl.constexpr,
     WORLD_SIZE: tl.constexpr,
+    CAST_BF16: tl.constexpr = False,
     REDUCE_F32: tl.constexpr = False,
     USE_PDL: tl.constexpr = False,
 ):
@@ -191,9 +200,10 @@ def _multimem_reduce_scatter_v_kernel(
         input_byte_offset: byte offset of the input tensor within the symmetric memory buffer.
         HIDDEN_SIZE: number of elements per token row (constexpr).
         BLOCK_SIZE: threads per block (constexpr, capped at 1024).
-        NUMEL_PER_THREAD: elements per thread per load/store, i.e. 128 / element_bits (constexpr).
+        NUMEL_PER_THREAD: elements per 128-bit input load.
         RANK: this rank's index (constexpr).
         WORLD_SIZE: total number of ranks (constexpr).
+        CAST_BF16: narrow four FP32 sums to BF16 for a single 64-bit store.
     """
     if USE_PDL:
         gdc_wait()
@@ -246,10 +256,13 @@ def _multimem_reduce_scatter_v_kernel(
                 + input_byte_offset // 8
                 + global_offsets * 2
             )
-            local_ptrs = local_ptr.to(tl.pointer_type(tl.uint64)) + local_offsets * 2
-
+            local_base = local_ptr.to(tl.pointer_type(tl.uint64))
             x, y, z, w = ld_128(multicast_ptrs, mask=mask, multicast_op=True, reduce_f32=REDUCE_F32)
-            st_128(local_ptrs, x, y, z, w, mask=mask, multicast_op=False)
+            if CAST_BF16:
+                dst = local_base + local_offsets
+                st_64(dst, _pack_bf16(x, y), _pack_bf16(z, w), mask=mask, multicast_op=False)
+            else:
+                st_128(local_base + local_offsets * 2, x, y, z, w, mask=mask, multicast_op=False)
 
 
 def multimem_reduce_scatter_v(
@@ -269,8 +282,9 @@ def multimem_reduce_scatter_v(
     symmetric buffer using multimem.ld_reduce (which atomically sums all ranks'
     contributions), and writes the result to output_tensor.
 
-    Both tensors must be 2-D and 16-byte row-aligned (128-bit path only).
-    hidden_size is inferred from output_tensor.shape[1].
+    Input rows must be 16-byte aligned. Outputs normally have the same dtype.
+    FP32 inputs may also use 8-byte aligned BF16 output rows. In that case the
+    reduction still uses FP32 and only the final store rounds to BF16.
 
     Args:
         output_tensor: local output, shape [local_tokens, hidden_size].
@@ -306,17 +320,22 @@ def multimem_reduce_scatter_v(
         torch.bfloat16,
         torch.float32,
     ), f"Only bfloat16 and float32 are supported, got {output_tensor.dtype}"
+    cast_bf16 = input_tensor.dtype == torch.float32 and output_tensor.dtype == torch.bfloat16
     assert (
-        output_tensor.dtype == input_tensor.dtype
+        output_tensor.dtype == input_tensor.dtype or cast_bf16
     ), f"output and input dtype mismatch: {output_tensor.dtype} vs {input_tensor.dtype}"
+    if cast_bf16:
+        assert (
+            output_tensor.is_contiguous() and output_tensor.data_ptr() % 8 == 0
+        ), "BF16 output for FP32 reduction must be contiguous and 8-byte aligned"
 
     hidden_size = output_tensor.shape[1]
     assert (
         input_tensor.shape[1] == hidden_size
     ), f"input and output hidden_size mismatch: {input_tensor.shape[1]} vs {hidden_size}"
-    row_bytes = hidden_size * output_tensor.element_size()
+    row_bytes = hidden_size * input_tensor.element_size()
     assert row_bytes % 16 == 0, (
-        f"Row size ({hidden_size} elements × {output_tensor.element_size()} bytes) = "
+        f"Row size ({hidden_size} elements × {input_tensor.element_size()} bytes) = "
         f"{row_bytes} bytes is not 16-byte aligned; RSV requires 128-bit alignment."
     )
 
@@ -325,7 +344,7 @@ def multimem_reduce_scatter_v(
     WARP_SIZE = SYMM_MEM_KERNEL_CONFIG.warp_size
 
     local_tokens = output_tensor.shape[0]
-    numel_per_thread = 128 // (output_tensor.element_size() * 8)
+    numel_per_thread = 128 // (input_tensor.element_size() * 8)
     numel_per_token = (hidden_size + numel_per_thread - 1) // numel_per_thread
 
     block_size = min(triton.next_power_of_2(numel_per_token), MAX_BLOCK_SIZE)
@@ -333,7 +352,7 @@ def multimem_reduce_scatter_v(
     num_blocks = min(per_rank_max_tokens, MAX_NUM_BLOCKS)
     SYMM_MEM_KERNEL_CONFIG.check_num_blocks(num_blocks)
 
-    reduce_f32 = output_tensor.dtype == torch.float32
+    reduce_f32 = input_tensor.dtype == torch.float32
     _multimem_reduce_scatter_v_kernel[(num_blocks, 1, 1)](
         output_tensor,
         symm_mem_hdl.multicast_ptr,
@@ -347,6 +366,7 @@ def multimem_reduce_scatter_v(
         NUMEL_PER_THREAD=numel_per_thread,
         RANK=symm_mem_hdl.rank,
         WORLD_SIZE=symm_mem_hdl.world_size,
+        CAST_BF16=cast_bf16,
         REDUCE_F32=reduce_f32,
         num_warps=num_warps,
         **pdl_kwargs(),

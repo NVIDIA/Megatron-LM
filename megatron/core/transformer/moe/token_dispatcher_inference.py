@@ -668,18 +668,20 @@ class NVLSAllGatherVDispatcher(InferenceAllGatherDispatcherBase):
 
         if hidden_states is not rsv["tensor"]:
             rsv["tensor"].copy_(hidden_states)
-        output = torch.empty(
-            self._local_tokens,
-            hidden_states.shape[1],
-            dtype=rsv["tensor"].dtype,
-            device=hidden_states.device,
-        )
         # moe_ep_invariant_combine: the rank partials are subtrees of the EP-invariant
         # combine tree, so they are summed as its top levels, pairwise in rank order
         # (ordered kernel, whatever the configured collective).
         ep_invariant = self.__class__._ep_invariant_combine
         use_ordered = ep_invariant or (
             batch_invariant.enabled() and get_batch_invariant_collective() == "ordered"
+        )
+        # Multimem converts the FP32 sum at the store. The ordered kernel still
+        # writes FP32, so only that path needs a separate conversion below.
+        output = torch.empty(
+            self._local_tokens,
+            hidden_states.shape[1],
+            dtype=rsv["tensor"].dtype if use_ordered else torch.bfloat16,
+            device=hidden_states.device,
         )
         # Under batch-invariant mode the "multimem" option keeps the native
         # NVLS in-switch reduce: measured correctly-rounded (exact fp32 sum,
