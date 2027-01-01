@@ -43,6 +43,7 @@ from megatron.bridge.models.nemotron.nemotron_3_5_super_vl.super_vl_bridge impor
 )
 from megatron.bridge.models.nemotron.nemotron_omni.nemotron_omni_bridge import NemotronOmniBridge
 from megatron.bridge.models.qwen.qwen3.qwen3_bridge import Qwen3Bridge
+from megatron.bridge.models.qwen.qwen3_omni import Qwen3OmniBridge
 from megatron.bridge.models.qwen.qwen4_exp.qwen4_exp_bridge import (
     Qwen4ExpBridge,
     Qwen4ExpTextBridge,
