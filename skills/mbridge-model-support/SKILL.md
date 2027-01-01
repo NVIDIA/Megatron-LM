@@ -1,6 +1,6 @@
 ---
 name: mbridge-model-support
-description: Guide model support in Megatron-LM through phased workflows. Phase 1 covers Bridge model implementation, HF conversion, reference logits, and basic BSHD training. Phase 2 covers CP and THD correctness, full-model long-context SFT, and checkpoint resume. Phase 3 is planned and not yet defined.
+description: Implement and verify Megatron Bridge model support. Use for HF conversion, reference logits and basic BSHD training (Phase 1), or CP/THD correctness, real-data SFT and checkpoint resume (Phase 2). For optimized release recipes and a verification card, use mbridge-model-optimization (Phase 3).
 license: Apache-2.0
 metadata:
   author: Chen Cui <chcui@nvidia.com>
@@ -21,6 +21,7 @@ files the model needs, plus Python package initializers:
 | `modeling/` | Model layers and operators |
 | `text_only.py` | Optional language-backbone extraction |
 | `recipes/<device>/<model_name>.py` | Optional device-specific training recipe. An early, unoptimized recipe may stay outside the PR. |
+| `card.yaml` | Model verification card for an optimized release in Phase 3 |
 
 For an existing family with variants, apply this layout inside the variant
 directory. Choose a model name that distinguishes it from other Megatron
@@ -41,15 +42,15 @@ in Bridge. Even when a shared need is demonstrated, explain why it warrants a
 Core change and obtain the user's explicit approval for the proposed change
 before editing any file under `megatron/core`.
 
-Model support is organized into three phases. This skill currently provides
-**Phase 1 and Phase 2**. Phase 3 will be added later; its scope and acceptance
-criteria have not been defined.
+This skill covers Phases 1 and 2. For an end-to-end release, start with
+[mbridge-model-optimization](../mbridge-model-optimization/SKILL.md). It uses
+these guides for bring-up and verification, then qualifies both training recipes.
 
 | Phase | Scope | Guide / status |
 | --- | --- | --- |
 | 1 | Bridge and model implementation, HF import/export, reference logits, and basic training verification | [Phase 1 guide](references/phase-1-model-implementation.md) |
 | 2 | CP and THD correctness, real-data 128k SFT, and checkpoint resume | [Phase 2 guide](references/phase-2-training-verification.md) |
-| 3 | To be defined | Planned; guidance will be added later |
+| 3 | Optimize pretraining and long-context SFT, measure performance and prepare the model card | [Phase 3 guide](../mbridge-model-optimization/SKILL.md) |
 
 For initial model support, read the Phase 1 guide and follow its four steps.
 Architecture/parallelism feasibility, proxy validation, and numerical diagnosis
@@ -76,4 +77,5 @@ Report completion by phase. Successful basic training verification completes
 Phase 1; it does not establish completion of Phases 2 or 3, production readiness,
 full-model convergence, or performance qualification. Proceed to the Phase 2
 guide for customer-workload training verification; use 128k THD SFT by default
-when no customer workload is specified. Phase 3 remains undefined.
+when no customer workload is specified. Carry the measured results and open
+limitations into [Phase 3](../mbridge-model-optimization/SKILL.md) when requested.
