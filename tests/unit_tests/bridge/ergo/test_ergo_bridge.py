@@ -558,7 +558,12 @@ def test_export_reads_every_window_attn_skip_freq_form(toy_bridge, form):
 
 # kind -> whether the source is refused: a quantization_config, the routed experts' block
 # scales, or neither (the checkpoint always holds an unrelated FP32 tensor named like a scale).
-QUANTIZED_SOURCES = {"mxfp8_config": True, "expert_scales": True, "unrelated_scale": False}
+QUANTIZED_SOURCES = {
+    "mxfp4_missing_scales": True,
+    "mxfp8_config": True,
+    "expert_scales": True,
+    "unrelated_scale": False,
+}
 
 
 @pytest.mark.parametrize("kind", sorted(QUANTIZED_SOURCES))
@@ -567,7 +572,9 @@ def test_quantized_source_is_refused(kind, bridge_runtime, toy_checkpoint, tmp_p
 
     config = json.loads((Path(toy_checkpoint) / "config.json").read_text())
     tensors = et.read_checkpoint(toy_checkpoint)
-    if kind == "mxfp8_config":
+    if kind == "mxfp4_missing_scales":
+        config["quantization_config"] = {"quant_method": "mxfp4"}
+    elif kind == "mxfp8_config":
         config["quantization_config"] = {"quant_method": "mxfp8"}
     elif kind == "expert_scales":
         for key in [
@@ -597,3 +604,54 @@ def test_export_against_a_quantized_reference_drops_its_quantization_config(
     model_config = toy_bridge.get_model_config()
     exported = _export_config(bridge_runtime, model_config, reference, monkeypatch, tmp_path)
     assert exported.keys() == reference.keys() - {"quantization_config"}
+
+
+@pytest.mark.parametrize("blocked", [False, True])
+def test_mxfp4_expert_import(bridge_runtime, blocked):
+    """Select the global expert and decode low nibble first, with one exponent per 32 values."""
+    config = et.hf_config_from_dict(
+        et.toy_config_dict(
+            hidden_size=64,
+            head_dim=16,
+            moe_intermediate_size=32,
+            quantization_config={"quant_method": "mxfp4"},
+        )
+    )
+    bridge = bridge_runtime.from_hf_config(config)._model_bridge
+    registry = bridge.mapping_registry()
+    key = "layers.1.feed_forward.up_proj"
+    codes = torch.zeros(8, 32, 2, 16, dtype=torch.uint8)
+    codes[5].fill_(0xC2)  # +1, -2
+    scales = torch.full((8, 32, 2), 127, dtype=torch.uint8)
+    scales[5, :, 1] = 128
+    source = {key: codes if blocked else codes.flatten(-2), key + "_scale": scales}
+    assert bridge.get_hf_import_param_names(key, source.keys()) == (key, key + "_scale")
+    weights = bridge._load_hf_weights(key, source)
+    mapping = registry.megatron_to_hf_lookup("decoder.layers.3.mlp.experts.linear_fc1.weight5")
+    module = SimpleNamespace(config=SimpleNamespace(num_moe_experts=8))
+    result = mapping.hf_to_megatron(weights, module)
+    expected = torch.tensor([1, -2] * 16 + [2, -4] * 16, dtype=torch.bfloat16)
+    torch.testing.assert_close(result, expected.expand(32, 64), atol=0, rtol=0)
+    with pytest.raises(ValueError, match="Invalid MXFP4"):
+        mapping.hf_to_megatron({**weights, "scale": scales[:, :, :1]}, module)
+
+
+@pytest.mark.parametrize(
+    "parameter,shape",
+    [
+        ("linear_fc1.weight5", (16, 32)),
+        ("local_experts.5.linear_fc2.weight", (32, 16)),
+        ("linear_fc2_norm.weight5", (32,)),
+    ],
+)
+def test_expert_layout_round_trip(toy_bridge, parameter, shape):
+    """Matrices transpose once in each direction, while norm vectors stay in place."""
+    registry = toy_bridge._model_bridge.mapping_registry()
+    mapping = registry.megatron_to_hf_lookup(f"decoder.layers.3.mlp.experts.{parameter}")
+    bank = torch.arange(8 * torch.Size(shape).numel()).reshape(8, *shape).bfloat16()
+    module = SimpleNamespace(config=SimpleNamespace(num_moe_experts=8))
+    local = mapping.hf_to_megatron(bank, module)
+    expected = bank[5].T if len(shape) == 2 else bank[5]
+    torch.testing.assert_close(local, expected)
+    exported = mapping.megatron_to_hf(local, module)
+    torch.testing.assert_close(exported[mapping.hf_param], bank[5])

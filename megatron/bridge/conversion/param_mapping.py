@@ -1386,10 +1386,10 @@ class ColumnParallelMapping(MegatronParamMapping[torch.Tensor]):
                 hf_weights = hf_weights.to(target_param.dtype)
 
             actual_dim0_size = hf_weights.shape[0]
-            # DTensor.shape is already the global shape across TP ranks, while
-            # a regular Megatron parameter stores only its local TP shard.
+            # Only MFSDP v1 folds TP into the DTensor shape. A v2 DTensor
+            # describes the TP-local tensor before data-parallel sharding.
             expect_dim0_size = _get_mapping_shape(target_param)[0]
-            if not isinstance(target_param, DTensor):
+            if _megatron_fsdp_version(target_param) != 1:
                 expect_dim0_size *= self.tp_size
             if actual_dim0_size != expect_dim0_size:
                 # Only vocabulary tensors may be zero-padded, including under a wrapper
@@ -1419,7 +1419,7 @@ class ColumnParallelMapping(MegatronParamMapping[torch.Tensor]):
         else:
             splits = None
 
-        if isinstance(target_param, DTensor):
+        if _megatron_fsdp_version(target_param) == 1:
             output_shape = target_param.orig_param.shape
         else:
             output_shape = _get_mapping_shape(target_param)
@@ -1614,7 +1614,7 @@ class RowParallelMapping(MegatronParamMapping[torch.Tensor]):
         else:
             splits = None
 
-        if isinstance(target_param, DTensor):
+        if _megatron_fsdp_version(target_param) == 1:
             output_shape = target_param.orig_param.shape
         else:
             output_shape = _get_mapping_shape(target_param)
@@ -3283,7 +3283,7 @@ class GatedMLPMapping(MegatronParamMapping[Dict[str, torch.Tensor]]):
         else:
             splits = None
 
-        if isinstance(target_param, DTensor):
+        if _megatron_fsdp_version(target_param) == 1:
             output_shape = target_param.orig_param.shape
         else:
             output_shape = _get_mapping_shape(target_param)
@@ -3742,7 +3742,7 @@ class FusedGatedExpertMapping(AutoMapping):
                 f"Expected even fused dim for {self.megatron_param}, got {target_shape}."
             )
 
-        if isinstance(target_param, DTensor):
+        if _megatron_fsdp_version(target_param) == 1:
             gate_full_shape = (target_shape[0] // 2, target_shape[1])
         else:
             # target_shape is the TP-sharded Megatron shape; compute the full

@@ -22,6 +22,7 @@ from megatron.core.transformer.transformer_config import TransformerConfig
 from tests.unit_tests.determinism.kernels.harness import (
     CONTENTION_TOKENS,
     assert_module_replays_bit_exact,
+    assert_replays_bit_exact,
     deterministic_algorithms,
     seeded,
 )
@@ -157,3 +158,33 @@ def test_ergo_residual_gate_replays(impl):
     )
     assert outputs["out"].dtype == torch.float32
     assert set(grads) == {"chunk0.gate.gate", "chunk0.gate.post_norm.weight", "in[0]", "in[1]"}
+
+
+def test_fused_expert_rmsnorm_replays():
+    """Check the NCCL EP kernel and all three gradients, including an empty expert."""
+    from megatron.bridge.models.ergo.modeling.ops.expert_rmsnorm import fused_expert_rmsnorm
+
+    seeded()
+    counts = torch.tensor([128, 0, 256], device="cuda", dtype=torch.int32)
+    x = torch.randn(384, 1024, device="cuda", dtype=torch.bfloat16, requires_grad=True)
+    gains = torch.randn(3, 1024, device="cuda", requires_grad=True)
+    probs = torch.rand(384, device="cuda", requires_grad=True)
+    dy = torch.randn_like(x)
+    outputs, grads = assert_replays_bit_exact(
+        fused_expert_rmsnorm,
+        dict(x=x, gains=gains, probs=probs, counts=counts, eps=1e-5, alignment=128),
+        grad_outputs={"out": dy},
+        contention=True,
+    )
+    normalized = torch.nn.functional.rms_norm(x.float(), (1024,), eps=1e-5)
+    scaled = normalized * gains.repeat_interleave(counts, dim=0)
+    expected = (scaled.bfloat16().float() * probs[:, None]).bfloat16()
+    expected_grads = torch.autograd.grad(expected, (x, gains, probs), dy)
+    assert not grads["in.gains"][1].count_nonzero()
+    for actual, ref in zip(
+        (outputs["out"], grads["in.x"], grads["in.gains"], grads["in.probs"]),
+        (expected, *expected_grads),
+        strict=True,
+    ):
+        # Parallel reductions may round differently before the BF16 casts.
+        assert (actual.float() - ref.float()).norm() < 0.01 * ref.float().norm()

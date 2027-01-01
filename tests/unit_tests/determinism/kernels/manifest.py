@@ -1741,6 +1741,13 @@ KERNELS: Tuple[KernelEntry, ...] = (
     ),
     # ---------------------------------------------------------------- Ergo bridge blocks
     KernelEntry(
+        name="ergo_expert_rmsnorm",
+        sources=("megatron/bridge/models/ergo/modeling/ops/expert_rmsnorm.py",),
+        tests=(K + "test_ergo_blocks.py",),
+        kind="triton",
+        notes="NCCL EP fused expert RMSNorm, BF16 combine and fixed-order gain gradient.",
+    ),
+    KernelEntry(
         name="ergo_blocks",
         sources=("megatron/bridge/models/ergo/modeling/blocks.py",),
         tests=(K + "test_ergo_blocks.py",),

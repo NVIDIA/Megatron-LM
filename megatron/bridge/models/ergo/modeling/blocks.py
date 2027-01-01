@@ -28,6 +28,7 @@ from torch.utils.checkpoint import checkpoint
 from megatron.core.dist_checkpointing.utils import replace_prefix_for_sharding
 from megatron.core.models.backends import get_backend
 from megatron.core.models.hybrid.hybrid_block import HybridStack, HybridStackSubmodules
+from megatron.core.ops._backends import require
 from megatron.core.process_groups_config import ProcessGroupCollection
 from megatron.core.ssm.mlp_layer import MLPLayer
 from megatron.core.transformer.attention import SelfAttention, SelfAttentionSubmodules
@@ -39,6 +40,7 @@ from megatron.core.transformer.mlp import MLP, MLPSubmodules
 from megatron.core.transformer.module import mark_keep_in_fp32
 from megatron.core.transformer.moe.experts import GroupedMLPSubmodules, SequentialMLP, TEGroupedMLP
 from megatron.core.transformer.moe.moe_layer import MoELayer, MoESubmodules
+from megatron.core.transformer.moe.moe_utils import get_align_size_for_quantization
 from megatron.core.transformer.moe.router import TopKRouter
 from megatron.core.transformer.moe.shared_experts import SharedExpertMLP
 from megatron.core.transformer.spec_utils import ModuleSpec
@@ -50,6 +52,7 @@ from megatron.core.transformer.transformer_layer import (
 )
 from megatron.core.transformer.utils import (
     ensure_metadata_has_dp_cp_group,
+    is_layer_window_attention,
     make_sharded_tensors_for_checkpoint,
 )
 from megatron.core.utils import get_pg_rank, get_pg_size
@@ -142,6 +145,12 @@ class ErgoSelfAttention(SelfAttention):
     def __init__(self, config: TransformerConfig, *args: Any, **kwargs: Any) -> None:
         super().__init__(config, *args, **kwargs)
         self.core_attention.register_forward_pre_hook(_round_qk_to_value_dtype)
+        scale = getattr(config, "ergo_global_attention_scale", None)
+        self.qk_scale = None
+        if scale is not None and not is_layer_window_attention(
+            config.window_size, config.window_attn_skip_freq, self.layer_number
+        ):
+            self.qk_scale = scale**0.5
 
     def forward_pre_attn_and_core_attn(self, *args: Any, **kwargs: Any) -> Tensor:
         """Refuse dynamic batching, whose attention path bypasses the core-attention pre-hook."""
@@ -171,8 +180,17 @@ class ErgoSelfAttention(SelfAttention):
         )
         # NoPE layer (the test Attention.forward uses to skip RoPE): no FP32 upcast.
         if self.config.no_rope_freq and self.config.no_rope_freq[self.layer_number - 1]:
+            if self.qk_scale is not None:
+                scale = query.new_tensor(self.qk_scale)
+                query, key = query * scale, key * scale
             return query, key, value
         return query.float(), key.float(), value
+
+
+def _parameter_device(config: TransformerConfig):
+    if getattr(config, "init_model_with_meta_device", False):
+        return "meta"
+    return "cpu" if config.use_cpu_initialization else torch.cuda.current_device()
 
 
 class ErgoResidualGate(nn.Module):
@@ -184,12 +202,12 @@ class ErgoResidualGate(nn.Module):
 
     def __init__(self, config: TransformerConfig, *, norm_cls: Callable[..., nn.Module]) -> None:
         super().__init__()
-        device = "cpu" if config.use_cpu_initialization else torch.cuda.current_device()
+        device = _parameter_device(config)
         self.gate = nn.Parameter(
-            torch.zeros(config.hidden_size, dtype=torch.float32, device=device)
+            torch.empty(config.hidden_size, dtype=torch.float32, device=device)
         )
-        self.gate.sequence_parallel = config.sequence_parallel
-        mark_keep_in_fp32(self.gate)
+        self.sequence_parallel = config.sequence_parallel
+        self.reset_parameters()
         self.post_norm = ergo_norm(
             config,
             config.hidden_size,
@@ -197,6 +215,12 @@ class ErgoResidualGate(nn.Module):
             norm_cls=norm_cls,
             output_dtype=torch.float32,
         )
+
+    def reset_parameters(self) -> None:
+        """Initialize the gate after MFSDP materializes the meta parameter."""
+        nn.init.zeros_(self.gate)
+        self.gate.sequence_parallel = self.sequence_parallel
+        mark_keep_in_fp32(self.gate)
 
     def forward(
         self, training: bool, fused: bool
@@ -282,16 +306,23 @@ class ErgoExpertNorm(nn.Module):
         pg_collection: ProcessGroupCollection | None = None,
     ) -> None:
         super().__init__()
+        self.config = config
         self.num_local_experts = num_local_experts
         self.eps = eps
         self.pg_collection = pg_collection
-        device = "cpu" if config.use_cpu_initialization else torch.cuda.current_device()
+        device = _parameter_device(config)
         for expert in range(num_local_experts):
-            weight = nn.Parameter(torch.ones(hidden_size, dtype=torch.float32, device=device))
+            weight = nn.Parameter(torch.empty(hidden_size, dtype=torch.float32, device=device))
+            self.register_parameter(f"weight{expert}", weight)
+        self.reset_parameters()
+
+    def reset_parameters(self) -> None:
+        """Materializing meta parameters replaces the gains and their parallelism flags."""
+        for weight in self.parameters(recurse=False):
+            nn.init.ones_(weight)
             weight.allreduce = False
             weight.sequence_parallel = False
             mark_keep_in_fp32(weight)
-            self.register_parameter(f"weight{expert}", weight)
 
     def forward(self, hidden_states: Tensor, tokens_per_expert: Tensor | list[int]) -> Tensor:
         """Normalize each row with its local expert's scale; rows are grouped by expert."""
@@ -382,6 +413,18 @@ class ErgoExperts:
             pg_collection=pg_collection,
         )
 
+        self._fused_output = None
+        if (
+            config.moe_token_dispatcher_type == "flex"
+            and config.moe_flex_dispatcher_backend == "ncclep"
+        ):
+            self._alignment = get_align_size_for_quantization(config)
+            self._fused_output = require(
+                "megatron.bridge.models.ergo.modeling.ops.expert_rmsnorm",
+                "fused_expert_rmsnorm",
+                needed_by="Ergo NCCL EP",
+            ).fused_expert_rmsnorm
+
     def forward(
         self,
         permuted_local_hidden_states: Tensor,
@@ -399,6 +442,23 @@ class ErgoExperts:
         )
         if bias is not None:
             raise ValueError("Ergo experts are bias-free.")
+        if self._fused_output is not None:
+            # NCCL EP combines BF16 rows. Keep the per-expert counts on device.
+            norm = self.linear_fc2_norm
+            gains = torch.stack(
+                [getattr(norm, f"weight{e}") for e in range(norm.num_local_experts)]
+            )
+            return (
+                self._fused_output(
+                    output,
+                    gains.float(),
+                    permuted_probs,
+                    tokens_per_expert,
+                    norm.eps,
+                    self._alignment,
+                ),
+                None,
+            )
         output = self.linear_fc2_norm(output, tokens_per_expert)
         # FP32 weighted routes, as in transformers; ErgoMoELayer rounds their sum once.
         return output * permuted_probs.unsqueeze(-1).float(), None
@@ -436,7 +496,7 @@ class ErgoGroupedExperts(ErgoExperts, TEGroupedMLP):
 class ErgoMoELayer(MoELayer):
     """``MoELayer`` that rounds the FP32 routed sum once, then adds the shared expert.
 
-    As in transformers' ``ErgoMoE``; the combine collectives carry FP32 routes.
+    The reference path combines in FP32. NCCL EP combines BF16 weighted rows.
     """
 
     def postprocess(self, output: Tensor, shared_expert_output: Tensor | None) -> Tensor:
@@ -516,10 +576,13 @@ class ErgoRouter(TopKRouter):
         bias = self.expert_bias
         result = super()._apply(fn, recurse=recurse)
         if bias is not None:
-            # Module._apply replaces buffers; restore the original values on the new device.
-            self.expert_bias = mark_keep_in_fp32(
-                bias.to(device=self.expert_bias.device, dtype=torch.float32)
+            # A meta buffer has no values to copy. Restore the initial zero bias on materialization.
+            restored = (
+                torch.zeros_like(self.expert_bias, dtype=torch.float32)
+                if bias.is_meta
+                else bias.to(device=self.expert_bias.device, dtype=torch.float32)
             )
+            self.expert_bias = mark_keep_in_fp32(restored)
         return result
 
     def routing(self, logits: Tensor, *args: Any, **kwargs: Any) -> tuple[Tensor, Tensor]:
@@ -532,6 +595,7 @@ class ErgoRouter(TopKRouter):
         # FIXME: Drop once Megatron-Core sorts top-k independently of grad mode.
         if (
             not torch.is_grad_enabled()
+            and not self.config.moe_router_fusion
             and self.topk > 1
             and routing_map.dtype == torch.bool
             and not is_batch_invariant_mode_enabled()

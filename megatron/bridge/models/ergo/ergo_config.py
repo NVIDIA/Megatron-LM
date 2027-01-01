@@ -27,6 +27,7 @@ from megatron.bridge.models.common.hybrid.hybrid_builder import DEFAULT_MAMBA_CH
 from megatron.bridge.models.common.hybrid.model_config import BridgeHybridModelConfig
 from megatron.bridge.models.common.transformer_config import TransformerConfig
 from megatron.bridge.models.ergo.modeling.blocks import get_ergo_hybrid_stack_spec
+from megatron.bridge.utils.activation_map import str_to_callable
 from megatron.core.activations import squared_relu
 from megatron.core.models.hybrid.hybrid_layer_allocation import Symbols
 from megatron.core.transformer import ModuleSpec
@@ -36,10 +37,10 @@ _ERGO_PATTERN = re.compile(r"(?:\*[-E])+")
 
 @dataclass
 class ErgoTransformerConfig(TransformerConfig):
-    """``TransformerConfig`` for Ergo; it adds no fields, so serialized configs restore to Ergo.
+    """Ergo attention and routing defaults, serialized with the Hybrid model."""
 
-    The load-balancing defaults are transformers' Ergo, so balanced training is set explicitly.
-    """
+    ergo_global_attention_scale: float | None = None
+    """Multiplier on full-attention logits in context-extended Ergo checkpoints."""
 
     moe_router_load_balancing_type: str | list[str] = "none"
     """No auxiliary loss by default, as in transformers' Ergo."""
@@ -148,6 +149,9 @@ class ErgoModelConfig(BridgeHybridModelConfig):
         fields, so those are checked again.
         """
         transformer = self.transformer
+        # A restored run config can still carry the activation name when Ergo validates it.
+        if isinstance(transformer.activation_func, str):
+            transformer.activation_func = str_to_callable(transformer.activation_func)
         # A YAML round trip turns the window tuple into a list; Megatron-Core expects a tuple.
         if isinstance(transformer.window_size, list):
             transformer.window_size = tuple(transformer.window_size)
@@ -201,15 +205,27 @@ class ErgoModelConfig(BridgeHybridModelConfig):
                 "Ergo MLPs use ungated squared ReLU: activation_func=squared_relu and "
                 "gated_linear_unit=False."
             )
-        if config.init_model_with_meta_device:
+        ncclep = (
+            config.moe_token_dispatcher_type == "flex"
+            and config.moe_flex_dispatcher_backend == "ncclep"
+        )
+        if ncclep and (
+            config.transformer_impl != "transformer_engine"
+            or not config.moe_grouped_gemm
+            or not config.moe_use_grouped_tensor
+            or config.moe_expert_rank_capacity_factor is not None
+            or config.moe_ncclep_zero_copy
+            or config.params_dtype != torch.bfloat16
+        ):
             raise ValueError(
-                "Ergo does not support init_model_with_meta_device: ErgoRouter copies its FP32 "
-                "expert bias across module moves, which fails for meta tensors."
+                "Ergo NCCL EP requires eager dispatch and BF16 TE GroupedTensor experts."
             )
+        # TE's fused router uses the same top-k operation in both grad modes.
         if (
             config.recompute_granularity == "full"
             and config.recompute_method == "uniform"
             and (config.recompute_num_layers or 0) >= 2
+            and not config.moe_router_fusion
             and not config.moe_enable_routing_replay
         ):
             raise ValueError(
@@ -225,12 +241,11 @@ class ErgoModelConfig(BridgeHybridModelConfig):
         if (
             config.use_kitchen
             or config.use_kitchen_attention
-            or config.use_transformer_engine_op_fuser
+            or (config.use_transformer_engine_op_fuser and not ncclep)
         ):
             raise ValueError(
-                "Ergo builds its layers from the plain Transformer Engine / local backend; "
-                "use_kitchen, use_kitchen_attention and use_transformer_engine_op_fuser are not "
-                "supported."
+                "Ergo does not support use_kitchen, use_kitchen_attention or "
+                "use_transformer_engine_op_fuser without NCCL EP."
             )
         if (
             config.cuda_graph_impl != "none"
@@ -257,12 +272,15 @@ class ErgoModelConfig(BridgeHybridModelConfig):
         if config.context_parallel_size != 1:
             cp_comm_type = config.cp_comm_type if config.cp_comm_type is not None else "all_gather"
             comm_types = cp_comm_type if isinstance(cp_comm_type, list) else [cp_comm_type]
-            if any(comm != "all_gather" for comm in comm_types):
+            if any(comm not in ("all_gather", "a2a") for comm in comm_types):
                 raise ValueError(
-                    "Ergo context parallelism requires cp_comm_type='all_gather', got "
-                    f"{config.cp_comm_type!r}: TE's p2p ring refuses sliding-window layers and a2a "
-                    "refuses a single KV head per rank."
+                    "Ergo context parallelism requires cp_comm_type='all_gather' or 'a2a', got "
+                    f"{config.cp_comm_type!r}."
                 )
+            if "a2a" in comm_types:
+                kv_heads = config.num_query_groups or config.num_attention_heads
+                if kv_heads % (config.context_parallel_size * config.tensor_model_parallel_size):
+                    raise ValueError("Ergo a2a CP requires KV heads divisible by TP times CP.")
             # Resolve "auto" and the alias fields as Megatron-Core's post-init will, on a copy.
             resolved = copy.copy(config)
             resolved._validate_cp_layouts()
@@ -284,6 +302,11 @@ class ErgoModelConfig(BridgeHybridModelConfig):
                 "Ergo sliding windows look back only; set window_size[1]=0, got "
                 f"{config.window_size}."
             )
+        if (
+            config.ergo_global_attention_scale is not None
+            and config.ergo_global_attention_scale < 0
+        ):
+            raise ValueError("Ergo global_attention_scale must be nonnegative.")
         if config.attention_output_gate:
             raise ValueError("Ergo attention has no output gate; set attention_output_gate=False.")
         if config.attention_dropout:
@@ -355,18 +378,20 @@ class ErgoModelConfig(BridgeHybridModelConfig):
                 "Ergo routers take no input jitter; leave moe_input_jitter_eps unset, got "
                 f"{config.moe_input_jitter_eps}."
             )
-        if config.moe_router_force_load_balancing or config.moe_router_force_biased is not None:
+        if (
+            config.moe_router_force_load_balancing and not ncclep
+        ) or config.moe_router_force_biased is not None:
             raise ValueError(
                 "Ergo routes on the router logits; set moe_router_force_load_balancing=False and "
                 "leave moe_router_force_biased unset."
             )
-        if config.moe_router_fusion or config.moe_router_fused_aux_scores:
+        if (config.moe_router_fusion and not ncclep) or config.moe_router_fused_aux_scores:
             raise ValueError(
                 "ErgoRouter recomputes the routing weights in the unfused form so that the first "
                 "forward under activation recompute equals the eager forward; set "
                 "moe_router_fusion=False and moe_router_fused_aux_scores=False."
             )
-        if config.moe_token_dispatcher_type not in ("alltoall", "allgather"):
+        if not ncclep and config.moe_token_dispatcher_type not in ("alltoall", "allgather"):
             raise ValueError(
                 "Ergo's FP32 routed combine is tested with moe_token_dispatcher_type 'alltoall' "
                 f"or 'allgather', got {config.moe_token_dispatcher_type!r}."

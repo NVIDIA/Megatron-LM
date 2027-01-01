@@ -156,11 +156,16 @@ def get_total_num_experts(num_experts: int | None = None) -> int:
     return num_experts if num_experts else 0
 
 
+# Grouped projection and output norm weights share one EP-local expert index.
+_GROUPED_EXPERT_WEIGHT = re.compile(r'(?:^|\.)mlp\.experts\.linear_fc(?:1|2|2_norm)\.weight(\d+)')
+
+
 def get_expert_index_from_key(key):
     """Extract expert index from various expert key formats.
 
     Supported formats:
     - GroupedMLP: 'mlp.experts.linear_fc1.weight0', 'mlp.experts.linear_fc2.weight0'
+    - Grouped expert output norm: 'mlp.experts.linear_fc2_norm.weight0'
     - SequentialMLP: 'mlp.experts.local_experts.0.linear_fc1.weight',
         'mlp.experts.local_experts.0.linear_fc2.weight'
 
@@ -168,9 +173,8 @@ def get_expert_index_from_key(key):
         int: Expert index if found, None otherwise.
     """
     # GroupedMLP: index is at the end after 'weight'
-    if 'mlp.experts.linear_fc1.weight' in key or 'mlp.experts.linear_fc2.weight' in key:
-        m = re.search(r'^.*\.mlp\.experts\.linear_fc\d\.weight(\d+)', key)
-        assert m, f"Failed to parse expert index from key: {key}"
+    m = _GROUPED_EXPERT_WEIGHT.search(key)
+    if m:
         return int(m.group(1))
     # SequentialMLP: index is between 'local_experts.' and next '.'
     elif 'mlp.experts.local_experts' in key:
@@ -216,7 +220,7 @@ def handle_experts_in_state_dict(
         """Replace expert index in key with new index corresponding to the current rank"""
         new_expert_index = expert_index + local_expert_start
         # GroupedMLP: 'mlp.experts.linear_fc1.weight0', 'mlp.experts.linear_fc2.weight0'
-        if 'mlp.experts.linear_fc1.weight' in key or 'mlp.experts.linear_fc2.weight' in key:
+        if _GROUPED_EXPERT_WEIGHT.search(key):
             # Handle SwiGLU weight{idx}_w and weight{idx}_v format
             if key.endswith('_w') or key.endswith('_v'):
                 suffix = key[-2:]  # '_w' or '_v'
@@ -271,7 +275,7 @@ def expert_param_local_key(
     if expert_index is not None:
         new_expert_index = expert_index - local_expert_offset
         # GroupedMLP: 'mlp.experts.linear_fc1.weight0', 'mlp.experts.linear_fc2.weight0'
-        if 'mlp.experts.linear_fc1.weight' in key or 'mlp.experts.linear_fc2.weight' in key:
+        if _GROUPED_EXPERT_WEIGHT.search(key):
             new_key = key.replace(f'weight{expert_index}', f'weight{new_expert_index}')
         # SequentialMLP: index is between 'local_experts.' and next '.'
         elif 'mlp.experts.local_experts' in key:

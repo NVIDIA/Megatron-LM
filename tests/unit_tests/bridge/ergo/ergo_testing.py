@@ -158,7 +158,7 @@ def write_toy_checkpoint(path, config: dict | None = None, seed: int = 1234, fil
             ErgoForCausalLM.from_pretrained(fp32, dtype=torch.bfloat16).save_pretrained(bf16)
         raw = read_checkpoint(bf16)
     # transformers' FP32 list holds the router kernel. ErgoBridge imports it into the BF16 router
-    # weight and warns when that rounds it (``_warn_if_router_kernel_is_rounded``); the toy stores
+    # weight and warns when that rounds it (``ErgoRouterMapping``); the toy stores
     # it in BF16, so the import is exact.
     tensors = {
         key: (tensor.bfloat16() if key.endswith(".gate_kernel") else tensor).contiguous()

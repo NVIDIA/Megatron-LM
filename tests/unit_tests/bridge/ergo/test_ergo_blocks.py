@@ -656,3 +656,33 @@ def test_rotation_matches_hf_near_1m_positions(bridge_runtime, default_hf_config
     actual = _apply_rotary_pos_emb_bshd(q.float(), embedding, rotary_interleaved=True).to(dtype)
     violation = et.rope_bar_violation(actual, et.hf_rope(q, theta, POSITIONS), reference=q)
     assert violation is None, violation
+
+
+def test_meta_expert_norm_and_gate_materialize_with_initial_values():
+    """MFSDP resets each module independently, including the nonstandard gain names."""
+    from types import SimpleNamespace
+
+    from megatron.bridge.models.ergo.modeling.blocks import ErgoExpertNorm, ErgoResidualGate
+    from megatron.core.distributed.fsdp.mcore_adapter_v2 import _materialize_meta_module
+
+    config = SimpleNamespace(
+        init_model_with_meta_device=True,
+        hidden_size=64,
+        sequence_parallel=False,
+        layernorm_epsilon=1e-5,
+    )
+
+    def norm_cls(config, hidden_size, eps):
+        return torch.nn.RMSNorm(hidden_size, eps=eps)
+
+    with torch.device("meta"):
+        gate = ErgoResidualGate(config, norm_cls=norm_cls)
+        norm = ErgoExpertNorm(2, 64, 1e-5, config)
+    for module in (gate, norm):
+        assert all(p.is_meta for p in module.parameters(recurse=False))
+        _materialize_meta_module(module, torch.device("cpu"))
+    assert torch.equal(gate.gate, torch.zeros(64))
+    assert gate.gate.keep_in_fp32 and not gate.gate.sequence_parallel
+    for gain in norm.parameters():
+        assert torch.equal(gain, torch.ones(64))
+        assert gain.keep_in_fp32 and not gain.allreduce and not gain.sequence_parallel

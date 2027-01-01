@@ -42,13 +42,14 @@ from megatron.bridge.conversion.model_bridge import (
 from megatron.bridge.conversion.param_mapping import (
     AutoMapping,
     ConcatenatedQKVMapping,
-    FusedExpertMapping,
     ReplicatedMapping,
 )
+from megatron.bridge.conversion.quantization_utils import dequantize_mxfp4
 from megatron.bridge.conversion.utils import mcore_to_hf_window_size
 from megatron.bridge.hf_pretrained.causal_lm import PreTrainedCausalLM
 from megatron.bridge.hf_pretrained.state import SafeTensorsStateSource
 from megatron.bridge.models.ergo.ergo_config import ErgoModelConfig
+from megatron.bridge.utils.common import extract_expert_number_from_param
 from megatron.core.activations import squared_relu
 from megatron.core.models.hybrid.hybrid_layer_allocation import Symbols
 from megatron.core.models.hybrid.hybrid_model import HybridModel
@@ -64,6 +65,7 @@ LAYER_TYPES = ("sliding_attention", "full_attention")
 MLP_LAYER_TYPES = ("dense", "sparse")
 
 # Block scales stored next to the routed-expert stacks of the MXFP4 / MXFP8 releases.
+_EXPERT_PROJECTIONS = (".feed_forward.up_proj", ".feed_forward.down_proj")
 _QUANTIZED_TENSOR = re.compile(r"\.feed_forward\.(?:up|down)_proj_scale(?:_inv|_2)?$")
 
 
@@ -187,14 +189,31 @@ def _raw_source_config(hf_config: PretrainedConfig) -> dict[str, Any] | None:
     return json.loads(config_file.read_text())
 
 
-def _refuse_quantized_tensors(names: Iterable[str], source: str | os.PathLike) -> None:
-    scales = sorted(name for name in names if _QUANTIZED_TENSOR.search(name))
-    if scales:
+def _uses_mxfp4(config: PretrainedConfig) -> bool:
+    quant = getattr(config, "quantization_config", None)
+    if not quant:
+        return False
+    if hasattr(quant, "to_dict"):
+        quant = quant.to_dict()
+    if quant.get("quant_method") != "mxfp4":
+        raise ValueError(f"Unsupported Ergo quantization_config={quant!r}. Expected MXFP4 or BF16.")
+    return True
+
+
+def _check_expert_scales(names: Iterable[str], config: PretrainedConfig) -> None:
+    """Only the MXFP4 release stores a scale alongside each routed expert bank."""
+    packed = _uses_mxfp4(config)
+    keys = set(names)
+    scales = {name for name in keys if _QUANTIZED_TENSOR.search(name)}
+    expected = (
+        {f"{name}_scale" for name in keys if name.endswith(_EXPERT_PROJECTIONS)}
+        if packed
+        else set()
+    )
+    if scales != expected:
         raise ValueError(
-            f"{source} holds quantized expert tensors ({len(scales)} *_scale tensors, e.g. "
-            f"{scales[:3]}), as the MXFP4 / MXFP8 Ergo releases do. The Ergo bridge supports only "
-            "the BF16 release (Amazon-FMR/Ergo-bf16) and does not dequantize; loading these would "
-            "read quantized codes as weights."
+            "Ergo expert scales disagree with quantization_config. "
+            f"Missing {sorted(expected - scales)[:3]}, unexpected {sorted(scales - expected)[:3]}."
         )
 
 
@@ -299,18 +318,11 @@ def _no_rope_positions(no_rope_freq: int | list[int] | None, num_layers: int) ->
 
 def _check_supported(hf_config: PretrainedConfig) -> None:
     """Refuse the Ergo settings that the bridge cannot represent exactly."""
-    quantization = getattr(hf_config, "quantization_config", None)
-    if quantization:
-        raise ValueError(
-            f"Ergo source is quantized (quantization_config={quantization!r}); the bridge "
-            "supports only the BF16 release (Amazon-FMR/Ergo-bf16) and does not dequantize."
-        )
+    if getattr(hf_config, "source_tp_size", 1) != 1:
+        raise ValueError("Ergo requires source_tp_size=1.")
     scale = getattr(hf_config, "global_attention_scale", None)
-    if scale is not None:
-        raise ValueError(
-            f"Ergo global_attention_scale={scale!r} is not supported: Megatron does not scale "
-            "the global layers' Q/K."
-        )
+    if scale is not None and scale < 0:
+        raise ValueError("Ergo global_attention_scale must be nonnegative.")
     latent = getattr(hf_config, "moe_latent_size", 0) or 0
     if latent != 0:
         raise ValueError(f"Ergo latent MoE (moe_latent_size={latent}) is not supported.")
@@ -347,53 +359,81 @@ def _check_supported(hf_config: PretrainedConfig) -> None:
 
 
 def _check_source_tensors(hf_config: PretrainedConfig) -> None:
-    """Refuse a local source directory with quantized expert tensors before any model is built."""
+    """Check the source format before building the model."""
     path = getattr(hf_config, "name_or_path", None) or getattr(hf_config, "_name_or_path", None)
-    _refuse_quantized_tensors(_source_tensor_names(path), path)
+    _check_expert_scales(_source_tensor_names(path), hf_config)
 
 
-class ErgoExpertRowMapping(FusedExpertMapping):
-    """One expert's row of a stacked ``[E, hidden]`` tensor (the routed experts' output norms).
-
-    ``FusedExpertMapping`` selects experts only from tensors of three or more dimensions.
-    """
+class ErgoRouterMapping(AutoMapping):
+    """Report rounding at the first routed layer while mapping the router kernel."""
 
     def hf_to_megatron(
         self, hf_weights: torch.Tensor, megatron_module: torch.nn.Module
     ) -> torch.Tensor:
-        from megatron.bridge.utils.common import extract_expert_number_from_param
+        dtype = megatron_module.weight.dtype
+        if hf_weights.dtype == torch.float32 and dtype in (torch.float16, torch.bfloat16):
+            logger.warning(
+                "Ergo import rounds FP32 gate_kernel tensors to the %s router weight.", dtype
+            )
+        return super().hf_to_megatron(hf_weights, megatron_module)
 
-        expert = extract_expert_number_from_param(self.megatron_param)
-        return AutoMapping.hf_to_megatron(self, hf_weights[expert], megatron_module)
+
+class ErgoExpertStackMapping(ReplicatedMapping):
+    """Map one complete expert at ETP=1. HF stacks experts on the leading axis."""
+
+    is_grouped_export = True
+
+    @property
+    def group_key(self) -> str:
+        """Group all local experts by the same HF bank."""
+        return self.hf_param
 
     def local_hf_param_specs(self, global_param_name: str | None = None) -> tuple:
-        """No canonical local HF view: one expert's row of the stacked tensor is not an HF tensor.
-
-        ``FusedExpertMapping`` names a per-expert ``down_proj`` view, which the release lacks.
-        """
+        """A single expert has no standalone key in the HF checkpoint."""
         return ()
 
+    def hf_to_megatron(
+        self, hf_weights: torch.Tensor | dict[str, torch.Tensor], megatron_module: torch.nn.Module
+    ) -> torch.Tensor:
+        """Select the global expert before transposing or dequantizing its weights."""
+        expert = extract_expert_number_from_param(self.megatron_param)
+        config = self._get_config(megatron_module)
+        if not isinstance(hf_weights, dict):
+            if hf_weights.size(0) != config.num_moe_experts:
+                raise ValueError(f"Expected {config.num_moe_experts} experts in {self.hf_param}")
+            weight = hf_weights[expert]
+            return weight.T if weight.ndim == 2 else weight
 
-class ErgoExpertStackMapping(FusedExpertMapping):
-    """One expert of an ``[E, in, out]`` stack, transposed to Megatron's ``out x in``.
+        # Packed banks are [expert, out, packed in], unlike BF16 [expert, in, out].
+        # ETP=1, so each rank owns its complete expert. Decode just that expert.
+        codes, scales = hf_weights["weight"], hf_weights["scale"]
+        if codes.ndim not in (3, 4) or (codes.ndim == 4 and codes.size(-1) != 16):
+            raise ValueError(f"Invalid MXFP4 shape for {self.hf_param}: {codes.shape}")
+        experts, rows = codes.shape[:2]
+        if (
+            experts != config.num_moe_experts
+            or codes.dtype not in (torch.uint8, torch.int8)
+            or scales.dtype not in (torch.uint8, torch.float8_e8m0fnu)
+            or scales.ndim != 3
+            or scales.shape[:2] != (experts, rows)
+            or codes.numel() != scales.numel() * 16
+            or not codes.numel()
+        ):
+            raise ValueError(f"Invalid MXFP4 codes or scales for {self.hf_param}")
+        blocks = codes[expert].view(torch.uint8).reshape(rows, -1, 16)
+        return dequantize_mxfp4(blocks, scales[expert].view(torch.uint8))
 
-    Export swaps the last two axes instead of using ``permute_dims``, because under expert
-    parallelism the gathered tensor has a leading EP axis.
-    """
-
-    def megatron_to_hf(
-        self, megatron_weights: torch.Tensor | None, megatron_module: torch.nn.Module | None
-    ) -> dict[str, torch.Tensor]:
-        permute_dims, self.permute_dims = self.permute_dims, None
-        try:
-            result = super().megatron_to_hf(megatron_weights, megatron_module)
-        finally:
-            self.permute_dims = permute_dims
-        if not result:
-            return result
-        return {
-            str(self.hf_param): tensor.transpose(-1, -2).contiguous() for tensor in result.values()
-        }
+    def gather_from_ep_ranks(self, megatron_weights, megatron_module, hf_param_name):
+        """Transpose projections before gathering into one buffer. Norms are vectors."""
+        source = megatron_weights.T if megatron_weights.ndim == 2 else megatron_weights
+        source = source.contiguous()
+        if self.ep_size == 1:
+            return {hf_param_name: source}
+        batch = source.new_empty((self.ep_size, *source.shape))
+        torch.distributed.all_gather_into_tensor(
+            batch.view(-1), source.view(-1), group=self.ep_group
+        )
+        return {hf_param_name: batch}
 
 
 @MegatronModelBridge.register_bridge(
@@ -409,6 +449,29 @@ class ErgoBridge(MegatronModelBridge):
     """
 
     MODEL_CONFIG_CLASS = ErgoModelConfig
+    DEQUANTIZED_SOURCE_KEY_SUFFIXES = (".up_proj_scale", ".down_proj_scale")
+
+    @staticmethod
+    def get_hf_import_param_names(
+        hf_param: str | dict[str, str], available_hf_param_names: set[str] | None = None
+    ) -> tuple[str, ...]:
+        """Wait for the expert bank and its scales during incremental import."""
+        names = MegatronModelBridge.get_hf_import_param_names(hf_param, available_hf_param_names)
+        if isinstance(hf_param, str) and hf_param.endswith(_EXPERT_PROJECTIONS):
+            scale = hf_param + "_scale"
+            if available_hf_param_names is not None and scale in available_hf_param_names:
+                return (*names, scale) if scale not in names else names
+        return names
+
+    def maybe_modify_loaded_hf_weight(self, hf_param, hf_state_dict):
+        """Keep packed expert banks intact until the mapping selects its global expert."""
+        if (
+            isinstance(hf_param, str)
+            and hf_param.endswith(_EXPERT_PROJECTIONS)
+            and _uses_mxfp4(self.hf_config)
+        ):
+            return {"weight": hf_state_dict[hf_param], "scale": hf_state_dict[hf_param + "_scale"]}
+        return super().maybe_modify_loaded_hf_weight(hf_param, hf_state_dict)
 
     def hf_config_to_model_config_kwargs(self, hf_config: PretrainedConfig) -> dict[str, Any]:
         """Map an ``ErgoConfig`` to ``ErgoModelConfig`` kwargs, refusing unsupported settings."""
@@ -417,6 +480,10 @@ class ErgoBridge(MegatronModelBridge):
         layer_types = _layer_types(hf_config, "layer_types", LAYER_TYPES)
         mlp_layer_types = _layer_types(hf_config, "mlp_layer_types", MLP_LAYER_TYPES)
         no_rope, rotary_base = _rope_settings(hf_config, layer_types)
+        if getattr(hf_config, "global_attention_scale", None) is not None and any(
+            kind == "full_attention" and not skip for kind, skip in zip(layer_types, no_rope)
+        ):
+            raise ValueError("Ergo global_attention_scale requires full attention without RoPE.")
         sliding = [int(layer_type == "sliding_attention") for layer_type in layer_types]
         sliding_window = getattr(hf_config, "sliding_window", None)
         if any(sliding) and (sliding_window is None or int(sliding_window) <= 0):
@@ -442,6 +509,7 @@ class ErgoBridge(MegatronModelBridge):
             hidden_dropout=0.0,
             attention_dropout=0.0,
             attention_softmax_in_fp32=True,
+            ergo_global_attention_scale=getattr(hf_config, "global_attention_scale", None),
             window_size=(int(sliding_window) - 1, 0) if any(sliding) else None,
             window_attn_skip_freq=_on_attention_positions(sliding),
             no_rope_freq=_on_attention_positions(no_rope),
@@ -487,6 +555,7 @@ class ErgoBridge(MegatronModelBridge):
     def megatron_to_hf_config(cls, model_config: ErgoModelConfig) -> dict[str, Any]:
         """Return the source config dict with only the dimensions Megatron owns updated."""
         source = copy.deepcopy(model_config.hf_config)
+        source.pop("quantization_config", None)
         transformer = model_config.transformer
         pattern = (
             (model_config.hybrid_layer_pattern or "")
@@ -541,6 +610,7 @@ class ErgoBridge(MegatronModelBridge):
             num_hidden_layers=len(mlp_layer_types),
             hidden_size=transformer.hidden_size,
             num_attention_heads=transformer.num_attention_heads,
+            global_attention_scale=transformer.ergo_global_attention_scale,
             num_key_value_heads=transformer.num_query_groups,
             first_dense_intermediate_size=transformer.ffn_hidden_size,
             moe_intermediate_size=transformer.moe_ffn_hidden_size,
@@ -584,6 +654,7 @@ class ErgoBridge(MegatronModelBridge):
         aliases = getattr(type(self.hf_config), "attribute_map", {}) or {}
         raw = _raw_source_config(self.hf_config)
         if raw is None:
+            quantized = saved.pop("quantization_config", None)
             restored = {}
             for key, value in _source_config_dict(self.hf_config).items():
                 if (
@@ -593,7 +664,7 @@ class ErgoBridge(MegatronModelBridge):
                 ):
                     continue
                 restored[key] = saved.get(aliases[key], value) if key in aliases else value
-            if restored:
+            if restored or quantized is not None:
                 saved.update(restored)
                 config_file.write_text(json.dumps(saved, indent=2, sort_keys=True) + "\n")
             return
@@ -642,43 +713,6 @@ class ErgoBridge(MegatronModelBridge):
             saved.update(dict.fromkeys(keys, name))
             config_file.write_text(json.dumps(saved, indent=2) + "\n")
 
-    def load_weights_hf_to_megatron(
-        self,
-        hf_pretrained: PreTrainedCausalLM,
-        megatron_model: HybridModel | list[HybridModel],
-        *args: Any,
-        **kwargs: Any,
-    ) -> list[HybridModel]:
-        """Load the weights, warning once when an FP32 ``gate_kernel`` is rounded on import."""
-        self._warn_if_router_kernel_is_rounded(hf_pretrained, megatron_model)
-        return super().load_weights_hf_to_megatron(hf_pretrained, megatron_model, *args, **kwargs)
-
-    def _warn_if_router_kernel_is_rounded(
-        self, hf_pretrained: PreTrainedCausalLM, megatron_model: HybridModel | list[HybridModel]
-    ) -> None:
-        models = megatron_model if isinstance(megatron_model, list) else [megatron_model]
-        router = next(
-            (
-                param
-                for model in models
-                for name, param in model.named_parameters()
-                if name.endswith("mlp.router.weight")
-            ),
-            None,
-        )
-        state = getattr(hf_pretrained, "state", None)
-        if router is None or router.dtype == torch.float32 or state is None:
-            return
-        sparse = _layer_types(self.hf_config, "mlp_layer_types", MLP_LAYER_TYPES).index("sparse")
-        key = f"layers.{sparse}.feed_forward.gate_kernel"
-        if state[key].dtype == torch.float32:
-            # A transformers-saved checkpoint stores gate_kernel in FP32; the release stores BF16.
-            logger.warning(
-                "Ergo import rounds the FP32 gate_kernel tensors of %s to the %s router weight.",
-                getattr(hf_pretrained, "model_name_or_path", "the source"),
-                router.dtype,
-            )
-
     def build_conversion_tasks(
         self,
         hf_pretrained: PreTrainedCausalLM | PretrainedConfig,
@@ -688,19 +722,13 @@ class ErgoBridge(MegatronModelBridge):
         exclude_module_types: tuple[type[torch.nn.Module], ...] = (),
         exclude_param_patterns: tuple[str, ...] = (),
     ) -> list[WeightConversionTask]:
-        """Refuse quantized sources and a ``weight_dtype``, then build the tasks.
+        """Check expert scales and reject a uniform ``weight_dtype`` before building tasks.
 
         The refusals fire here because ``save_hf_pretrained`` builds the tasks before it streams
         any weight.
         """
         validate_export_weight_dtype(weight_dtype)
         _refuse_weight_dtype(weight_dtype)
-        config = getattr(hf_pretrained, "config", None)
-        if config is not None and getattr(config, "quantization_config", None):
-            raise ValueError(
-                f"Ergo source is quantized (quantization_config={config.quantization_config!r}); "
-                "the bridge supports only the BF16 release (Amazon-FMR/Ergo-bf16)."
-            )
         self._check_source_state(hf_pretrained)
         return super().build_conversion_tasks(
             hf_pretrained,
@@ -726,7 +754,7 @@ class ErgoBridge(MegatronModelBridge):
         with_megatron_names: bool = False,
         current_pp_stage_only: bool = False,
     ) -> Iterable[HFWeightTuple | HFSourcedWeightTuple | None]:
-        """Export each tensor in its source dtype (FP32 norms and scales, BF16 matrices).
+        """Restore source dtypes, exporting packed MXFP4 expert matrices as BF16.
 
         Overrides the private method because the grouped-expert export skips
         ``maybe_modify_converted_hf_weight``. Supplied tasks bypass ``build_conversion_tasks``, so
@@ -749,9 +777,12 @@ class ErgoBridge(MegatronModelBridge):
             current_pp_stage_only=current_pp_stage_only,
         )
         dtypes = _source_dtypes(hf_pretrained)
+        packed = _uses_mxfp4(getattr(hf_pretrained, "config", hf_pretrained))
         for event in events:
             if isinstance(event, (HFWeightTuple, HFSourcedWeightTuple)):
                 dtype = dtypes.get(event[0])
+                if packed and event[0].endswith(_EXPERT_PROJECTIONS):
+                    dtype = torch.bfloat16
                 weight = event[1]
                 if dtype is not None and weight.is_floating_point() and weight.dtype != dtype:
                     event = event._replace(weight=weight.to(dtype))
@@ -771,7 +802,7 @@ class ErgoBridge(MegatronModelBridge):
                         "Ergo cannot list the source tensors of %r: %s", state_source, error
                     )
                     names = []
-        _refuse_quantized_tensors(names, source or "the Ergo source")
+        _check_expert_scales(names, getattr(hf_pretrained, "config", hf_pretrained))
 
     def mapping_registry(self) -> MegatronMappingRegistry:
         """Map each raw on-disk key of the release once.
@@ -783,7 +814,6 @@ class ErgoBridge(MegatronModelBridge):
                 "ErgoBridge.mapping_registry() needs hf_config to lay out the hybrid layers."
             )
         # Replicated for AutoMapping's parallelism detection.
-        AutoMapping.register_module_type("ErgoExpertNorm", "replicated")
         AutoMapping.register_module_type("ErgoRouter", "replicated")
         mappings: list = [
             AutoMapping("embedding.word_embeddings.weight", "tok_embeddings.weight"),
@@ -791,6 +821,7 @@ class ErgoBridge(MegatronModelBridge):
             AutoMapping("decoder.final_norm.weight", "norm.weight"),
         ]
         mlp_layer_types = _layer_types(self.hf_config, "mlp_layer_types", MLP_LAYER_TYPES)
+        router_mapping: type[AutoMapping] = ErgoRouterMapping
         for i, kind in enumerate(mlp_layer_types):
             hf, attn, ffn = f"layers.{i}", f"decoder.layers.{2 * i}", f"decoder.layers.{2 * i + 1}"
             mappings += [
@@ -817,9 +848,11 @@ class ErgoBridge(MegatronModelBridge):
                 ReplicatedMapping(f"{ffn}.mlp_bda.post_norm.weight", f"{hf}.post_ffn_norm.weight"),
                 ReplicatedMapping(f"{ffn}.mlp_bda.gate", f"{hf}.post_ffn_residual.scale"),
             ]
-            mappings += (
-                self._dense_mappings(ffn, hf) if kind == "dense" else self._moe_mappings(ffn, hf)
-            )
+            if kind == "dense":
+                mappings += self._dense_mappings(ffn, hf)
+            else:
+                mappings += self._moe_mappings(ffn, hf, router_mapping)
+                router_mapping = AutoMapping  # Warn only once per import.
         return MegatronMappingRegistry(*mappings)
 
     @staticmethod
@@ -835,34 +868,22 @@ class ErgoBridge(MegatronModelBridge):
         ]
 
     @staticmethod
-    def _moe_mappings(ffn: str, hf: str) -> list:
+    def _moe_mappings(ffn: str, hf: str, router_mapping: type[AutoMapping]) -> list:
         ff = f"{hf}.feed_forward"
         experts = f"{ffn}.mlp.experts"
         return [
             # The router kernel and the shared-expert matrices are stored in x out.
-            AutoMapping(f"{ffn}.mlp.router.weight", f"{ff}.gate_kernel", permute_dims=(1, 0)),
+            router_mapping(f"{ffn}.mlp.router.weight", f"{ff}.gate_kernel", permute_dims=(1, 0)),
             ReplicatedMapping(f"{ffn}.mlp.router.expert_bias", f"{ff}.router_bias"),
             # Grouped-GEMM expert names, then SequentialMLP's (local_experts.{e}).
+            ErgoExpertStackMapping(f"{experts}.linear_fc1.weight*", f"{ff}.up_proj"),
+            ErgoExpertStackMapping(f"{experts}.linear_fc2.weight*", f"{ff}.down_proj"),
+            ErgoExpertStackMapping(f"{experts}.local_experts.*.linear_fc1.weight", f"{ff}.up_proj"),
             ErgoExpertStackMapping(
-                f"{experts}.linear_fc1.weight*", f"{ff}.up_proj", permute_dims=(1, 0)
+                f"{experts}.local_experts.*.linear_fc2.weight", f"{ff}.down_proj"
             ),
             ErgoExpertStackMapping(
-                f"{experts}.linear_fc2.weight*", f"{ff}.down_proj", permute_dims=(1, 0)
-            ),
-            ErgoExpertStackMapping(
-                f"{experts}.local_experts.*.linear_fc1.weight", f"{ff}.up_proj", permute_dims=(1, 0)
-            ),
-            ErgoExpertStackMapping(
-                f"{experts}.local_experts.*.linear_fc2.weight",
-                f"{ff}.down_proj",
-                permute_dims=(1, 0),
-            ),
-            # Both expert backends name the expert norm linear_fc2_norm, so one mapping serves both.
-            # FIXME: Drop the weight{e} name once conversion has an EP rule for expert norms.
-            ErgoExpertRowMapping(
-                f"{experts}.linear_fc2_norm.weight*",
-                f"{ff}.expert_output_norm.scale",
-                permute_dims=None,
+                f"{experts}.linear_fc2_norm.weight*", f"{ff}.expert_output_norm.scale"
             ),
             AutoMapping(
                 f"{ffn}.mlp.shared_experts.linear_fc1.weight",

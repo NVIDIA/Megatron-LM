@@ -132,14 +132,15 @@ def test_pipeline_split_refusal(pattern, stages, message):
 
 # HF config keys the bridge cannot represent: key -> (value, message).
 HF_REFUSALS = {
-    "global_attention_scale": (2.0, r"global_attention_scale"),
+    "global_attention_scale": (-1.0, r"global_attention_scale"),
+    "source_tp_size": (2, r"source_tp_size"),
     "moe_latent_size": (64, r"moe_latent_size"),
     "moe_expert_output_rms_norm": (False, r"moe_expert_output_rms_norm"),
     "moe_routing_method": ("softmax_topk", r"moe_routing_method"),
     "num_experts_per_tok": (1, r"num_experts_per_tok=1"),
     "head_dim": (16, r"head_dim=16 must equal"),  # hidden_size // num_attention_heads is 12
 }
-# quantization_config is refused in test_ergo_bridge.py::test_quantized_source_is_refused.
+# Unsupported quantization formats are refused in test_ergo_bridge.py::test_quantized_source_is_refused.
 
 
 @pytest.mark.parametrize("key", sorted(HF_REFUSALS))
@@ -165,7 +166,6 @@ REFUSED = [
     ("transformer", "moe_shared_expert_overlap", True, r"disable moe_shared_expert_overlap"),
     ("transformer", "overlap_moe_expert_parallel_comm", True, r"EP communication overlap"),
     ("transformer", "dynamic_context_parallel", True, r"dynamic_context_parallel"),
-    ("transformer", "init_model_with_meta_device", True, r"init_model_with_meta_device"),
     ("transformer", "mtp_num_layers", 1, r"no multi-token prediction layers"),
     ("transformer", "moe_expert_capacity_factor", 1.0, r"routing is dropless"),
     ("transformer", "moe_apply_probs_on_input", True, r"after the expert output norm"),
@@ -378,8 +378,15 @@ def cp2_toy(bridge_runtime):
     return config
 
 
+def test_a2a_uses_one_kv_head_per_cp_rank(cp2_toy):
+    model = _with(cp2_toy, "transformer", cp_comm_type="a2a")
+    model.finalize()
+    assert model.transformer.cp_comm_type == "a2a"
+
+
 CP_REFUSALS = {
-    "p2p": ({"cp_comm_type": "p2p"}, r"requires cp_comm_type='all_gather', got 'p2p'"),
+    "a2a_kv_heads": ({"cp_comm_type": "a2a", "context_parallel_size": 4}, r"KV heads divisible"),
+    "p2p": ({"cp_comm_type": "p2p"}, r"requires cp_comm_type='all_gather' or 'a2a', got 'p2p'"),
     "per_layer_p2p": ({"cp_comm_type": ["all_gather", "p2p"] * 8}, r"got \['all_gather', 'p2p'"),
     "fp32_params": ({"bf16": False, "params_dtype": torch.float32}, r"requires BF16 or FP16"),
     "contiguous_attention": ({"attention_cp_layout": "contiguous"}, r"only the zigzag layout"),

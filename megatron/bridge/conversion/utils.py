@@ -626,8 +626,81 @@ def _materialize_full_weight(param: torch.Tensor | None) -> torch.Tensor | None:
     return _gather_gtp_weight(param)
 
 
-def _reject_fsdp_v2_import(models: Iterable[torch.nn.Module]) -> None:
-    """Reject v1-only import logic before building tasks or reading HF weights."""
+def _fsdp_v2_import_targets(
+    models: Iterable[torch.nn.Module],
+) -> dict[torch.Tensor, tuple["FsdpParameterGroup", int]]:
+    """Index the main-weight buffers by parameter identity, independent of wrapper names."""
+    targets = {}
+    for model in models:
+        for param in model.parameters():
+            if param.is_meta:
+                raise ValueError("Materialize meta parameters before importing HF weights.")
+            if param in targets:
+                continue
+            group = _get_v2_parameter_group(param)
+            if group is None:
+                if isinstance(param, DTensor) and not hasattr(param, "megatron_fsdp_slice"):
+                    raise ValueError(
+                        "Cannot import into a DTensor without Megatron-FSDP ownership."
+                    )
+                continue
+            for index, binding in enumerate(group.fsdp_parameters):
+                targets[binding.sharded] = (group, index)
+            if param not in targets:
+                raise ValueError("Import requires the sharded Megatron-FSDP v2 parameters.")
+    return targets
+
+
+@torch.no_grad()
+def _broadcast_fsdp_v2_embedding(
+    layer: torch.nn.Module, group: torch.distributed.ProcessGroup, src: int
+) -> None:
+    """Copy tied main weights between stages whose flat buffers can partition rows differently."""
+    from megatron.core.distributed.fsdp.src.megatron_fsdp.experimental import (
+        uneven_dtensor_to_full_tensor,
+    )
+
+    weight = layer.weight
+    is_source = torch.distributed.get_rank() == src
+    if is_source:
+        # Keep main-weight precision. The compute weights may already be rounded to BF16.
+        full_weight = uneven_dtensor_to_full_tensor(weight)
+    else:
+        full_weight = torch.empty(weight.shape, dtype=weight.dtype, device=weight.device)
+    torch.distributed.broadcast(full_weight, src=src, group=group)
+    if not is_source:
+        parameter_group, index = _fsdp_v2_import_targets([layer])[weight]
+        parameter_group.main_weight.copy_from(index, full_weight)
+
+
+@torch.no_grad()
+def _refresh_fsdp_v2_caches(models: Iterable[torch.nn.Module]) -> None:
+    """Refresh derived caches from the imported weights, one cache owner at a time."""
+    for model in models:
+        for module in model.modules():
+            if not isinstance(module, MegatronModule) or (
+                type(module).refresh_cache is MegatronModule.refresh_cache
+            ):
+                continue
+            # Mamba reads its direct parameters in compute precision. Leave child projections
+            # and expert banks sharded, even when their parent implements refresh_cache.
+            sharded = {
+                name: param
+                for name, param in module.named_parameters(recurse=False, remove_duplicate=False)
+                if _megatron_fsdp_version(param) == 2
+            }
+            try:
+                for name, param in sharded.items():
+                    module._parameters[name] = torch.nn.Parameter(
+                        _materialize_full_weight(param), requires_grad=False
+                    )
+                module.refresh_cache()
+            finally:
+                module._parameters.update(sharded)
+
+
+def _reject_fsdp_v2_streaming_import(models: Iterable[torch.nn.Module]) -> None:
+    """Only in-place import can write v2 buffers and refresh the compute weights."""
     for model in models:
         ddp_config = getattr(model, "ddp_config", None)
         if (
@@ -635,8 +708,6 @@ def _reject_fsdp_v2_import(models: Iterable[torch.nn.Module]) -> None:
             and getattr(ddp_config, "megatron_fsdp_version", 1) == 2
         ) or any(_megatron_fsdp_version(param) == 2 for param in model.parameters()):
             raise NotImplementedError(
-                "HF weight import into an already wrapped Megatron-FSDP v2 model is not supported. "
-                "Import with DDP, save torch_dist, then use MCore's checkpoint_inspector.py "
-                "convert-torch-dist-to-fsdp-dtensor; or import with Megatron-FSDP v1 and "
-                "save fsdp_dtensor."
+                "Streaming HF import does not support Megatron-FSDP v2. "
+                "Use AutoBridge.load_hf_weights() to load the wrapped model in place."
             )

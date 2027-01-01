@@ -65,7 +65,7 @@ def _lazy_import_pyarrow():
 
 
 def write_packed_parquet(
-    rows: list[dict], output_path: str | Path, row_group_size: int = 500
+    rows: list[dict], output_path: str | Path, row_group_size: int | None = None
 ) -> None:
     """Write packed sequence data to a Parquet file.
 
@@ -73,9 +73,16 @@ def write_packed_parquet(
         rows: List of dicts with keys 'input_ids', 'loss_mask', 'seq_start_id'.
               This is the output format of fill_packing_strategy().
         output_path: Path to write the Parquet file.
-        row_group_size: Number of rows per row group (default 500).
+        row_group_size: Rows per group. By default, target at most 500 rows
+            and about one million tokens per group.
     """
     pa, pq = _lazy_import_pyarrow()
+
+    if row_group_size is None:
+        # Shuffled training decodes a whole group on a cache miss. At 128K,
+        # 500 rows would decode up to 65 million tokens for one sample.
+        longest = max((len(row["input_ids"]) for row in rows), default=0)
+        row_group_size = max(1, min(500, (1 << 20) // max(1, longest)))
 
     table = pa.table(
         {

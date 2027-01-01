@@ -149,3 +149,80 @@ def test_megatron_checkpoint_reload(tmp_path_dist_ckpt, save_layout, load_layout
             Utils.destroy_model_parallel()
     problems = [problem for rank_problems in gathered for problem in rank_problems]
     assert not problems, "\n".join(problems[:40])
+
+
+@et.requires_cuda
+def test_meta_fsdp_v2_import_and_checkpoint_reload(tmp_path_dist_ckpt):
+    """All expert gains must survive a real EP2 save, local zeroing and strict DCP reload."""
+    import torch.distributed.checkpoint as dcp
+
+    from megatron.bridge import AutoBridge
+    from megatron.core.distributed import DistributedDataParallelConfig
+    from megatron.core.distributed.fsdp.src.megatron_fsdp.experimental.parameter_group import (
+        sync_model_weights_from_main_weights,
+    )
+    from megatron.core.transformer.moe.fused_a2a import HAVE_TE_EP
+    from megatron.core.utils import unwrap_model
+    from megatron.training.checkpointing import preprocess_fsdp_dtensor_state_dict
+
+    if not HAVE_TE_EP or Utils.world_size < 2 or Utils.world_size % 2:
+        pytest.skip("Requires NCCL EP and an even number of at least two GPUs")
+    try:
+        _initialize_model_parallel(tp=1, ep=2)
+        with TempNamedDir(tmp_path_dist_ckpt / "ergo_v2") as root:
+            source = root / "toy"
+            rank = torch.distributed.get_rank()
+            if rank == 0:
+                et.write_toy_checkpoint(
+                    source,
+                    et.toy_config_dict(
+                        hidden_size=256,
+                        num_hidden_layers=4,
+                        head_dim=64,
+                        first_dense_intermediate_size=256,
+                        moe_intermediate_size=128,
+                        shared_intermediate_size=256,
+                        vocab_size=128,
+                    ),
+                )
+            torch.distributed.barrier()
+            bridge = AutoBridge.from_hf_pretrained(str(source))
+            config = bridge.get_model_config()
+            t = config.transformer
+            t.init_model_with_meta_device = True
+            t.gradient_accumulation_fusion = False
+            t.expert_model_parallel_size = 2
+            t.expert_tensor_parallel_size = 1
+            t.moe_token_dispatcher_type = "flex"
+            t.moe_flex_dispatcher_backend = "ncclep"
+            t.moe_use_grouped_tensor = True
+            t.use_transformer_engine_op_fuser = True
+            t.use_fused_weighted_squared_relu = True
+            models = bridge.get_model(
+                config,
+                use_megatron_fsdp=True,
+                ddp_config=DistributedDataParallelConfig(
+                    megatron_fsdp_version=2,
+                    use_distributed_optimizer=False,
+                    data_parallel_sharding_strategy="optim_grads_params",
+                ),
+            )
+            model = unwrap_model(models)[0]
+            state = preprocess_fsdp_dtensor_state_dict(
+                t, {"model": model.state_dict_for_save_checkpoint()}, model
+            )
+            metadata = dcp.save(state, checkpoint_id=root / "weights")
+            with torch.no_grad():
+                for param in model.parameters():
+                    param.to_local().zero_()
+                dcp.load(state, checkpoint_id=root / "weights")
+                sync_model_weights_from_main_weights(model.parameters())
+            result = dict(bridge.export_hf_weights(models, cpu=True, show_progress=False))
+            if rank == 0:
+                for layer in (3, 5, 7):
+                    for expert in range(8):
+                        key = f"model.decoder.layers.{layer}.mlp.experts.linear_fc2_norm.weight{expert}"
+                        assert key in metadata.state_dict_metadata
+                torch.testing.assert_close(result, et.read_checkpoint(source), rtol=0, atol=0)
+    finally:
+        Utils.destroy_model_parallel()

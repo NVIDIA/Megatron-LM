@@ -148,3 +148,17 @@ def test_moe_combine_matches_hf(bf16_model, toy_config):
         )
         expected = routed.to(routes.dtype) + shared.to(routes.dtype)
         et.assert_bitwise_equal(output.reshape(tokens, -1), expected, f"MoE output at position {p}")
+
+
+def test_global_attention_scale_matches_hf(bridge_runtime, megatron_single_rank, tmp_path):
+    """The full-attention Q and K gains must not affect sliding-window layers."""
+    path = et.write_toy_checkpoint(tmp_path, et.toy_config_dict(global_attention_scale=2.0))
+    model = bh.unwrap(
+        bh.build_model(bridge_runtime.from_hf_pretrained(str(path)), backend="local")
+    ).eval()
+    ids = et.toy_input_ids(97, length=19)
+    with bh.ieee_fp32():
+        logits, _ = forward(model, ids)
+    with torch.no_grad():
+        expected = et.load_hf_reference(path)(ids).logits
+    torch.testing.assert_close(logits, expected, atol=1e-4, rtol=0)
