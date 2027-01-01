@@ -5096,16 +5096,26 @@ class TransformerConfig(ModelParallelConfig):
             "transformer_engine",
             "full_iteration",
         ):
-            if uses_mhc_recompute and not self.mhc_recompute_attn_cuda_graph_split:
+            # Full-iteration capture includes the recompute hooks and their consumers.
+            if (
+                self.cuda_graph_impl == "transformer_engine"
+                and uses_mhc_recompute
+                and not self.mhc_recompute_attn_cuda_graph_split
+            ):
                 raise NotImplementedError(
                     "mHC CUDA graphs capture the mHC aggregate and bias-dropout-add, which "
                     "selective mHC recompute must run eagerly. For Transformer Engine graphs, "
                     "set mhc_recompute_attn_cuda_graph_split=True to capture only the input "
                     "layernorm and self-attention of each mHC attention sublayer."
                 )
-            if self.fine_grained_activation_offloading or self.cpu_offloading:
+            if self.cpu_offloading:
+                raise NotImplementedError("mHC CUDA graphs do not support CPU offloading.")
+            if self.fine_grained_activation_offloading and (
+                self.cuda_graph_impl != "full_iteration"
+                or set(self.offload_modules or []) - {"core_attn", "attn_proj", "qkv_linear"}
+            ):
                 raise NotImplementedError(
-                    "mHC CUDA graphs do not yet support activation offloading."
+                    "mHC activation offloading requires full-iteration capture and attention groups."
                 )
             if self.overlap_moe_expert_parallel_comm:
                 raise NotImplementedError("mHC CUDA graphs do not yet support EP A2A overlap.")
