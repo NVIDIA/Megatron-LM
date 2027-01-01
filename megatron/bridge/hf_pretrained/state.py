@@ -547,8 +547,9 @@ class SafeTensorsStateSource(StateSource):
         key_prefix: Select this subtree and remove its prefix from exposed keys
             and exported weights. None preserves the original names.
         revision: Optional Hub revision used for both index and shard downloads.
-        hub_kwargs: Optional Hugging Face download arguments. Explicit Hub
-            options or prefix selection enable index-first, lazy shard downloads.
+        hub_kwargs: Optional Hugging Face download arguments. Remote indexed
+            checkpoints load shards on demand. Without an index, explicit Hub
+            options or prefix selection expect a single model.safetensors file.
     """
 
     def __init__(
@@ -628,15 +629,26 @@ class SafeTensorsStateSource(StateSource):
         cache path.
         """
         if self._resolved_path_cache is None:
-            if self._lazy_hub and not Path(self.model_name_or_path).is_dir():
-                from huggingface_hub.errors import EntryNotFoundError
+            if not Path(self.model_name_or_path).is_dir():
+                from huggingface_hub.errors import EntryNotFoundError, HfHubHTTPError
 
                 try:
                     index = self._download_file("model.safetensors.index.json")
                 except EntryNotFoundError:
-                    index = self._download_file("model.safetensors")
-                self._resolved_path_cache = index.parent
-            else:
+                    if self._lazy_hub:
+                        self._resolved_path_cache = self._download_file("model.safetensors").parent
+                except (HfHubHTTPError, ValueError):
+                    if self._lazy_hub:
+                        raise
+                    # Let the existing snapshot resolver handle offline and local fallbacks.
+                else:
+                    # A reference layout is sufficient for export. Download source
+                    # shards only when conversion actually requests their tensors.
+                    if self._lazy_hub or self._cached_get_key_to_filename_map(index.parent):
+                        self._resolved_path_cache = index.parent
+                        self._lazy_hub = True
+            if self._resolved_path_cache is None:
+                # Unindexed repositories can contain several arbitrarily named shards.
                 self._resolved_path_cache = self._resolve_path(
                     self.model_name_or_path, revision=self.revision
                 )
@@ -771,6 +783,13 @@ class SafeTensorsStateSource(StateSource):
         self._keys_cache = sorted(list(all_keys))
         return self._keys_cache
 
+    def resolve_shard(self, filename: str) -> Path:
+        """Locate a shard from the validated index, fetching it on first use."""
+        path = self.path / filename
+        if self._lazy_hub and not path.is_file() and not Path(self.model_name_or_path).is_dir():
+            return self._download_file(filename)
+        return path
+
     def _get_handle(self, file_path: Path):
         """Return a safe_open handle for ``file_path``, reused across calls when enabled."""
         from safetensors import safe_open
@@ -848,11 +867,7 @@ class SafeTensorsStateSource(StateSource):
                     file_to_keys_map[filename].append(key)
 
             for filename, keys_in_file in file_to_keys_map.items():
-                file_path = (
-                    self._download_file(filename)
-                    if self._lazy_hub and not Path(self.model_name_or_path).is_dir()
-                    else self.path / filename
-                )
+                file_path = self.resolve_shard(filename)
                 if file_path.exists():
                     for attempt in range(max_retries):
                         f = self._get_handle(file_path)

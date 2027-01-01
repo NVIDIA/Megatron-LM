@@ -74,6 +74,52 @@ def single_process(monkeypatch):
 
 
 @pytest.mark.usefixtures("single_process")
+def test_remote_export_fetches_only_the_index_until_a_tensor_is_needed(tmp_path, monkeypatch):
+    repo = tmp_path / "reference"
+    weights = _write_source(repo, sharded=True)
+    cache = tmp_path / "cache"
+    cache.mkdir()
+    downloads = []
+
+    def download(repo_id, filename, revision):
+        assert (repo_id, revision) == ("org/model", "v1")
+        downloads.append(filename)
+        path = cache / filename
+        path.write_bytes((repo / filename).read_bytes())
+        return str(path)
+
+    monkeypatch.setattr("huggingface_hub.hf_hub_download", download)
+    monkeypatch.setattr(
+        "huggingface_hub.snapshot_download", lambda **kw: pytest.fail("full snapshot")
+    )
+    source = SafeTensorsStateSource("org/model", revision="v1")
+    output = tmp_path / "output"
+    source.save_generator(iter(weights.items()), output)
+    layout, tensors = _read_output(output)
+    assert layout == _read_output(repo)[0]
+    torch.testing.assert_close(tensors, weights)
+    assert downloads == ["model.safetensors.index.json"]
+
+    torch.testing.assert_close(source.load_tensors(["b.weight"]), {"b.weight": weights["b.weight"]})
+    assert downloads == ["model.safetensors.index.json", layout["b.weight"]]
+
+
+def test_unindexed_remote_still_discovers_all_shards(tmp_path, monkeypatch):
+    from huggingface_hub.errors import EntryNotFoundError
+
+    def missing_index(*args, **kwargs):
+        raise EntryNotFoundError("no index")
+
+    repo = tmp_path / "reference"
+    weights = _write_source(repo, sharded=True)
+    (repo / "model.safetensors.index.json").unlink()
+    monkeypatch.setattr("huggingface_hub.hf_hub_download", missing_index)
+    monkeypatch.setattr("huggingface_hub.snapshot_download", lambda **kw: str(repo))
+    source = SafeTensorsStateSource("org/model")
+    torch.testing.assert_close(source.load_tensors(list(weights)), weights)
+
+
+@pytest.mark.usefixtures("single_process")
 @pytest.mark.parametrize("distributed_save", [False, True], ids=["rank0-save", "distributed-save"])
 @pytest.mark.parametrize("strict", [True, False], ids=["strict", "not-strict"])
 @pytest.mark.parametrize("sharded", [True, False], ids=["sharded-source", "single-file-source"])
