@@ -507,9 +507,10 @@ def test_non_fused_forward_wraps_compute_in_paged_stash_scope(monkeypatch):
     monkeypatch.setattr(experts_module, "get_paged_stash_context", get_context)
     monkeypatch.setattr(experts_module, "paged_stash_group_commit", group_commit)
 
-    def unfused_forward(hidden_states, tokens_per_expert, permuted_probs):
+    def unfused_forward(hidden_states, tokens_per_expert, permuted_probs, grouped_mm_offsets=None):
         events.append("compute")
         assert isinstance(tokens_per_expert, torch.Tensor)
+        assert grouped_mm_offsets is None
         return hidden_states + permuted_probs
 
     module._unfused_forward = unfused_forward
@@ -3019,6 +3020,7 @@ def _build_moe_act_recompute_module():
     torch.nn.Module.__init__(module)
     module._with_fused_impl = False
     module._use_grouped_tensor = False
+    module._use_torch_grouped_mm = False
     module.offload_expert_fc1 = False
     module.offload_moe_act = False
     # The flag under test: moe_act selective recompute is configured on.
