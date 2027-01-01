@@ -761,7 +761,7 @@ def _get_megatron_optimizer_based_on_param_groups(
                     )
 
                 if is_te_min_version("2.1.0.dev0"):
-                    kwargs.update({"store_param_remainders": config.store_param_remainders})
+                    kwargs.update({"store_param_remainders": config.use_param_remainders})
 
             optimizer = adam_cls(**kwargs)
 

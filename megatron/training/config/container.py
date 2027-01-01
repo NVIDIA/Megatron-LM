@@ -404,6 +404,12 @@ class PretrainConfigContainer(ConfigContainerBase):
         # An inactive model recipe must not select the optimizer's quantized path.
         if not self.model.transformer.fp8 and not self.model.transformer.fp4:
             precision["fp8_recipe"] = None
+        # The DDP config owns whether parameters stay quantized; transformer.fp8_param is
+        # synchronized from it later in finalize().
+        precision["fp8_param"] = bool(
+            getattr(self.model.transformer, "fp8_param", False)
+            or getattr(self.ddp, "fp8_param_gather", False)
+        )
         return replace(self.optimizer, **precision)
 
     def _resolve_batch_sizes(
@@ -1256,7 +1262,7 @@ class PretrainConfigContainer(ConfigContainerBase):
         optimizer = self._optimizer_with_model_precision()
         changes = {
             name: (getattr(self.optimizer, name), getattr(optimizer, name))
-            for name in ("fp16", "bf16", "params_dtype", "fp8_recipe")
+            for name in ("fp16", "bf16", "params_dtype", "fp8_recipe", "fp8_param")
             if getattr(self.optimizer, name) != getattr(optimizer, name)
             and not (name == "fp8_recipe" and self.optimizer.fp8_recipe is None)
         }

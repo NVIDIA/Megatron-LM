@@ -1422,6 +1422,36 @@ def test_model_precision_is_derived_centrally(monkeypatch, run_config, fp8_recip
     )
 
 
+@pytest.mark.parametrize("fp8_param", [False, True])
+def test_delayed_fp8_param_is_derived_into_optimizer(monkeypatch, run_config, fp8_param):
+    from megatron.core.optimizer import OptimizerConfig
+
+    # Simulate a TE >= 2.1 environment; this config path does not import TE itself.
+    monkeypatch.setattr(
+        "megatron.core.optimizer.optimizer_config.is_te_min_version", lambda _version: True
+    )
+    run_config.model = GPTModelConfig(
+        transformer=TransformerConfig(
+            num_layers=2,
+            hidden_size=32,
+            num_attention_heads=4,
+            bf16=True,
+            params_dtype=torch.bfloat16,
+            fp8="hybrid",
+            fp8_recipe="delayed",
+            fp8_param=fp8_param,
+        ),
+        seq_length=64,
+    )
+    run_config.ddp.fp8_param_gather = fp8_param
+    run_config.optimizer = OptimizerConfig(use_precision_aware_optimizer=True)
+    optimizer = run_config._optimizer_with_model_precision()
+    optimizer.finalize_optimizer_config()
+    assert optimizer.fp8_param is fp8_param
+    # Delayed-scaling FP8 params cannot use TE FusedAdam's INT16 parameter remainders.
+    assert optimizer.use_param_remainders is not fp8_param
+
+
 @pytest.mark.parametrize("missing_model", [False, True])
 @pytest.mark.parametrize("consumer", ["model", "dataset", "batch", "mimo_data", "radio"])
 def test_vlm_consumers_reject_incompatible_model_config(

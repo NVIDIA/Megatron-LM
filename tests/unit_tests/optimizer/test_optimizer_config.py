@@ -1,4 +1,6 @@
 # Copyright (c) 2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+from types import SimpleNamespace
+
 import pytest
 import torch
 
@@ -145,3 +147,67 @@ def test_paramkey_matches():
     #  it has the attribute.
     setattr(p_with_attr, "is_embedding_or_output_parameter", False)
     assert not has_attr.matches(p_with_attr, "interesting.bias")
+
+
+@pytest.mark.parametrize(
+    "fp8_recipe, fp8_param, precision_aware, expected",
+    [
+        ("delayed", True, True, False),
+        ("delayed", False, True, True),
+        (None, False, True, True),
+        ("delayed", True, False, True),
+    ],
+)
+def test_use_param_remainders_for_delayed_fp8_params(
+    fp8_recipe, fp8_param, precision_aware, expected
+):
+    """Delayed-scaling FP8 params report BF16 as their nominal dtype; TE FusedAdam's FP8
+    kernel requires FP32 master params, so parameter remainders must stay off for them."""
+    config = OptimizerConfig(
+        use_precision_aware_optimizer=precision_aware,
+        fp8_recipe=fp8_recipe,
+        fp8_param=fp8_param,
+    )
+    assert config.use_param_remainders is expected
+
+    assert not OptimizerConfig(store_param_remainders=False).use_param_remainders
+
+
+def test_delayed_fp8_params_pass_no_remainders_to_adam(monkeypatch):
+    """The optimizer factory forwards the effective switch, not the raw config field."""
+    import megatron.core.optimizer as optimizer_module
+
+    captured = {}
+
+    class FakeAdam:
+        def __init__(self, params, **kwargs):
+            captured.update(kwargs)
+            self.param_groups = params
+            self.state = {}
+
+    class FakeDistributedOptimizer:
+        is_stub_optimizer = False
+
+        def __init__(self, *args, **kwargs):
+            pass
+
+    monkeypatch.setattr(optimizer_module, "Adam", FakeAdam)
+    monkeypatch.setattr(optimizer_module, "USING_PYTORCH_OPTIMIZER", False)
+    monkeypatch.setattr(optimizer_module, "is_te_min_version", lambda _version: True)
+    monkeypatch.setattr(optimizer_module, "DistributedOptimizer", FakeDistributedOptimizer)
+
+    config = OptimizerConfig(
+        use_precision_aware_optimizer=True,
+        use_distributed_optimizer=True,
+        fp8_recipe="delayed",
+        fp8_param=True,
+    )
+    param = torch.nn.Parameter(torch.zeros(4))
+    optimizer_module._get_megatron_optimizer_based_on_param_groups(
+        config,
+        [object()],
+        [{"params": [param]}],
+        pg_collection=SimpleNamespace(tp=None, expt_tp=None, gtp_remat=None, expt_gtp_remat=None),
+    )
+    assert captured["store_param_remainders"] is False
+    assert captured["master_weights"] is True

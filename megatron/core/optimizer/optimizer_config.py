@@ -291,6 +291,15 @@ class OptimizerConfig:
     fp8_recipe: Optional[str] = None
     """The type of fp8 recipe will affect the processing logic inside distributed optimizer."""
 
+    fp8_param: bool = False
+    """If true, the model stores its parameters in FP8 (``--fp8-param-gather``).
+
+    With delayed scaling these parameters are Float8Tensor instances whose nominal dtype is the
+    model dtype (BF16), so TE FusedAdam must not allocate INT16 parameter remainders for them;
+    its FP8 update kernel requires FP32 master parameters. Derived from the model config by the
+    training container.
+    """
+
     fp16: bool = False
     """If true, train with fp16 mixed precision training. Defaults to False."""
 
@@ -313,6 +322,7 @@ class OptimizerConfig:
     store_param_remainders: bool = True
     """If true, store the 16-bit FP32 parameter remainders in the optimizer state, excluding the
         16 bits shared with the BF16 parameters. This lowers GPU memory usage. Defaults to True.
+        See :attr:`use_param_remainders` for the effective value.
     """
 
     main_grads_dtype: torch.dtype = torch.float32
@@ -920,6 +930,21 @@ class OptimizerConfig:
             self.use_distributed_optimizer,
             self.use_layer_wise_distributed_optimizer,
         )[1]
+
+    @property
+    def use_param_remainders(self) -> bool:
+        """Whether TE FusedAdam stores 16-bit parameter remainders in the optimizer state.
+
+        Delayed-scaling FP8 parameters are Float8Tensor instances whose nominal dtype is BF16,
+        so TE FusedAdam would allocate an INT16 master remainder for them. Its FP8 update
+        kernel (``multi_tensor_adam_fp8``) requires FP32 master parameters instead, so
+        remainders stay off when the precision-aware optimizer owns the master params of
+        delayed-scaling FP8 parameters. Derived on access so configs built directly (without
+        finalize_optimizer_config) work.
+        """
+        return self.store_param_remainders and not (
+            self.use_precision_aware_optimizer and self.fp8_param and self.fp8_recipe == "delayed"
+        )
 
     @property
     def use_precision_aware_optimizer_no_fp8_or_ds_fp8(self) -> bool:
