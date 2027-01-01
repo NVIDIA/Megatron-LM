@@ -5,8 +5,6 @@
 
 import math
 
-import torch
-
 from megatron.training.vocab_utils import model_vocab_size
 
 from .utils import is_hybrid_model, print_rank_0
@@ -24,13 +22,13 @@ def compute_weight_and_optimizer_memory(
         make_vocab_size_divisible_by=model_config.make_vocab_size_divisible_by,
         tensor_model_parallel_size=transformer.tensor_model_parallel_size,
     )
-    swiglu = transformer.gated_linear_unit and transformer.activation_func is torch.nn.functional.silu
     # Attention projection size.
     query_projection_size = transformer.kv_channels * transformer.num_attention_heads
     query_projection_to_hidden_size_ratio = query_projection_size / transformer.hidden_size
     # MoE.
     num_experts = 1 if transformer.num_moe_experts is None else transformer.num_moe_experts
-    gated_linear_multiplier = 3 / 2 if swiglu else 1
+    # Every gated linear unit (SwiGLU, GeGLU, quick GeGLU, ...) has a third MLP matrix.
+    gated_linear_multiplier = 3 / 2 if transformer.gated_linear_unit else 1
 
     shared_expert_ffn_hidden_size = (
         0

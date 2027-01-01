@@ -3,7 +3,9 @@
 import math
 
 import torch
+import torch.nn.functional as F
 
+from megatron.core.activations import quick_gelu
 from megatron.core.optimizer import OptimizerConfig
 from megatron.core.transformer import TransformerConfig
 from megatron.training.models import GPTModelConfig
@@ -133,3 +135,54 @@ def test_weight_and_optimizer_memory_accounts_for_latent_moe_experts():
     ) + expert_sharded_params_on_rank * (6 + 12 / 4)
 
     assert math.isclose(compute_weight_and_optimizer_memory(**inputs), expected_memory)
+
+
+def _dense_single_rank_inputs(**overrides):
+    return _memory_inputs(
+        data_parallel_size=1,
+        world_size=1,
+        expert_model_parallel_size=1,
+        expert_tensor_parallel_size=1,
+        tensor_model_parallel_size=1,
+        moe_ffn_hidden_size=None,
+        moe_layer_freq=1,
+        moe_shared_expert_intermediate_size=None,
+        num_moe_experts=None,
+        use_distributed_optimizer=False,
+        **overrides,
+    )
+
+
+def _dense_params(**overrides):
+    # Single rank without a distributed optimizer holds every parameter at 18 bytes each.
+    return compute_weight_and_optimizer_memory(**_dense_single_rank_inputs(**overrides)) / 18
+
+
+def test_weight_and_optimizer_memory_counts_the_gate_of_every_gated_linear_unit():
+    # Per layer: attention 256, norms 16 and an MLP of 2 * 8 * 16 = 256 parameters, plus 8 for
+    # the final norm and 256 for the tied embedding.
+    assert (
+        _dense_params(gated_linear_unit=False, activation_func=F.gelu)
+        == 2 * (256 + 256 + 16) + 8 + 256
+    )
+
+    # A gated MLP adds a third 8 x 16 matrix whatever the activation is.
+    gated_mlp = 3 * 8 * 16
+    expected = 2 * (256 + gated_mlp + 16) + 8 + 256
+    for activation_func in (F.silu, F.gelu, quick_gelu):
+        assert _dense_params(gated_linear_unit=True, activation_func=activation_func) == expected
+
+
+def test_weight_and_optimizer_memory_counts_the_gate_of_non_silu_gated_experts():
+    swiglu = compute_weight_and_optimizer_memory(
+        **_memory_inputs(gated_linear_unit=True, activation_func=F.silu)
+    )
+    geglu = compute_weight_and_optimizer_memory(
+        **_memory_inputs(gated_linear_unit=True, activation_func=F.gelu)
+    )
+    ungated = compute_weight_and_optimizer_memory(
+        **_memory_inputs(gated_linear_unit=False, activation_func=F.gelu)
+    )
+
+    assert geglu == swiglu
+    assert geglu > ungated
