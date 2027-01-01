@@ -107,7 +107,9 @@ def build_pretraining_data_loader(dataset, consumed_samples):
     maybe_worker_init_fn = (
         partial(
             _worker_init_fn,
-            exit_signal_handler=cfg.train.exit_signal_handler,
+            exit_signal_handler=(
+                cfg.train.exit_signal_handler or cfg.train.exit_signal_handler_for_dataloader
+            ),
             exit_signal=cfg.train.exit_signal,
         ) if dataloader_cfg.num_workers > 0 else None
     )

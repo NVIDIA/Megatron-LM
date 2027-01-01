@@ -415,6 +415,14 @@ def test_finalize_derives_the_conversion_exit_flag_once(
     assert len(warnings_log) == (0 if inference else 1)
 
 
+def test_retired_checkpoint_writer_warns_once(warnings_log):
+    args = _validated("--dist-ckpt-save-pre-mcore-014", "--train-iters", "10")
+    run_config = pretrain_cfg_container_from_args(args)
+    run_config.finalize()
+    run_config.finalize()
+    assert sum("--dist-ckpt-save-pre-mcore-014" in message for message in warnings_log) == 1
+
+
 @pytest.mark.parametrize("skip", ["skip_train", "rl_skip_optimizer"])
 def test_the_invalid_combinations_are_errors_not_flips(monkeypatch, run_config, warnings_log, skip):
     """What validate_args used to warn about and rewrite is rejected by validate() (as

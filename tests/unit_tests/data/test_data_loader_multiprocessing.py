@@ -49,6 +49,7 @@ class _WorkerDataset(torch.utils.data.Dataset):
     [
         (Split.train, 'default', False),
         (Split.valid, 'default', True),
+        (Split.train, 'default', 'worker_only'),
         (Split.test, 'default', False),
         (Split.train, 'varlen', True),
         (Split.valid, 'varlen', False),
@@ -76,7 +77,10 @@ def test_data_loader_workers(monkeypatch, start_method, split, collate_path, exi
             )
         ),
         train=SimpleNamespace(
-            micro_batch_size=2, exit_signal_handler=exit_signal_handler, exit_signal=signal.SIGUSR1
+            micro_batch_size=2,
+            exit_signal_handler=exit_signal_handler is True,
+            exit_signal_handler_for_dataloader=exit_signal_handler == 'worker_only',
+            exit_signal=signal.SIGUSR1,
         ),
         validation=SimpleNamespace(
             eval_micro_batch_size=2, full_validation=collate_path == 'full_validation'
@@ -85,7 +89,7 @@ def test_data_loader_workers(monkeypatch, start_method, split, collate_path, exi
     monkeypatch.setattr(data_samplers, 'get_run_config', lambda: cfg)
     monkeypatch.setattr(data_samplers.mpu, 'get_data_parallel_rank', lambda: 0)
     monkeypatch.setattr(data_samplers.mpu, 'get_data_parallel_world_size', lambda: 1)
-    dataset = _WorkerDataset(split, variable_length, exit_signal_handler)
+    dataset = _WorkerDataset(split, variable_length, bool(exit_signal_handler))
     loader = data_samplers.build_pretraining_data_loader(dataset, consumed_samples=0)
     # Choose a context for this loader without changing the application's global default.
     loader.multiprocessing_context = multiprocessing.get_context(start_method)
