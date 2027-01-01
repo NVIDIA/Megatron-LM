@@ -221,3 +221,31 @@ def test_ReduceScatterToSequenceParallelRegion():
         expected_output = expected_output + 4
     assert torch.equal(output_data[0], expected_output)
     Utils.destroy_model_parallel()
+
+
+@pytest.mark.internal
+def test_all_to_all_uneven_cpu():
+    """Send one row per rank to rank zero and return gradients to their owners."""
+    dist = torch.distributed
+    world_size = dist.get_world_size() if dist.is_initialized() else Utils.world_size
+    if not dist.is_gloo_available() or world_size < 2:
+        pytest.skip("requires two or more ranks and Gloo")
+
+    if dist.is_initialized():
+        group = dist.new_group(backend="gloo")
+    else:
+        dist.init_process_group("gloo")
+        group = dist.group.WORLD
+    try:
+        rank, size = group.rank(), group.size()
+        send = [1] + [0] * (size - 1)
+        recv = [int(rank == 0)] * size
+        x = torch.tensor([[float(rank + 1)]], device="cpu", requires_grad=True)
+        y = mappings.all_to_all(group, x, recv, send)
+
+        expected = torch.arange(1, sum(recv) + 1, device="cpu", dtype=x.dtype).view(-1, 1)
+        y.square().sum().backward()
+        torch.testing.assert_close(y, expected)
+        torch.testing.assert_close(x.grad, 2 * x.detach())
+    finally:
+        dist.destroy_process_group(group)

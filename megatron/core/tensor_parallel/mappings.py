@@ -473,11 +473,7 @@ class _AllToAll(torch.autograd.Function):
             output = torch.empty_like(input)
         else:
             # Unequal split (all2all-v)
-            output = input.new_empty(
-                size=[sum(output_split_sizes)] + list(input.size()[1:]),
-                dtype=input.dtype,
-                device=torch.cuda.current_device(),
-            )
+            output = input.new_empty((sum(output_split_sizes), *input.shape[1:]))
         if use_nccl_stream:
             handle = torch.distributed.all_to_all_single(
                 output,
