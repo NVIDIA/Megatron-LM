@@ -18,6 +18,7 @@ from megatron.core.tensor_parallel.random import (
     convert_cuda_rng_state,
     cudagraph_needs_generator_registration,
     get_cuda_rng_tracker,
+    is_checkpointing,
     is_graph_safe_cuda_rng_tracker,
     model_parallel_cuda_manual_seed,
 )
@@ -291,6 +292,57 @@ def test_checkpoint_distributes_saved_input_over_the_given_tp_group():
         assert torch.equal(x.grad, 2 * full * scale)
     finally:
         Utils.destroy_model_parallel()
+
+
+def test_checkpoint_without_grad_is_a_plain_call():
+    """With grad disabled no backward recomputes the function, so checkpoint() calls it directly.
+
+    The function must not see is_checkpointing(), which callers use to queue state for the
+    recompute, and distribute_saved_activations must not split the caller's input in place.
+    """
+    seen = []
+
+    def forward(x):
+        seen.append(is_checkpointing())
+        return x * 2
+
+    Utils.initialize_model_parallel(tensor_model_parallel_size=2)
+    try:
+        x = torch.ones((4, 4), device="cuda", requires_grad=True)
+        with torch.no_grad():
+            output = checkpoint(forward, True, x)
+        assert seen == [False]
+        assert x.shape == (4, 4)
+        assert torch.equal(output, torch.full((4, 4), 2.0, device="cuda"))
+
+        checkpoint(forward, False, x).sum().backward()
+        # The forward, then its recompute in backward.
+        assert seen == [False, True, True]
+    finally:
+        Utils.destroy_model_parallel()
+
+
+def test_nested_checkpoint_preserves_outer_recompute():
+    """Nested checkpoints preserve is_checkpointing() across forward and recomputation."""
+    inner_states = []
+
+    def inner(x):
+        inner_states.append((is_checkpointing(), is_activation_recomputing()))
+        return 2 * x.square() if is_checkpointing() else x.square()
+
+    def outer(x):
+        y = checkpoint(inner, False, x)
+        return (3 * y if is_checkpointing() else y) + x
+
+    x = torch.arange(6, dtype=torch.float32, device="cuda").reshape(2, 3).clone()
+    x.requires_grad_()
+    output = checkpoint(outer, False, x)
+    output.sum().backward()
+    torch.testing.assert_close(output, 6 * x.detach().square() + x.detach())
+    torch.testing.assert_close(x.grad, 12 * x.detach() + 1)
+    assert inner_states == [(True, False), (True, True), (True, True)]
+    assert not is_checkpointing()
+    assert not is_activation_recomputing()
 
 
 def test_checkpoint_without_output():
