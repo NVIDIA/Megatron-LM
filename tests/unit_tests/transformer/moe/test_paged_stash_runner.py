@@ -9,7 +9,9 @@ import torch
 from megatron.core.models.hybrid.hybrid_layer_specs import hybrid_stack_spec
 from megatron.core.models.hybrid.hybrid_model import HybridModel
 from megatron.core.tensor_parallel.random import model_parallel_cuda_manual_seed
+from megatron.core.transformer.experimental_attention_variant.dsa import DSAIndexerLossLoggingHelper
 from megatron.core.transformer.moe.paged_stash import PagedStashManager, PagedStashRunner
+from megatron.core.transformer.multi_token_prediction import MTPLossLoggingHelper
 from megatron.core.transformer.transformer_config import TransformerConfig
 from tests.unit_tests.test_utilities import Utils
 
@@ -221,6 +223,40 @@ def test_retry_disables_and_restores_per_module_configs(monkeypatch):
         decoder_moe_config.moe_paged_stash,
         mtp_moe_config.moe_paged_stash,
     ) == (True, True, True, False)
+
+
+def test_retry_discards_mtp_and_dsa_loss_logs_of_failed_attempt(monkeypatch):
+    """The MTP and DSA indexer loss logs must only hold the attempt that is kept."""
+    config = _config(True)
+    model = _FakeModelChunk(config, _FakeMoELayer(config), _FakeMoELayer(config), nested_mtp=False)
+    mtp_tracker = {"loss_values": torch.zeros(1)}
+    dsa_tracker = {"values": torch.zeros(1)}
+    monkeypatch.setattr(MTPLossLoggingHelper, 'tracker', mtp_tracker)
+    monkeypatch.setattr(DSAIndexerLossLoggingHelper, 'tracker', dsa_tracker)
+
+    def forward_backward_func(**_):
+        mtp_tracker["loss_values"].add_(1)
+        dsa_tracker["values"].add_(1)
+
+    monkeypatch.setattr(
+        PagedStashManager,
+        'STASH_MGR',
+        SimpleNamespace(overflow=None, host_spill=None, release_stash_buffers=lambda: None),
+    )
+    runner = PagedStashRunner(
+        config=config,
+        copy_main_params=False,
+        model=[model],
+        optimizer=None,
+        forward_backward_func=forward_backward_func,
+    )
+    overflow_results = iter([(0, 1, 0), (0, 0, 0)])
+    runner.check_moe_overflow = lambda: next(overflow_results)
+
+    runner(model=[model], data_iterator=None, num_microbatches=1, seq_length=1, forward_only=False)
+
+    assert mtp_tracker["loss_values"].item() == 1
+    assert dsa_tracker["values"].item() == 1
 
 
 def test_hybrid_mtp_dispatcher_signals_over_budget(monkeypatch):
