@@ -105,6 +105,24 @@ fp8_available, _ = check_fp8_support()
 mxfp8_available, _ = check_mxfp8_support()
 
 
+@pytest.mark.parametrize("inplace", [False, True])
+def test_make_weakref_failure_keeps_original_tensor(monkeypatch, inplace):
+    """Fallback keeps the original tensor on all ranks when TE make_weak_ref raises RuntimeError."""
+
+    def _raise_runtime_error(_tensor):
+        raise RuntimeError("weakref unsupported")
+
+    monkeypatch.setattr(cuda_graphs_module, "HAVE_TE_GRAPHS", True)
+    monkeypatch.setattr(cuda_graphs_module, "make_weak_ref", _raise_runtime_error)
+    Utils.initialize_model_parallel()
+    try:
+        tensor = torch.empty(1)
+        tensor.is_from_global_mempool = True
+        assert cuda_graphs_module.make_weakref(tensor, inplace=inplace) is tensor
+    finally:
+        Utils.destroy_model_parallel()
+
+
 @pytest.mark.single_rank
 def test_cuda_graph_runner_stream_pool_is_bounded(monkeypatch):
     created_streams = []
