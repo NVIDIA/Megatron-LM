@@ -554,8 +554,18 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
                             model_param, param_range.start, param_range.end
                         )
 
+                    # A quantized param without a flat view has no 16-bit shard for the
+                    # optimizer to update. With optimizer CPU offload, the optimizer updates an
+                    # FP32 main param instead, and the param is quantized from it after the step.
+                    offloaded_quantized_param = cls._is_offloaded_quantized_param(
+                        model_param, config
+                    )
+
                     # Generate main param.
-                    if not config.use_precision_aware_optimizer_no_fp8_or_ds_fp8:
+                    if (
+                        not config.use_precision_aware_optimizer_no_fp8_or_ds_fp8
+                        or offloaded_quantized_param
+                    ):
                         # If we use FP8 params to initialize FP32 main params (compared to using the
                         # bf16/fp16 params to initialize the main params), there will be a loss of
                         # precision at the beginning of training (this problem will not occur if the
@@ -596,9 +606,12 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
                     model_param.main_param = shard_main_param
                     model_param.main_param_sharded = True
 
-                    # Add to group.
+                    # Add to group. With the precision-aware optimizer, the optimizer updates
+                    # the entries of shard_float16_params_this_group.
                     model_float16_params_this_group.append(model_param)
-                    shard_float16_params_this_group.append(shard_model_param)
+                    shard_float16_params_this_group.append(
+                        shard_main_param if offloaded_quantized_param else shard_model_param
+                    )
                     shard_fp32_from_float16_params_this_group.append(shard_main_param)
 
                 # fp32 params.
@@ -1372,6 +1385,21 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
         )
 
     @classmethod
+    def _is_offloaded_quantized_param(cls, model_param: torch.Tensor, config) -> bool:
+        """Whether the optimizer updates an FP32 main param for a quantized model param.
+
+        With optimizer CPU offload, the precision-aware path gives the optimizer the 16-bit
+        shards of the model params. A quantized param without a flat view has no such shard,
+        so the distributed optimizer keeps an FP32 main param for it, and quantizes the model
+        param from it after the step.
+        """
+        return (
+            config.optimizer_cpu_offload
+            and config.use_precision_aware_optimizer_no_fp8_or_ds_fp8
+            and cls._quantized_param_lacks_flat_view(model_param, config.fp8_recipe)
+        )
+
+    @classmethod
     def _is_distopt_quantized_param(cls, tensor: torch.Tensor) -> bool:
         """Check if tensor should follow quantized parameter path in dist optimizer."""
         return is_float8tensor(tensor) or cls._is_grouped_quantized_tensor(tensor)
@@ -1456,6 +1484,12 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
                 if isinstance(self.optimizer, HybridDeviceOptimizer):
                     if k == "param":
                         k = "master_param"
+                        # For an offloaded quantized param, the optimizer param is the FP32
+                        # main param on the GPU, and the model param is quantized from it.
+                        # The checkpoint does not restore it through the model weights, so
+                        # restore it from the saved main param.
+                        if self._is_offloaded_quantized_param(model_param, self.config):
+                            sharded_model_param.data.copy_(v)
                     self.optimizer.state[sharded_model_param][k] = v
                     continue
 
@@ -3007,10 +3041,15 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
                     main_data.append(main_param.data)
         return model_data, main_data
 
-    def _get_fp8_params_and_shard_fp32_from_fp8(self):
+    def _get_fp8_params_and_shard_fp32_from_fp8(self, param_filter=None):
         """
         Get lists of FP8 model params, corresponding shard main params, and the starting index of
         the shard main param in the FP8 param. Parameters in all three lists are in the same order.
+
+        Args:
+            param_filter (Callable, optional): Keep only the model params for which it returns
+                True. It must give the same answer on all ranks, because the lists are used in
+                collective operations.
         """
         fp8_params = []
         shard_fp32_from_fp8 = []
@@ -3031,6 +3070,8 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
         idx = 0
         for buffer in buffers:
             for param in buffer.params:
+                if param_filter is not None and not param_filter(param):
+                    continue
                 if self._is_fp8_param_for_param_gather(param):
                     fp8_params.append(param)
                     shard_fp32_from_fp8.append(None)
@@ -3046,7 +3087,7 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
             """
             for shard_main_group, model_group in zip(shard_main_groups, model_groups):
                 for shard_main_param, model_param in zip(shard_main_group, model_group):
-                    if self._is_fp8_param_for_param_gather(model_param):
+                    if model_param in fp8_param_to_idx_map:
                         param_range_map = self._get_model_param_range_map(model_param)
                         param_range = param_range_map["param"]
                         assert param_range.size == shard_main_param.nelement()
@@ -3059,10 +3100,15 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
 
         return fp8_params, shard_fp32_from_fp8, shard_offsets_in_fp8
 
-    def _get_nvfp4_params_and_shard_fp32_from_nvfp4(self):
+    def _get_nvfp4_params_and_shard_fp32_from_nvfp4(self, param_filter=None):
         """
         Get lists of NVFP4 model params, corresponding shard main params, and the starting index of
         the shard main param in the NVFP4 param.
+
+        Args:
+            param_filter (Callable, optional): Keep only the model params for which it returns
+                True. It must give the same answer on all ranks, because the lists are used in
+                collective operations.
         """
         nvfp4_params = []
         shard_fp32_from_nvfp4 = []
@@ -3075,6 +3121,8 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
         idx = 0
         for buffer in buffers:
             for param in buffer.params:
+                if param_filter is not None and not param_filter(param):
+                    continue
                 if is_nvfp4tensor(param):
                     nvfp4_params.append(param)
                     shard_fp32_from_nvfp4.append(None)
@@ -3093,6 +3141,8 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
             """Populate shard_fp32_from_nvfp4 and shard_offsets_in_nvfp4 for NVFP4 params."""
             for shard_main_group, model_group in zip(shard_main_groups, model_groups):
                 for shard_main_param, model_param in zip(shard_main_group, model_group):
+                    if model_param not in nvfp4_param_to_idx_map:
+                        continue
                     if is_nvfp4tensor(model_param):
                         param_range_map = self._get_model_param_range_map(model_param)
                         param_range = param_range_map["param"]
@@ -3289,45 +3339,18 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
             return
 
         # When using precision-aware optimizer, main params are held by self.optimizer. It will also
-        # do the work of copying data from main params to model params.
+        # do the work of copying data from main params to model params. The exception is a
+        # quantized param with optimizer CPU offload, whose FP32 main param is quantized here.
         if self.config.use_precision_aware_optimizer_no_fp8_or_ds_fp8:
-            return
-
-        if self.ddp_config.fp8_param_gather:
-            # Grouped quantized tensors expose one logical parameter backed by multiple TE
-            # quantized members. Expand them so quantize_param_shard receives member-aligned
-            # master shards instead of a shard over the grouped wrapper.
-            fp8_params, shard_fp32_from_fp8, shard_offsets_in_fp8 = (
-                self._get_fp8_params_and_shard_fp32_from_fp8()
-            )
-            expanded_fp8_params = []
-            expanded_shard_fp32_from_fp8 = []
-            expanded_shard_offsets_in_fp8 = []
-            for model_param, shard_main_param, start_offset in zip(
-                fp8_params, shard_fp32_from_fp8, shard_offsets_in_fp8
-            ):
-                sub_model_params, sub_shard_main_params, sub_start_offsets = (
-                    self._expand_quantized_param_shard_for_cast(
-                        model_param, shard_main_param, start_offset
+            if self.config.optimizer_cpu_offload:
+                self._quantize_model_params_from_main_params(
+                    param_filter=lambda param: self._is_offloaded_quantized_param(
+                        param, self.config
                     )
                 )
-                expanded_fp8_params.extend(sub_model_params)
-                expanded_shard_fp32_from_fp8.extend(sub_shard_main_params)
-                expanded_shard_offsets_in_fp8.extend(sub_start_offsets)
+            return
 
-            quantize_param_shard(
-                expanded_fp8_params,
-                expanded_shard_fp32_from_fp8,
-                expanded_shard_offsets_in_fp8,
-                self.data_parallel_group,
-            )
-        elif self.ddp_config.fp4_param_gather:
-            # Quantize FP32 master shards back to NVFP4 model params (rowwise only)
-            quantize_nvfp4_param_shard(
-                *self._get_nvfp4_params_and_shard_fp32_from_nvfp4(), self.data_parallel_group
-            )
-        else:
-            pass
+        self._quantize_model_params_from_main_params()
 
         # Utility method for copying group params.
         def copy_group_params(shard_main_groups, model_groups):
@@ -3364,6 +3387,48 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
         # Copy shard groups to model groups.
         copy_group_params(self.shard_fp32_from_float16_groups, self.model_float16_groups)
         copy_group_params(self.shard_fp32_groups, self.model_fp32_groups)
+
+    def _quantize_model_params_from_main_params(self, param_filter=None):
+        """Quantize the FP8 and NVFP4 model params from their FP32 main params.
+
+        Args:
+            param_filter (Callable, optional): Quantize only the model params for which it returns
+                True. It must give the same answer on all ranks.
+        """
+        if self.ddp_config.fp8_param_gather:
+            # Grouped quantized tensors expose one logical parameter backed by multiple TE
+            # quantized members. Expand them so quantize_param_shard receives member-aligned
+            # master shards instead of a shard over the grouped wrapper.
+            fp8_params, shard_fp32_from_fp8, shard_offsets_in_fp8 = (
+                self._get_fp8_params_and_shard_fp32_from_fp8(param_filter)
+            )
+            expanded_fp8_params = []
+            expanded_shard_fp32_from_fp8 = []
+            expanded_shard_offsets_in_fp8 = []
+            for model_param, shard_main_param, start_offset in zip(
+                fp8_params, shard_fp32_from_fp8, shard_offsets_in_fp8
+            ):
+                sub_model_params, sub_shard_main_params, sub_start_offsets = (
+                    self._expand_quantized_param_shard_for_cast(
+                        model_param, shard_main_param, start_offset
+                    )
+                )
+                expanded_fp8_params.extend(sub_model_params)
+                expanded_shard_fp32_from_fp8.extend(sub_shard_main_params)
+                expanded_shard_offsets_in_fp8.extend(sub_start_offsets)
+
+            quantize_param_shard(
+                expanded_fp8_params,
+                expanded_shard_fp32_from_fp8,
+                expanded_shard_offsets_in_fp8,
+                self.data_parallel_group,
+            )
+        elif self.ddp_config.fp4_param_gather:
+            # Quantize FP32 master shards back to NVFP4 model params (rowwise only)
+            quantize_nvfp4_param_shard(
+                *self._get_nvfp4_params_and_shard_fp32_from_nvfp4(param_filter),
+                self.data_parallel_group,
+            )
 
     @torch.no_grad()
     def prepare_model_params_for_param_sync(self) -> None:
@@ -3413,17 +3478,26 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
             raise NotImplementedError(
                 "_copy_main_params_to_param_buffer not supported for Megatron-FSDP."
             )
-        if self.config.use_precision_aware_optimizer_no_fp8_or_ds_fp8:
+        if (
+            self.config.use_precision_aware_optimizer_no_fp8_or_ds_fp8
+            and not self.config.optimizer_cpu_offload
+        ):
             # FusedAdam holds the master weights, so shard_fp32_from_float16_groups is all None.
             raise NotImplementedError(
                 "reuse_grad_buf_for_mxfp8_param_ag is not supported with the precision-aware "
                 "optimizer in this precision mode (use_precision_aware_optimizer without an "
-                "FP8 recipe other than delayed, non-FP32 main params, or optimizer CPU offload)."
+                "FP8 recipe other than delayed, or non-FP32 main params)."
             )
-        for shard_main_group, model_group in zip(
-            self.shard_fp32_from_float16_groups, self.model_float16_groups
+        # With optimizer CPU offload, only the quantized params have FP32 main params. The
+        # optimizer writes the other params into their 16-bit shards, which are copied instead.
+        for shard_main_group, shard_model_group, model_group in zip(
+            self.shard_fp32_from_float16_groups,
+            self.shard_float16_groups,
+            self.model_float16_groups,
         ):
-            for shard_main_param, model_param in zip(shard_main_group, model_group):
+            for shard_main_param, shard_model_param, model_param in zip(
+                shard_main_group, shard_model_group, model_group
+            ):
                 if is_nvfp4tensor(model_param) or self._is_grouped_nvfp4_param(model_param):
                     # Quantized below.
                     continue
@@ -3438,7 +3512,10 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
                 # Get the correct slice of param buffer
                 shard_param_buffer = param_buffer.view(-1)[world_range.start : world_range.end]
 
-                shard_param_buffer.copy_(shard_main_param)
+                if shard_main_param is not None:
+                    shard_param_buffer.copy_(shard_main_param)
+                elif shard_param_buffer.data_ptr() != shard_model_param.data_ptr():
+                    shard_param_buffer.copy_(shard_model_param)
 
         if self.ddp_config.fp4_param_gather:
             # Quantize FP32 master shards back to the NVFP4 model params (rowwise only), whose
@@ -3639,6 +3716,7 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
         an intermediary.
         """
         if isinstance(self.optimizer, HybridDeviceOptimizer):
+            self._copy_offloaded_quantized_model_params_to_main_params(state_dict)
             self.optimizer.update_fp32_param_by_new_param()
             return
 
@@ -3691,6 +3769,43 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
         # Copy model groups to shard groups.
         copy_group_params(self.model_float16_groups, self.shard_fp32_from_float16_groups)
         copy_group_params(self.model_fp32_groups, self.shard_fp32_groups)
+
+    def _copy_offloaded_quantized_model_params_to_main_params(self, state_dict=None):
+        """Refresh the FP32 main params of quantized params from the model params.
+
+        This applies only to the quantized params for which the optimizer updates an FP32 main
+        param (see ``_is_offloaded_quantized_param``). The other params of a
+        ``HybridDeviceOptimizer`` are views of the model params.
+        """
+        if not self.config.use_precision_aware_optimizer_no_fp8_or_ds_fp8:
+            return
+        model_param_to_state_dict_param_map = None
+        for model_group, shard_main_group in zip(
+            self.model_float16_groups, self.shard_fp32_from_float16_groups
+        ):
+            for model_param, shard_main_param in zip(model_group, shard_main_group):
+                if not self._is_offloaded_quantized_param(model_param, self.config):
+                    continue
+                if state_dict is not None:
+                    if model_param_to_state_dict_param_map is None:
+                        model_param_to_state_dict_param_map = (
+                            self._build_model_param_to_state_dict_param_map(state_dict)
+                        )
+                    source_param = model_param_to_state_dict_param_map[model_param]
+                else:
+                    source_param = model_param
+                param_range = self._get_model_param_range_map(model_param)["param"]
+                assert param_range.size == shard_main_param.nelement()
+                if self._is_distopt_quantized_param(source_param):
+                    if self._is_grouped_quantized_tensor(source_param):
+                        source_param = source_param.float()
+                    else:
+                        source_param = dequantize_fp8_tensor(source_param)
+                elif is_nvfp4tensor(source_param):
+                    source_param = source_param.float()
+                shard_main_param.data.copy_(
+                    source_param.reshape(-1)[param_range.start : param_range.end]
+                )
 
     def start_param_sync_for_bucket_group_subset(self) -> None:
         """Trigger ``start_param_sync`` on DistOpt-managed bucket groups only.

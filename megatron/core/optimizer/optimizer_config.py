@@ -843,23 +843,31 @@ class OptimizerConfig:
             )
 
         if self.optimizer_cpu_offload:
-            assert not ddp_config.fp8_param_gather or self.fp8_recipe == "delayed", (
-                "When `--fp8-param-gather` is enabled, the optimizer cpu offload "
-                "must be used in conjunction with `--fp8-recipe delayed`."
+            # For a recipe other than delayed, the distributed optimizer keeps FP32 main params
+            # for the FP8 params and quantizes the FP8 params from them after the step.
+            assert (
+                not ddp_config.fp8_param_gather
+                or self.fp8_recipe == "delayed"
+                or (self.use_distributed_optimizer and not ddp_config.use_megatron_fsdp)
+            ), (
+                "When `--fp8-param-gather` is enabled with a recipe other than delayed, the "
+                "optimizer cpu offload requires the distributed optimizer without Megatron FSDP."
             )
 
         if (
             (self.reuse_grad_buf_for_mxfp8_param_ag or ddp_config.reuse_grad_buf_for_mxfp8_param_ag)
             and self.use_distributed_optimizer
             and self.use_precision_aware_optimizer_no_fp8_or_ds_fp8
+            and not self.optimizer_cpu_offload
         ):
             # The grad-buffer param all-gather stages FP32 main params from the distributed
             # optimizer, but in this mode FusedAdam holds them and the distributed optimizer
-            # keeps none.
+            # keeps none. With optimizer CPU offload, the distributed optimizer keeps FP32 main
+            # params for the quantized params.
             raise ValueError(
                 "reuse_grad_buf_for_mxfp8_param_ag is not supported with "
                 "use_precision_aware_optimizer unless the main params are FP32 and fp8_recipe "
-                "is set to a recipe other than delayed (and optimizer_cpu_offload is off)."
+                "is set to a recipe other than delayed, or optimizer_cpu_offload is on."
             )
 
         if self.overlap_param_gather:

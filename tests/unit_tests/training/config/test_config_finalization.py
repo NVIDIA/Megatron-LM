@@ -72,10 +72,26 @@ def test_mixed_precision_validation_uses_effective_ddp_for_cpu_offload(
     cfg.mixed_precision.fp8_param_gather = effective_gather
 
     if effective_gather:
-        with pytest.raises(AssertionError, match="fp8-recipe delayed"):
+        with pytest.raises(AssertionError, match="requires the distributed optimizer"):
             cfg.validate()
     else:
         cfg.validate()
+
+
+def test_cpu_offload_accepts_fp8_param_gather_with_distributed_optimizer(run_config):
+    """The distributed optimizer keeps FP32 main params for the offloaded FP8 params."""
+    cfg = run_config
+    cfg.optimizer.optimizer_cpu_offload = True
+    cfg.optimizer.use_precision_aware_optimizer = True
+    cfg.optimizer.use_distributed_optimizer = True
+    cfg.ddp.use_distributed_optimizer = True
+    cfg.mixed_precision = bf16_mixed()
+    cfg.mixed_precision.fp8 = "e4m3"
+    cfg.mixed_precision.fp8_recipe = "mxfp8"
+    cfg.mixed_precision.fp8_param_gather = True
+    cfg.mixed_precision.reuse_grad_buf_for_mxfp8_param_ag = True
+
+    cfg.validate()
 
 
 @pytest.mark.parametrize("as_string", [False, True], ids=["object", "recipe"])
