@@ -187,14 +187,10 @@ class DBuffer:
             self.local_buffer
         )
 
-    @staticmethod
-    def share_storage(buffers: Sequence["DBuffer"]) -> None:
-        """Bind released buffers to fixed views of one allocation."""
-        largest = max((b.local_buffer for b in buffers), key=torch.Tensor.numel)
-        storage = torch.empty_like(largest)
-        for buffer in buffers:
-            buffer.local_buffer = storage[: buffer.local_buffer.numel()]
-            buffer._static_allocated = False
+    def bind_static_storage(self, storage: torch.Tensor, byte_offset: int) -> None:
+        """Bind this buffer to a fixed slice of the shared byte pool."""
+        self.local_buffer = storage.narrow(0, byte_offset, self.local_buffer.nbytes).view(self.dtype)
+        self._static_allocated = False
 
     @property
     def is_static(self) -> bool:
