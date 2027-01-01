@@ -107,9 +107,7 @@ async def test_render_returns_the_prompt_the_endpoint_submits(body):
     response = await app.test_client().post(CHAT_PATH, json=body)
 
     assert response.status_code == 200, await response.get_data(as_text=True)
-    rendered = ChatRenderer(tokenizer, eval_mode=True).render(
-        body, add_bos=body.get("add_BOS", False)
-    )
+    rendered = ChatRenderer(tokenizer, eval_mode=True).render(body, add_bos=body.get("add_BOS"))
     assert client.prompt_tokens == [rendered.prompt_token_ids]
     assert rendered.multi_modal_data is None and rendered.media_slots == []
 
@@ -138,6 +136,9 @@ def test_render_applies_the_template_tools_and_bos_policy():
     assert raw.prompt_token_ids[0] == tokenizer.bos
     assert collapsed.prompt_token_ids == expected[1:]
     assert kept.prompt_token_ids == expected
+    # The endpoint's rule for a request without add_BOS: the template's BOS stays, once.
+    assert renderer.apply_bos_policy([tokenizer.bos, *expected], add_bos=None) == expected
+    assert renderer.apply_bos_policy(expected[1:], add_bos=None) == expected[1:]
     assert raw.template_tools[0]["function"]["parameters"] == {"type": "object", "properties": {}}
     assert raw.eos_token_ids == frozenset({tokenizer.eod})
 
@@ -204,9 +205,9 @@ async def test_history_and_eos_ids_reproduce_the_endpoints_previous_turn_splice(
         rendered.history_token_ids,
         rendered.prompt_token_ids,
     )
-    assert client.prompt_tokens == [renderer.apply_bos_policy(spliced, add_bos=False)]
+    assert client.prompt_tokens == [renderer.apply_bos_policy(spliced, add_bos=None)]
     assert client.prompt_tokens[0] != renderer.apply_bos_policy(
-        rendered.prompt_token_ids, add_bos=False
+        rendered.prompt_token_ids, add_bos=None
     )
 
 
@@ -229,7 +230,7 @@ async def test_render_lowers_media_blocks_like_the_endpoint():
     response = await app.test_client().post(CHAT_PATH, json=body)
 
     assert response.status_code == 200, await response.get_data(as_text=True)
-    rendered = ChatRenderer(tokenizer).render(body, add_bos=False)
+    rendered = ChatRenderer(tokenizer).render(body)
     assert client.prompt_tokens == [rendered.prompt_token_ids]
     image_token_id = tokenizer.hf.convert_tokens_to_ids("<image>")
     assert rendered.prompt_token_ids.count(image_token_id) == 1

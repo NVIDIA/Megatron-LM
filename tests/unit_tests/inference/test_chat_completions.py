@@ -1437,6 +1437,23 @@ _EXPANDED_PREFIX_6 = {PREFIX_MEDIA_COUNT_FIELD: 1, PREFIX_EXPANDED_TOKEN_COUNT_F
             {PREFIX_MEDIA_COUNT_FIELD: 1, PREFIX_EXPANDED_TOKEN_COUNT_FIELD: 7},
             id="bos-kept",
         ),
+        # Without add_BOS the replayed tokens decide: a BOS stays once, and none is added.
+        pytest.param(
+            _BosPrefixStitchingTokenizer,
+            _image_history_request([200, 2], [1, 1, 100, 99, 99, 101]),
+            _fake_tokenize([1, *_MEDIA_HISTORY], [30]),
+            [1, 100, 99, 99, 101, 200, 2, 30],
+            {PREFIX_MEDIA_COUNT_FIELD: 1, PREFIX_EXPANDED_TOKEN_COUNT_FIELD: 7},
+            id="replayed-bos-kept-once-by-default",
+        ),
+        pytest.param(
+            _BosPrefixStitchingTokenizer,
+            _image_history_request([200, 2], [100, 99, 99, 101]),
+            _fake_tokenize([1, *_MEDIA_HISTORY], [30]),
+            [100, 99, 99, 101, 200, 2, 30],
+            _EXPANDED_PREFIX_6,
+            id="bos-less-prefix-replayed-exactly-by-default",
+        ),
         # A text-only prefix with media only in the new turn is stitched before media expansion.
         pytest.param(
             _PrefixStitchingTokenizer,
@@ -1585,6 +1602,13 @@ class _NoTemplateTokenizer(Tokenizer):
         return [10, 11]
 
 
+class _BosNoTemplateTokenizer(_NoTemplateTokenizer):
+    bos = 1
+
+    def tokenize(self, prompt):
+        return [1, *super().tokenize(prompt)]
+
+
 def _wrapping(hf_tokenizer):
     """A Megatron tokenizer wrapping a Hugging Face one; the endpoint renders with the latter."""
     wrapper = _RecordingTokenizer()
@@ -1728,6 +1752,37 @@ async def test_chat_template_comes_from_the_server_never_the_request(server_temp
             {"add_BOS": True},
             [1, 10, 11],
             id="template-bos-kept",
+        ),
+        # Without add_BOS the prompt keeps the template's BOS, as Hugging Face renders it.
+        pytest.param(
+            {"tokenizer": _BosRecordingTokenizer([1, 10, 11])},
+            {},
+            [1, 10, 11],
+            id="template-bos-kept-by-default",
+        ),
+        pytest.param(
+            {"tokenizer": _BosRecordingTokenizer([1, 10, 11])},
+            {"add_BOS": None},
+            [1, 10, 11],
+            id="template-bos-kept-for-null-add-bos",
+        ),
+        pytest.param(
+            {"tokenizer": _BosRecordingTokenizer([10, 11])},
+            {},
+            [10, 11],
+            id="no-bos-added-by-default",
+        ),
+        pytest.param(
+            {"tokenizer": _BosRecordingTokenizer([1, 1, 10, 11])},
+            {},
+            [1, 10, 11],
+            id="repeated-bos-collapsed-by-default",
+        ),
+        pytest.param(
+            {"tokenizer": _BosNoTemplateTokenizer()},
+            {},
+            [1, 10, 11],
+            id="fallback-tokenizer-bos-kept-by-default",
         ),
     ],
 )
