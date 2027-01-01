@@ -48,7 +48,7 @@ try:
         RuntimePolicy,
         SchedulePolicy,
         ShardLayout,
-        SharedWeightBuffer,
+        bind_static_weight_buffers,
         fully_shard,
         fully_shard_context,
     )
@@ -555,20 +555,17 @@ class FullyShardedDataParallelV2(_BaseDataParallel):
         if ddp_config.megatron_fsdp_max_pool_double_buffer:
             raise ValueError("MFSDP v2 does not support megatron_fsdp_max_pool_double_buffer.")
 
-    def prepare_graph_capture(self, layers, capture, buffers):
+    def prepare_graph_capture(self, layers, capture):
         """Expose both weight planes to TE without running a training microbatch."""
         context = self.module.context
         if not all(isinstance(layer, FsdpModule) for layer in layers):
             raise ValueError("Each TE graph must be owned by an FSDP unit.")
-        # Alternate buffers so the next layer can prefetch during compute.
-        for units in (layers[::2], layers[1::2]):
-            buffers.callback(SharedWeightBuffer(units).close)
+        bind_static_weight_buffers(layers)
         context.allgather_stream.wait_stream(context.current_stream())
         capture.callback(setattr, context, "suspend_gradient_hooks", context.suspend_gradient_hooks)
         context.suspend_gradient_hooks = True
         for layer in layers:
             layer.te_replay_in_forward = True
-            buffers.callback(setattr, layer, "te_replay_in_forward", False)
             capture.callback(layer.reshard)
             layer.unshard()
             # Keep the Parameter bindings for TE, but let the next layer reuse the buffer.

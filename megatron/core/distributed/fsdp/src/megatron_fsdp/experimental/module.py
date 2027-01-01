@@ -33,7 +33,6 @@ from torch.distributed.tensor.placement_types import Placement
 from ..mixed_precision import MixedPrecisionPolicy
 from .context import FsdpContext, GradientFinalizationMode
 from .countdown import Countdown
-from .dbuffer import DBuffer
 from .execution_order import ExecutionEvent, ExecutionOrder
 from .module_utils import get_parameter_owner, is_in_backward
 from .parameter_group import (
@@ -45,54 +44,6 @@ from .parameter_group import (
 from .phase import Phase
 from .placement import BlockAtomic, RowAtomic, ShardLayout
 from .schedule_policy import SchedulePolicy
-
-
-class SharedWeightBuffer:
-    """Bind sequential, resharded units to fixed gather addresses until close()."""
-
-    def __init__(self, modules: Sequence[FsdpModule]) -> None:
-        self.owner: FsdpModule | None = None
-        self._modules = list(modules)
-        self._original: dict[DBuffer, torch.Tensor] = {}
-        planes: dict[tuple[torch.dtype, bool, int], list[DBuffer]] = defaultdict(list)
-        gathering = set()
-        for module in self._modules:
-            for group in module.parameter_groups:
-                for index, plane in enumerate(group.gathered_weight_planes()):
-                    gathering.add(module)
-                    planes[group.dtype, group.requires_grad, index].append(plane)
-
-        # Allocate all planes before changing any live bindings.
-        bindings = []
-        for views in planes.values():
-            largest = max((plane.local_buffer for plane in views), key=torch.Tensor.numel)
-            with torch.cuda.stream(modules[0].context.allgather_stream):
-                shared = torch.empty_like(largest)
-            for plane in views:
-                bindings.append((plane, shared[: plane.local_buffer.numel()]))
-
-        for plane, view in bindings:
-            self._original[plane] = plane.local_buffer
-            plane.local_buffer = view
-        for module in gathering:
-            module._shared_weight_buffer = self
-        for module in self._modules:
-            for group in module.parameter_groups:
-                group.retain_unsharded_storage = True
-
-    def close(self) -> None:
-        """Restore ordinary gather allocation after the last use of the shared weights."""
-        # Drop Parameter aliases before restoring the original gather buffers.
-        for module in self._modules:
-            module._shared_weight_buffer = None
-            for group in module.parameter_groups:
-                group.retain_unsharded_storage = False
-            module.reshard()
-        for plane, buffer in self._original.items():
-            plane.local_buffer = buffer
-        self.owner = None
-        self._modules.clear()
-        self._original.clear()
 
 
 class FsdpModule:
@@ -135,7 +86,6 @@ class FsdpModule:
         self._phase = Phase.RESTING
         self._schedule_policy = schedule_policy
         self._post_accumulate_grad_hooks = []
-        self._shared_weight_buffer: SharedWeightBuffer | None = None
         owned_parameters = _collect_owned_parameters(self)
         if grad_scale <= 0:
             raise ValueError(f"grad_scale must be positive, got {grad_scale}.")
@@ -378,13 +328,6 @@ class FsdpModule:
                 raise ValueError(
                     f"Unsharding requires a FORWARD, BACKWARD, or None phase, got {phase!r}."
                 )
-            buffer = self._shared_weight_buffer
-            if buffer is not None:
-                if buffer.owner is not None and buffer.owner is not self:
-                    if wait:
-                        raise RuntimeError(f"{buffer.owner.name} still owns the gather buffer.")
-                    return  # A speculative prefetch can wait until the module runs.
-                buffer.owner = self
             # Recomputation that does not re-enter this module's pre_forward reads MXFP8 rowwise
             # planes in backward, so gather them together with columnwise ones. Other dtype
             # weights serve both phases already.
@@ -497,10 +440,6 @@ class FsdpModule:
         with torch.cuda.stream(allgather_stream):
             for group in groups_to_release:
                 group.release_unsharded_storage(rowwise_only=rowwise_only)
-        # The stream wait above orders the next occupant's gather after this compute.
-        buffer = self._shared_weight_buffer
-        if not rowwise_only and buffer is not None and buffer.owner is self:
-            buffer.owner = None
 
     def pre_backward(self) -> None:
         """Prepare full parameters and prefetch the next FsdpModule in backward order."""
@@ -682,6 +621,54 @@ class FsdpModule:
             yield
         finally:
             torch.cuda.nvtx.range_pop()
+
+
+def bind_static_weight_buffers(modules: Sequence[FsdpModule]) -> None:
+    """Give sequential, resharded units fixed gather addresses before their first capture."""
+    if not modules or all(g.static_peers is not None for m in modules for g in m.parameter_groups):
+        return
+
+    # The scheduler gathers whole successors until it reaches the element budget.
+    # Only intervening weights count: the last gather can overshoot the budget.
+    budget = max(
+        1 if size is None else size
+        for m in modules
+        for size in (
+            m._schedule_policy.forward_prefetch_size,
+            m._schedule_policy.backward_prefetch_size,
+        )
+    )
+    conflicts: dict[FsdpModule, set[FsdpModule]] = {m: set() for m in modules}
+    trace = [
+        cast(FsdpModule, event.module)
+        for event in modules[0].context.execution_order
+        if event.module in conflicts and _weight_prefetch_phase(event.kind) is not None
+    ]
+    # Include the declared order even before warmup, and any recompute or backward
+    # transitions in the recorded order. Omitting other units only widens the window.
+    for order in (modules, trace):
+        for i, module in enumerate(order):
+            remaining = budget
+            for j in range(i + 1, len(order)):
+                if remaining <= 0:
+                    break
+                other = order[j]
+                conflicts[module].add(other)
+                conflicts[other].add(module)
+                remaining -= other.num_parameter_elements
+
+    slots: dict[FsdpModule, int] = {}
+    pools: dict[tuple[int, torch.dtype, bool], list[FsdpParameterGroup]] = defaultdict(list)
+    for module in modules:
+        busy = {slots[m] for m in conflicts[module] if m in slots}
+        slot = next(i for i in range(len(busy) + 1) if i not in busy)
+        slots[module] = slot
+        for group in module.parameter_groups:
+            pools[slot, group.dtype, group.requires_grad].append(group)
+
+    with torch.cuda.stream(modules[0].context.allgather_stream):
+        for groups in pools.values():
+            FsdpParameterGroup.bind_static_storage(groups)
 
 
 def _weight_prefetch_phase(kind: ExecutionEvent.Kind) -> Phase | None:

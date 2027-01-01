@@ -148,7 +148,9 @@ class FsdpParameterGroup:
     # Replicated compute-weight view: shares persistent model_weight storage when local,
     # otherwise owns temporary storage populated by all-gather.
     _unsharded_model_weight: DBuffer | QuantizedDBuffer
-    retain_unsharded_storage: bool = False
+    # None uses dynamic storage. Static views borrow their peers' readiness
+    # dictionaries to detect out-of-order gathers without tracking another owner.
+    static_peers: tuple[dict[Phase, torch.cuda.Event], ...] | None = None
     # BF16 shares one event across phases; sharded MXFP8 has independent rowwise
     # (forward) and columnwise (backward) events. Releasing storage clears its event.
     _unshard_events: dict[Phase, torch.cuda.Event]
@@ -513,7 +515,7 @@ class FsdpParameterGroup:
         # QuantizedDBuffer aliases DBuffer when TE is unavailable.
         if isinstance(buffer, DBuffer):
             return False
-        return buffer.is_rowwise_allocated
+        return Phase.FORWARD in self._unshard_events
 
     def unshard_parameters(self, phase: Phase | None = None) -> None:
         """Prepare this group's Parameters for the requested compute phase.
@@ -587,12 +589,26 @@ class FsdpParameterGroup:
                     tensor_view, fsdp_parameter.unsharded, rowwise=rowwise, columnwise=columnwise
                 )
 
-    def gathered_weight_planes(self) -> tuple[DBuffer, ...]:
-        """Temporary gather buffers only; replicated weights already have stable addresses."""
-        weight = self._unsharded_model_weight
-        if weight.is_alias_of(self.model_weight):
-            return ()
-        return (weight,) if isinstance(weight, DBuffer) else weight.planes
+    @staticmethod
+    def bind_static_storage(groups: list["FsdpParameterGroup"]) -> None:
+        """Share each data and scale plane at the largest required size."""
+        views: list[tuple[DBuffer, ...]] = []
+        gathered = []
+        for group in groups:
+            weight = group._unsharded_model_weight
+            if weight.is_alias_of(group.model_weight):
+                group.static_peers = ()
+                continue
+            gathered.append(group)
+            views.append((weight,) if isinstance(weight, DBuffer) else weight.planes)
+        for planes in zip(*views):
+            storage = torch.empty_like(
+                max((p.local_buffer for p in planes), key=torch.Tensor.numel)
+            )
+            for plane in planes:
+                plane.local_buffer = storage[: plane.local_buffer.numel()]
+        for group in gathered:
+            group.static_peers = tuple(g._unshard_events for g in gathered if g is not group)
 
     def _allgather_model_weight(self, *, rowwise: bool = True, columnwise: bool = True) -> None:
         """Allocate the gather buffer and fill it from sharded compute weights.
@@ -606,10 +622,12 @@ class FsdpParameterGroup:
             buffers = (unsharded_model_weight,)
         else:
             buffers = unsharded_model_weight.planes_for(rowwise=rowwise, columnwise=columnwise)
-        if not self.retain_unsharded_storage:
+        if self.static_peers is None:
             with self._symmetric_memory_context():
                 for buffer in buffers:
                     buffer.reallocate_storage()
+        elif any(self.static_peers):
+            raise RuntimeError("Static gather storage is still in use by another unit.")
 
         # This buffer backs unsharded Parameters whose views may be saved by autograd.
         # Autograd records a tensor's version counter when saving it for backward, and
@@ -649,7 +667,7 @@ class FsdpParameterGroup:
 
         # Clear readiness so the next unshard refreshes Parameter data/scales,
         # but never free persistent compute weights or their padded scale copies.
-        if self.retain_unsharded_storage or unsharded_model_weight.is_alias_of(self.model_weight):
+        if self.static_peers is not None or unsharded_model_weight.is_alias_of(self.model_weight):
             return
         if isinstance(unsharded_model_weight, DBuffer):
             assert not rowwise_only
