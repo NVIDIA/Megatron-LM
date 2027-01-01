@@ -604,7 +604,8 @@ KERNELS: Tuple[KernelEntry, ...] = (
             "tests/unit_tests/inference/test_batch_invariant_nvls.py",
         ),
         kind="torch-op",
-        notes="permute/unpermute (index_add_ vs scatter_add_), routing (index_put_ vs scatter), sort_chunks, aux loss, "
+        notes="permute/unpermute (deterministic CUDA scatter_add_ on torch >= 2.9, "
+        "index_add_ fallback), routing (index_put_ vs scatter), sort_chunks, aux loss, "
         "router gating GEMM, TE fused permutation/router kernels, global-batch quantile "
         "score/logit histogram accumulation, pooled logit ranges, and bias updates. "
         "Real TE score/logit routing, compact outputs, and histograms replay in test_te_wrappers.py. "
