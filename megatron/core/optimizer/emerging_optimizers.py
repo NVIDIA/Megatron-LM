@@ -297,6 +297,10 @@ def _select_tp_mode(
     return min(candidates, key=cost.get)
 
 
+# Avoid Triton SYRK launch overhead for small Gram products; keep aligned with FsdpMuon.
+_SYRK_MIN_DIM = 3072
+
+
 class TensorParallelMuon(OrthogonalizedOptimizer):
     """Tensor Parallel Muon optimizer."""
 
@@ -354,9 +358,10 @@ class TensorParallelMuon(OrthogonalizedOptimizer):
                 # This overrides only the final Muon scalar; NS still uses grad's physical
                 # shape and partition metadata for its collectives.
                 size = scale_shape
-            # Only forward the kwarg when enabled; older emerging_optimizers do not
-            # accept it at all, and __init__ has already rejected use_syrk on those.
-            ns_kwargs = {"use_syrk": True} if use_syrk else {}
+            # Only forward the kwarg when enabled and large enough for Triton SYRK to beat
+            # cuBLAS GEMM; older emerging_optimizers do not accept it at all.
+            use_syrk_here = use_syrk and min(grad.size(-2), grad.size(-1)) >= _SYRK_MIN_DIM
+            ns_kwargs = {"use_syrk": True} if use_syrk_here else {}
             orth_grad = newton_schulz_tp(
                 grad,
                 steps=num_ns_steps,

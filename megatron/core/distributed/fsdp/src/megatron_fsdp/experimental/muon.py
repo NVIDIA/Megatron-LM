@@ -22,13 +22,17 @@ except ImportError as error:
     ) from error
 
 from emerging_optimizers import utils as eo_utils
-from emerging_optimizers.orthogonalized_optimizers.muon import Muon
+from emerging_optimizers.orthogonalized_optimizers import muon_utils
+from emerging_optimizers.orthogonalized_optimizers.muon import Muon, get_muon_scale_factor
 
 from .dbuffer import DBuffer
 from .gather_scatter import gather, scatter
 from .owner_planning import assign_owner_work
 from .parameter_group import FsdpParameterGroup, get_containing_parameter_group
 from .range import intersect_ranges
+
+# Avoid Triton SYRK launch overhead for small Gram products; keep aligned with TensorParallelMuon.
+_SYRK_MIN_DIM = 3072
 
 
 @dataclass(frozen=True)
@@ -259,6 +263,7 @@ class FsdpMuon(Muon):
     """
 
     _fsdp_group_assignments: list[_FsdpGroupAssignment]
+    scaled_orthogonalize_fn: Callable[[torch.Tensor], torch.Tensor]
 
     def __init__(self, *args: Any, num_groups_in_flight: int = 8, **kwargs: Any) -> None:
         super().__init__(*args, **kwargs)
@@ -300,6 +305,20 @@ class FsdpMuon(Muon):
         self._group_pipelines = [
             _GroupPipeline(assignment) for assignment in self._fsdp_group_assignments
         ]
+        self._warmed_syrk: set[tuple[torch.device, tuple[int, ...]]] = set()
+        if getattr(self, "use_syrk", False):
+            syrk_fn = self.scaled_orthogonalize_fn
+
+            def scaled_orthogonalize_fn(grad: torch.Tensor) -> torch.Tensor:
+                if min(grad.shape) >= _SYRK_MIN_DIM:
+                    return syrk_fn(grad)
+                orth = muon_utils.newton_schulz(
+                    grad, steps=self.num_ns_steps, coefficient_type=self.coefficient_type
+                )
+                scale = get_muon_scale_factor(*grad.shape, mode=self.scale_mode)
+                return orth * scale * self.extra_scale_factor
+
+            self.scaled_orthogonalize_fn = scaled_orthogonalize_fn
 
     def _validate_parameter_groups(self) -> None:
         """Validate optimizer parameters and the FSDP buffers that contain them."""
@@ -316,6 +335,7 @@ class FsdpMuon(Muon):
             raise ValueError("closure is not supported")
 
         pipelines = [pipeline for pipeline in self._group_pipelines if pipeline.has_grad]
+        self._warm_up_syrk(pipelines)
         _schedule(pipelines)
 
         # n = num_groups_in_flight; N: Newton-Schulz, G: gather, S: scatter, A: apply.
@@ -389,6 +409,25 @@ class FsdpMuon(Muon):
             else:
                 torch._foreach_copy_(local_inputs, momenta)
         return momentum_inputs
+
+    def _warm_up_syrk(self, pipelines: list[_GroupPipeline]) -> None:
+        """Warm each owned SYRK shape before pipelined P2P to avoid autotune deadlocks."""
+        if not getattr(self, "use_syrk", False):
+            return
+        with eo_utils.fp32_matmul_precision(self.fp32_matmul_prec):
+            for pipeline in pipelines:
+                group = pipeline.assignment.fsdp_group
+                buffer = group.main_weight
+                rank = group.mesh.get_rank()
+                for i, owner in pipeline._active_owners().items():
+                    shape = buffer.layout.tensor_shapes[i]
+                    key = (buffer.device, shape)
+                    if owner != rank or min(shape) < _SYRK_MIN_DIM or key in self._warmed_syrk:
+                        continue
+                    self.scaled_orthogonalize_fn(
+                        torch.zeros(shape, dtype=torch.float32, device=buffer.device)
+                    )
+                    self._warmed_syrk.add(key)
 
     def _orthogonalize_updates(
         self, assignment: _FsdpGroupAssignment, full_inputs: dict[int, torch.Tensor]
