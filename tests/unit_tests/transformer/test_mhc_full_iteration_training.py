@@ -150,6 +150,7 @@ def _build_models(
         recompute_granularity="selective" if mhc_recompute else None,
         recompute_modules=["mhc"] if mhc_recompute else None,
         mhc_recompute_attn_cuda_graph_split=mhc_attention_graph_split,
+        moe_router_force_load_balancing=mhc_recompute and is_moe,
         attention_backend=AttnBackend.fused if cp_size > 1 else AttnBackend.unfused,
         cp_comm_type="p2p" if cp_size > 1 else None,
         attention_dropout=dropout if attention_dropout is None else attention_dropout,
@@ -474,8 +475,9 @@ def _initialize_test_parallelism(model_kind, dtype):
     return dict(pp_size=pp_size, vp_size=vp_size, tp_size=tp_size, cp_size=cp_size, ep_size=ep_size)
 
 
-def _check_training_parity(model_kind, dtype, dropout):
+def _check_training_parity(model_kind, dtype, dropout, *, mhc_recompute=False):
     parallel_sizes = _initialize_test_parallelism(model_kind, dtype)
+    parallel_sizes["mhc_recompute"] = mhc_recompute
     pp_size = parallel_sizes["pp_size"]
     previous_tf32 = (torch.backends.cuda.matmul.allow_tf32, torch.backends.cudnn.allow_tf32)
     # Parity needs IEEE FP32 GEMMs on both sides; CI images enable TF32 by default.
@@ -554,3 +556,8 @@ def test_mhc_full_iteration_training_parity(model_kind, dtype, monkeypatch):
 def test_mhc_full_iteration_training_with_dropout():
     """Nonzero dropout uses registered graph-safe RNG generators across replays."""
     _check_training_parity("gpt_dense", torch.float32, dropout=0.1)
+
+
+def test_mhc_recompute_full_iteration_training_parity():
+    """Check gradients and optimizer updates with selective recomputation during capture."""
+    _check_training_parity("hybrid_moe_mtp", torch.bfloat16, dropout=0.0, mhc_recompute=True)

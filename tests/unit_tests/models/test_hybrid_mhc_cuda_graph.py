@@ -131,7 +131,7 @@ def _expected_mhc_backend_calls(fused):
 
 
 @pytest.fixture(autouse=True)
-def _fresh_mhc_compile_cache(monkeypatch):
+def _fresh_mhc_compile_cache():
     """Compile the native mHC kernels afresh for every test in this file.
 
     mHC's native aggregate and post-BDA helpers use torch.compile and recompile per input
@@ -141,10 +141,10 @@ def _fresh_mhc_compile_cache(monkeypatch):
     test_pp_mhc_compatibility.py, start each test from an empty cache, and allow it enough
     recompiles to stay compiled.
     """
-    monkeypatch.setattr(torch._dynamo.config, "recompile_limit", 64)
-    torch.compiler.reset()
-    yield
-    torch.compiler.reset()
+    with torch._dynamo.config.patch(recompile_limit=64):
+        torch.compiler.reset()
+        yield
+        torch.compiler.reset()
 
 
 _ATTENTION_GRAPH_SPLIT = dict(
@@ -625,7 +625,6 @@ class TestMHCTEGraphs:
 
 
 @pytest.mark.launch_on_gb200
-@pytest.mark.parametrize("impl", ["transformer_engine", "full_iteration"])
 @pytest.mark.parametrize(
     "extra,error",
     [
@@ -637,19 +636,47 @@ class TestMHCTEGraphs:
             {"fine_grained_activation_offloading": True, "offload_modules": ["core_attn"]},
             "offloading",
         ),
-        ({"overlap_moe_expert_parallel_comm": True}, "EP A2A overlap"),
     ],
 )
-def test_mhc_graph_combination_guards(impl, extra, error):
+def test_mhc_te_graph_combination_guards(extra, error):
     with pytest.raises((NotImplementedError, AssertionError), match=error):
         TransformerConfig(
             num_layers=2,
             hidden_size=128,
             num_attention_heads=4,
             enable_mhc_connections=True,
-            cuda_graph_impl=impl,
+            cuda_graph_impl="transformer_engine",
             **extra,
         )
+
+
+@pytest.mark.parametrize("impl", ["transformer_engine", "full_iteration"])
+def test_mhc_graph_rejects_ep_overlap(impl):
+    with pytest.raises(NotImplementedError, match="EP A2A overlap"):
+        TransformerConfig(
+            num_layers=2,
+            hidden_size=128,
+            num_attention_heads=4,
+            enable_mhc_connections=True,
+            cuda_graph_impl=impl,
+            overlap_moe_expert_parallel_comm=True,
+        )
+
+
+def test_mhc_full_iteration_attention_offload_scope():
+    options = dict(
+        num_layers=2,
+        hidden_size=128,
+        num_attention_heads=4,
+        enable_mhc_connections=True,
+        cuda_graph_impl="full_iteration",
+        fine_grained_activation_offloading=True,
+        fine_grained_offloading_max_inflight_offloads=1,
+        cuda_graph_warmup_steps=1,
+    )
+    TransformerConfig(**options, offload_modules=["core_attn", "attn_proj"])
+    with pytest.raises(NotImplementedError, match="attention groups"):
+        TransformerConfig(**options, offload_modules=["attn_norm"])
 
 
 def _split_config(**overrides):
