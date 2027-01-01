@@ -2,8 +2,8 @@
 
 import asyncio
 import threading
-from collections import Counter
-from unittest.mock import patch
+from collections import Counter, deque
+from unittest.mock import Mock, patch
 
 import msgpack
 import pytest
@@ -11,8 +11,9 @@ import torch
 import zmq
 from zmq.utils.monitor import recv_monitor_message
 
+from megatron.core.inference.disaggregation.engine import StateHandoffDynamicInferenceEngine
 from megatron.core.inference.headers import Headers
-from megatron.core.inference.inference_client import InferenceClient
+from megatron.core.inference.inference_client import InferenceClient, InferenceRequestError
 from megatron.core.inference.inference_request import DynamicInferenceRequest, Status
 from megatron.core.inference.sampling_params import SamplingParams
 from tests.unit_tests.inference.coordinator_pairwise_utils import CoordinatorThread, until
@@ -23,10 +24,12 @@ REPLY_TIMEOUT = 30.0
 
 
 class _ObservedSocket:
-    """Count actual terminal frames without replacing transport or client parsing."""
+    """Observe reply frames without replacing transport or client parsing."""
 
     def __init__(self, socket):
         self.socket, self.replies = socket, Counter()
+        self.terminal_metadata = []
+        self.partial_request_ids = []
 
     def __getattr__(self, name):
         return getattr(self.socket, name)
@@ -36,6 +39,10 @@ class _ObservedSocket:
         metadata = msgpack.unpackb(frames[0], raw=False)
         if metadata[0] == Headers.ENGINE_REPLY.value:
             self.replies[metadata[1]] += 1
+        if metadata[0] == Headers.ENGINE_REPLY_PARTIAL.value:
+            self.partial_request_ids.append(metadata[1])
+        if metadata[0] in (Headers.ENGINE_REPLY.value, Headers.REQUEST_ERROR.value):
+            self.terminal_metadata.append(metadata)
         return frames
 
 
@@ -214,6 +221,280 @@ async def test_engine_disconnect_fails_owned_request_and_ignores_late_reply(coor
     finally:
         first_client.stop()
         second_client.stop()
+        engine.close()
+
+
+@pytest.mark.parametrize("role", ["decode", "prefill"])
+@pytest.mark.parametrize(
+    "terminal", [Headers.ENGINE_REPLY, Headers.REQUEST_ABORTED, Headers.REQUEST_ERROR]
+)
+def test_replayed_abort_only_acknowledges_retired_decode_request(role, terminal):
+    def new_engine():
+        engine = object.__new__(StateHandoffDynamicInferenceEngine)
+        engine._initialize_disaggregation_state()
+        engine._kv_transfer_role = role
+        engine.use_coordinator = engine.is_mp_coordinator = True
+        engine.prompt_preparer = None
+        engine.requests = {}
+        engine.failed_request_ids = []
+        engine._pending_signals = deque()
+        engine.model_parallel_publisher_socket = Mock()
+        engine.socket_for_receiving_requests = Mock(identity=b"mp-coord-0")
+        return engine
+
+    engine = new_engine()
+    socket = engine.socket_for_receiving_requests
+    failed, quarantined, retired = 11, 12, 13
+    replay = [msgpack.packb([Headers.ABORT_REQUEST.value, retired, True])]
+    if terminal == Headers.ENGINE_REPLY:
+        engine.local_metadata_ledger_enabled = False
+        engine.payload_stager = None
+        request = DynamicInferenceRequest(
+            request_id=retired,
+            prompt_tokens=torch.tensor([1]),
+            sampling_params=SamplingParams(),
+            status=Status.COMPLETED,
+        )
+        engine._send_requests_to_coordinator([request])
+        socket.send_multipart.assert_called_once()
+    elif terminal == Headers.REQUEST_ABORTED:
+        engine._notify_request_aborted(retired, source_safe=True)
+    else:
+        engine._notify_request_error(retired, RuntimeError("failed"), source_safe=True)
+
+    # A replacement can reuse the socket identity without owning the original import.
+    replacement = new_engine()
+    replacement_socket = replacement.socket_for_receiving_requests
+    replacement_socket.recv_multipart.side_effect = [replay, zmq.Again()]
+    assert replacement.schedule_requests() == 1
+    replacement_socket.send.assert_not_called()
+
+    if role == "decode":
+        # Unsafe handoffs take precedence even if a prior confirmation exists.
+        engine._notify_request_aborted(failed, source_safe=True)
+        engine._notify_request_aborted(quarantined, source_safe=True)
+        if isinstance(engine._failed_handoff_requests, dict):
+            engine._failed_handoff_requests[failed] = Mock(request_id=failed)
+        else:
+            engine._failed_handoff_requests.add(failed)
+        engine._quarantined_kv_imports.append(
+            Mock(
+                request_id=quarantined,
+                handle=Mock(storage_safe=False),
+                dsa_handle=None,
+                ssm=None,
+                destinations_safe=True,
+            )
+        )
+    socket.send.reset_mock()
+    socket.recv_multipart.side_effect = [
+        [msgpack.packb([Headers.ABORT_REQUEST.value, retired])],
+        zmq.Again(),
+    ]
+    assert engine.schedule_requests() == 1
+    socket.send.assert_not_called()
+
+    socket.recv_multipart.side_effect = [
+        [msgpack.packb([Headers.ABORT_REQUEST.value, failed, True])],
+        [msgpack.packb([Headers.ABORT_REQUEST.value, quarantined, True])],
+        replay,
+        zmq.Again(),
+    ]
+
+    assert engine.schedule_requests() == 3
+    if role == "decode":
+        socket.send.assert_called_once_with(
+            msgpack.packb([Headers.REQUEST_ABORTED.value, retired, True])
+        )
+        socket.send.reset_mock()
+        engine.add_request_with_kv_handoff = Mock()
+        submit = [
+            msgpack.packb(
+                [Headers.SUBMIT_REQUEST_WITH_KV.value, retired, SamplingParams().serialize(), {}]
+            ),
+            msgpack.packb([1]),
+            msgpack.packb([0]),
+        ]
+        socket.recv_multipart.side_effect = [submit, replay, zmq.Again()]
+        assert engine.schedule_requests() == 2
+        engine.add_request_with_kv_handoff.assert_called_once()
+        socket.send.assert_not_called()
+    else:
+        socket.send.assert_not_called()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "abort_first,confirmation",
+    [
+        (True, Headers.REQUEST_ABORTED),
+        (False, Headers.ENGINE_REPLY),
+        (False, Headers.REQUEST_ERROR),
+    ],
+)
+async def test_decode_disconnect_does_not_acknowledge_kv_handoff_source_safety(
+    coordinator_runtime, abort_first, confirmation
+):
+    runtime = coordinator_runtime
+    coordinator = runtime.coordinator
+    engine = _EnginePeer(runtime.address, b"decode")
+    client = _start_client(runtime)
+    try:
+        await runtime.wait_for_engine(engine)
+        stream = client.add_request_with_kv_handoff_streaming(
+            [1, 2], SamplingParams(num_tokens_to_generate=1), {"agent": "prefill"}, [7]
+        )
+        request_id = stream.request_id
+        server_request_id = engine.receive_request()
+        engine.send_reply(server_request_id, partial=True)
+        assert await asyncio.wait_for(anext(stream), REPLY_TIMEOUT) == {
+            "partial": {"request_id": server_request_id, "new_tokens": [1]}
+        }
+        if abort_first:
+            engine.close()
+            engine = None
+            await runtime.wait_for_disconnect()
+            # Forwarding the abort discovers that the decode route is gone.
+            ack = client.abort_request_and_wait(request_id)
+            await _eventually(lambda: client.socket.terminal_metadata, "missing disconnect failure")
+        else:
+            other = _EnginePeer(runtime.address, b"other-decode")
+            try:
+                await runtime.wait_for_engine(other)
+                other.send_reply(server_request_id, partial=True)
+                other.disconnect()
+                await _eventually(
+                    lambda: runtime.processed[Headers.DISCONNECT] == 1,
+                    "non-owner did not disconnect",
+                )
+                assert runtime.processed[Headers.ENGINE_REPLY_PARTIAL] == 2
+            finally:
+                other.close()
+            engine.disconnect()
+            with pytest.raises(InferenceRequestError, match="disconnected") as error:
+                await asyncio.wait_for(anext(stream), REPLY_TIMEOUT)
+            assert error.value.source_safe is False
+            ack = client.abort_request_and_wait(request_id)
+
+        assert client.socket.terminal_metadata == [
+            [Headers.REQUEST_ERROR.value, request_id, "engine b'decode' disconnected", False]
+        ]
+        await _eventually(lambda: runtime.processed[Headers.ABORT_REQUEST] == 1, "missing abort")
+        assert coordinator._pending_counts.size == 0
+        client_id = coordinator.request_id_to_client_id[server_request_id]
+        if abort_first:
+            other = _EnginePeer(runtime.address, b"other-decode")
+            try:
+                await runtime.wait_for_engine(other)
+                assert not other.socket.poll(0)
+                other.send_reply(server_request_id, partial=True)
+                other.socket.send(
+                    msgpack.packb([Headers.REQUEST_ABORTED.value, server_request_id, True])
+                )
+                other.socket.send(
+                    msgpack.packb([Headers.REQUEST_ERROR.value, server_request_id, "err", True])
+                )
+                other.send_reply(server_request_id)
+                await _eventually(
+                    lambda: runtime.processed[Headers.ENGINE_REPLY] == 1,
+                    "non-owner replies were not processed",
+                )
+                assert runtime.processed[Headers.REQUEST_ABORTED] == 1
+                assert runtime.processed[Headers.REQUEST_ERROR] == 1
+                assert runtime.processed[Headers.ENGINE_REPLY_PARTIAL] == 2
+            finally:
+                other.close()
+
+        with pytest.raises(TimeoutError):
+            await asyncio.wait_for(asyncio.shield(ack), timeout=0.05)
+        assert not ack.done()
+        assert request_id in client._pending_source_requests
+        assert request_id in client.aborted_request_ids
+        assert not coordinator.request_id_to_rank
+        assert coordinator._kv_handoff_request_ids == {server_request_id}
+        assert coordinator._pending_kv_handoff_aborts == {server_request_id}
+        assert coordinator._unconfirmed_kv_handoff_ranks == {server_request_id: b"decode"}
+        assert coordinator.request_id_to_client_id[server_request_id] == client_id
+        assert coordinator.request_id_to_client_request_id[server_request_id] == request_id
+        assert coordinator.client_request_to_request_id[client_id, request_id] == server_request_id
+
+        if abort_first:
+            engine = _EnginePeer(runtime.address, b"decode")
+            await runtime.wait_for_engine(engine)
+            assert engine.socket.poll(5000) & zmq.POLLIN
+            assert msgpack.unpackb(engine.socket.recv()) == [
+                Headers.ABORT_REQUEST.value,
+                server_request_id,
+                True,
+            ]
+        else:
+            # The transport is still open, but the removed peer must not receive the abort.
+            assert not engine.socket.poll(0)
+
+        previous = runtime.processed[confirmation]
+        if confirmation == Headers.ENGINE_REPLY:
+            engine.send_reply(server_request_id)
+        else:
+            metadata = [confirmation.value, server_request_id]
+            if confirmation == Headers.REQUEST_ERROR:
+                metadata.append("decode failed")
+            engine.socket.send(msgpack.packb([*metadata, True], use_bin_type=True))
+
+        assert await asyncio.wait_for(ack, REPLY_TIMEOUT) is True
+        assert client.socket.partial_request_ids == [request_id]
+        assert request_id not in client._pending_source_requests
+        assert request_id not in client.aborted_request_ids
+        await _eventually(
+            lambda: runtime.processed[confirmation] == previous + 1, "missing confirmation"
+        )
+        assert runtime.processed[Headers.ABORT_REQUEST] == 1
+        assert not coordinator._kv_handoff_request_ids
+        assert not coordinator._pending_kv_handoff_aborts
+        assert not coordinator._unconfirmed_kv_handoff_ranks
+        runtime.assert_requests_retired()
+    finally:
+        client.stop()
+        if engine is not None:
+            engine.close()
+
+
+@pytest.mark.asyncio
+async def test_plain_disconnect_and_undelivered_handoff_do_not_strand_source_safety(
+    coordinator_runtime,
+):
+    runtime = coordinator_runtime
+    engine = _EnginePeer(runtime.address, b"decode")
+    client = _start_client(runtime)
+    try:
+        await runtime.wait_for_engine(engine)
+        params = SamplingParams(num_tokens_to_generate=1)
+        plain_id = client.next_request_id
+        plain = client.add_request([1, 2], params)
+        engine.receive_request()
+        engine.disconnect()
+        _assert_reply(await asyncio.wait_for(plain, REPLY_TIMEOUT))
+        assert client.socket.terminal_metadata == [[Headers.ENGINE_REPLY.value, plain_id]]
+        ack = client.abort_request_and_wait(plain_id)
+        assert await asyncio.wait_for(ack, REPLY_TIMEOUT) is True
+        assert not client._pending_source_requests
+        assert not client.aborted_request_ids
+
+        handoff_id = client.next_request_id
+        handoff = client.add_request_with_kv_handoff([3, 4], params, {"agent": "prefill"}, [7])
+        _assert_reply(await asyncio.wait_for(handoff, REPLY_TIMEOUT))
+        assert client.socket.terminal_metadata == [
+            [Headers.ENGINE_REPLY.value, plain_id],
+            [Headers.ENGINE_REPLY.value, handoff_id],
+        ]
+        ack = client.abort_request_and_wait(handoff_id)
+        assert await asyncio.wait_for(ack, REPLY_TIMEOUT) is True
+        assert not client._pending_source_requests
+        assert not client.aborted_request_ids
+        assert not runtime.coordinator._kv_handoff_request_ids
+        assert not runtime.coordinator._pending_kv_handoff_aborts
+        runtime.assert_requests_retired()
+    finally:
+        client.stop()
         engine.close()
 
 

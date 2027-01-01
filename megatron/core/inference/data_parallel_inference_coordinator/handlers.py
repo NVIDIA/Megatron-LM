@@ -379,6 +379,7 @@ def handle_submit_request_with_kv(coordinator, sender_identity, metadata, bodies
         )
         return
 
+    coordinator._kv_handoff_request_ids.add(request_id)
     coordinator.request_id_to_rank[request_id] = next_identity
     coordinator._pending_counts[coordinator.identity_to_rank_index[next_identity]] += 1
 
@@ -592,6 +593,13 @@ def handle_engine_reply(coordinator, sender_identity, metadata, bodies):
                 sender_identity,
             )
             continue
+        if not coordinator._is_request_owner(sender_identity, fid):
+            logging.warning(
+                "Coordinator: ignoring ENGINE_REPLY for request %d from non-owner %r",
+                fid,
+                sender_identity,
+            )
+            continue
         client_identity, client_request_id, _ = coordinator._cleanup_request(fid)
         if coordinator.is_disaggregated_inference():
             coordinator.disaggregated_runtime.handle_decode_done(fid)
@@ -647,6 +655,13 @@ def handle_request_error(coordinator, sender_identity, metadata, bodies):
     client_request_id = coordinator.request_id_to_client_request_id.get(request_id)
     if client_identity is None or client_request_id is None:
         return
+    if not coordinator._is_request_owner(sender_identity, request_id):
+        logging.warning(
+            "Coordinator: ignoring REQUEST_ERROR for request %d from non-owner %r",
+            request_id,
+            sender_identity,
+        )
+        return
     coordinator._send_to_client(
         [
             client_identity,
@@ -674,6 +689,13 @@ def handle_request_aborted(coordinator, sender_identity, metadata, bodies):
         coordinator.disaggregated_runtime.handle_engine_aborted(request_id, source_safe=source_safe)
         return
     if not source_safe:
+        return
+    if not coordinator._is_request_owner(sender_identity, request_id):
+        logging.warning(
+            "Coordinator: ignoring REQUEST_ABORTED for request %d from non-owner %r",
+            request_id,
+            sender_identity,
+        )
         return
     client_identity, client_request_id = coordinator._forget_client_request(request_id)
     assigned_rank = coordinator.request_id_to_rank.pop(request_id, None)
@@ -720,6 +742,13 @@ def handle_engine_reply_partial(coordinator, sender_identity, metadata, bodies):
                 "Coordinator: ignoring late ENGINE_REPLY_PARTIAL for request %d", request_id
             )
             continue
+        if not coordinator._is_request_owner(sender_identity, request_id):
+            logging.warning(
+                "Coordinator: ignoring ENGINE_REPLY_PARTIAL for request %d from non-owner %r",
+                request_id,
+                sender_identity,
+            )
+            continue
         # Partial tokens are detokenized incrementally by the client-facing
         # streaming layer, so the body is always forwarded untouched.
         coordinator._send_to_client(
@@ -754,11 +783,18 @@ def handle_abort_request(coordinator, sender_identity, metadata, bodies):
         coordinator.disaggregated_runtime.abort_request(request_id)
         return
     assigned_rank = coordinator.request_id_to_rank.get(request_id)
+    is_kv_handoff = request_id in coordinator._kv_handoff_request_ids
+    if is_kv_handoff:
+        coordinator._pending_kv_handoff_aborts.add(request_id)
+    if assigned_rank is None:
+        assigned_rank = coordinator._unconfirmed_kv_handoff_ranks.get(request_id)
+        if assigned_rank not in coordinator.identities_of_data_parallel_ranks:
+            return
     if assigned_rank is not None:
-        coordinator._send_to_engine(
-            assigned_rank,
-            [msgpack.packb([Headers.ABORT_REQUEST.value, request_id], use_bin_type=True)],
-        )
+        abort = [Headers.ABORT_REQUEST.value, request_id]
+        if is_kv_handoff or request_id in coordinator._unconfirmed_kv_handoff_ranks:
+            abort.append(True)
+        coordinator._send_to_engine(assigned_rank, [msgpack.packb(abort, use_bin_type=True)])
 
 
 @message_handler(Headers.DISCONNECT)

@@ -104,6 +104,9 @@ def test_disconnected_client_does_not_interrupt_reply_bookkeeping():
     coord.request_id_to_client_request_id = {7: 70}
     coord.client_request_to_request_id = {(b"client", 70): 7}
     coord.request_id_to_rank = {7: b"rank_0"}
+    coord._kv_handoff_request_ids = {7}
+    coord._pending_kv_handoff_aborts = {7}
+    coord._unconfirmed_kv_handoff_ranks = {}
     coord._pending_counts[0] = 1
     coord.disaggregated_runtime = None
     HANDLERS[Headers.REQUEST_ERROR](
@@ -111,6 +114,8 @@ def test_disconnected_client_does_not_interrupt_reply_bookkeeping():
     )
     assert not coord.known_clients
     assert not coord.request_id_to_client_id
+    assert not coord._kv_handoff_request_ids
+    assert not coord._pending_kv_handoff_aborts
     assert coord._pending_counts[0] == 0
     coord.router_socket.send_multipart.side_effect = zmq.ZMQError(zmq.EINVAL)
     with pytest.raises(zmq.ZMQError):
@@ -199,6 +204,9 @@ class _StubCoordinator:
         self.client_request_to_request_id = {}
         self.request_id_to_rank = {}
         self.request_id_to_sampling_params = {}
+        self._kv_handoff_request_ids = set()
+        self._pending_kv_handoff_aborts = set()
+        self._unconfirmed_kv_handoff_ranks = {}
         self.identities_of_data_parallel_ranks = [identity]
         self.identity_to_rank_index = {identity: 0}
         self._pending_counts = np.zeros(1, dtype=np.int64)
@@ -260,6 +268,8 @@ def test_kv_handoff_round_trip_keeps_prompt_in_its_own_frame(native_disaggregati
         assert not coordinator.request_id_to_client_request_id
         assert not coordinator.client_request_to_request_id
         assert not coordinator.request_id_to_rank
+        assert not coordinator._kv_handoff_request_ids
+        assert not coordinator._pending_kv_handoff_aborts
         assert coordinator._pending_counts[0] == 0
         coordinator.router_socket.send_multipart.assert_called_once()
         destination, error_frame = coordinator.router_socket.send_multipart.call_args.args[0]
@@ -284,6 +294,8 @@ def test_kv_handoff_round_trip_keeps_prompt_in_its_own_frame(native_disaggregati
     server_request_id = engine_metadata[1]
     assert coordinator.request_id_to_client_request_id[server_request_id] == request_id
     assert coordinator.request_id_to_rank[server_request_id] == b"engine-0"
+    assert 100 in coordinator._kv_handoff_request_ids
+    assert not coordinator._pending_kv_handoff_aborts
     assert coordinator._pending_counts[0] == 1
 
     # --- engine side: the bodies are decoded here, for the first time ---
@@ -1337,6 +1349,9 @@ class TestRoutingPolicies:
         coord.request_id_to_client_request_id = {11: 7}
         coord.client_request_to_request_id = {(b"client-A", 7): 11}
         coord.request_id_to_rank = {}
+        coord._kv_handoff_request_ids = {11}
+        coord._pending_kv_handoff_aborts = {11}
+        coord._unconfirmed_kv_handoff_ranks = {11: b"rank-0"}
         coord.router_socket = unittest.mock.MagicMock()
 
         # A sender that never registered is a protocol violation.
@@ -1354,6 +1369,9 @@ class TestRoutingPolicies:
         assert coord.tokenizer.detokenize_calls == [[10, 11, 12]]
         assert coord.router_socket.send_multipart.call_args[0][0][0] == b"client-A"
         assert 11 not in coord.request_id_to_client_id
+        assert not coord._kv_handoff_request_ids
+        assert not coord._pending_kv_handoff_aborts
+        assert not coord._unconfirmed_kv_handoff_ranks
 
         # A duplicated or delayed completion cannot be routed after the first
         # reply releases its client mapping, but it must not kill the coordinator.
@@ -1365,10 +1383,13 @@ class TestRoutingPolicies:
     def test_unsafe_terminal_error_keeps_routing_until_safety_ack(self):
         coord = _make_routing_coordinator(num_ranks=1)
         coord.router_socket = unittest.mock.MagicMock()
+        coord.known_clients = {b"client-A"}
         coord.request_id_to_client_id = {11: b"client-A"}
         coord.request_id_to_client_request_id = {11: 7}
         coord.client_request_to_request_id = {(b"client-A", 7): 11}
         coord.request_id_to_rank = {11: b"rank-0"}
+        coord._kv_handoff_request_ids = {11}
+        coord._unconfirmed_kv_handoff_ranks = {}
         coord._pending_counts[0] = 1
 
         HANDLERS[Headers.REQUEST_ERROR](
@@ -1379,7 +1400,22 @@ class TestRoutingPolicies:
         assert coord.request_id_to_client_request_id == {11: 7}
         assert coord.client_request_to_request_id == {(b"client-A", 7): 11}
         assert coord.request_id_to_rank == {11: b"rank-0"}
+        assert coord._kv_handoff_request_ids == {11}
         assert coord._pending_counts[0] == 1
+
+        abort = [Headers.ABORT_REQUEST.value, 7]
+        HANDLERS[Headers.ABORT_REQUEST](coord, b"client-A", abort, [])
+        destination, metadata = coord.router_socket.send_multipart.call_args.args[0]
+        assert destination == b"rank-0"
+        assert msgpack.unpackb(metadata) == [Headers.ABORT_REQUEST.value, 11, True]
+        assert coord._pending_kv_handoff_aborts == {11}
+        coord.router_socket.send_multipart.reset_mock()
+        coord._handle_rank_registration(b"rank-0")
+        coord.router_socket.send_multipart.assert_called_once()
+        destination, metadata = coord.router_socket.send_multipart.call_args.args[0]
+        assert destination == b"rank-0"
+        assert msgpack.unpackb(metadata) == [Headers.ABORT_REQUEST.value, 11, True]
+        assert coord._pending_kv_handoff_aborts == {11}
 
         HANDLERS[Headers.REQUEST_ABORTED](
             coord, b"rank-0", [Headers.REQUEST_ABORTED.value, 11, True], []
@@ -1389,7 +1425,44 @@ class TestRoutingPolicies:
         assert coord.request_id_to_client_request_id == {}
         assert coord.client_request_to_request_id == {}
         assert coord.request_id_to_rank == {}
+        assert not coord._kv_handoff_request_ids
+        assert not coord._pending_kv_handoff_aborts
         assert coord._pending_counts[0] == 0
+
+    def test_abort_after_reconnect_targets_unconfirmed_owner(self):
+        coord = _make_routing_coordinator(num_ranks=1)
+        coord.router_socket = unittest.mock.MagicMock()
+        coord.known_clients = {b"client-A"}
+        coord.client_request_to_request_id = {(b"client-A", 7): 11}
+        coord._kv_handoff_request_ids = {11}
+        coord._unconfirmed_kv_handoff_ranks = {11: b"rank-0"}
+
+        HANDLERS[Headers.ABORT_REQUEST](coord, b"client-A", [Headers.ABORT_REQUEST.value, 7], [])
+
+        coord.router_socket.send_multipart.assert_called_once()
+        destination, metadata = coord.router_socket.send_multipart.call_args.args[0]
+        assert destination == b"rank-0"
+        assert msgpack.unpackb(metadata) == [Headers.ABORT_REQUEST.value, 11, True]
+
+    @pytest.mark.parametrize(
+        "request_id,expected",
+        [(11, [Headers.ABORT_REQUEST.value, 11, True]), (12, [Headers.ABORT_REQUEST.value, 12])],
+    )
+    def test_abort_after_reconnect_with_surviving_assignment(self, request_id, expected):
+        coord = _make_routing_coordinator(num_ranks=1)
+        coord.router_socket = unittest.mock.MagicMock()
+        coord.known_clients = {b"client-A"}
+        coord.client_request_to_request_id = {(b"client-A", 7): request_id}
+        coord.request_id_to_rank = {11: b"rank-0", 12: b"rank-0"}
+        coord._kv_handoff_request_ids = {11}
+        coord._handle_rank_registration(b"rank-0")
+
+        HANDLERS[Headers.ABORT_REQUEST](coord, b"client-A", [Headers.ABORT_REQUEST.value, 7], [])
+
+        coord.router_socket.send_multipart.assert_called_once()
+        destination, metadata = coord.router_socket.send_multipart.call_args.args[0]
+        assert destination == b"rank-0"
+        assert msgpack.unpackb(metadata) == expected
 
     def test_late_partial_reply_is_ignored(self, caplog):
         coord = _make_routing_coordinator(num_ranks=1)

@@ -282,6 +282,47 @@ async def test_abort_acknowledges_racing_normal_completion(completed_before_abor
         client.stop()
 
 
+async def test_unsafe_engine_reply_does_not_acknowledge_source_safety():
+    client, _, socket = _make_client()
+    replies = [[msgpack.packb([Headers.CONNECT_ACK.value])]]
+
+    def receive(flags=0):
+        if replies:
+            return replies.pop(0)
+        raise zmq.Again()
+
+    socket.recv_multipart.side_effect = receive
+    client.start()
+    try:
+        aborted_id, _ = client.add_request_with_id("aborted", SamplingParams())
+        active_id, active = client.add_request_with_id("active", SamplingParams())
+        aborted_ack = client.abort_request_and_wait(aborted_id)
+        # The active reply follows the aborted one on the same socket.
+        for request_id in (aborted_id, active_id):
+            replies.append(
+                [
+                    msgpack.packb([Headers.ENGINE_REPLY.value, request_id, False]),
+                    msgpack.packb({"status": "FAILED"}),
+                ]
+            )
+        assert (await asyncio.wait_for(active, 2))["status"] == "FAILED"
+        active_ack = client.abort_request_and_wait(active_id)
+        assert not aborted_ack.done()
+        assert not active_ack.done()
+        assert client._pending_source_requests == {aborted_id, active_id}
+        assert client.aborted_request_ids == {aborted_id, active_id}
+
+        for request_id in (aborted_id, active_id):
+            replies.append(
+                [msgpack.packb([Headers.ENGINE_REPLY.value, request_id]), msgpack.packb({})]
+            )
+        assert await asyncio.wait_for(asyncio.gather(aborted_ack, active_ack), 2) == [True, True]
+        assert not client._pending_source_requests
+        assert not client.aborted_request_ids
+    finally:
+        client.stop()
+
+
 async def test_fire_and_forget_abort_acknowledgement_clears_late_reply_guard():
     client, _, fake_socket = _make_client()
     recv_queue = [[msgpack.packb([Headers.CONNECT_ACK.value], use_bin_type=True)]]
