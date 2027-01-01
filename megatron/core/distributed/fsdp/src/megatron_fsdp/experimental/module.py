@@ -80,6 +80,15 @@ class SharedWeightBuffer:
             for group in module.parameter_groups:
                 group.retain_unsharded_storage = True
 
+    def acquire(self, module: FsdpModule, *, required: bool) -> bool:
+        """Claim the buffer, skipping only speculative prefetches on contention."""
+        if self.owner is None or self.owner is module:
+            self.owner = module
+            return True
+        if required:
+            raise RuntimeError(f"{self.owner.name} still owns the gather buffer.")
+        return False
+
     def close(self) -> None:
         """Restore ordinary gather allocation after the last use of the shared weights."""
         # Drop Parameter aliases before restoring the original gather buffers.
@@ -379,12 +388,8 @@ class FsdpModule:
                     f"Unsharding requires a FORWARD, BACKWARD, or None phase, got {phase!r}."
                 )
             buffer = self._shared_weight_buffer
-            if buffer is not None:
-                if buffer.owner is not None and buffer.owner is not self:
-                    if wait:
-                        raise RuntimeError(f"{buffer.owner.name} still owns the gather buffer.")
-                    return  # A speculative prefetch can wait until the module runs.
-                buffer.owner = self
+            if buffer is not None and not buffer.acquire(self, required=wait):
+                return
             # Recomputation that does not re-enter this module's pre_forward reads MXFP8 rowwise
             # planes in backward, so gather them together with columnwise ones. Other dtype
             # weights serve both phases already.
