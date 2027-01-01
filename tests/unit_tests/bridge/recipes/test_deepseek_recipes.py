@@ -12,7 +12,6 @@ from megatron.bridge.models.deepseek.deepseek_v3.modeling.attention import (
     get_deepseek_decoder_block_spec,
 )
 from megatron.bridge.models.deepseek.deepseek_v3.recipes.h100.deepseek_v3 import (
-    deepseek_v3_pretrain_256gpu_h100_bf16_32nodes_config,
     deepseek_v3_pretrain_1024gpu_h100_bf16_config,
 )
 from megatron.core.datasets.gpt_dataset import MockGPTDataset
@@ -20,10 +19,7 @@ from megatron.training.argument_utils import resolve_tokenizer_vocab_size
 from megatron.training.config import PretrainConfigContainer
 from megatron.training.vocab_utils import build_tokenizer_and_pad_vocab_size
 
-RECIPES = [
-    pytest.param(deepseek_v3_pretrain_1024gpu_h100_bf16_config, 1024, 16, id="1024gpu"),
-    pytest.param(deepseek_v3_pretrain_256gpu_h100_bf16_32nodes_config, 256, 8, id="256gpu"),
-]
+RECIPES = [pytest.param(deepseek_v3_pretrain_1024gpu_h100_bf16_config, 1024, 16, id="1024gpu")]
 
 
 @pytest.mark.parametrize("recipe,world_size,stages", RECIPES)

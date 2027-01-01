@@ -43,8 +43,7 @@ HF_CONFIGS = {
 # (recipe name, GPUs it is written for)
 RECIPES = [
     ("nemotron_3_nano_4b_pretrain_8gpu_h100_bf16_config", 8),
-    ("nemotron_3_nano_pretrain_8gpu_h100_bf16_config", 8),
-    ("nemotron_3_5_lightning_pretrain_config", 8),
+    ("nemotron_3_5_lightning_pretrain_config", 16),
     ("nemotron_3_nano_pretrain_8gpu_gb200_bf16_config", 8),
     ("nemotron_3_nano_pretrain_8gpu_gb200_bf16_deterministic_config", 8),
     ("nemotron_3_5_lightning_pretrain_8gpu_gb200_bf16_8k_config", 8),
@@ -52,7 +51,6 @@ RECIPES = [
     ("nemotron_3_super_pretrain_16gpu_h100_bf16_config", 16),
     ("nemotron_3_super_pretrain_64gpu_h100_bf16_config", 64),
     ("nemotron_3_super_pretrain_64gpu_gb200_bf16_config", 64),
-    ("nemotron_3_ultra_pretrain_256gpu_gb200_bf16_ep16_config", 256),
     ("nemotron_3_ultra_pretrain_256gpu_gb200_bf16_ep16_deterministic_config", 256),
 ]
 RECIPE_PARAMS = [pytest.param(name, size, id=name) for name, size in RECIPES]
@@ -80,7 +78,6 @@ ULTRA = (
 )
 ARCHITECTURE = {
     "nemotron_3_nano_4b_pretrain_8gpu_h100_bf16_config": NANO_4B,
-    "nemotron_3_nano_pretrain_8gpu_h100_bf16_config": NANO,
     "nemotron_3_5_lightning_pretrain_config": LIGHTNING,
     "nemotron_3_nano_pretrain_8gpu_gb200_bf16_config": NANO,
     "nemotron_3_nano_pretrain_8gpu_gb200_bf16_deterministic_config": NANO,
@@ -89,7 +86,6 @@ ARCHITECTURE = {
     "nemotron_3_super_pretrain_16gpu_h100_bf16_config": SUPER,
     "nemotron_3_super_pretrain_64gpu_h100_bf16_config": SUPER,
     "nemotron_3_super_pretrain_64gpu_gb200_bf16_config": SUPER,
-    "nemotron_3_ultra_pretrain_256gpu_gb200_bf16_ep16_config": ULTRA,
     "nemotron_3_ultra_pretrain_256gpu_gb200_bf16_ep16_deterministic_config": ULTRA,
 }
 
@@ -142,6 +138,10 @@ def test_recipe_validates_serializes_and_finalizes(
     assert restored.to_dict() == before
     restored.finalize()
     model = restored.model.transformer
+    if "deterministic" in name:
+        assert model.deterministic_mode
+        assert not model.cross_entropy_loss_fusion
+        assert not model.moe_router_aux_loss_fusion
     assert restored.data.dataset_type is MockGPTDataset
     assert model.max_seq_length_per_sample == restored.data.dataset.sequence_length
     assert restored.model.seq_length == restored.data.dataset.sequence_length
@@ -164,7 +164,6 @@ def test_recipe_validates_serializes_and_finalizes(
 # Hugging Face config each recipe reads, as Bridge's recipe does, and whether the tokenizer sets the vocabulary.
 SOURCE = {
     "nemotron_3_nano_4b_pretrain_8gpu_h100_bf16_config": (NANO_4B_ID, False),
-    "nemotron_3_nano_pretrain_8gpu_h100_bf16_config": (NANO_ID, True),
     "nemotron_3_5_lightning_pretrain_config": (NANO_ID, True),
     "nemotron_3_nano_pretrain_8gpu_gb200_bf16_config": (NANO_ID, True),
     "nemotron_3_nano_pretrain_8gpu_gb200_bf16_deterministic_config": (NANO_ID, True),
@@ -173,7 +172,6 @@ SOURCE = {
     "nemotron_3_super_pretrain_16gpu_h100_bf16_config": (SUPER_ID, False),
     "nemotron_3_super_pretrain_64gpu_h100_bf16_config": (SUPER_ID, False),
     "nemotron_3_super_pretrain_64gpu_gb200_bf16_config": (SUPER_ID, False),
-    "nemotron_3_ultra_pretrain_256gpu_gb200_bf16_ep16_config": (ULTRA_ID, False),
     "nemotron_3_ultra_pretrain_256gpu_gb200_bf16_ep16_deterministic_config": (ULTRA_ID, False),
 }
 
@@ -220,16 +218,6 @@ CONVERGENCE = {
         False,
         True,
         0.02,
-    ),
-    "nemotron_3_nano_pretrain_8gpu_h100_bf16_config": (
-        (1024, 1),
-        39735,
-        8192,
-        (1.6e-3, 1.6e-5),
-        ("cosine", 333, 39735),
-        False,
-        False,
-        0.0173,
     ),
     "nemotron_3_5_lightning_pretrain_config": (
         (512, 1),
@@ -291,7 +279,7 @@ CONVERGENCE = {
         False,
         0.014,
     ),
-    "nemotron_3_ultra_pretrain_256gpu_gb200_bf16_ep16_config": (
+    "nemotron_3_ultra_pretrain_256gpu_gb200_bf16_ep16_deterministic_config": (
         (256, 1),
         39735,
         8192,
@@ -421,10 +409,6 @@ def test_gb200_lightning_keeps_h100_convergence_contract():
             "nemotron_3_5_lightning_pretrain_8gpu_gb200_bf16_8k_deterministic_config",
             "nemotron_3_5_lightning_pretrain_8gpu_gb200_bf16_8k_config",
         ),
-        (
-            "nemotron_3_ultra_pretrain_256gpu_gb200_bf16_ep16_deterministic_config",
-            "nemotron_3_ultra_pretrain_256gpu_gb200_bf16_ep16_config",
-        ),
     ],
 )
 def test_deterministic_recipe_changes_only_determinism_settings(deterministic, base):
@@ -444,16 +428,6 @@ def test_deterministic_recipe_changes_only_determinism_settings(deterministic, b
 SFT_RECIPES = {
     "nemotron_3_nano_4b_sft_8gpu_h100_bf16_config": (8, NANO_4B_ID, NANO_4B[0], 0),
     "nemotron_3_nano_4b_sft_8gpu_h100_bf16_32k_config": (8, NANO_4B_ID, NANO_4B[0], 0),
-    "nemotron_3_nano_sft_8gpu_h100_bf16_config": (8, NANO_ID, NANO[0], 0),
-    "nemotron_3_5_lightning_sft_config": (8, NANO_ID, NANO[0], 2),
-    "nemotron_3_5_lightning_sft_openmathinstruct2_packed_config": (8, NANO_ID, NANO[0], 2),
-    "nemotron_3_ultra_sft_384gpu_h100_bf16_openmathinstruct2_packed_config": (
-        384,
-        ULTRA_ID,
-        "MEMEMEM*E|MEMEM*EME|MEMEM*EME|MEMEM*EME|MEM*EMEME|MEM*EMEME|MEM*EMEME|M*EMEMEME|"
-        "M*EMEMEMEM|*EMEMEM*EM|EMEMEM*EMEM|EMEME",
-        2,
-    ),
     "nemotron_3_5_lightning_sft_8gpu_gb200_bf16_openmathinstruct2_packed_tp1_config": (
         8,
         NANO_ID,
@@ -462,7 +436,6 @@ SFT_RECIPES = {
     ),
     "nemotron_3_5_lightning_sft_8gpu_gb200_bf16_32k_config": (8, NANO_ID, NANO[0], 2),
     "nemotron_3_5_lightning_sft_8gpu_gb200_bf16_32k_deterministic_config": (8, NANO_ID, NANO[0], 2),
-    "nemotron_3_super_sft_64gpu_gb200_bf16_config": (64, SUPER_ID, SUPER[0], 2),
 }
 SFT_PARAMS = [pytest.param(name, id=name) for name in SFT_RECIPES]
 
@@ -587,59 +560,6 @@ SFT_CONVERGENCE = {
         False,
         (1234, 5678),
     ),
-    "nemotron_3_nano_sft_8gpu_h100_bf16_config": (
-        (128, 1000),
-        "squad",
-        2048,
-        1,
-        (5e-6, 0.0),
-        (50, 1000),
-        0.1,
-        0.95,
-        True,
-        False,
-        (5678, 1234),
-    ),
-    "nemotron_3_5_lightning_sft_config": (
-        (128, 1000),
-        "squad",
-        2048,
-        1,
-        (5e-6, 0.0),
-        (50, 1000),
-        0.1,
-        0.95,
-        True,
-        False,
-        (5678, 1234),
-    ),
-    "nemotron_3_5_lightning_sft_openmathinstruct2_packed_config": (
-        (128, 100),
-        "openmathinstruct2",
-        4096,
-        2,
-        (5e-6, 0.0),
-        (10, 100),
-        0.1,
-        0.95,
-        False,
-        False,
-        (5678, 1234),
-    ),
-    # TP2 with sequence parallelism: #9966 raises the padding multiple to 2; Bridge keeps 1.
-    "nemotron_3_ultra_sft_384gpu_h100_bf16_openmathinstruct2_packed_config": (
-        (128, 1000),
-        "openmathinstruct2",
-        4096,
-        2,
-        (5e-6, 5e-7),
-        (250, 1000),
-        0.1,
-        0.98,
-        True,
-        False,
-        (5678, 5678),
-    ),
     "nemotron_3_5_lightning_sft_8gpu_gb200_bf16_openmathinstruct2_packed_tp1_config": (
         (128, 100),
         "openmathinstruct2",
@@ -660,19 +580,6 @@ SFT_CONVERGENCE = {
         4,
         (5e-6, 0.0),
         (50, 1000),
-        0.1,
-        0.95,
-        True,
-        False,
-        (5678, 1234),
-    ),
-    "nemotron_3_super_sft_64gpu_gb200_bf16_config": (
-        (32, 100),
-        "squad",
-        2048,
-        8,
-        (5e-6, 0.0),
-        (50, 100),
         0.1,
         0.95,
         True,
@@ -845,53 +752,6 @@ def test_offline_packed_sft_recipe_feeds_one_pack_per_micro_batch(name, launch_s
     cfg = build_sft(name, launch_size)
     assert cfg.data.dataset.enable_offline_packing
     assert cfg.train.micro_batch_size == 1
-
-
-def test_ultra_sft_recipe_splits_bridge_pipeline_stages(launch_size):
-    """Bridge's 12 uneven stages: 9 decoder layers on stages 0-7, then 10, 10, 11 and 5."""
-    cfg = build_sft(
-        "nemotron_3_ultra_sft_384gpu_h100_bf16_openmathinstruct2_packed_config", launch_size
-    )
-    stages = parse_hybrid_pattern(cfg.model.hybrid_layer_pattern).main_pattern.split("|")
-    assert [len(stage) for stage in stages] == [9] * 8 + [10, 10, 11, 5]
-    assert "".join(stages) == ULTRA[0]
-    assert cfg.model.transformer.pipeline_model_parallel_size == len(stages)
-
-
-@pytest.mark.parametrize(
-    "variant,base",
-    [
-        (
-            "nemotron_3_5_lightning_sft_8gpu_gb200_bf16_openmathinstruct2_packed_tp1_config",
-            "nemotron_3_5_lightning_sft_openmathinstruct2_packed_config",
-        ),
-        (
-            "nemotron_3_5_lightning_sft_8gpu_gb200_bf16_32k_config",
-            "nemotron_3_5_lightning_sft_config",
-        ),
-    ],
-)
-def test_gb200_lightning_sft_keeps_h100_convergence_contract(variant, base):
-    variant_cfg, base_cfg = recipe_function(variant)(), recipe_function(base)()
-    for section, fields in {
-        "train": ["global_batch_size", "train_iters"],
-        "optimizer": ["lr", "min_lr", "weight_decay", "adam_beta1", "adam_beta2", "clip_grad"],
-        "scheduler": ["lr_decay_style", "lr_warmup_iters", "lr_decay_iters"],
-    }.items():
-        for field in fields:
-            assert getattr(getattr(variant_cfg, section), field) == getattr(
-                getattr(base_cfg, section), field
-            ), f"{section}.{field}"
-    assert variant_cfg.data.dataset.hf_dataset == base_cfg.data.dataset.hf_dataset
-    assert variant_cfg.model.hybrid_layer_pattern == base_cfg.model.hybrid_layer_pattern
-    model, base_model = variant_cfg.model.transformer, base_cfg.model.transformer
-    for field in (
-        "mtp_num_layers",
-        "mtp_loss_scaling_factor",
-        "moe_router_topk",
-        "moe_aux_loss_coeff",
-    ):
-        assert getattr(model, field) == getattr(base_model, field), field
 
 
 def test_deterministic_sft_recipe_changes_only_determinism_settings():

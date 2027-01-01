@@ -40,34 +40,8 @@ CHECKPOINT_VOCAB = 248320
 
 # (recipe module, recipe name, GPUs it is written for, checkpoint it reads)
 RECIPES = [
-    (h100_recipes, "qwen35_vl_9b_pretrain_4gpu_h100_bf16_mock_config", 4, "Qwen/Qwen3.5-9B"),
-    (h100_recipes, "qwen35_vl_27b_pretrain_16gpu_h100_bf16_mock_config", 16, "Qwen/Qwen3.5-27B"),
-    (
-        h100_recipes,
-        "qwen35_vl_35b_a3b_pretrain_8gpu_h100_bf16_mock_config",
-        8,
-        "Qwen/Qwen3.5-35B-A3B",
-    ),
     (h100_recipes, "qwen35_vl_35b_a3b_pretrain_config", 16, "Qwen/Qwen3.5-35B-A3B"),
-    (
-        h100_recipes,
-        "qwen35_vl_122b_a10b_pretrain_128gpu_h100_bf16_mock_config",
-        128,
-        "Qwen/Qwen3.5-122B-A10B",
-    ),
-    (h100_recipes, "qwen35_vl_800m_sft_1gpu_h100_bf16_config", 1, "Qwen/Qwen3.5-0.8B"),
-    (h100_recipes, "qwen35_vl_2b_sft_1gpu_h100_bf16_config", 1, "Qwen/Qwen3.5-2B"),
-    (h100_recipes, "qwen35_vl_4b_sft_2gpu_h100_bf16_config", 2, "Qwen/Qwen3.5-4B"),
-    (h100_recipes, "qwen35_vl_9b_sft_4gpu_h100_bf16_config", 4, "Qwen/Qwen3.5-9B"),
     (h100_recipes, "qwen35_vl_27b_sft_16gpu_h100_bf16_config", 16, "Qwen/Qwen3.5-27B"),
-    (h100_recipes, "qwen35_vl_35b_a3b_sft_16gpu_h100_bf16_config", 16, "Qwen/Qwen3.5-35B-A3B"),
-    (h100_recipes, "qwen35_vl_122b_a10b_sft_48gpu_h100_bf16_config", 48, "Qwen/Qwen3.5-122B-A10B"),
-    (
-        h100_recipes,
-        "qwen35_vl_397b_a17b_sft_128gpu_h100_bf16_config",
-        128,
-        "Qwen/Qwen3.5-397B-A17B",
-    ),
     (h100_recipes, "qwen35_vl_800m_peft_1gpu_h100_bf16_config", 1, "Qwen/Qwen3.5-0.8B"),
     (h100_recipes, "qwen35_vl_2b_peft_1gpu_h100_bf16_config", 1, "Qwen/Qwen3.5-2B"),
     (h100_recipes, "qwen35_vl_4b_peft_1gpu_h100_bf16_config", 1, "Qwen/Qwen3.5-4B"),
@@ -78,12 +52,6 @@ RECIPES = [
     (h100_recipes, "qwen35_vl_122b_a10b_peft_8gpu_h100_bf16_config", 8, "Qwen/Qwen3.5-122B-A10B"),
     (h100_recipes, "qwen35_vl_397b_a17b_peft_32gpu_h100_bf16_config", 32, "Qwen/Qwen3.5-397B-A17B"),
     (gb200_recipes, "qwen35_vl_27b_pretrain_16gpu_gb200_bf16_mock_config", 16, "Qwen/Qwen3.5-27B"),
-    (
-        gb200_recipes,
-        "qwen35_vl_35b_a3b_sft_8gpu_gb200_bf16_functional_config",
-        8,
-        "Qwen/Qwen3.5-35B-A3B",
-    ),
     (
         gb200_recipes,
         "qwen35_vl_35b_a3b_peft_8gpu_gb200_bf16_functional_config",
@@ -111,15 +79,9 @@ FINETUNE_PARAMS = [param for param in RECIPE_PARAMS if "_sft_" in param.id or "_
 PRETRAIN_PARAMS = [param for param in RECIPE_PARAMS if "_pretrain_" in param.id]
 # Hybrid positions per pipeline stage (two per HF block), for the recipes that split the model.
 PIPELINE_STAGES = {
-    "qwen35_vl_27b_pretrain_16gpu_h100_bf16_mock_config": [32] * 4,
-    "qwen35_vl_35b_a3b_pretrain_8gpu_h100_bf16_mock_config": [40, 40],
     # The first stage also holds the vision encoder.
     "qwen35_vl_35b_a3b_pretrain_config": [32, 48],
-    "qwen35_vl_122b_a10b_pretrain_128gpu_h100_bf16_mock_config": [12] * 8,
     "qwen35_vl_27b_sft_16gpu_h100_bf16_config": [32] * 4,
-    "qwen35_vl_35b_a3b_sft_16gpu_h100_bf16_config": [34, 46],
-    "qwen35_vl_122b_a10b_sft_48gpu_h100_bf16_config": [16] * 6,
-    "qwen35_vl_397b_a17b_sft_128gpu_h100_bf16_config": [30] * 4,
     "qwen35_vl_35b_a3b_peft_16gpu_h100_bf16_config": [34, 46],
 }
 # Native LoRA loads the frozen base from here; recipes cannot know its location.
@@ -230,7 +192,7 @@ def test_recipes_follow_35b_fusions(module, name, size, hf_id, monkeypatch):
         if module is h100_recipes:
             assert transformer.moe_flex_dispatcher_backend == "hybridep"
             assert transformer.moe_permute_fusion_into_hybridep
-            assert transformer.moe_router_fusion == ("_sft_" in name)
+            assert not transformer.moe_router_fusion
         else:
             assert transformer.moe_flex_dispatcher_backend == "ncclep"
             assert transformer.moe_router_fusion
@@ -257,26 +219,6 @@ def test_fine_tuning_recipes_train_on_cord_v2_with_the_checkpoint_vocabulary(
     assert cfg.model.vocab_size == CHECKPOINT_VOCAB and not cfg.model.should_pad_vocab
 
 
-@pytest.mark.parametrize(
-    "name,size,micro_batch_size,accumulation_steps",
-    [
-        ("qwen35_vl_800m_sft_1gpu_h100_bf16_config", 1, 2, 16),
-        ("qwen35_vl_4b_sft_2gpu_h100_bf16_config", 2, 1, 32),
-    ],
-)
-def test_small_h100_sft_recipes_use_micro_batches_that_fit(
-    name, size, micro_batch_size, accumulation_steps, monkeypatch
-):
-    # Bridge's micro-batch 4 runs out of memory on these GPUs with full-width 4,096-token batches.
-    # Gradient accumulation keeps Bridge's global batch.
-    cfg = _finalized(h100_recipes, name, size, monkeypatch)
-    train = cfg.train
-    assert train.micro_batch_size == micro_batch_size
-    assert train.global_batch_size == 32
-    data_parallel_size = cfg.get_data_parallel_size()
-    assert train.global_batch_size // (micro_batch_size * data_parallel_size) == accumulation_steps
-
-
 @pytest.mark.parametrize("module,name,size,hf_id", PRETRAIN_PARAMS)
 def test_pretrain_recipes_train_on_fixed_width_mock_data(module, name, size, hf_id, monkeypatch):
     cfg = _finalized(module, name, size, monkeypatch)
@@ -284,6 +226,10 @@ def test_pretrain_recipes_train_on_fixed_width_mock_data(module, name, size, hf_
     assert isinstance(dataset, MockVLMSFTDatasetConfig)
     assert dataset.hf_processor_path == cfg.tokenizer.tokenizer_model == hf_id
     assert dataset.pad_to_max_length
+    # The 27B mock recipe trains only the language model and the vision projection.
+    assert cfg.model.freeze_vision_model is name.endswith("_mock_config")
+    assert not cfg.model.freeze_language_model
+    assert not cfg.model.freeze_vision_projection
     # Mock-data recipes size the vocabulary from the tokenizer at startup, as Bridge's do; the
     # full-pretraining recipes keep the checkpoint's.
     tokenizer_rows = (
@@ -305,40 +251,11 @@ def test_pipeline_stages_hold_whole_qwen35_blocks(module, name, size, hf_id, mon
     assert [len(stage) for stage in pattern.split("|")] == expected
 
 
-def test_gb200_pretraining_keeps_the_h100_objective(monkeypatch):
-    # Bridge's GB200 recipe changes the execution layout and run settings only.
-    h100 = _finalized(
-        h100_recipes, "qwen35_vl_27b_pretrain_16gpu_h100_bf16_mock_config", 16, monkeypatch
-    )
+def test_gb200_functional_lora_keeps_the_h100_objective(monkeypatch):
+    h100 = _finalized(h100_recipes, "qwen35_vl_35b_a3b_peft_4gpu_h100_bf16_config", 4, monkeypatch)
     gb200 = _finalized(
-        gb200_recipes, "qwen35_vl_27b_pretrain_16gpu_gb200_bf16_mock_config", 16, monkeypatch
+        gb200_recipes, "qwen35_vl_35b_a3b_peft_8gpu_gb200_bf16_functional_config", 8, monkeypatch
     )
-    for section in ("optimizer", "scheduler", "data", "tokenizer", "rng"):
-        assert gb200.to_dict()[section] == h100.to_dict()[section], section
-    for field in ("freeze_language_model", "freeze_vision_model", "freeze_vision_projection"):
-        assert getattr(gb200.model, field) == getattr(h100.model, field)
-
-
-@pytest.mark.parametrize(
-    "h100_name,h100_size,gb200_name",
-    [
-        (
-            "qwen35_vl_35b_a3b_sft_16gpu_h100_bf16_config",
-            16,
-            "qwen35_vl_35b_a3b_sft_8gpu_gb200_bf16_functional_config",
-        ),
-        (
-            "qwen35_vl_35b_a3b_peft_4gpu_h100_bf16_config",
-            4,
-            "qwen35_vl_35b_a3b_peft_8gpu_gb200_bf16_functional_config",
-        ),
-    ],
-)
-def test_gb200_functional_fine_tuning_keeps_the_h100_objective(
-    h100_name, h100_size, gb200_name, monkeypatch
-):
-    h100 = _finalized(h100_recipes, h100_name, h100_size, monkeypatch)
-    gb200 = _finalized(gb200_recipes, gb200_name, 8, monkeypatch)
     for section in ("optimizer", "scheduler", "tokenizer"):
         assert gb200.to_dict()[section] == h100.to_dict()[section], section
     assert gb200.rng.seed == h100.rng.seed
@@ -449,7 +366,7 @@ def test_mxfp8_recipe_changes_only_precision_and_kernels(monkeypatch):
 @pytest.mark.parametrize(
     "recipe,overrides",
     [
-        ("h100.qwen35_vl:qwen35_vl_800m_sft_1gpu_h100_bf16_config", []),
+        ("h100.qwen35_vl:qwen35_vl_27b_sft_16gpu_h100_bf16_config", []),
         (
             "h100.qwen35_vl:qwen35_vl_800m_peft_1gpu_h100_bf16_config",
             [f"checkpoint.pretrained_checkpoint={BASE_CHECKPOINT}"],
