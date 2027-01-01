@@ -50,6 +50,8 @@ from megatron.bridge.models.muse.muse_glimmer.muse_glimmer_config import (
 class MuseGlimmerQKVGMapping(MegatronParamMapping[dict[str, torch.Tensor]]):
     """Fuse Muse's full-head Q/K/V/gate projections into MCore gated QKV."""
 
+    exports_declared_hf_keys = True
+
     def __init__(self, megatron_param: str, *, q: str, k: str, v: str, gate: str) -> None:
         super().__init__(megatron_param, {"q": q, "k": k, "v": v, "gate": gate})
         self._tp_mapping = AutoMapping(megatron_param, megatron_param)

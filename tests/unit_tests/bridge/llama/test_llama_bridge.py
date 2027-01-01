@@ -17,6 +17,7 @@
 
 """Unit tests for the builder-backed Llama bridge."""
 
+import json
 import re
 from contextlib import nullcontext
 from unittest.mock import Mock, patch
@@ -24,6 +25,7 @@ from unittest.mock import Mock, patch
 import pytest
 import torch
 import torch.nn.functional as F
+from safetensors.torch import load_file, save_file
 from transformers import LlamaConfig, LlamaForCausalLM
 
 from megatron.bridge.conversion.model_bridge import MegatronModelBridge
@@ -581,3 +583,73 @@ class TestLlamaWeightRoundTrip:
         for name, tensor in exported.items():
             assert tensor.dtype == expected[name].dtype, name
             torch.testing.assert_close(tensor, expected[name], rtol=0, atol=0, msg=name)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="Requires two GPUs")
+@pytest.mark.parametrize("distributed_save", [False, True])
+@pytest.mark.parametrize("tied", [False, True], ids=["untied", "tied"])
+def test_tp_save_with_rank_local_hf_model_access(
+    tmp_path_dist_ckpt, request, distributed_save, tied
+):
+    """Use the checkpoint layout for both TP gather order and tied output aliases."""
+    if Utils.world_size < 2 or Utils.world_size % 2:
+        pytest.skip("Requires a multiple of two ranks")
+    Utils.initialize_model_parallel(2, 1)
+    request.addfinalizer(Utils.destroy_model_parallel)
+    rank = torch.distributed.get_rank()
+    with TempNamedDir(tmp_path_dist_ckpt / f"llama_mixed_source_{tied}_{distributed_save}") as path:
+        if rank == 0:
+            config = _small_llama_config(
+                tie_word_embeddings=tied, dtype=torch.bfloat16, vocab_size=256
+            )
+            reference = LlamaForCausalLM(config).to(torch.bfloat16)
+            reference.config.save_pretrained(path)
+            expected = reference.state_dict()
+            # Only the equal-shaped head and embedding swap positions relative to task order.
+            shards = {
+                "a.safetensors": ["model.norm.weight"],
+                "b.safetensors": ["lm_head.weight"],
+                "c.safetensors": ["model.embed_tokens.weight"],
+                "d.safetensors": [k for k in expected if k.startswith("model.layers.")],
+            }
+            if tied:
+                # The loaded model still exposes lm_head.weight, but the file stores it once.
+                expected.pop("lm_head.weight")
+                del shards["b.safetensors"]
+            weight_map = {}
+            for filename, keys in shards.items():
+                save_file({k: expected[k] for k in keys}, path / filename)
+                weight_map.update(dict.fromkeys(keys, filename))
+            (path / "model.safetensors.index.json").write_text(
+                json.dumps(
+                    {
+                        "metadata": {"total_size": sum(t.nbytes for t in expected.values())},
+                        "weight_map": weight_map,
+                    }
+                )
+            )
+        torch.distributed.barrier()
+        loader = AutoBridge.from_hf_pretrained(path)
+        model_config = loader.get_model_config()
+        model_config.transformer.tensor_model_parallel_size = 2
+        models = loader.get_model(model_config, wrap_with_ddp=False)
+
+        bridge = AutoBridge.from_hf_pretrained(path)
+        if rank == 0:
+            _ = bridge.hf_pretrained.model
+        output = path / "export"
+        bridge.save_hf_weights(
+            models, output, show_progress=False, distributed_save=distributed_save
+        )
+        if rank == 0:
+            actual = {}
+            for file in output.glob("*.safetensors"):
+                actual.update(load_file(file))
+            index = json.loads((output / "model.safetensors.index.json").read_text())
+
+    assert bridge.hf_pretrained.has_model == (rank == 0)
+    if rank == 0:
+        assert actual.keys() == expected.keys()
+        for name, tensor in expected.items():
+            torch.testing.assert_close(actual[name], tensor, rtol=0, atol=0)
+        assert index["weight_map"] == weight_map

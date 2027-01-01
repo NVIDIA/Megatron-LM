@@ -521,6 +521,17 @@ def _megatron_local_name_to_global(
 
 
 _SUPPRESS_HF_PASSTHROUGH: ContextVar[bool] = ContextVar("_suppress_hf_passthrough", default=False)
+_HF_SAVE_SHARDS: ContextVar[Mapping[str, str] | None] = ContextVar("_hf_save_shards", default=None)
+
+
+@contextlib.contextmanager
+def hf_save_shard_order(filenames: Mapping[str, str]) -> Iterator[None]:
+    """Use the writer's destination map while all ranks drain a sharded HF save."""
+    token = _HF_SAVE_SHARDS.set(filenames)
+    try:
+        yield
+    finally:
+        _HF_SAVE_SHARDS.reset(token)
 
 
 @contextlib.contextmanager
@@ -620,6 +631,17 @@ class MegatronModelBridge(
     # Strict export still requires all other source tensors. Prefixes must name
     # complete modules (nonempty, ending in a dot), never a wildcard or all keys.
     HF_EXPORT_IGNORED_SOURCE_PREFIXES: ClassVar[tuple[str, ...]] = ()
+
+    # Select HF-only keys to copy verbatim after mapped weights. Matching keys must
+    # have no Megatron owner; mapped weights and their scale companions use mappings.
+    HF_PASSTHROUGH_KEY: ClassVar[Callable[[str], bool] | None] = None
+
+    # Preserve the flat stream order of bridges that historically emitted packed
+    # experts last. Sharded saves use the destination index for every bridge.
+    GROUPED_EXPORTS_LAST: ClassVar[bool] = False
+
+    # Some legacy exporters exposed the LoRA flag before PP-local export existed.
+    POSITIONAL_MERGE_ADAPTER_WEIGHTS: ClassVar[bool] = False
 
     # Leave unset unless HF export must copy nonstandard files in addition to the usual artifacts,
     # for example ``["*reasoning_parser.py"]``.
@@ -2000,6 +2022,72 @@ class MegatronModelBridge(
             return False
         return not current_pp_stage_only or _get_pp_rank(megatron_model) == 0
 
+    def _order_tasks_by_hf_shard(
+        self,
+        tasks: list[WeightConversionTask],
+        filenames: Mapping[str, str],
+        tied_registry: MegatronMappingRegistry | None,
+    ) -> list[WeightConversionTask]:
+        """Order export tasks by destination HF shard to reduce peak CPU memory.
+
+        The streaming writer buffers a shard's tensors in CPU memory until it can
+        write the complete file. Megatron parameter order can interleave tensors
+        from many HF shards, leaving several partial files in memory at once.
+        Grouping tasks by filename from the HF checkpoint index lets the writer
+        finish and release one shard before starting the next when each task
+        writes to a single known file. Scheduling reads only the index metadata.
+
+        A task that writes to multiple files (including a tied weight's alias)
+        runs once at its earliest filename, so shard buffers can still overlap.
+        Sort only contiguous runs of tasks with known, rank-independent destinations.
+        Leave other tasks in place: moving all unknown scale outputs to the end,
+        for example, could keep every shard waiting for its scales. Per-expert
+        tasks also stay in place so EP ranks enter collectives in the same order.
+        With no placement advantage, keep the bridge's ordinary stream order.
+        """
+        if len(set(filenames.values())) < 2:
+            if self.GROUPED_EXPORTS_LAST:
+                return sorted(
+                    tasks, key=lambda task: bool(getattr(task.mapping, "is_grouped_export", False))
+                )
+            return tasks
+
+        def destination(task):
+            mapping = task.mapping
+            grouped = bool(getattr(mapping, "is_grouped_export", False))
+            # Per-expert HF names vary across EP ranks for the same collective.
+            # Only packed experts have a shared destination key on every rank.
+            if (
+                not vars(type(mapping)).get("exports_declared_hf_keys", False)
+                or task.export_hook is not None
+                or (mapping.is_expert and not grouped)
+            ):
+                return None
+            names = (
+                (mapping.hf_param,)
+                if isinstance(mapping.hf_param, str)
+                else tuple(mapping.hf_param.values())
+            )
+            if not names or any(name not in filenames for name in names):
+                return None
+            files = {filenames[name] for name in names}
+            if tied_registry is not None:
+                alias = self._get_tied_output_hf_name(task, tied_registry)
+                if alias in filenames:
+                    files.add(filenames[alias])
+            # Complete single-file work first. A task spanning files runs once, at
+            # the end of its earliest file. Group contributors share a sort key,
+            # preserving their order and completing one packed tensor at a time.
+            return (min(files), len(files) > 1, grouped, names if grouped else ())
+
+        keyed_tasks = ((destination(task), task) for task in tasks)
+        ordered = []
+        for known, run in itertools.groupby(keyed_tasks, key=lambda entry: entry[0] is not None):
+            if known:
+                run = sorted(run, key=lambda entry: entry[0])
+            ordered.extend(task for _, task in run)
+        return ordered
+
     @torch.no_grad()
     def _stream_weight_events_megatron_to_hf(
         self,
@@ -2021,9 +2109,9 @@ class MegatronModelBridge(
         By default all ranks receive the full tensors; pipeline-stage-local mode instead
         yields only tensors owned by the current pipeline stage.
 
-        The export order is determined automatically:
-        - First tries safetensors order (if key_to_filename_map is available)
-        - Falls back to HuggingFace state dict order
+        Caller-supplied tasks, including prepared ModelOpt plans, run in their given order.
+        Direct streams keep their bridge's ordinary order. During a sharded HF save,
+        automatically built tasks are scheduled against the writer's destination map.
 
         Args:
             megatron_model (Union[MegatronModel, List[MegatronModel]]): Megatron model instance
@@ -2049,7 +2137,7 @@ class MegatronModelBridge(
 
         Yields:
             HuggingFace weight tuples, optionally carrying source names, followed
-            by one ``None`` boundary marker after every conversion task.
+            by one ``None`` boundary marker per mapped task and per selected HF-only key.
 
         Example:
             .. code-block:: python
@@ -2081,7 +2169,7 @@ class MegatronModelBridge(
         self.hf_pretrained = hf_pretrained
         self.hf_config = hf_pretrained.config if hasattr(hf_pretrained, "config") else hf_pretrained
 
-        # Use provided conversion tasks or build them
+        auto_built = conversion_tasks is None
         if conversion_tasks is None:
             conversion_tasks = self.build_conversion_tasks(
                 hf_pretrained, unwrapped_model_list, weight_dtype=weight_dtype
@@ -2093,6 +2181,17 @@ class MegatronModelBridge(
                 "weight_dtype is not supported with "
                 "caller-supplied conversion_tasks; omit conversion_tasks so the dtype "
                 "policy can be recorded at task-build time."
+            )
+
+        unwrapped_model = unwrapped_model_list[0]
+        model_config = unwrapped_model.config
+        embeddings_are_tied = self._share_embeddings_and_output_weights(unwrapped_model)
+        tied_mapping_registry = self.mapping_registry() if embeddings_are_tied else None
+
+        save_shards = _HF_SAVE_SHARDS.get()
+        if auto_built and (save_shards or self.GROUPED_EXPORTS_LAST):
+            conversion_tasks = self._order_tasks_by_hf_shard(
+                conversion_tasks, save_shards or {}, tied_mapping_registry
             )
 
         # Discover adapters before filtering by PP stage so all ranks participate.
@@ -2137,11 +2236,6 @@ class MegatronModelBridge(
             ),
         )
         megatron_to_hf_tasks = conversion_tasks
-        unwrapped_model = unwrapped_model_list[0]
-        model_config = unwrapped_model.config
-        embeddings_are_tied = self._share_embeddings_and_output_weights(unwrapped_model)
-        tied_mapping_registry = self.mapping_registry() if embeddings_are_tied else None
-
         hf_state_dict: Mapping[str, torch.Tensor] = (
             hf_pretrained.state if hasattr(hf_pretrained, "state") else {}
         )
@@ -2251,10 +2345,16 @@ class MegatronModelBridge(
                     prefix, dot, suffix = hf_name.rpartition(".")
                     hf_name = f"{prefix}.base_layer.{suffix}" if dot else f"{hf_name}.base_layer"
                 if tied_output_hf_name is not None and hf_name == task.mapping.hf_param:
-                    emit_output_weight = isinstance(hf_pretrained, PretrainedConfig)
-                    if hasattr(hf_pretrained, "state") and hasattr(hf_pretrained.state, "source"):
-                        expected_keys = hf_pretrained.state.source.get_all_keys()
-                        emit_output_weight = tied_output_hf_name in expected_keys
+                    # A loaded HF model exposes tied aliases even when the checkpoint
+                    # stores only the embedding. All writers follow the save index.
+                    if save_shards:
+                        emit_output_weight = tied_output_hf_name in save_shards
+                    elif hasattr(hf_pretrained, "state") and hasattr(hf_pretrained.state, "source"):
+                        emit_output_weight = (
+                            tied_output_hf_name in hf_pretrained.state.source.get_all_keys()
+                        )
+                    else:
+                        emit_output_weight = isinstance(hf_pretrained, PretrainedConfig)
 
                     yield from HFWeightTuple(hf_name, tensor).iter_finalized(
                         export_hook=task.export_hook,
@@ -2290,6 +2390,20 @@ class MegatronModelBridge(
             del megatron_weights, converted_weights_dict, merged_result, tensor
             yield None
 
+        select_key = type(self).HF_PASSTHROUGH_KEY
+        if select_key is None or hf_state_dict is None:
+            return
+        emit = self._should_emit_hf_passthrough(
+            megatron_model, current_pp_stage_only=current_pp_stage_only
+        )
+        for name in sorted(key for key in hf_state_dict if select_key(key)):
+            if emit:
+                yield from HFWeightTuple(name, hf_state_dict[name]).iter_finalized(
+                    cpu=cpu, megatron_param_names=() if with_megatron_names else None
+                )
+            # Non-writers skip tensor reads but still finish the same group on every rank.
+            yield None
+
     @torch.no_grad()
     def stream_weights_megatron_to_hf(
         self,
@@ -2300,20 +2414,38 @@ class MegatronModelBridge(
         conversion_tasks: Optional[List[WeightConversionTask]] = None,
         weight_dtype: ExportWeightDtype = "source",
         with_megatron_names: bool = False,
-        current_pp_stage_only: bool = False,
-        merge_adapter_weights: bool = True,
+        *positional_flags: bool,
+        current_pp_stage_only: bool | None = None,
+        merge_adapter_weights: bool | None = None,
     ) -> Iterable[HFWeightTuple | HFSourcedWeightTuple]:
-        """Export Megatron weights as the existing flat HuggingFace stream."""
+        """Export Megatron weights as the existing flat HuggingFace stream.
+
+        Prefer keyword arguments for the PP and LoRA flags. Legacy Muse calls
+        pass only the LoRA flag positionally, while the shared API accepts the
+        PP flag followed by the LoRA flag.
+        """
+        if positional_flags and not self.POSITIONAL_MERGE_ADAPTER_WEIGHTS:
+            if current_pp_stage_only is not None:
+                raise TypeError("Multiple values for current_pp_stage_only")
+            current_pp_stage_only = positional_flags[0]
+            positional_flags = positional_flags[1:]
+        if positional_flags:
+            if len(positional_flags) > 1:
+                raise TypeError("Too many positional export arguments")
+            if merge_adapter_weights is not None:
+                raise TypeError("Multiple values for merge_adapter_weights")
+            merge_adapter_weights = positional_flags[0]
+
         for event in self._stream_weight_events_megatron_to_hf(
             megatron_model,
             hf_pretrained,
             cpu=cpu,
             show_progress=show_progress,
             conversion_tasks=conversion_tasks,
-            **({"merge_adapter_weights": False} if not merge_adapter_weights else {}),
+            **({"merge_adapter_weights": False} if merge_adapter_weights is False else {}),
             weight_dtype=weight_dtype,
             with_megatron_names=with_megatron_names,
-            current_pp_stage_only=current_pp_stage_only,
+            current_pp_stage_only=bool(current_pp_stage_only),
         ):
             if event is not None:
                 yield event
@@ -2329,7 +2461,7 @@ class MegatronModelBridge(
         weight_dtype: ExportWeightDtype = "source",
         with_megatron_names: bool = False,
     ) -> Iterable[tuple[HFWeightTuple | HFSourcedWeightTuple, ...]]:
-        """Export one materialized output tuple per conversion task."""
+        """Export one output tuple per mapped task, then one per selected HF-only key."""
         outputs = []
         for event in self._stream_weight_events_megatron_to_hf(
             megatron_model,

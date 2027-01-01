@@ -1126,7 +1126,9 @@ class SafeTensorsStateSource(StateSource):
                     tensor.numel() * tensor.element_size() for tensor in tensors_to_save.values()
                 )
 
-                # Free memory by removing saved tensors from the buffer.
+                # Drop both the completed shard and the loop variable before
+                # asking the generator to materialize the next tensor.
+                del tensors_to_save, tensor
                 for key in keys_for_file:
                     del buffered_tensors[key]
 
@@ -1179,6 +1181,7 @@ class SafeTensorsStateSource(StateSource):
                     # file which doesn't contain them — HF loading then
                     # crashes when it tries to read the missing tensor.
                     all_saved_keys.update(tensors_to_save.keys())
+                    del tensors_to_save
                     del files_to_save[filename]
 
         if buffered_tensors:
