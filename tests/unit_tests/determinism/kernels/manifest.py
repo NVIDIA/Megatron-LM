@@ -110,6 +110,13 @@ R = "tests/unit_tests/context_parallel/runtime/"
 
 KERNELS: Tuple[KernelEntry, ...] = (
     KernelEntry(
+        name="csa_compressor_pooling",
+        sources=("megatron/core/transformer/experimental_attention_variant/csa.py",),
+        tests=(K + "test_csa_packed_kernels.py",),
+        kind="torch-op",
+        notes="CSA compressor pooling replays forward and backward under contention.",
+    ),
+    KernelEntry(
         name="xiaomi_mimo_asymmetric_sink_attention",
         sources=("megatron/bridge/models/xiaomi_mimo/modeling/attention.py",),
         tests=(K + "test_xiaomi_mimo_attention.py",),
@@ -1482,6 +1489,7 @@ KERNELS: Tuple[KernelEntry, ...] = (
             "megatron/core/transformer/experimental_attention_variant/csa_utils/fused_sparse_attention.py",
         ),
         tests=(
+            K + "test_csa_packed_kernels.py",
             "tests/unit_tests/transformer/experimental_attention_variant/test_csa_deterministic_indexer.py",
             "tests/unit_tests/transformer/experimental_attention_variant/test_csa_fused_sparse_attention.py",
             "tests/unit_tests/transformer/experimental_attention_variant/test_dsv4_packed_cp.py",
