@@ -184,6 +184,7 @@ async def _run_text_gen_server(
     max_inflight_requests: Optional[int] = None,
     max_inflight_bytes: Optional[int] = None,
     ready_conn: Optional[mp_connection.Connection] = None,
+    allowed_media_domains: Optional[List[str]] = None,
 ):
     """
     Initializes and runs the async web server. Automatically starts and
@@ -226,6 +227,7 @@ async def _run_text_gen_server(
         app.config['multimodal_prompt_config'] = (
             multimodal_prompt_config or MultimodalPromptConfig()
         )
+        app.config['allowed_media_domains'] = allowed_media_domains
         # Only set when the operator actually configured a value -- see
         # apply_optional_sampling_default's docstring for why unconditional
         # assignment here would break resolve_sampling_default's precedence.
@@ -312,6 +314,7 @@ def _server_process_worker(
     max_inflight_requests: Optional[int] = None,
     max_inflight_bytes: Optional[int] = None,
     ready_conn: Optional[mp_connection.Connection] = None,
+    allowed_media_domains: Optional[List[str]] = None,
 ):
     """Synchronous worker function that sets up a new event loop for the separate process."""
     loop = asyncio.new_event_loop()
@@ -337,6 +340,7 @@ def _server_process_worker(
                 max_inflight_requests,
                 max_inflight_bytes,
                 ready_conn,
+                allowed_media_domains=allowed_media_domains,
             )
         )
     except KeyboardInterrupt:
@@ -402,6 +406,7 @@ def start_text_gen_server(
     prefix_caching_coordinator_policy: Optional[PrefixCachingCoordinatorPolicy] = None,
     max_inflight_requests: Optional[int] = _DEFAULT_MAX_INFLIGHT_REQUESTS,
     max_inflight_bytes: Optional[int] = _DEFAULT_MAX_INFLIGHT_BYTES,
+    allowed_media_domains: Optional[List[str]] = None,
 ) -> Optional[str]:
     """Start the text generation server and wait until every replica is listening.
 
@@ -439,6 +444,9 @@ def start_text_gen_server(
             unlimited. Counts raw bytes, so actual memory use is a few times higher.
 
             Passing None for both turns the in-flight limiter off entirely.
+        allowed_media_domains: HTTP(S) origins and ``file://`` directories from which
+            replicas may load chat images. With ``None`` or an empty list, only
+            base64-encoded data URLs are accepted.
 
     Returns:
         The base URL this rank serves on, or None if the server was already
@@ -507,6 +515,7 @@ def start_text_gen_server(
                 ready_writer,
             ),
             daemon=True,
+            kwargs={"allowed_media_domains": allowed_media_domains},
         )
         p.start()
         # Drop the parent's copy so a replica that dies before signalling reads as EOF.

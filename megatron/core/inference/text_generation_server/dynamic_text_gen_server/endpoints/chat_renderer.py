@@ -27,6 +27,7 @@ import warnings
 from concurrent.futures import Executor
 from dataclasses import asdict, dataclass
 from functools import partial
+from pathlib import Path
 from typing import Any, Optional, Sequence
 
 from megatron.core.inference.config import MultimodalPromptConfig
@@ -282,13 +283,28 @@ class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
 _no_redirect_opener = urllib.request.build_opener(_NoRedirectHandler())
 
 
-def _extract_media_url_bytes(url: str, *, max_fetch_bytes: int | None = None) -> bytes:
+def _read_media_bytes(stream, max_fetch_bytes, source):
+    """Read one byte past the limit to detect oversized media without buffering the rest."""
+    if max_fetch_bytes is None:
+        return stream.read()
+
+    data = stream.read(max_fetch_bytes + 1)
+    if len(data) > max_fetch_bytes:
+        raise ValueError(f"{source} exceeds {max_fetch_bytes} byte limit")
+    return data
+
+
+def _extract_media_url_bytes(
+    url: str, *, max_fetch_bytes: int | None = None, allowed_media_domains: list[str] | None = None
+) -> bytes:
     """Extract bytes from an OpenAI-style media URL.
 
-    Supports base64-encoded data URLs (``data:image/...;base64,<b64>``) and
-    plain ``http(s)://`` URLs. Data URLs are already bounded by the server's
-    request-body limit; remote responses bypass it, so ``max_fetch_bytes``
-    bounds them instead.
+    Base64-encoded data URLs are always supported. HTTP(S) URLs and local
+    file URLs require an explicitly allowed origin or directory, respectively,
+    in ``allowed_media_domains``.
+
+    ``max_fetch_bytes`` bounds each HTTP(S) response or local file read.
+    Data URLs are already bounded by the server's request-body limit.
     """
     if url.startswith("data:"):
         try:
@@ -296,10 +312,15 @@ def _extract_media_url_bytes(url: str, *, max_fetch_bytes: int | None = None) ->
         except ValueError as exc:
             raise ValueError(f"Malformed media data URL: {url[:40]!r}") from exc
         return base64.b64decode(b64_data)
+    parsed = urllib.parse.urlparse(url)
     if url.startswith(("http://", "https://")):
-        parsed = urllib.parse.urlparse(url)
-        if not parsed.hostname:
-            raise ValueError(f"Invalid media URL: {url[:40]!r}")
+        # Match the scheme and host, including any explicit port.
+        origin = f"{parsed.scheme}://{parsed.netloc}"
+        if not parsed.hostname or origin not in (allowed_media_domains or []):
+            raise ValueError(
+                f"Media URL is not allowed: scheme={parsed.scheme!r}, "
+                f"hostname={parsed.hostname!r}, port={parsed.port!r}"
+            )
         try:
             ip = ipaddress.ip_address(socket.gethostbyname(parsed.hostname))
         except (socket.gaierror, ValueError) as exc:
@@ -317,20 +338,33 @@ def _extract_media_url_bytes(url: str, *, max_fetch_bytes: int | None = None) ->
             raise ValueError(f"Refusing to fetch media from non-public address: {parsed.hostname}")
         req = urllib.request.Request(url, headers={"User-Agent": _MEDIA_FETCH_USER_AGENT})
         with _no_redirect_opener.open(req, timeout=_MEDIA_FETCH_TIMEOUT_S) as response:
-            if max_fetch_bytes is None:
-                return response.read()
-            data = response.read(max_fetch_bytes + 1)
-        if len(data) > max_fetch_bytes:
-            raise ValueError(f"Media at {parsed.hostname} exceeds {max_fetch_bytes} byte limit")
-        return data
+            return _read_media_bytes(response, max_fetch_bytes, f"Media at {parsed.hostname}")
+    elif url.startswith("file://") and parsed.path and not parsed.netloc:
+        # Resolve both paths before checking whether the file is under an allowed directory.
+        path = Path(urllib.request.url2pathname(parsed.path)).resolve()
+        if not any(
+            path.is_relative_to(Path(urllib.request.url2pathname(media_url.path)).resolve())
+            for media_url in map(urllib.parse.urlparse, allowed_media_domains or [])
+            if media_url.scheme == "file"
+            and not media_url.netloc
+            and media_url.path.startswith("/")
+        ):
+            raise ValueError(f"Media URL path is not allowed: {parsed.path!r}")
+        if not path.is_file():
+            raise ValueError(f"Media path is not a file: {path!r}")
+        with path.open("rb") as f:
+            return _read_media_bytes(f, max_fetch_bytes, f"Media file at {path!r}")
     raise ValueError(f"Unsupported media URL scheme: {url[:40]!r}")
 
 
-def _extract_multimodal_from_messages(messages, max_fetch_bytes: int | None = None):
+def _extract_multimodal_from_messages(
+    messages, *, max_fetch_bytes: int | None = None, allowed_media_domains: list[str] | None = None
+):
     """Extract media bytes and replace structured blocks with internal slots.
 
-    Remote image fetching is blocking, so callers must run this function off
-    the event loop. ``max_fetch_bytes`` bounds each remote media response.
+    Run this off the event loop: HTTP(S) requests and file reads block.
+    ``allowed_media_domains`` controls which image URLs can be fetched or read,
+    and ``max_fetch_bytes`` limits each response or file. Videos require data URLs.
     """
     if not isinstance(messages, list):
         return messages, [], [], []
@@ -370,7 +404,11 @@ def _extract_multimodal_from_messages(messages, max_fetch_bytes: int | None = No
                     continue
                 try:
                     image_bytes_list.append(
-                        _extract_media_url_bytes(url, max_fetch_bytes=max_fetch_bytes)
+                        _extract_media_url_bytes(
+                            url,
+                            max_fetch_bytes=max_fetch_bytes,
+                            allowed_media_domains=allowed_media_domains,
+                        )
                     )
                 except Exception as e:
                     # Dropping the image would answer the request as if it were
@@ -386,7 +424,11 @@ def _extract_multimodal_from_messages(messages, max_fetch_bytes: int | None = No
                     raise ValueError("Megatron chat video inputs must be base64 data URLs.")
                 try:
                     video_bytes_list.append(
-                        _extract_media_url_bytes(url, max_fetch_bytes=max_fetch_bytes)
+                        _extract_media_url_bytes(
+                            url,
+                            max_fetch_bytes=max_fetch_bytes,
+                            allowed_media_domains=allowed_media_domains,
+                        )
                     )
                 except Exception as e:
                     raise ValueError(f"Failed to load video_url: {e}") from e
@@ -1092,7 +1134,10 @@ class ChatRenderer:
         chat_template: Server-configured chat template; requests cannot override it.
         eval_mode: Server default for a request that omits `prevent_retokenization`
             (`True` disables it).
-        max_media_fetch_bytes: Bound on each remote media response; `None` is unbounded.
+        max_media_fetch_bytes: Maximum bytes per HTTP(S) response or local file read;
+            `None` is unbounded.
+        allowed_media_domains: Allowed HTTP(S) origins and local filesystem directories
+            for images. By default, only base64-encoded data URLs are accepted.
     """
 
     def __init__(
@@ -1106,6 +1151,7 @@ class ChatRenderer:
         chat_template: Optional[str] = None,
         eval_mode: bool = False,
         max_media_fetch_bytes: Optional[int] = None,
+        allowed_media_domains: list[str] | None = None,
     ) -> None:
         self.tokenizer = tokenizer
         self.parsers = parsers
@@ -1121,6 +1167,7 @@ class ChatRenderer:
         self.chat_template = chat_template
         self.eval_mode = eval_mode
         self.max_media_fetch_bytes = max_media_fetch_bytes
+        self.allowed_media_domains = allowed_media_domains
 
     # --- request -> prompt ------------------------------------------------------------------
 
@@ -1133,14 +1180,18 @@ class ChatRenderer:
     def extract_media(self, messages: list) -> tuple:
         """Replace image/video blocks with slot sentinels and collect their bytes.
 
-        Blocking (remote image URLs are fetched); async callers should run it off the event
-        loop. A media block that cannot be loaded raises ValueError.
+        HTTP(S) requests and file reads block, so async callers should run this off
+        the event loop. A media block that cannot be loaded raises ValueError.
 
         Returns:
             `(messages, multi_modal_data, media_slots)`, see `RenderedChat`.
         """
         messages, image_bytes_list, video_bytes_list, media_slots = (
-            _extract_multimodal_from_messages(messages, self.max_media_fetch_bytes)
+            _extract_multimodal_from_messages(
+                messages,
+                max_fetch_bytes=self.max_media_fetch_bytes,
+                allowed_media_domains=self.allowed_media_domains,
+            )
         )
         multi_modal_data = None
         if image_bytes_list:
@@ -1245,7 +1296,8 @@ class ChatRenderer:
         """Render an OpenAI chat-completions request body to prompt token ids.
 
         Runs the text-gen server's pre-submission steps synchronously, except the
-        previous-turn splice. Blocking (may fetch remote images and runs the tokenizer).
+        previous-turn splice. Loading images over HTTP(S) or from files and running
+        the tokenizer can block the caller.
 
         Args:
             request: The request body (`messages`, `tools`, `chat_template_kwargs`, ...).

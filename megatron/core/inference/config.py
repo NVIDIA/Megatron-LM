@@ -955,6 +955,17 @@ class InferenceConfig:
     inference_shortcut_moe_overlap: bool = False
     """Overlap routed Shortcut MoE work with the ordinary predecessor forward."""
 
+    allowed_media_domains: Optional[List[str]] = None
+    """Allowed hostnames or filesystem paths for reading or downloading media.
+    Prefix the domain type, e.g. "file://" or "https://", in the domain string.
+
+    Examples:
+        - HTTP(S): ``"https://images.example.com"`` for ``https://images.example.com/cat.png``.
+        - HTTP(S) with a port: ``"https://images.example.com:8443"`` for
+          ``https://images.example.com:8443/cat.png``.
+        - Local file: ``"file:///mnt/datasets/images"`` for ``file:///mnt/datasets/images/cat.png``.
+    """
+
     def validate_shortcut_moe_model(self, model_config) -> None:
         """Validate model compatibility before engine setup and CUDA graph capture."""
         if not self.inference_shortcut_moe_overlap:
@@ -1077,3 +1088,7 @@ class InferenceConfig:
                     "package is not installed; falling back to sampling_backend='torch'."
                 )
                 self.sampling_backend = 'torch'
+
+        self.allowed_media_domains = [
+            domain.strip() for domain in (self.allowed_media_domains or []) if domain.strip()
+        ]

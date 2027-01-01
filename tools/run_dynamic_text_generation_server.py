@@ -438,6 +438,7 @@ async def run_text_generation_server(
                 prefix_caching_coordinator_policy=(
                     engine.context.prefix_caching_coordinator_policy
                 ),
+                allowed_media_domains=engine.context.config.allowed_media_domains,
             )
 
         if getattr(args, 'frontend_on_all_ranks', False):

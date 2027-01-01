@@ -245,6 +245,7 @@ class TestLifecycleGuards:
         llm = _make_worker_instance(cls)
         llm._is_primary_rank = True
         llm._coord_runtime = MagicMock(coord_addr="tcp://coord:5555")
+        llm._context.config.allowed_media_domains = ["https://example.com:8443"]
         # A real runtime loop: embedders drive the async facade through run_sync on it.
         llm._loop_manager = base_mod._EventLoopManager()
         llm._loop_manager.start()
@@ -301,6 +302,7 @@ class TestLifecycleGuards:
             default_top_p=0.95,
             default_top_k=20,
             eval_mode=True,
+            allowed_media_domains=["https://example.com:8443"],
         )
         assert {k: started[k] for k in forwarded} == forwarded
         # Without a race the frontend stays up. With one, shutdown()'s own stop is followed

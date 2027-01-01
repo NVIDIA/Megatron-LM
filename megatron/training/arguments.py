@@ -2320,6 +2320,11 @@ def _add_inference_args(parser):
                             'reads between nodes of one NVLink domain (MNNVL) use NVLink instead '
                             'of the network. Default: enabled for NIXL disaggregation when the GPU '
                             'supports FABRIC handles and an IMEX channel is visible.')
+    group.add_argument('--allowed-media-domains', type=str, nargs='+', default=None,
+                       help='HTTP(S) origins and server-side directories allowed for '
+                            'chat images, e.g. https://images.example.com:8443 '
+                            'file:///mnt/images. By default, only base64-encoded '
+                            'data URLs are accepted.')
     return parser
 
 

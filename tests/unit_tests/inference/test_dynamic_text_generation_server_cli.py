@@ -273,6 +273,7 @@ async def test_legacy_runner_forwards_sampling_config_and_stops_frontend(monkeyp
         context=SimpleNamespace(
             block_size_tokens=256,
             prefix_caching_coordinator_policy=PrefixCachingCoordinatorPolicy.LONGEST_PREFIX,
+            config=SimpleNamespace(allowed_media_domains=["file:///mnt/images"]),
         ),
         # The runner sizes the frontend from the engine's DP group. A None group
         # reads as size 1, so this exercises the floor on the replica count.
@@ -329,5 +330,6 @@ async def test_legacy_runner_forwards_sampling_config_and_stops_frontend(monkeyp
         # boundaries the engine caches on.
         "block_size_tokens": 256,
         "prefix_caching_coordinator_policy": PrefixCachingCoordinatorPolicy.LONGEST_PREFIX,
+        "allowed_media_domains": ["file:///mnt/images"],
         "frontend_stopped": True,
     }

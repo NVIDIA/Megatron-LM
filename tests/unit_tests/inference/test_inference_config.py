@@ -31,6 +31,7 @@ from megatron.core.ssm.mamba_mixer import MambaMixer
 from megatron.core.ssm.ops.gdp.common import CHUNK_SIZE as GDP_CHUNK_SIZE
 from megatron.core.transformer.enums import InferenceCudaGraphScope
 from megatron.core.transformer.transformer_config import TransformerConfig
+from megatron.training.argument_utils import inference_cfg_from_args
 from megatron.training.arguments import _add_inference_args
 from megatron.training.config.inference_config import InferenceSetupConfig
 
@@ -264,6 +265,7 @@ class TestInferenceConfig:
     def test_multimodal_argparse_plumbing(self):
         """Ensure the CLI exposes multimodal inference settings."""
         parser = _add_inference_args(ArgumentParser())
+        assert parser.parse_args([]).allowed_media_domains is None
         args = parser.parse_args(
             [
                 "--inference-dynamic-batching-async-sched-mode",
@@ -275,6 +277,9 @@ class TestInferenceConfig:
                 "--inference-dynamic-batching-vision-embedding-cache-max-bytes",
                 "1048576",
                 "--inference-dynamic-batching-allow-stale-multimodal-embeddings",
+                "--allowed-media-domains",
+                "https://example.com:8443",
+                "file:///mnt/Images",
             ]
         )
         assert args.inference_dynamic_batching_async_sched_mode == "async"
@@ -282,6 +287,10 @@ class TestInferenceConfig:
         assert args.inference_dynamic_batching_media_cache_routing_weight == 2.5
         assert args.inference_dynamic_batching_vision_embedding_cache_max_bytes == 1048576
         assert args.inference_dynamic_batching_allow_stale_multimodal_embeddings is True
+        assert inference_cfg_from_args(args).allowed_media_domains == [
+            "https://example.com:8443",
+            "file:///mnt/Images",
+        ]
 
     @pytest.mark.parametrize("invalid_mode", ["serial", "overlap"])
     def test_async_sched_argparse_rejects_removed_modes(self, invalid_mode):
@@ -395,6 +404,7 @@ class TestInferenceConfig:
             inference_dynamic_batching_media_cache_routing_weight=2.5,
             inference_dynamic_batching_vision_embedding_cache_max_bytes=1048576,
             inference_dynamic_batching_allow_stale_multimodal_embeddings=True,
+            allowed_media_domains=[" https://example.com:8443 ", " ", "file:///mnt/Images"],
         )
 
         inference_config = setup_config.to_inference_config(model=model, verbose=False)
@@ -407,6 +417,10 @@ class TestInferenceConfig:
         assert inference_config.media_cache_routing_weight == 2.5
         assert inference_config.vision_embedding_cache_max_bytes == 1048576
         assert inference_config.allow_stale_multimodal_embeddings is True
+        assert inference_config.allowed_media_domains == [
+            "https://example.com:8443",
+            "file:///mnt/Images",
+        ]
 
     def test_offset_sampling_seed_argparse_plumbing(self):
         """Ensure the CLI can select a shared sampling seed across DP ranks."""

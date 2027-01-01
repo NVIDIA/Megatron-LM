@@ -882,9 +882,24 @@ results = llm.generate(prompt, sampling_params, multi_modal_data={"image": image
 raw bytes, a list of raw bytes, or a preprocessed tensor dictionary. Batched
 prompts take one dictionary per prompt.
 
-Over HTTP, `/v1/chat/completions` accepts standard OpenAI multimodal content
-parts: `image_url` blocks with either a base64 data URL or a remote `http(s)`
-URL. Remote fetches refuse redirects and non-public addresses.
+By default, `/v1/chat/completions` accepts only base64-encoded data URLs in
+`image_url` blocks. To load images over HTTP(S) or from files, set
+`InferenceConfig.allowed_media_domains` or add this flag to the server launch:
+
+```bash
+--allowed-media-domains https://images.example.com:8443 file:///mnt/images
+```
+
+- **HTTP(S):** The scheme, host, and explicit port must match the configured
+  origin. For example, `https://images.example.com:8443/cat.png` matches the
+  entry above; `https://images.example.com/cat.png` does not. The server
+  refuses redirects and non-public addresses.
+- **Files:** Use an absolute `file:///` URL such as `file:///mnt/images/cat.png`.
+  The path must resolve to a regular file under an allowed directory on the
+  server, not the client. Make the directory available to every frontend replica.
+- `--allowed-media-domains` restricts access to explicitly allowed origins
+  but does not protect against DNS rebinding. Server operators are responsible
+  for allowlisting only trusted domains and filesystem directories.
 
 Supported models are LLaVA-style models and Nemotron Omni; the wrapped model must
 implement `forward_lm_only`. As an alternative to wiring this up yourself,

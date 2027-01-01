@@ -323,9 +323,10 @@ def test_start_server_forwards_multimodal_prompt_config_to_worker(monkeypatch):
             self.closed = True
 
     class FakeProcess:
-        def __init__(self, *, target, args, daemon):
+        def __init__(self, *, target, args, daemon, kwargs):
             self.target = target
             self.args = args
+            self.kwargs = kwargs
             self.daemon = daemon
             self.pid = 123
             self.sentinel = os.pipe()[0]  # never readable: the fake replica stays alive
@@ -357,9 +358,10 @@ def test_start_server_forwards_multimodal_prompt_config_to_worker(monkeypatch):
     assert len(processes) == 1
     assert processes[0].target is text_generation_server._server_process_worker
     worker_call = inspect.signature(text_generation_server._server_process_worker).bind(
-        *processes[0].args
+        *processes[0].args, **processes[0].kwargs
     )
     assert worker_call.arguments["multimodal_prompt_config"] is prompt_config
+    assert worker_call.arguments["allowed_media_domains"] is None
     ready_conn = worker_call.arguments["ready_conn"]
     assert isinstance(ready_conn, Connection) and ready_conn.closed
     assert processes[0].daemon is True
@@ -370,7 +372,7 @@ def test_start_server_fails_loudly_when_a_replica_exits_before_listening(monkeyp
     the already-running guard set: the group is torn down and the caller gets an error."""
 
     class FakeProcess:
-        def __init__(self, *, target, args, daemon):
+        def __init__(self, *, target, args, daemon, kwargs):
             self.pid = 321
             read_end, write_end = os.pipe()
             os.close(write_end)  # EOF on the sentinel reads as "process exited"

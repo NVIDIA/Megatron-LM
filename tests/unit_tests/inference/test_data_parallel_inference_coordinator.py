@@ -122,6 +122,29 @@ def test_coordinator_registers_client_kv_handoff_handlers():
     assert Headers.RELEASE_KV in HANDLERS
 
 
+def test_coordinator_skips_malformed_metadata_and_dispatches_next_message():
+    coordinator = unittest.mock.MagicMock()
+    coordinator.pipe_connection.poll.return_value = False
+    connect = unittest.mock.Mock(return_value=True)  # Stop after the valid message.
+    coordinator._handlers = {Headers.CONNECT: connect}
+    metadata = [Headers.CONNECT.value]
+    coordinator.router_socket.recv_multipart.side_effect = [
+        [b"peer"],  # Missing metadata frame.
+        [b"peer", msgpack.packb(metadata)[:-1]],  # Truncated MessagePack.
+        [b"peer", msgpack.packb(None)],
+        [b"peer", msgpack.packb([])],
+        [b"peer", msgpack.packb([False])],  # False compares equal to CONNECT (0).
+        [b"peer", msgpack.packb([-1])],
+        [b"peer", msgpack.packb([Headers.CONNECT_ACK.value])],
+        [b"client", msgpack.packb(metadata)],
+    ]
+
+    DataParallelInferenceCoordinator.start(coordinator)
+
+    connect.assert_called_once_with(coordinator, b"client", metadata, [])
+    coordinator._handle_rank_registration.assert_not_called()
+
+
 def test_invalid_role_registration_replies_without_raising():
     coordinator = unittest.mock.MagicMock()
     coordinator.disaggregated_runtime = None

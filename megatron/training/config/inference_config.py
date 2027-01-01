@@ -333,6 +333,10 @@ class InferenceSetupConfig:
     inference_shortcut_moe_overlap: bool = False
     """Overlap Shortcut MoE routing, experts and communication during dynamic inference."""
 
+    allowed_media_domains: list[str] | None = None
+    """HTTP(S) origins and ``file://`` directories allowed for chat images.
+    By default, only base64-encoded data URLs are accepted."""
+
     def validate(self) -> None:
         """Check inference setup settings before an engine is built from them."""
         if self.inference_shortcut_moe_overlap:
@@ -524,4 +528,5 @@ class InferenceSetupConfig:
             async_sched_mode=AsyncScheduleMode(self.inference_dynamic_batching_async_sched_mode),
             logprobs_mode=self.inference_dynamic_batching_logprobs_mode,
             gc_mode=self.inference_gc_mode,
+            allowed_media_domains=self.allowed_media_domains,
         )

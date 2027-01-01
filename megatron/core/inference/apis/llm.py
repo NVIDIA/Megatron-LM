@@ -234,6 +234,7 @@ class MegatronLLM(_MegatronLLMBase):
                 prefix_caching_coordinator_policy=(
                     self._context.config.prefix_caching_coordinator_policy
                 ),
+                allowed_media_domains=self._context.config.allowed_media_domains,
             )
             # shutdown() may have run while the replicas were coming up.
             if self._shutdown_called:

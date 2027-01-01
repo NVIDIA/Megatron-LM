@@ -430,8 +430,9 @@ try:
             executor=current_app.config.get('tokenize_executor'),
             chat_template=current_app.config.get("chat_template", None),
             eval_mode=current_app.config.get("eval_mode", False),
-            # Remote media responses bypass Quart's request-body limit, so apply the same bound.
+            # Apply Quart's request-body limit separately to each HTTP(S) response or file.
             max_media_fetch_bytes=current_app.config.get("MAX_CONTENT_LENGTH"),
+            allowed_media_domains=current_app.config.get("allowed_media_domains"),
         )
 
         req = await request.get_json()
@@ -452,8 +453,8 @@ try:
             return Response("Missing 'messages' field", status=400)
         if not isinstance(messages, list):
             return Response("'messages' must be a list", status=400)
-        # Extract structured media before template sanitization. Remote image fetches block, so
-        # keep this work off the event loop.
+        # Extract media before template sanitization. Keep blocking network and file I/O
+        # off the event loop.
         try:
             messages, multi_modal_data, media_slots = await asyncio.to_thread(
                 renderer.extract_media, messages
