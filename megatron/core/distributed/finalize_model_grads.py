@@ -477,15 +477,21 @@ def _update_router_qb_beta(
 ):
     """Update the quantile-balancing per-expert bias once per global batch.
 
-    Averages each router's accumulated quantile (qb_beta_accum/qb_beta_count) across
-    DP, EMA-blends it with the current qb_beta, re-centers, and writes it back.
+    Computes the count-weighted global mean of each router's accumulated
+    quantile (`sum(qb_beta_accum) / sum(qb_beta_count)`) across DP/CP,
+    EMA-blends it with the current `qb_beta`, re-centers, and writes it back
+    when at least one observation was recorded.
     """
     qb_beta_list = []
     qb_beta_accum_list = []
     qb_beta_count_list = []
     for model_chunk in model:
         for module in get_attr_wrapped_model(model_chunk, 'modules')():
-            if getattr(module, 'qb_beta_accum', None) is not None and module.training:
+            if (
+                getattr(module, 'qb_beta_accum', None) is not None
+                and module.training
+                and not getattr(module, 'frozen_expert_bias', False)
+            ):
                 qb_beta_list.append(module.qb_beta)
                 qb_beta_accum_list.append(module.qb_beta_accum)
                 qb_beta_count_list.append(module.qb_beta_count)
@@ -494,19 +500,26 @@ def _update_router_qb_beta(
         return
 
     stacked_beta = torch.stack(qb_beta_list, dim=0)
-    local_avg_list = [
-        accum / count.clamp(min=1).to(accum.dtype)
-        for accum, count in zip(qb_beta_accum_list, qb_beta_count_list)
-    ]
-    stacked_local_avg = torch.stack(local_avg_list, dim=0)
+    stacked_accum = torch.stack(qb_beta_accum_list, dim=0)
+    stacked_count = torch.stack(
+        [count.to(dtype=stacked_accum.dtype) for count in qb_beta_count_list], dim=0
+    ).unsqueeze(-1)
+    # Concatenate accum and count so the global sum uses a single all-reduce.
+    stacked_stats = torch.cat([stacked_accum, stacked_count], dim=-1)
 
     torch.distributed.all_reduce(
-        stacked_local_avg, op=torch.distributed.ReduceOp.AVG, group=dp_cp_group
+        stacked_stats, op=torch.distributed.ReduceOp.SUM, group=dp_cp_group
     )
 
+    global_accum = stacked_stats[..., :-1]
+    global_count = stacked_stats[..., -1:]
+    has_observations = global_count > 0
+    global_avg = global_accum / global_count.clamp(min=1.0)
+
     ema = config.moe_router_quantile_balancing_ema
-    stacked_new_beta = ema * stacked_beta + (1.0 - ema) * stacked_local_avg
+    stacked_new_beta = ema * stacked_beta + (1.0 - ema) * global_avg
     stacked_new_beta = stacked_new_beta - stacked_new_beta.mean(dim=-1, keepdim=True)
+    stacked_new_beta = torch.where(has_observations, stacked_new_beta, stacked_beta)
 
     for qb_beta, new_beta in zip(qb_beta_list, stacked_new_beta):
         qb_beta.copy_(new_beta)

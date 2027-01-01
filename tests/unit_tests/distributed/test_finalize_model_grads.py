@@ -244,6 +244,90 @@ class TestUpdateRouterQBBeta:
         # Eval-mode modules are skipped, so qb_beta is unchanged.
         torch.testing.assert_close(router.qb_beta, before)
 
+    @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA not available")
+    def test_update_router_qb_beta_skips_frozen_expert_bias(self):
+        config, moe_layer = self._build_moe_layer(ema=0.0)
+        router = moe_layer.router
+        router.train()
+        init_beta = torch.linspace(
+            -0.35, 0.35, router.qb_beta.numel(), device=router.qb_beta.device
+        )
+        router.qb_beta.copy_(init_beta)
+        router.frozen_expert_bias = True
+
+        # Even if accumulators are non-zero, _update_router_qb_beta must skip frozen routers.
+        router.qb_beta_accum.copy_(
+            torch.arange(router.qb_beta.numel(), dtype=torch.float32, device=router.qb_beta.device)
+        )
+        router.qb_beta_count.fill_(2)
+        _update_router_qb_beta([moe_layer], config, dp_cp_group=dist.group.WORLD)
+        torch.testing.assert_close(router.qb_beta, init_beta)
+
+    @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA not available")
+    @pytest.mark.parametrize("ema", [0.0, 0.9])
+    def test_update_router_qb_beta_preserves_bias_when_no_observations(self, ema):
+        config, active_layer = self._build_moe_layer(ema=ema)
+        _, skipped_layer = self._build_moe_layer(ema=ema)
+        active_router = active_layer.router.train()
+        skipped_router = skipped_layer.router.train()
+
+        init_beta = torch.linspace(
+            -0.4, 0.4, skipped_router.qb_beta.numel(), device=skipped_router.qb_beta.device
+        )
+        active_router.qb_beta.copy_(init_beta)
+        skipped_router.qb_beta.copy_(init_beta)
+
+        hidden = torch.randn((32, 2, config.hidden_size), device="cuda", dtype=torch.bfloat16)
+        # Active layer runs with grad enabled; skipped layer runs under no_grad in train mode.
+        active_router(hidden)
+        with torch.no_grad():
+            skipped_router(hidden)
+
+        assert active_router.qb_beta_count.item() == 1
+        assert skipped_router.qb_beta_count.item() == 0
+
+        expected_active_avg = active_router.qb_beta_accum.clone()
+        expected_active = ema * init_beta + (1.0 - ema) * expected_active_avg
+        expected_active = expected_active - expected_active.mean(dim=-1, keepdim=True)
+
+        _update_router_qb_beta([active_layer, skipped_layer], config, dp_cp_group=dist.group.WORLD)
+
+        # Active layer updates normally; zero-observation layer preserves its previous qb_beta.
+        torch.testing.assert_close(active_router.qb_beta, expected_active)
+        torch.testing.assert_close(skipped_router.qb_beta, init_beta)
+
+    @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA not available")
+    def test_update_router_qb_beta_count_weighted_dp_average(self, monkeypatch):
+        config, moe_layer = self._build_moe_layer(ema=0.0)
+        router = moe_layer.router.train()
+        device = router.qb_beta.device
+        num_experts = router.qb_beta.numel()
+
+        # Simulate uneven DP counts: rank 0 saw 3 micro-batches, peer rank saw 1 micro-batch
+        # (plus a second check where peer rank saw 0 micro-batches).
+        peer_obs_1 = torch.arange(num_experts, dtype=torch.float32, device=device) * 0.5
+        local_obs = torch.arange(num_experts, dtype=torch.float32, device=device) * 1.5
+
+        for peer_count, peer_accum in [(0, torch.zeros_like(local_obs)), (1, peer_obs_1)]:
+            router.qb_beta.zero_()
+            router.qb_beta_accum.copy_(local_obs * 3.0)
+            router.qb_beta_count.fill_(3)
+
+            recorded_ops = []
+
+            def fake_all_reduce(tensor, op=dist.ReduceOp.SUM, group=None):
+                recorded_ops.append(op)
+                tensor[..., :-1].add_(peer_accum)
+                tensor[..., -1:].add_(float(peer_count))
+
+            monkeypatch.setattr(torch.distributed, "all_reduce", fake_all_reduce)
+            _update_router_qb_beta([moe_layer], config, dp_cp_group=dist.group.WORLD)
+
+            assert recorded_ops == [dist.ReduceOp.SUM]
+            expected = (local_obs * 3.0 + peer_accum) / float(3 + peer_count)
+            expected = expected - expected.mean(dim=-1, keepdim=True)
+            torch.testing.assert_close(router.qb_beta, expected)
+
 
 class TestAllReduceLNGrads:
 
