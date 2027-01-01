@@ -60,3 +60,8 @@ products:
         # https://github.com/NVIDIA/Megatron-LM/issues/7739
         scope: [mr, mr-github-broken]
         platforms: [dgx_h100]
+  - test_case: [engram_ep]
+    products:
+      - environment: [dev]
+        scope: [mr, L1]
+        platforms: [dgx_h100]
