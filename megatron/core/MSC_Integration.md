@@ -125,6 +125,16 @@ python pretrain_gpt.py                \
 
 **Notes:** Only the `torch_dist` checkpoint format is currently supported when saving to or loading from MSC URLs.
 
+To stream `torch_dist` checkpoint files through multipart uploads instead of buffering each file whole in host memory, set a part size. Host memory per open file then stays below `(max in-flight parts + 1) * part size`. This needs multi-storage-client 1.6.0 or newer and an MSC profile whose provider supports streaming writes (an S3-compatible provider with the Rust client). Asynchronous saves also need an nvidia-resiliency-ext release whose `FileSystemWriterAsync` accepts `msc_writer_options`.
+
+```bash
+python pretrain_gpt.py                       \
+  --enable-msc                               \
+  --save msc://my-profile/checkpoints        \
+  --msc-stream-part-size-bytes 67108864      \
+  --msc-stream-max-inflight-parts 8
+```
+
 ## Enable MSC
 
 MSC integration is opt-in: even when the `multi-storage-client` library is installed, MSC is **disabled by default**. To opt in, pass the `--enable-msc` flag. Once enabled, MSC is also used for regular filesystem paths (like `/filesystem_mountpoint/path` in `--data-path`, `--save`, or `--load`), not just explicit `msc://` URLs.
