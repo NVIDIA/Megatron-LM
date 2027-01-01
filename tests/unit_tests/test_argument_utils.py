@@ -338,6 +338,22 @@ def test_yaml_deallocate_pipeline_outputs_follows_mfsdp_version(
     assert config.max_seq_length_per_sample == execution_bound
 
 
+@pytest.mark.parametrize("rotate,expected", [("omitted", True), (False, False), (True, True)])
+def test_yaml_csa_indexer_rotate_activation(rotate, expected):
+    """Older YAML files preserve CSA rotation and explicit settings take precedence."""
+    language_model = vars(TransformerConfig(num_layers=2, hidden_size=64, num_attention_heads=4))
+    language_model["activation_func"] = "gelu"
+    if rotate == "omitted":
+        del language_model["csa_indexer_rotate_activation"]
+    else:
+        language_model["csa_indexer_rotate_activation"] = rotate
+    args = SimpleNamespace(language_model=Namespace(**language_model), model_parallel=Namespace())
+
+    config = core_transformer_config_from_yaml(args)
+
+    assert config.csa_indexer_rotate_activation is expected
+
+
 def test_wide_residual_cli_builds_typed_config():
     """Flat training arguments should build the nested core configuration."""
     parser = ArgumentParser()

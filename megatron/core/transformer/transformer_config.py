@@ -507,6 +507,9 @@ class TransformerConfig(ModelParallelConfig):
     """Whether to use dense mode for compressed sparse attention. If True, the CSA indexer will be
     disabled."""
 
+    csa_indexer_rotate_activation: bool = True
+    """Whether the CSA indexer applies Hadamard rotation to Q and compressed K before scoring."""
+
     ####################
     # linear attention
     ####################

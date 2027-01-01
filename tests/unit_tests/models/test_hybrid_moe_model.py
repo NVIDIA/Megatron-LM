@@ -84,6 +84,7 @@ GOLDEN_CONFIG: Dict[str, Any] = {
     "csa_compress_ratios": None,
     "csa_compress_rotary_base": 40000.0,
     "csa_dense_mode": False,
+    "csa_indexer_rotate_activation": True,
     "csa_window_size": 128,
     "custom_recipe": None,
     "cuda_graph_capture_eval": False,

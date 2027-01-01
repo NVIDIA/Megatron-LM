@@ -702,6 +702,7 @@ class CSAIndexerInterface(Protocol):
     index_topk: int
     index_n_heads: int
     index_head_dim: int
+    rotate: bool
     qk_pos_emb_head_dim: int
     rotary_pos_emb: nn.Module
     compressor: CompressorInterface
@@ -791,6 +792,7 @@ class CSAIndexer(MegatronModule):
         self.index_n_heads = config.dsa_indexer_n_heads
         self.index_head_dim = config.dsa_indexer_head_dim
         self.index_topk = config.dsa_indexer_topk
+        self.rotate = config.csa_indexer_rotate_activation
 
         self.softmax_scale: float = self.index_head_dim**-0.5
 
@@ -825,12 +827,12 @@ class CSAIndexer(MegatronModule):
                 name=(name + ".linear_weights_proj") if name is not None else None,
             )
 
-        # Own compressor (smaller head_dim, with Hadamard rotation)
+        # Use the same Hadamard setting for Q and compressed K.
         self.compressor = not_none(submodules.compressor)(
             config=config,
             compress_ratio=compress_ratio,
             head_dim=self.index_head_dim,
-            rotate=True,
+            rotate=self.rotate,
             rotary_pos_emb=rotary_pos_emb,
             pg_collection=pg_collection,
             name=(name + ".compressor") if name is not None else None,
@@ -869,7 +871,8 @@ class CSAIndexer(MegatronModule):
             ratio=1,
             cp_group=self.pg_collection.cp,
         )
-        q = rotate_activation(q)
+        if self.rotate:
+            q = rotate_activation(q)
 
         # K path: own compressor
         k = not_none(apply_module(self.compressor)(x))  # [sq//ratio, b, index_head_dim]
@@ -1576,7 +1579,8 @@ class CompressedSparseAttention(MegatronModule):
                         global_start,
                         self.config,
                     )
-                q_indexer_cp = rotate_activation(q_indexer_cp)
+                if indexer.rotate:
+                    q_indexer_cp = rotate_activation(q_indexer_cp)
                 nvtx_range_pop("dsv4_cp_indexer_q_weights")
 
                 nvtx_range_push("dsv4_cp_indexer_k_all_gather_wait")

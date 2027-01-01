@@ -917,6 +917,35 @@ class TestCSAIndexer:
         assert weights.shape == (seqlen, batch_size, self.config.dsa_indexer_n_heads)
 
     @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA not available")
+    @pytest.mark.parametrize("rotate_enabled", [False, True])
+    def test_csa_indexer_rotate_activation_follows_config(self, seqlen, rotate_enabled):
+        """Rotate both CSA indexer inputs independently of the DSA setting."""
+        config = _make_mla_config(csa_compress_ratios=self.config.csa_compress_ratios)
+        config.csa_indexer_rotate_activation = rotate_enabled
+        config.dsa_indexer_rotate_activation = not rotate_enabled
+        indexer = CSAIndexer(
+            config=config,
+            submodules=_make_csa_indexer_submodules(),
+            compress_ratio=self.compress_ratio,
+            rotary_pos_emb=self.rotary_pos_emb,
+            pg_collection=self.pg_collection,
+        ).cuda()
+        x = torch.randn(seqlen, 1, config.hidden_size, device="cuda", dtype=torch.bfloat16)
+        qr = torch.randn(seqlen, 1, config.q_lora_rank, device="cuda", dtype=torch.bfloat16)
+        with patch(
+            "megatron.core.transformer.experimental_attention_variant.csa.rotate_activation",
+            side_effect=torch.neg,
+        ) as rotate_mock:
+            q, k, _ = indexer.forward_before_topk(x, qr)
+
+        if rotate_enabled:
+            assert rotate_mock.call_count == 2
+            torch.testing.assert_close(q, -rotate_mock.call_args_list[0].args[0])
+            torch.testing.assert_close(k, -rotate_mock.call_args_list[1].args[0])
+        else:
+            rotate_mock.assert_not_called()
+
+    @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA not available")
     def test_weights_projection_disables_fp8(self, seqlen, monkeypatch):
         tracker = _DisabledContextTracker()
         self.indexer.cuda()
