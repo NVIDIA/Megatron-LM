@@ -13,7 +13,7 @@ Contributed in collaboration with RedNote.
 
 Fine-grained activation offloading reduces GPU memory by asynchronously transferring activations to CPU at the granularity of individual submodules within a transformer layer. Unlike layer-level offloading, it allows precise control over which activations to offload, enabling a tradeoff between memory savings and PCIe bandwidth overhead.
 
-Supported offloading modules are `"attn_norm"`, `"qkv_linear"`, `"core_attn"`, `"attn_proj"`, `"mlp_norm"`, `"expert_fc1"`, `"moe_act"`, `"fused_group_mlp"`, `"fused_moe_op"`, and `"shortcut_post_norm"`. They can be combined with fine-grained recomputation to free almost all activations for a transformer layer on the device. `fused_group_mlp` requires `--use-transformer-engine-op-fuser` and offloads the whole fused grouped MLP, so it cannot be combined with `expert_fc1` or `moe_act`. `shortcut_post_norm` requires `--moe-shortcut-connection`.
+Supported offloading modules are `"attn_norm"`, `"qkv_linear"`, `"core_attn"`, `"attn_proj"`, `"mlp_norm"`, `"expert_fc1"`, `"moe_act"`, `"fused_group_mlp"`, `"fused_moe_op"`, `"shortcut_post_norm"`, `"gdn_qkv"`, `"gdn_core_attn"`, and `"gdn_out_proj"`. They can be combined with fine-grained recomputation to free almost all activations for a transformer layer on the device. `fused_group_mlp` requires `--use-transformer-engine-op-fuser` and offloads the whole fused grouped MLP, so it cannot be combined with `expert_fc1` or `moe_act`. `shortcut_post_norm` requires `--moe-shortcut-connection`.
 
 For the TE MegaMoE backend (`--moe-megakernel-backend te`), use
 `--offload-modules fused_moe_op`. This does not require
@@ -48,12 +48,24 @@ are offloaded to CPU during forward and reloaded before backward:
 | `qkv_linear` | QKV linear projection | |
 | `core_attn` | Core attention (softmax + matmul) | |
 | `attn_proj` | Output projection of attention | Must be used together with `core_attn` |
+| `gdn_qkv` | GDN convolution and QKV preparation after input projection | Incompatible with `--gdn-pre-gated-delta-rule-fusion` |
+| `gdn_core_attn` | Activations saved during the gated delta rule | Can be used with selective `gdn_norm_out` recomputation |
+| `gdn_out_proj` | Normalized input to the GDN output projection | Incompatible with selective `gdn_norm_out` recomputation |
 | `mlp_norm` | Pre-MLP layernorm | Skipped if using `IdentityOp` |
 | `expert_fc1` | First FC layer in MoE experts | MoE models only |
 | `moe_act` | Activation function in MoE experts | MoE models only |
 | `fused_group_mlp` | Whole fused grouped MLP | Requires `--use-transformer-engine-op-fuser`; cannot be combined with `expert_fc1` or `moe_act` |
 | `fused_moe_op` | Saved activations of the complete TE MoE operation | Requires `--moe-megakernel-backend te`; independent of TE fusion boundaries; excludes routing and shared experts |
 | `shortcut_post_norm` | Shortcut post-combine normalization | Requires `--moe-shortcut-connection` |
+
+For Gated Delta Net (GDN), select any combination of the three scopes with
+`--fine-grained-activation-offloading --offload-modules gdn_qkv gdn_core_attn gdn_out_proj`.
+These scopes apply to GDN layers during gradient-enabled training, including GDN layers in
+hybrid models. GPT requires at least one GDN layer in the resolved attention pattern.
+Hybrid models can mix GDN and DSA layers. When using `hybrid_layer_config_list`, enable
+the same GDN scopes on the root configuration and each GDN layer.
+These scopes do not support graph capture, full recomputation, or selective
+recomputation of the entire `gdn` module.
 
 When selective `residual_stream` replay is active, its shared checkpoint manager owns the
 connected ShortcutMoE post-norm. In that case `shortcut_post_norm` offloading is skipped for the

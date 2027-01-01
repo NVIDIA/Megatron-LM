@@ -12,6 +12,9 @@ import torch
 import torch.nn.functional as F
 
 from megatron.core import tensor_parallel
+from megatron.core.activation_policy.offload.fine_grained_activation_offload import (
+    FineGrainedActivationOffloadingInterface as off_interface,
+)
 from megatron.core.extensions.transformer_engine import HAVE_TE_GDN, TEGatedDeltaNetAttention
 from megatron.core.inference.contexts import BaseInferenceContext, DynamicInferenceContext
 from megatron.core.inference.contexts.attention_context.triton.tensor_ops import (
@@ -99,6 +102,7 @@ class GatedDeltaNet(SSMDynamicInferenceMixin, _GDNBase):
             raise ValueError(
                 "GDN chunkwise CP requires FLA; deterministic torch/TE CP is headwise only"
             )
+        self.offload_modules = self.config.gdn_offload_modules
         self.gdn_pre_gated_delta_rule_fusion = self.config.gdn_pre_gated_delta_rule_fusion
         if self.config.deterministic_mode and self.gdn_pre_gated_delta_rule_fusion:
             raise ValueError(
@@ -355,39 +359,49 @@ class GatedDeltaNet(SSMDynamicInferenceMixin, _GDNBase):
             packed_seq_params,
         )
 
-        if self.gdn_pre_gated_delta_rule_fusion:
-            nvtx_range_push(suffix="fused_streamed_pre_gated_delta_rule")
-            seq_idx = (
-                packed_seq_params.seq_idx
-                if packed_seq_params is not None and packed_seq_params.qkv_format == 'thd'
-                else None
-            )
-            query, key, value, gate, beta, g = self._fused_streamed_pre_gated_delta_rule(
-                qkvzba,
-                cu_seqlens_q=cu_seqlens_q,
-                seq_idx=seq_idx,
-                cp_size_headwise=cp_size,
-                cp_group_headwise=cp_group,
-            )
-            kernel_inputs = {"q": query, "k": key, "v": value, "g": g, "beta": beta}
-            nvtx_range_pop(suffix="fused_streamed_pre_gated_delta_rule")
-        else:
-            nvtx_range_push(suffix="pre_gated_delta_rule")
-            query, key, value, gate, beta, g = self.pre_gated_delta_rule(
-                qkvzba, batch, seq_len, cp_size, cp_group, cu_seqlens_q, cp_context
-            )
-            kernel_inputs = {"q": query, "k": key, "v": value, "g": g, "beta": beta}
-            nvtx_range_pop(suffix="pre_gated_delta_rule")
+        qkv_manager = self._offload_context("gdn_qkv", qkvzba)
+        with qkv_manager as qkvzba:
+            if self.gdn_pre_gated_delta_rule_fusion:
+                nvtx_range_push(suffix="fused_streamed_pre_gated_delta_rule")
+                seq_idx = (
+                    packed_seq_params.seq_idx
+                    if packed_seq_params is not None and packed_seq_params.qkv_format == 'thd'
+                    else None
+                )
+                query, key, value, gate, beta, g = self._fused_streamed_pre_gated_delta_rule(
+                    qkvzba,
+                    cu_seqlens_q=cu_seqlens_q,
+                    seq_idx=seq_idx,
+                    cp_size_headwise=cp_size,
+                    cp_group_headwise=cp_group,
+                )
+                nvtx_range_pop(suffix="fused_streamed_pre_gated_delta_rule")
+            else:
+                nvtx_range_push(suffix="pre_gated_delta_rule")
+                query, key, value, gate, beta, g = self.pre_gated_delta_rule(
+                    qkvzba, batch, seq_len, cp_size, cp_group, cu_seqlens_q, cp_context
+                )
+                nvtx_range_pop(suffix="pre_gated_delta_rule")
+
+        kernel_inputs = {"q": query, "k": key, "v": value, "g": g, "beta": beta}
+        # Connect both groups through a differentiable input even when the query is frozen.
+        anchor = "q"
+        if self.offload_modules and not query.requires_grad:
+            anchor = next((k for k, t in kernel_inputs.items() if t.requires_grad), "q")
+        kernel_inputs[anchor] = qkv_manager.group_offload(kernel_inputs[anchor])
 
         nvtx_range_push(suffix="gated_delta_rule")
-        core_attn_out, _ = self.gated_delta_rule(
-            **kernel_inputs,
-            initial_state=None,
-            output_final_state=False,
-            use_qk_l2norm_in_kernel=False,
-            cu_seqlens=cu_seqlens_q,
-            **({"cp_context": cp_context} if cp_context is not None else {}),
-        )
+        core_manager = self._offload_context("gdn_core_attn", kernel_inputs[anchor])
+        with core_manager as kernel_inputs[anchor]:
+            core_attn_out, _ = self.gated_delta_rule(
+                **kernel_inputs,
+                initial_state=None,
+                output_final_state=False,
+                use_qk_l2norm_in_kernel=False,
+                cu_seqlens=cu_seqlens_q,
+                **({"cp_context": cp_context} if cp_context is not None else {}),
+            )
+        core_attn_out = core_manager.group_offload(core_attn_out)
         nvtx_range_pop(suffix="gated_delta_rule")
 
         if self.recompute_norm_out:
@@ -415,6 +429,25 @@ class GatedDeltaNet(SSMDynamicInferenceMixin, _GDNBase):
             )
 
         return norm_out
+
+    def _offload_context(self, name: str, tensor: torch.Tensor) -> off_interface:
+        """Only open a group when backward can trigger its reload."""
+        enabled = (
+            name in self.offload_modules
+            and self.training
+            and torch.is_grad_enabled()
+            and tensor.requires_grad
+        )
+        return off_interface(enabled, tensor, name)
+
+    def forward_post_core_attn(
+        self, norm_out: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor | None]:
+        """Offload the input to GDN's output projection in both forward schedules."""
+        manager = self._offload_context("gdn_out_proj", norm_out)
+        with manager as norm_out:
+            out, bias = super().forward_post_core_attn(norm_out)
+        return manager.group_offload(out), bias
 
     def forward(
         self,
@@ -677,6 +710,9 @@ class GatedDeltaNet(SSMDynamicInferenceMixin, _GDNBase):
 
         # Prepare all kernel inputs (split, reshape, L2 norm, gates, contiguous)
         nvtx_range_push(suffix="prepare_input_for_gated_delta_rule")
+        # Offload packs small strided views. Compiled backward expects the forward strides.
+        if "gdn_qkv" in self.offload_modules and self.training and torch.is_grad_enabled():
+            beta, alpha = beta.contiguous(), alpha.contiguous()
         kernel_inputs = self._prepare_input_for_gated_delta_rule(
             qkv,
             gate,
@@ -846,13 +882,17 @@ def torch_chunk_gated_delta_rule(
     )
 
     # for each chunk
-    for i in range(0, total_sequence_length // chunk_size):
+    num_chunks = total_sequence_length // chunk_size
+    for i in range(num_chunks):
         q_i, k_i, v_i = query[:, :, i], key[:, :, i], value[:, :, i]
         attn = (q_i @ k_i.transpose(-1, -2) * decay_mask[:, :, i]).masked_fill_(mask, 0)
         v_prime = (k_cumdecay[:, :, i]) @ last_recurrent_state
         v_new = v_i - v_prime
         attn_inter = (q_i * g[:, :, i, :, None].exp()) @ last_recurrent_state
         core_attn_out[:, :, i] = attn_inter + attn @ v_new
+        # An unused state update saves tensors that backward never reloads from offload.
+        if i == num_chunks - 1 and not output_final_state:
+            break
         last_recurrent_state = (
             last_recurrent_state * g[:, :, i, -1, None, None].exp()
             + (k_i * (g[:, :, i, -1, None] - g[:, :, i]).exp()[..., None]).transpose(-1, -2) @ v_new
