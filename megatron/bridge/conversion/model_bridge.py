@@ -621,6 +621,12 @@ class MegatronModelBridge(
     # complete modules (nonempty, ending in a dot), never a wildcard or all keys.
     HF_EXPORT_IGNORED_SOURCE_PREFIXES: ClassVar[tuple[str, ...]] = ()
 
+    # Keep the draft head in the save index when the bridge supplies it from the HF source.
+    HF_EXPORT_PRESERVES_MTP: ClassVar[bool] = False
+
+    # Source keys that identify weights this bridge re-encodes on a source export.
+    HF_EXPORT_QUANTIZATION_GLOB: ClassVar[str | None] = None
+
     # Leave unset unless HF export must copy nonstandard files in addition to the usual artifacts,
     # for example ``["*reasoning_parser.py"]``.
     ADDITIONAL_FILE_PATTERNS = None
