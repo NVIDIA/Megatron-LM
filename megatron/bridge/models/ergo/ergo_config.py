@@ -26,7 +26,7 @@ import torch
 from megatron.bridge.models.common.hybrid.hybrid_builder import DEFAULT_MAMBA_CHUNK_SIZE
 from megatron.bridge.models.common.hybrid.model_config import BridgeHybridModelConfig
 from megatron.bridge.models.common.transformer_config import TransformerConfig
-from megatron.bridge.models.ergo.modeling.blocks import get_ergo_hybrid_stack_spec
+from megatron.bridge.models.ergo.modeling.blocks import get_ergo_hybrid_stack_spec, uses_nccl_ep
 from megatron.core.activations import squared_relu
 from megatron.core.models.hybrid.hybrid_layer_allocation import Symbols
 from megatron.core.transformer import ModuleSpec
@@ -201,16 +201,28 @@ class ErgoModelConfig(BridgeHybridModelConfig):
                 "Ergo MLPs use ungated squared ReLU: activation_func=squared_relu and "
                 "gated_linear_unit=False."
             )
-        if config.init_model_with_meta_device:
+        nccl_ep = uses_nccl_ep(config)
+        if nccl_ep and (
+            config.transformer_impl != "transformer_engine"
+            or not config.moe_grouped_gemm
+            or not config.moe_use_grouped_tensor
+            or config.moe_expert_rank_capacity_factor is not None
+            or config.moe_ncclep_zero_copy
+            or config.params_dtype != torch.bfloat16
+        ):
+            raise ValueError("Ergo NCCL EP requires eager dispatch and BF16 GroupedTensor experts.")
+        if config.init_model_with_meta_device and not (
+            config.moe_grouped_gemm and config.expert_model_parallel_size > 1
+        ):
             raise ValueError(
-                "Ergo does not support init_model_with_meta_device: ErgoRouter copies its FP32 "
-                "expert bias across module moves, which fails for meta tensors."
+                "Ergo init_model_with_meta_device requires grouped experts with EP > 1."
             )
         if (
             config.recompute_granularity == "full"
             and config.recompute_method == "uniform"
             and (config.recompute_num_layers or 0) >= 2
             and not config.moe_enable_routing_replay
+            and not (nccl_ep and config.moe_router_fusion)
         ):
             raise ValueError(
                 "Ergo uniform recompute of recompute_num_layers >= 2 can select other experts "
@@ -225,12 +237,11 @@ class ErgoModelConfig(BridgeHybridModelConfig):
         if (
             config.use_kitchen
             or config.use_kitchen_attention
-            or config.use_transformer_engine_op_fuser
+            or (config.use_transformer_engine_op_fuser and not nccl_ep)
         ):
             raise ValueError(
-                "Ergo builds its layers from the plain Transformer Engine / local backend; "
-                "use_kitchen, use_kitchen_attention and use_transformer_engine_op_fuser are not "
-                "supported."
+                "Ergo does not support Kitchen (use_kitchen, use_kitchen_attention). "
+                "use_transformer_engine_op_fuser requires NCCL EP."
             )
         if (
             config.cuda_graph_impl != "none"
@@ -257,11 +268,18 @@ class ErgoModelConfig(BridgeHybridModelConfig):
         if config.context_parallel_size != 1:
             cp_comm_type = config.cp_comm_type if config.cp_comm_type is not None else "all_gather"
             comm_types = cp_comm_type if isinstance(cp_comm_type, list) else [cp_comm_type]
-            if any(comm != "all_gather" for comm in comm_types):
+            # Ulysses partitions the KV heads remaining on each tensor-parallel rank.
+            kv_heads = config.num_query_groups or config.num_attention_heads
+            can_use_a2a = (
+                kv_heads % (config.tensor_model_parallel_size * config.context_parallel_size) == 0
+            )
+            if any(
+                comm != "all_gather" and not (comm == "a2a" and can_use_a2a) for comm in comm_types
+            ):
                 raise ValueError(
                     "Ergo context parallelism requires cp_comm_type='all_gather', got "
                     f"{config.cp_comm_type!r}: TE's p2p ring refuses sliding-window layers and a2a "
-                    "refuses a single KV head per rank."
+                    "requires KV heads divisible by TP times CP."
                 )
             # Resolve "auto" and the alias fields as Megatron-Core's post-init will, on a copy.
             resolved = copy.copy(config)
@@ -355,21 +373,23 @@ class ErgoModelConfig(BridgeHybridModelConfig):
                 "Ergo routers take no input jitter; leave moe_input_jitter_eps unset, got "
                 f"{config.moe_input_jitter_eps}."
             )
-        if config.moe_router_force_load_balancing or config.moe_router_force_biased is not None:
+        if (
+            config.moe_router_force_load_balancing and not nccl_ep
+        ) or config.moe_router_force_biased is not None:
             raise ValueError(
                 "Ergo routes on the router logits; set moe_router_force_load_balancing=False and "
                 "leave moe_router_force_biased unset."
             )
-        if config.moe_router_fusion or config.moe_router_fused_aux_scores:
+        if (config.moe_router_fusion and not nccl_ep) or config.moe_router_fused_aux_scores:
             raise ValueError(
                 "ErgoRouter recomputes the routing weights in the unfused form so that the first "
                 "forward under activation recompute equals the eager forward; set "
                 "moe_router_fusion=False and moe_router_fused_aux_scores=False."
             )
-        if config.moe_token_dispatcher_type not in ("alltoall", "allgather"):
+        if not nccl_ep and config.moe_token_dispatcher_type not in ("alltoall", "allgather"):
             raise ValueError(
-                "Ergo's FP32 routed combine is tested with moe_token_dispatcher_type 'alltoall' "
-                f"or 'allgather', got {config.moe_token_dispatcher_type!r}."
+                "Ergo requires 'alltoall', 'allgather' or NCCL EP, "
+                f"got {config.moe_token_dispatcher_type!r}."
             )
         if config.num_moe_experts and config.moe_router_topk < 2:
             raise ValueError(

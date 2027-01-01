@@ -22,7 +22,7 @@ import logging
 import os
 import re
 from collections import defaultdict
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping
 from pathlib import Path
 from typing import Any, NoReturn
 
@@ -45,10 +45,12 @@ from megatron.bridge.conversion.param_mapping import (
     FusedExpertMapping,
     ReplicatedMapping,
 )
+from megatron.bridge.conversion.quantization_utils import dequantize_mxfp4_e2m1_packed
 from megatron.bridge.conversion.utils import mcore_to_hf_window_size
 from megatron.bridge.hf_pretrained.causal_lm import PreTrainedCausalLM
 from megatron.bridge.hf_pretrained.state import SafeTensorsStateSource
 from megatron.bridge.models.ergo.ergo_config import ErgoModelConfig
+from megatron.bridge.utils.common import extract_expert_number_from_param
 from megatron.core.activations import squared_relu
 from megatron.core.models.hybrid.hybrid_layer_allocation import Symbols
 from megatron.core.models.hybrid.hybrid_model import HybridModel
@@ -63,6 +65,7 @@ logger = logging.getLogger(__name__)
 LAYER_TYPES = ("sliding_attention", "full_attention")
 MLP_LAYER_TYPES = ("dense", "sparse")
 
+_EXPERT_PROJECTIONS = (".feed_forward.up_proj", ".feed_forward.down_proj")
 # Block scales stored next to the routed-expert stacks of the MXFP4 / MXFP8 releases.
 _QUANTIZED_TENSOR = re.compile(r"\.feed_forward\.(?:up|down)_proj_scale(?:_inv|_2)?$")
 
@@ -187,14 +190,34 @@ def _raw_source_config(hf_config: PretrainedConfig) -> dict[str, Any] | None:
     return json.loads(config_file.read_text())
 
 
-def _refuse_quantized_tensors(names: Iterable[str], source: str | os.PathLike) -> None:
-    scales = sorted(name for name in names if _QUANTIZED_TENSOR.search(name))
-    if scales:
+def _is_mxfp4(hf_config: PretrainedConfig) -> bool:
+    """Accept BF16 and the published MXFP4 layout, never infer the format from scales alone."""
+    quantization = getattr(hf_config, "quantization_config", None)
+    if hasattr(quantization, "to_dict"):
+        quantization = quantization.to_dict()
+    if not quantization:
+        return False
+    if isinstance(quantization, Mapping) and quantization.get("quant_method") == "mxfp4":
+        if getattr(hf_config, "source_tp_size", 1) != 1:
+            raise ValueError("Ergo MXFP4 requires the published source_tp_size=1 layout.")
+        return True
+    raise ValueError(f"Unsupported Ergo quantization_config={quantization!r}.")
+
+
+def _check_expert_scales(
+    names: list[str], hf_config: PretrainedConfig, source: str | os.PathLike | None
+) -> None:
+    """Require exactly one E8M0 sidecar per packed routed projection."""
+    scales = {name for name in names if _QUANTIZED_TENSOR.search(name)}
+    expected = (
+        {f"{name}_scale" for name in names if name.endswith(_EXPERT_PROJECTIONS)}
+        if _is_mxfp4(hf_config)
+        else set()
+    )
+    if scales != expected:
         raise ValueError(
-            f"{source} holds quantized expert tensors ({len(scales)} *_scale tensors, e.g. "
-            f"{scales[:3]}), as the MXFP4 / MXFP8 Ergo releases do. The Ergo bridge supports only "
-            "the BF16 release (Amazon-FMR/Ergo-bf16) and does not dequantize; loading these would "
-            "read quantized codes as weights."
+            f"{source} has missing or unexpected quantized expert scales: "
+            f"{sorted(scales ^ expected)[:3]}. Only BF16 and MXFP4 Ergo sources are supported."
         )
 
 
@@ -299,12 +322,6 @@ def _no_rope_positions(no_rope_freq: int | list[int] | None, num_layers: int) ->
 
 def _check_supported(hf_config: PretrainedConfig) -> None:
     """Refuse the Ergo settings that the bridge cannot represent exactly."""
-    quantization = getattr(hf_config, "quantization_config", None)
-    if quantization:
-        raise ValueError(
-            f"Ergo source is quantized (quantization_config={quantization!r}); the bridge "
-            "supports only the BF16 release (Amazon-FMR/Ergo-bf16) and does not dequantize."
-        )
     scale = getattr(hf_config, "global_attention_scale", None)
     if scale is not None:
         raise ValueError(
@@ -347,9 +364,9 @@ def _check_supported(hf_config: PretrainedConfig) -> None:
 
 
 def _check_source_tensors(hf_config: PretrainedConfig) -> None:
-    """Refuse a local source directory with quantized expert tensors before any model is built."""
+    """Validate the quantization metadata and any local routed-expert scales."""
     path = getattr(hf_config, "name_or_path", None) or getattr(hf_config, "_name_or_path", None)
-    _refuse_quantized_tensors(_source_tensor_names(path), path)
+    _check_expert_scales(_source_tensor_names(path), hf_config, path)
 
 
 class ErgoExpertRowMapping(FusedExpertMapping):
@@ -361,8 +378,6 @@ class ErgoExpertRowMapping(FusedExpertMapping):
     def hf_to_megatron(
         self, hf_weights: torch.Tensor, megatron_module: torch.nn.Module
     ) -> torch.Tensor:
-        from megatron.bridge.utils.common import extract_expert_number_from_param
-
         expert = extract_expert_number_from_param(self.megatron_param)
         return AutoMapping.hf_to_megatron(self, hf_weights[expert], megatron_module)
 
@@ -380,6 +395,43 @@ class ErgoExpertStackMapping(FusedExpertMapping):
     Export swaps the last two axes instead of using ``permute_dims``, because under expert
     parallelism the gathered tensor has a leading EP axis.
     """
+
+    def hf_to_megatron(
+        self, hf_weights: torch.Tensor | dict[str, torch.Tensor], megatron_module: torch.nn.Module
+    ) -> torch.Tensor:
+        """Decode only the requested MXFP4 expert, already stored in Megatron's output-first order."""
+        if not isinstance(hf_weights, dict):
+            return super().hf_to_megatron(hf_weights, megatron_module)
+
+        expert = extract_expert_number_from_param(self.megatron_param)
+        num_experts = self._get_config(megatron_module).num_moe_experts
+        weights, scales = hf_weights["weight"], hf_weights["scale"]
+        if (
+            weights.ndim not in (3, 4)
+            or weights.numel() == 0
+            or weights.size(0) != num_experts
+            or (weights.ndim == 4 and weights.size(-1) != 16)
+        ):
+            raise ValueError(f"Invalid MXFP4 shape for {self.hf_param}: {weights.shape}")
+        weight = weights[expert]
+        codes = weight.reshape(weight.size(0), -1)
+        if (
+            codes.element_size() != 1
+            or scales.element_size() != 1
+            or codes.size(1) % 16
+            or scales.shape != (num_experts, codes.size(0), codes.size(1) // 16)
+        ):
+            raise ValueError(f"Invalid MXFP4 weights or scales for {self.hf_param}")
+        # Bound the decoder's FP32 and index temporaries independently of expert width.
+        width = codes.size(1) * 2
+        tile = max(1, 1_048_576 // width)
+        output = codes.new_empty((codes.size(0), width), dtype=torch.bfloat16)
+        for start in range(0, codes.size(0), tile):
+            rows = slice(start, start + tile)
+            output[rows] = dequantize_mxfp4_e2m1_packed(
+                codes[rows], scales[expert, rows].view(torch.uint8)
+            )
+        return output
 
     def megatron_to_hf(
         self, megatron_weights: torch.Tensor | None, megatron_module: torch.nn.Module | None
@@ -409,6 +461,31 @@ class ErgoBridge(MegatronModelBridge):
     """
 
     MODEL_CONFIG_CLASS = ErgoModelConfig
+    DEQUANTIZED_SOURCE_KEY_SUFFIXES = (".up_proj_scale", ".down_proj_scale")
+
+    @staticmethod
+    def get_hf_import_param_names(
+        hf_param: str | dict[str, str], available_hf_param_names: set[str] | None = None
+    ) -> tuple[str, ...]:
+        """Wait for a packed projection's scale sidecar when importing incrementally."""
+        names = MegatronModelBridge.get_hf_import_param_names(hf_param, available_hf_param_names)
+        if isinstance(hf_param, str) and hf_param.endswith(_EXPERT_PROJECTIONS):
+            scale = hf_param + "_scale"
+            if available_hf_param_names is not None and scale in available_hf_param_names:
+                return tuple(dict.fromkeys((*names, scale)))
+        return names
+
+    def maybe_modify_loaded_hf_weight(
+        self, hf_param: str | dict[str, str], hf_state_dict: Mapping[str, torch.Tensor]
+    ) -> torch.Tensor | dict[str, torch.Tensor]:
+        """Keep the packed expert bank and its scales together until the mapping selects a row."""
+        if isinstance(hf_param, str) and hf_param.endswith(_EXPERT_PROJECTIONS):
+            scale = hf_param + "_scale"
+            if _is_mxfp4(self.hf_config):
+                return {"weight": hf_state_dict[hf_param], "scale": hf_state_dict[scale]}
+            if scale in hf_state_dict:
+                raise ValueError(f"Unexpected quantized expert scale {scale} for a BF16 source.")
+        return super().maybe_modify_loaded_hf_weight(hf_param, hf_state_dict)
 
     def hf_config_to_model_config_kwargs(self, hf_config: PretrainedConfig) -> dict[str, Any]:
         """Map an ``ErgoConfig`` to ``ErgoModelConfig`` kwargs, refusing unsupported settings."""
@@ -487,6 +564,7 @@ class ErgoBridge(MegatronModelBridge):
     def megatron_to_hf_config(cls, model_config: ErgoModelConfig) -> dict[str, Any]:
         """Return the source config dict with only the dimensions Megatron owns updated."""
         source = copy.deepcopy(model_config.hf_config)
+        source.pop("quantization_config", None)  # MXFP4 imports are exported as BF16.
         transformer = model_config.transformer
         pattern = (
             (model_config.hybrid_layer_pattern or "")
@@ -581,6 +659,7 @@ class ErgoBridge(MegatronModelBridge):
         if self.hf_config is None or not config_file.is_file():
             return
         saved = json.loads(config_file.read_text())
+        removed_quantization = saved.pop("quantization_config", None)
         aliases = getattr(type(self.hf_config), "attribute_map", {}) or {}
         raw = _raw_source_config(self.hf_config)
         if raw is None:
@@ -593,7 +672,7 @@ class ErgoBridge(MegatronModelBridge):
                 ):
                     continue
                 restored[key] = saved.get(aliases[key], value) if key in aliases else value
-            if restored:
+            if restored or removed_quantization is not None:
                 saved.update(restored)
                 config_file.write_text(json.dumps(saved, indent=2, sort_keys=True) + "\n")
             return
@@ -688,19 +767,13 @@ class ErgoBridge(MegatronModelBridge):
         exclude_module_types: tuple[type[torch.nn.Module], ...] = (),
         exclude_param_patterns: tuple[str, ...] = (),
     ) -> list[WeightConversionTask]:
-        """Refuse quantized sources and a ``weight_dtype``, then build the tasks.
+        """Validate the source format and refuse a ``weight_dtype``, then build the tasks.
 
         The refusals fire here because ``save_hf_pretrained`` builds the tasks before it streams
         any weight.
         """
         validate_export_weight_dtype(weight_dtype)
         _refuse_weight_dtype(weight_dtype)
-        config = getattr(hf_pretrained, "config", None)
-        if config is not None and getattr(config, "quantization_config", None):
-            raise ValueError(
-                f"Ergo source is quantized (quantization_config={config.quantization_config!r}); "
-                "the bridge supports only the BF16 release (Amazon-FMR/Ergo-bf16)."
-            )
         self._check_source_state(hf_pretrained)
         return super().build_conversion_tasks(
             hf_pretrained,
@@ -749,9 +822,12 @@ class ErgoBridge(MegatronModelBridge):
             current_pp_stage_only=current_pp_stage_only,
         )
         dtypes = _source_dtypes(hf_pretrained)
+        mxfp4 = _is_mxfp4(getattr(hf_pretrained, "config", hf_pretrained))
         for event in events:
             if isinstance(event, (HFWeightTuple, HFSourcedWeightTuple)):
                 dtype = dtypes.get(event[0])
+                if mxfp4 and event[0].endswith(_EXPERT_PROJECTIONS):
+                    dtype = torch.bfloat16
                 weight = event[1]
                 if dtype is not None and weight.is_floating_point() and weight.dtype != dtype:
                     event = event._replace(weight=weight.to(dtype))
@@ -771,7 +847,8 @@ class ErgoBridge(MegatronModelBridge):
                         "Ergo cannot list the source tensors of %r: %s", state_source, error
                     )
                     names = []
-        _refuse_quantized_tensors(names, source or "the Ergo source")
+        config = getattr(hf_pretrained, "config", hf_pretrained)
+        _check_expert_scales(names, config, source or "the Ergo source")
 
     def mapping_registry(self) -> MegatronMappingRegistry:
         """Map each raw on-disk key of the release once.

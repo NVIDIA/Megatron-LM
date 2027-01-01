@@ -1,0 +1,177 @@
+# Agent-readable model verification card.
+# status: unverified | verified | unsupported | not_applicable
+# Status applies to the full checkpoint and the indicated workflow.
+# Training metrics can describe random-weight benchmarks. See expected_result
+# for the data, measurement window and limits of each run.
+
+title: amazon_ergo
+summary: >
+  Performance disclaimer: this card does not record a canonical pretrain
+  performance result; reported timing and throughput metrics are functional
+  verification observations, not standalone optimized performance results.
+  Amazon Ergo is a 1.1T-parameter text model with 55B active parameters per token.
+  Its 64 blocks map to 128 Megatron Hybrid layers. The first block uses a dense
+  MLP. Each subsequent block routes each token to eight of 256 experts and
+  also runs a shared expert.
+
+  On 128 GB300s, the 128K THD recipes sustained 664.41 model TFLOP/s/GPU
+  in aligned pretraining and 577.71 in long-context SFT over steps 6–25. Both used
+  random weights, synthetic data and forced expert load balancing. An earlier
+  driver imported the pinned MXFP4 release, replayed an optimizer step and
+  exported BF16 weights. Verification of these recipes with the released
+  checkpoint remains pending.
+verification_index:
+  model_level:
+    unverified:
+      - hf_to_megatron_cpu
+      - hf_to_megatron_gpu
+      - megatron_to_hf_cpu
+      - megatron_to_hf_gpu
+  training:
+    GB300:
+      unverified:
+        - pretrain
+        - sft_long_context
+model:
+  hf_id: Amazon-FMR/Ergo
+  hf_revision: 6c3135eb42c8ef2ae46eb693e1a503f57432ff26  # pragma: allowlist secret
+  architecture: ErgoForCausalLM
+  min_transformers_version: "5.25.0"
+# Target environment for pending verification with the in-tree Megatron Bridge.
+verification_environment:
+  base_container: nvcr.io/nvidia/pytorch:26.11-py3
+  bridge_commit: ab80c50aa7111006493e33bbaa179a5db537d53c  # pragma: allowlist secret
+
+# Run from the repository root. Conversion assumes a configured Slurm account,
+# partition and container image, with work/ on shared storage.
+# For training, supply the node rank and rendezvous settings to torchrun on
+# each node as shown in recipes/gb300/README.md. Generate the indexed GPT
+# samples there before running pretraining. Metrics use steps 1 and 25
+# for loss and steps 16–25 for average time and model TFLOP/s/GPU. Token
+# throughput divides 16,384 slots per GPU by the mean step time in seconds.
+items:
+  hf_to_megatron_cpu:
+    status: unverified
+    precision: bf16
+    command: >
+      ./examples/bridge/conversion/convert.sh import --executor slurm --device cpu
+      --nodes 32 --cpu-processes-per-node 4 --ep 128
+      --hf-model Amazon-FMR/Ergo --hf-revision 6c3135eb42c8ef2ae46eb693e1a503f57432ff26
+      --megatron-path work/model-verification/ergo/cpu-megatron
+    expected_result: >
+      Dequantize the MXFP4 expert projections into CPU-resident BF16 weights
+      and reload the distributed Megatron checkpoint with all layers present.
+
+  hf_to_megatron_gpu:
+    status: unverified
+    precision: bf16
+    command: >
+      ./examples/bridge/conversion/convert.sh import --executor slurm --device gpu
+      --nodes 32 --gpus-per-node 4 --tp 1 --pp 1 --ep 128 --etp 1
+      --hf-model Amazon-FMR/Ergo --hf-revision 6c3135eb42c8ef2ae46eb693e1a503f57432ff26
+      --megatron-path work/model-verification/ergo/gpu-megatron
+    expected_result: >
+      Import all 1,275 source tensors and reload the resulting Megatron checkpoint.
+      On 2026-12-10, a training driver verified SHA-256 hashes for all 65 source
+      shards and loaded the release directly into Megatron FSDP v2 on 128 GB300s
+      with CP128 and EP128. That run saved a training checkpoint after step 1.
+      The standalone conversion command above still needs a round trip.
+
+  megatron_to_hf_cpu:
+    status: unverified
+    precision: bf16
+    command: >
+      ./examples/bridge/conversion/convert.sh export --executor slurm --device cpu
+      --nodes 32 --cpu-processes-per-node 4 --ep 128 --distributed-save
+      --hf-model Amazon-FMR/Ergo --hf-revision 6c3135eb42c8ef2ae46eb693e1a503f57432ff26
+      --megatron-path work/model-verification/ergo/cpu-megatron/iter_0000000
+      --hf-path work/model-verification/ergo/cpu-hf
+    expected_result: >
+      Reload the CPU export as ErgoForCausalLM. Check the BF16 expert tensors
+      against the dequantized source and verify that the exported configuration
+      omits MXFP4 quantization metadata.
+
+  megatron_to_hf_gpu:
+    status: unverified
+    precision: bf16
+    command: >
+      ./examples/bridge/conversion/convert.sh export --executor slurm --device gpu
+      --nodes 32 --gpus-per-node 4 --tp 1 --pp 1 --ep 128 --etp 1 --distributed-save
+      --hf-model Amazon-FMR/Ergo --hf-revision 6c3135eb42c8ef2ae46eb693e1a503f57432ff26
+      --megatron-path work/model-verification/ergo/gpu-megatron/iter_0000000
+      --hf-path work/model-verification/ergo/gpu-hf
+    expected_result: >
+      Reload the full export in Transformers and check all tensor names, shapes
+      and dtypes. On 2026-12-11, the earlier training driver exported the updated
+      model after step 2. The index covered 1,149 tensors in 65 shards totaling
+      2,215,932,722,176 tensor bytes. The index, configuration and tokenizer
+      checks passed. Only a small synthetic export underwent a Transformers reload.
+
+  pretrain:
+    GB300:
+      status: unverified
+      precision: bf16
+      enabled_features:
+        context_parallel_size: 8
+        moe_dispatcher: ncclep
+      command: >
+        uv run --no-sync python -m torch.distributed.run --nnodes=32 --nproc-per-node=4
+        examples/bridge/recipes/run_recipe.py
+        --recipe megatron.bridge.models.ergo.recipes.gb300.ergo:ergo_128k_pretrain_config
+        model.transformer.moe_router_force_load_balancing=true data.dataloader.num_workers=0
+        'data.dataset.blend=[["work/ergo-128k"],null]'
+        model.transformer.sequence_packing_scheduler=null model.transformer.variable_seq_lengths=false
+        model.transformer.max_seqlen_per_dp_cp_rank=null model.transformer.pad_packed_seq_alignment=null
+      metrics:
+        initial_loss: 14.114
+        final_loss: 12.73337
+        last_10_steps_step_time_ms_avg: 10612.29
+        last_10_steps_model_tflops_per_gpu_avg: 669.45
+        last_10_steps_tokens_per_second_per_gpu_avg: 1543.870
+      expected_result: >
+        On 2026-12-18 the full model completed 25 steps on 128 GB300s with
+        no skipped updates and sustained 664.41 model TFLOP/s/GPU over steps 6–25.
+        The run used Megatron FSDP v2, TP1/PP1/ETP1, CP8 with Ulysses all-to-all,
+        EP32/DP16, MBS1/GBS16 and NCCL EP. It recomputed two Ergo blocks per
+        segment and used the Transformer Engine grouped MLP op fuser.
+        The benchmark used random weights and forced balanced routing.
+        With learned routing and FP32 Adam moments, the random-weight run
+        ran out of memory at step 2. See the recipe guide for the CP16 check.
+        Each sample held one synthetic 131,072-token GPT document. Inter-document
+        masking supplied THD boundaries to all 64 attention layers. These aligned
+        samples bypassed repacking. With the default dp_balanced scheduler, the
+        same workload sustained 635.27 model TFLOP/s/GPU. Keep the scheduler
+        enabled for mixed-length documents.
+
+  sft_long_context:
+    GB300:
+      status: unverified
+      precision: bf16
+      enabled_features:
+        sequence_packing: offline
+        context_parallel_size: 8
+        moe_dispatcher: ncclep
+      command: >
+        uv run --no-sync python -m torch.distributed.run --nnodes=32 --nproc-per-node=4
+        examples/bridge/recipes/run_recipe.py
+        --recipe megatron.bridge.models.ergo.recipes.gb300.ergo:ergo_128k_sft_config
+        model.transformer.moe_router_force_load_balancing=true data.dataloader.num_workers=0
+      metrics:
+        initial_loss: 14.11937
+        final_loss: 12.19125
+        last_10_steps_step_time_ms_avg: 10451.79
+        last_10_steps_model_tflops_per_gpu_avg: 679.77
+        last_10_steps_tokens_per_second_per_gpu_avg: 1567.578
+      expected_result: >
+        On 2026-12-18 the full model completed 25 steps on 128 GB300s with
+        no skipped updates and sustained 577.71 model TFLOP/s/GPU over steps 6–25.
+        The run used Megatron FSDP v2, TP1/PP1/ETP1, CP8 with Ulysses all-to-all,
+        EP32/DP16, MBS1/GBS16 and NCCL EP. It recomputed two Ergo blocks per
+        segment and used the Transformer Engine grouped MLP op fuser.
+        The benchmark used random weights and forced balanced routing.
+        With learned routing and FP32 Adam moments, the random-weight run
+        ran out of memory at step 2. See the recipe guide for the CP16 check.
+        Each replica received one mock SFT sequence padded to 131,072 tokens.
+        All 64 attention layers used THD. The loss excluded padding, while
+        throughput counted every token slot. Fine-tuning on real conversations
+        with the released checkpoint remains unverified.
