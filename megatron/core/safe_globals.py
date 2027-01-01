@@ -6,7 +6,7 @@ import threading
 import types
 from argparse import Namespace
 from io import BytesIO
-from pathlib import PosixPath
+from pathlib import PosixPath, PurePosixPath
 from signal import Signals
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -143,6 +143,11 @@ class SafeDCPUnpickler(SafeUnpickler):
             ("pathlib", "PosixPath"),
             # Newer torch versions record shard paths as ``PurePosixPath``.
             ("pathlib", "PurePosixPath"),
+            # Python 3.13 moved these classes to ``pathlib._local``, so
+            # pickles written there record that module instead. Allow both
+            # spellings so metadata loads across interpreter versions.
+            ("pathlib._local", "PosixPath"),
+            ("pathlib._local", "PurePosixPath"),
             # Multi-Storage Client writers record shard paths as ``MultiStoragePath``
             # (a pathlib-style path) in the ``_StorageInfo`` entries of the metadata.
             ("multistorageclient.pathlib", "MultiStoragePath"),
@@ -182,6 +187,15 @@ class SafeDCPUnpickler(SafeUnpickler):
     def find_class(self, module, name):
         if module == "torch" and isinstance(getattr(torch, name, None), torch.dtype):
             return getattr(torch, name)
+        if module == "pathlib._local" and name in ("PosixPath", "PurePosixPath"):
+            # ``pathlib._local`` only exists on Python 3.13+; resolve via the
+            # public ``pathlib`` names so metadata written on 3.13 also loads
+            # on older interpreters. The allowlist check still applies.
+            if (module, name) not in self._SAFE_CLASSES:
+                raise pickle.UnpicklingError(
+                    f"Refusing to unpickle disallowed class '{module}.{name}' "
+                )
+            return PosixPath if name == "PosixPath" else PurePosixPath
         return super().find_class(module, name)
 
 
