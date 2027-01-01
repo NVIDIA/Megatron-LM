@@ -123,11 +123,11 @@ def test_raw_fp8_detection_rejects_v2_without_scale_metadata(monkeypatch, remote
         )
 
 
-@pytest.mark.parametrize("version", [1, 2])
+@pytest.mark.parametrize("version,local_rows", [(1, None), (2, None), (2, 1), (2, 0)])
 @pytest.mark.parametrize(
     "mapping_type", [ColumnParallelMapping, RowParallelMapping, GatedMLPMapping]
 )
-def test_tp_mapping_reconstructs_v1_and_v2_layouts(monkeypatch, version, mapping_type):
+def test_tp_mapping_reconstructs_v1_and_v2_layouts(monkeypatch, version, local_rows, mapping_type):
     module = torch.nn.Module()
     module.weight = torch.nn.Parameter(torch.zeros(4, 2))
     monkeypatch.setattr(utils, "_megatron_fsdp_version", lambda p: version)
@@ -157,21 +157,46 @@ def test_tp_mapping_reconstructs_v1_and_v2_layouts(monkeypatch, version, mapping
         torch.testing.assert_close(result[name], expected[name], rtol=0, atol=0)
     assert mapping.gather_from_tp_ranks.call_count == (version == 2)
 
+    # Import must reverse the TP layout before the FSDP buffer takes its DP slice.
+    if local_rows is None:
+        target = Mock(spec=DTensor, dtype=full.dtype, device=full.device)
+        target.shape = full.shape if version == 1 else shards[0].shape
+        if version == 1:
+            target.orig_param = shards[0]
+    else:
+        target = torch.nn.Parameter(shards[0][:local_rows])
+        target.global_shape = tuple(shards[0].shape)
+        group = object()
+        monkeypatch.setattr(
+            utils, "_get_v2_parameter_group", lambda p: group if p is target else None
+        )
+    module._parameters["weight"] = target
 
-@pytest.mark.parametrize("streaming", [False, True])
+    def scatter(splits, shape, dtype, device):
+        assert shape == shards[0].shape
+        for actual, wanted in zip(splits, shards, strict=True):
+            torch.testing.assert_close(actual, wanted)
+        return splits[0]
+
+    mapping.scatter_to_tp_ranks = scatter
+    monkeypatch.setattr(mapping_type, "tp_size", property(lambda self: 2))
+    monkeypatch.setattr(mapping_type, "tp_rank", property(lambda self: 0))
+    imported = mapping.hf_to_megatron(
+        result if mapping_type is GatedMLPMapping else result["hf.weight"], module
+    )
+    torch.testing.assert_close(imported, shards[0])
+
+
 @pytest.mark.parametrize("wrapped", [False, True])
-def test_v2_import_rejected_before_reading_weights(monkeypatch, streaming, wrapped):
+def test_v2_streaming_import_rejected_before_reading_weights(monkeypatch, wrapped):
     model = torch.nn.Linear(2, 2)
     if wrapped:
         model.ddp_config = SimpleNamespace(use_megatron_fsdp=True, megatron_fsdp_version=2)
     else:
         monkeypatch.setattr(utils, "_get_v2_parameter_group", lambda p: object())
     bridge = _Bridge()
-    with pytest.raises(NotImplementedError, match="convert-torch-dist-to-fsdp-dtensor"):
-        if streaming:
-            list(bridge.stream_weights_hf_to_megatron(None, model))
-        else:
-            bridge.load_weights_hf_to_megatron(None, model)
+    with pytest.raises(NotImplementedError, match="load_hf_weights"):
+        list(bridge.stream_weights_hf_to_megatron(None, model))
 
 
 def test_v2_cached_compute_parameters_keep_native_export_guards(monkeypatch):
