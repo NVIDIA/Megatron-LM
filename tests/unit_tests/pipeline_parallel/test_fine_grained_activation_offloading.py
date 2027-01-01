@@ -649,6 +649,76 @@ def test_post_warmup_callback_warns_on_duplicated_storage_offload(caplog, monkey
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is required for offload check.")
+@pytest.mark.parametrize("preload", [False, True])
+def test_identical_saved_views_use_one_backup_with_lazy_or_bulk_reload(preload):
+    source = torch.arange(1024, device="cuda", dtype=torch.float32).view(32, 32)
+    group = OffloadTensorGroup("core_attn")
+    chunk = _make_warmup_chunk([group])
+    chunk._offloaded_group_index = 1
+    tags = [chunk.tensor_push(x) for x in (source, source.detach(), source.view_as(source))]
+    transposed = chunk.tensor_push(source.T)
+    independent = chunk.tensor_push(source.clone())
+    chunk._groups_to_offload = [group]
+    chunk.bulk_offload("core_attn", [])
+    assert sum(isinstance(value, tuple) for value in group._tensors.values()) == 3
+    assert len(group._aliases) == 2
+    assert group.total_tensor_count == 3
+    torch.cuda.current_stream().wait_stream(chunk.d2h_stream)
+    if preload:
+        chunk.bulk_reload_group()
+        torch.cuda.current_stream().wait_stream(chunk.h2d_stream)
+        assert not group._aliases
+    first = chunk.tensor_pop(tags[0])
+    other_stream = torch.cuda.Stream()
+    with torch.cuda.stream(other_stream):
+        second = chunk.tensor_pop(tags[1])
+        second_copy = second.clone()
+    torch.cuda.current_stream().wait_stream(other_stream)
+    assert first.is_set_to(second) and first.is_set_to(chunk.tensor_pop(tags[2]))
+    torch.testing.assert_close(second_copy, source, atol=0, rtol=0)
+    torch.testing.assert_close(chunk.tensor_pop(transposed), source.T, atol=0, rtol=0)
+    torch.testing.assert_close(chunk.tensor_pop(independent), source, atol=0, rtol=0)
+    assert not group._tensors and not group._aliases
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is required for offload check.")
+def test_identical_saved_views_preserve_detached_and_trainable_gradient_consumers():
+    x_base = torch.randn(32, 64, device="cuda", dtype=torch.bfloat16)
+    weights = [torch.randn(64, 16, device="cuda", dtype=torch.bfloat16) for _ in range(2)]
+    incoming = [torch.randn(32, 16, device="cuda", dtype=torch.bfloat16) for _ in range(2)]
+
+    def calculate(offload):
+        x = x_base.detach().requires_grad_()
+        left, right = (weight.detach().requires_grad_() for weight in weights)
+        if offload:
+            group = OffloadTensorGroup("core_attn")
+            chunk = _make_warmup_chunk([group])
+            chunk._offloaded_group_index = 1
+            with torch.autograd.graph.saved_tensors_hooks(chunk.tensor_push, chunk.tensor_pop):
+                outputs = (x @ left, x.detach() @ right)
+            x_tags = {tag for tag, tensor in group._tensors.items() if tensor.is_set_to(x)}
+            assert len(x_tags) == 2
+            chunk._groups_to_offload = [group]
+            chunk.d2h_stream.wait_stream(torch.cuda.current_stream())
+            chunk.bulk_offload("core_attn", [])
+            # The two saves of x share a backup; left needs its own for the gradient of x.
+            assert sum(isinstance(value, tuple) for value in group._tensors.values()) == 2
+            ((alias, primary),) = group._aliases.items()
+            assert {alias, primary} == x_tags
+            chunk.bulk_reload_group()
+            torch.cuda.current_stream().wait_stream(chunk.h2d_stream)
+        else:
+            outputs = (x @ left, x.detach() @ right)
+        grads = torch.autograd.grad(outputs, (x, left, right), grad_outputs=incoming)
+        return [*outputs, *grads]
+
+    reference = calculate(False)
+    candidate = calculate(True)
+    for actual, expected in zip(candidate, reference):
+        torch.testing.assert_close(actual, expected, atol=0, rtol=0)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is required for offload check.")
 def test_bulk_offload_group_flags_disjoint_views_taking_the_whole_storage_path():
     base = torch.randn(1024, 512, device="cuda")
     storage_bytes = base.numel() * base.element_size()
@@ -736,7 +806,7 @@ def test_bulk_offload_group_does_not_analyze_logical_view_overlap():
     # duplicate-byte accounting is exact only when the storage is copied in full.
     group = OffloadTensorGroup("core_attn")
     group.push_tensor((1, 0), base[:512])
-    group.push_tensor((1, 1), base[:512])
+    group.push_tensor((1, 1), base[256:768])
 
     chunk = _make_warmup_chunk([group])
     chunk.bulk_offload_group(group)
