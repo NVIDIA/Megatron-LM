@@ -8,6 +8,7 @@ import torch
 import torch.nn.functional as F
 
 from megatron.core.activations import squared_relu
+from megatron.core.fusions import fused_cross_entropy_triton
 from megatron.core.fusions.fused_bias_geglu import quick_gelu
 from megatron.core.fusions.fused_bias_swiglu import bias_swiglu_impl
 from megatron.core.models.common.language_module.language_module import LanguageModule
@@ -99,6 +100,8 @@ def test_warmup_preserves_rng_and_live_storage(
     label_layouts = []
     calculate_gradients = fused_cross_entropy.calculate_gradients
     calculate_predicted_logits = fused_cross_entropy.calculate_predicted_logits
+    triton_ce_forward = fused_cross_entropy_triton._triton_cross_entropy_forward
+    triton_ce_backward = fused_cross_entropy_triton._triton_cross_entropy_backward
 
     def observe_labels(logits, labels, *args):
         label_layouts.append((labels.shape, labels.stride()))
@@ -110,8 +113,22 @@ def test_warmup_preserves_rng_and_live_storage(
             softmax, grad_output, target_mask, masked_target_1d, logits_dtype
         )
 
+    def observe_triton_forward(logits, labels, *args, **kwargs):
+        label_layouts.append((labels.shape, labels.stride()))
+        return triton_ce_forward(logits, labels, *args, **kwargs)
+
+    def observe_triton_backward(logits, row_max, log_sum, grad_output, *args, **kwargs):
+        layouts.append((grad_output.shape, grad_output.stride()))
+        return triton_ce_backward(logits, row_max, log_sum, grad_output, *args, **kwargs)
+
     monkeypatch.setattr(fused_cross_entropy, "calculate_gradients", observe_gradient)
     monkeypatch.setattr(fused_cross_entropy, "calculate_predicted_logits", observe_labels)
+    monkeypatch.setattr(
+        fused_cross_entropy_triton, "_triton_cross_entropy_forward", observe_triton_forward
+    )
+    monkeypatch.setattr(
+        fused_cross_entropy_triton, "_triton_cross_entropy_backward", observe_triton_backward
+    )
     config, inputs = configuration(tp_group, dtype)
     inputs.update(seq_length=16, micro_batch_size=micro_batch_size, logit_dtype=logit_dtype)
     config.context_parallel_size = 2

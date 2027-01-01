@@ -61,18 +61,67 @@ def _row_layout(x: torch.Tensor) -> Optional[Tuple[int, int, int]]:
     return x.numel() // n_cols, n_cols, row_stride
 
 
+_WIDEN_DTYPES = ((8, torch.int64), (4, torch.int32), (2, torch.int16))
+
+
+def _widen_copy_views(
+    x: torch.Tensor, y: torch.Tensor, n_rows: int, n_cols: int, row_stride: int
+) -> Tuple[torch.Tensor, torch.Tensor, int, int]:
+    """Reinterpret byte-aligned narrow-element tensors as wider ints for vectorized loads/stores."""
+    es = x.element_size()
+    if es >= 8:
+        return x, y, n_cols, row_stride
+    x_ptr = x.data_ptr()
+    y_ptr = y.data_ptr()
+    n_cols_bytes = n_cols * es
+    row_stride_bytes = row_stride * es
+    offset_bytes = x.storage_offset() * es
+    outer_strides = x.stride()[:-1]
+    for width, wide_dtype in _WIDEN_DTYPES:
+        if (
+            width > es
+            and x_ptr % width == 0
+            and y_ptr % width == 0
+            and offset_bytes % width == 0
+            and n_cols_bytes % width == 0
+            and row_stride_bytes % width == 0
+            and all((st * es) % width == 0 for st in outer_strides)
+        ):
+            factor = width // es
+            return (
+                x.detach().view(wide_dtype),
+                y.view(wide_dtype),
+                n_cols // factor,
+                row_stride // factor,
+            )
+    return x, y, n_cols, row_stride
+
+
+def _launch_row_copy(x: torch.Tensor, n_rows: int, n_cols: int, row_stride: int) -> torch.Tensor:
+    y = torch.empty(x.shape, dtype=x.dtype, device=x.device)
+    x_view, y_view, copy_cols, copy_stride = _widen_copy_views(x, y, n_rows, n_cols, row_stride)
+    max_tile_elems = max(1, 16384 // x_view.element_size())
+    block_c = min(1024, triton.next_power_of_2(copy_cols))
+    block_r = max(1, min(32, max_tile_elems // block_c))
+    grid = (triton.cdiv(n_rows, block_r), triton.cdiv(copy_cols, block_c))
+    _row_copy_kernel[grid](
+        x_view,
+        y_view,
+        n_rows,
+        copy_cols,
+        copy_stride,
+        BLOCK_R=block_r,
+        BLOCK_C=block_c,
+        num_warps=4,
+    )
+    return y
+
+
 class _RowContiguous(torch.autograd.Function):
     @staticmethod
     def forward(ctx, x, n_rows, n_cols, row_stride):
         """Copy the rows of ``x`` into a contiguous tensor."""
-        y = torch.empty(x.shape, dtype=x.dtype, device=x.device)
-        block_c = min(1024, triton.next_power_of_2(n_cols))
-        block_r = max(1, 4096 // block_c)
-        grid = (triton.cdiv(n_rows, block_r), triton.cdiv(n_cols, block_c))
-        _row_copy_kernel[grid](
-            x, y, n_rows, n_cols, row_stride, BLOCK_R=block_r, BLOCK_C=block_c, num_warps=4
-        )
-        return y
+        return _launch_row_copy(x, n_rows, n_cols, row_stride)
 
     @staticmethod
     def backward(ctx, grad):
@@ -102,6 +151,8 @@ def contiguous_rows(x: torch.Tensor) -> torch.Tensor:
     layout = _row_layout(x)
     if layout is None:
         return x.contiguous()
+    if not x.requires_grad or not torch.is_grad_enabled():
+        return _launch_row_copy(x, *layout)
     return _RowContiguous.apply(x, *layout)
 
 

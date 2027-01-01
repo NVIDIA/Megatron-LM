@@ -377,6 +377,27 @@ class TestFusedCrossEntropy:
         )
         assert grads["in[0]"].dtype == dtype
 
+    @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32], ids=["bf16", "fp32"])
+    def test_fused_vocab_parallel_cross_entropy_return_argmax_replays(self, dtype):
+        """TP=1 Triton fast path with return_argmax=True replays bit-identically."""
+        seeded()
+        tp_group = parallel_state.get_tensor_model_parallel_group()
+        logits = _act((TOKENS, 32768), dtype=dtype)
+        target = torch.randint(0, 32768 * tp_group.size(), (TOKENS,), device="cuda")
+
+        def _fn(l, t):
+            return fused_vocab_parallel_cross_entropy(l, t, tp_group, return_argmax=True)
+
+        outputs, grads = assert_replays_bit_exact(
+            _fn,
+            (logits, target),
+            replays=3,
+            what="fused_vocab_parallel_cross_entropy (return_argmax)",
+        )
+        assert grads["in[0]"].dtype == dtype
+        if tp_group.size() == 1:
+            assert torch.equal(outputs["out[1]"], logits.argmax(dim=-1))
+
     def test_fused_vocab_parallel_cross_entropy_batch_invariant_replays(self):
         """Batch-invariant mode: fixed-order vocab-shard sum and the ordered TP fold."""
         seeded()

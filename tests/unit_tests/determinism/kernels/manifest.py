@@ -374,6 +374,14 @@ KERNELS: Tuple[KernelEntry, ...] = (
         "Tensor.float().",
     ),
     KernelEntry(
+        name="fused_cross_entropy_triton",
+        sources=("megatron/core/fusions/fused_cross_entropy_triton.py",),
+        tests=(K + "test_fused_triton_kernels.py",),
+        kind="triton",
+        notes="Per-row online-softmax forward and elementwise 2D-tiled backward with unique stores "
+        "and no atomics; replays bit-identically under contention.",
+    ),
+    KernelEntry(
         name="fused_embedding_wgrad",
         sources=("megatron/core/fusions/fused_embedding_wgrad.py",),
         tests=(K + "test_tensor_parallel_kernels.py",),
