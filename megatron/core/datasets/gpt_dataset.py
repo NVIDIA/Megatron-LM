@@ -4,7 +4,6 @@ import logging
 import os
 import time
 from dataclasses import dataclass
-from math import ceil
 from typing import Dict, Optional, Tuple
 
 import numpy
@@ -266,17 +265,11 @@ class GPTDataset(MegatronDataset):
             if self.index_split == Split.valid:
                 drop_last_partial_sequence = self.config.drop_last_partial_validation_sequence
 
+            num_tokens = num_epochs * num_tokens_per_epoch - self.config.add_extra_token_to_sequence
             if drop_last_partial_sequence:
-                return (
-                    num_epochs * num_tokens_per_epoch - self.config.add_extra_token_to_sequence
-                ) // self.config.sequence_length
-            else:
-                return ceil(
-                    float(
-                        num_epochs * num_tokens_per_epoch - self.config.add_extra_token_to_sequence
-                    )
-                    / self.config.sequence_length
-                )
+                return num_tokens // self.config.sequence_length
+            # Integer ceiling division, as in build_sample_idx, so the two always agree.
+            return -(-num_tokens // self.config.sequence_length)
         return self.sample_index.shape[0] - 1
 
     def __getitem__(self, idx: Optional[int]) -> Dict[str, torch.Tensor]:
