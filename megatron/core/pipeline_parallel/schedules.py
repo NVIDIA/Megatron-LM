@@ -764,6 +764,18 @@ def _reset_activation_offload(
     off_interface.reset(process_group=pg_collection.tp_dp_cp)
 
 
+def _drain_gtp_wgrad_reduce_scatters(config) -> None:
+    """Drain queued async GTP wgrad reduce-scatters at schedule grad-sync transitions."""
+    if (
+        getattr(config, "gtp_weight_remat_size", 1) > 1
+        or getattr(config, "expert_gtp_weight_remat_size", 1) > 1
+    ):
+        from megatron.core.tensor_parallel import gtp_api
+
+        if gtp_api.HAVE_GTP:
+            gtp_api.drain_inflight_gtp_wgrad_reduce_scatters()
+
+
 def forward_backward_no_pipelining(
     *,
     forward_step_func,
@@ -870,6 +882,8 @@ def forward_backward_no_pipelining(
                     # and triggering PyTorch's "AccumulateGrad node's stream does
                     # not match" warning. See issue #4124.
                     del output_tensor
+            if not forward_only and num_microbatches > 1:
+                _drain_gtp_wgrad_reduce_scatters(config)
         # Run computation for last microbatch out of context handler (want to
         # synchronize gradients).
         output_tensor, num_tokens = forward_step(
@@ -1167,6 +1181,8 @@ def forward_backward_pipelining_with_interleaving(
         """Disable asynchronous grad reductions"""
         nonlocal no_sync_context
         if no_sync_context is None:
+            if not forward_only:
+                _drain_gtp_wgrad_reduce_scatters(config)
             no_sync_context = no_sync_func()
             no_sync_context.__enter__()
 
@@ -1174,6 +1190,8 @@ def forward_backward_pipelining_with_interleaving(
         """Enable asynchronous grad reductions"""
         nonlocal no_sync_context
         if no_sync_context is not None:
+            if not forward_only:
+                _drain_gtp_wgrad_reduce_scatters(config)
             no_sync_context.__exit__(None, None, None)
             no_sync_context = None
 
@@ -1491,6 +1509,7 @@ def forward_backward_pipelining_with_interleaving(
                     grad_sync_virtual_microbatch_id, forward=False
                 )
                 enable_grad_sync()
+                _drain_gtp_wgrad_reduce_scatters(config)
                 config.grad_sync_func[grad_sync_chunk_id](model[grad_sync_chunk_id].parameters())
                 synchronized_model_chunks.add(grad_sync_chunk_id)
         disable_grad_sync()
@@ -2108,6 +2127,7 @@ def forward_backward_pipelining_with_interleaving(
         # Launch any remaining grad reductions.
         enable_grad_sync()
         if config.grad_sync_func is not None:
+            _drain_gtp_wgrad_reduce_scatters(config)
             for model_chunk_id in range(num_model_chunks):
                 if model_chunk_id not in synchronized_model_chunks:
                     config.grad_sync_func[model_chunk_id](model[model_chunk_id].parameters())
@@ -2330,6 +2350,8 @@ def forward_backward_pipelining_without_interleaving(
         """Disable asynchronous grad reductions"""
         nonlocal no_sync_context
         if no_sync_context is None:
+            if not forward_only:
+                _drain_gtp_wgrad_reduce_scatters(config)
             no_sync_context = no_sync_func()
             no_sync_context.__enter__()
 
@@ -2337,6 +2359,8 @@ def forward_backward_pipelining_without_interleaving(
         """Enable asynchronous grad reductions"""
         nonlocal no_sync_context
         if no_sync_context is not None:
+            if not forward_only:
+                _drain_gtp_wgrad_reduce_scatters(config)
             no_sync_context.__exit__(None, None, None)
             no_sync_context = None
 
