@@ -153,6 +153,48 @@ def test_quant_export_handles_qkv_selection():
     torch.testing.assert_close(exported["hf.qkv"], hf, rtol=0, atol=0)
 
 
+def test_qkv_lora_export_matches_a_native_merge(monkeypatch):
+    bridge = XiaomiMiMoBridge()
+    bridge.hf_config = SimpleNamespace(
+        hybrid_layer_pattern=[0],
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        head_dim=2,
+        v_head_dim=1,
+        add_full_attention_sink_bias=False,
+        moe_layer_freq=[0],
+    )
+    prefix = "decoder.layers.0.self_attention.linear_qkv"
+    mapping = bridge.mapping_registry().megatron_to_hf_lookup(prefix + ".weight")
+    model = torch.nn.Module()
+    model.config = SimpleNamespace(num_moe_experts=None)
+    a = torch.tensor([[2.0, -3.0]])
+    b = torch.arange(14.0).reshape(14, 1)
+    base = torch.arange(28.0).reshape(14, 2)
+    adapter = SimpleNamespace(
+        linear_in=SimpleNamespace(weight=a), linear_out=SimpleNamespace(weight=b)
+    )
+    monkeypatch.setattr(
+        bridge,
+        "_megatron_global_adapters_info_all_pp_ranks",
+        lambda _: [(prefix + ".adapter", prefix, False, True, False, 1, 1, 0, 0)],
+    )
+    monkeypatch.setattr(bridge, "_get_adapter_wrap_module", lambda *_: (adapter, model))
+    monkeypatch.setattr("megatron.core.parallel_state.get_pipeline_model_parallel_rank", lambda: 0)
+
+    exported = dict(bridge.stream_adapter_weights_megatron_to_hf([model], show_progress=False))
+    hf_prefix = mapping.hf_param.removesuffix(".weight")
+    hf_delta = exported[hf_prefix + ".lora_B.weight"] @ exported[hf_prefix + ".lora_A.weight"]
+    hf_base = mapping.megatron_to_hf(base, model)
+    expected = mapping.megatron_to_hf(base + b @ a, model)[mapping.hf_param]
+    torch.testing.assert_close(hf_base[mapping.hf_param] + hf_delta, expected)
+
+    tasks = bridge.build_adapter_conversion_tasks([model])[prefix]
+    weights = bridge.materialize_adapter_weights(tasks)
+    merged = bridge._merge_lora_adapter_weights([model], hf_base, weights)
+    torch.testing.assert_close(merged[mapping.hf_param], expected)
+
+
 def test_fp8_source_shards_have_independent_padded_scale_grids():
     bridge = XiaomiMiMoBridge()
     bridge.hf_config = SimpleNamespace(

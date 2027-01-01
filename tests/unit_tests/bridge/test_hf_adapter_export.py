@@ -49,6 +49,7 @@ def test_muse_glimmer_fused_lora_rejects_unsupported_projection_split(monkeypatc
     adapter = SimpleNamespace(
         global_base_prefix=prefix,
         adapter_key=None,
+        output_projections=None,
         alpha=2,
         dim=2,
         linear_in_weight=SimpleNamespace(param_name="linear_in", weight=torch.ones(2, 4)),
@@ -69,8 +70,16 @@ def test_muse_glimmer_fused_lora_rejects_unsupported_projection_split(monkeypatc
         bridge._merge_lora_adapter_weights(models, base, [adapter])
 
 
-@pytest.mark.parametrize("layout", ["matching", "extra_saved_layer", "missing_saved_layer"])
-def test_saved_llama_adapter_and_merged_weights(tmp_path, run_config, layout):
+@pytest.mark.parametrize(
+    "target,layout",
+    [
+        ("linear_proj", "matching"),
+        ("linear_qkv", "matching"),
+        ("linear_proj", "extra_saved_layer"),
+        ("linear_proj", "missing_saved_layer"),
+    ],
+)
+def test_saved_llama_adapter_and_merged_weights(tmp_path, run_config, target, layout):
     """The checkpoint export recovers both factors; merged export applies alpha/r * B @ A."""
     from safetensors.torch import load_file
     from transformers import LlamaConfig, LlamaForCausalLM
@@ -104,7 +113,7 @@ def test_saved_llama_adapter_and_merged_weights(tmp_path, run_config, layout):
         config = bridge.get_model_config()
         config.transformer.hetereogenous_dist_checkpoint = True
         # At PP=2 each stage can match its local layer zero, producing two global adapters.
-        local_target = "decoder.layers.0.self_attention.linear_proj"
+        local_target = f"decoder.layers.0.self_attention.{target}"
         config.peft = LoRAConfig(
             dim=4,
             alpha=8,
@@ -114,16 +123,30 @@ def test_saved_llama_adapter_and_merged_weights(tmp_path, run_config, layout):
         apply_lora(
             models, config.peft, pg_collection=ProcessGroupCollection.use_mpu_process_groups()
         )
-        adapter = models[0].decoder.layers[0].self_attention.linear_proj.adapter
+        adapter = getattr(models[0].decoder.layers[0].self_attention, target).adapter
         with torch.no_grad():
             for matrix in (adapter.linear_in.weight, adapter.linear_out.weight):
                 matrix.copy_(torch.arange(matrix.numel()).view_as(matrix) / 128)
         a = adapter.linear_in.weight.detach().float().cpu()
         b = adapter.linear_out.weight.detach().float().cpu()
-        hf_name = "model.layers.0.self_attn.o_proj"
+        if target == "linear_qkv":
+            # Four query heads and two KV heads: each group packs two Q heads, one K, one V.
+            groups = b.reshape(2, 4, -1, b.shape[-1])
+            expected = {
+                name: part.reshape(-1, b.shape[-1])
+                for name, part in zip(
+                    ("q_proj", "k_proj", "v_proj"), groups.split((2, 1, 1), dim=1)
+                )
+            }
+        else:
+            expected = {"o_proj": b}
         merged = dict(bridge.export_hf_weights(models, cpu=True, merge_adapter_weights=True))
-        base_weight = base.model.layers[0].self_attn.o_proj.weight.detach()
-        torch.testing.assert_close(merged[hf_name + ".weight"].float(), base_weight + 2 * b @ a)
+        for name, rows in expected.items():
+            base_weight = getattr(base.model.layers[0].self_attn, name).weight.detach()
+            torch.testing.assert_close(
+                merged[f"model.layers.0.self_attn.{name}.weight"].float(),
+                base_weight + 2 * rows @ a,
+            )
 
         checkpoint = tmp_path / "checkpoint"
         checkpoint.mkdir()
@@ -151,10 +174,12 @@ def test_saved_llama_adapter_and_merged_weights(tmp_path, run_config, layout):
         bridge.export_adapter_ckpt(checkpoint, tmp_path / "hf", show_progress=False)
         assert json.loads((tmp_path / "hf" / "adapter_config.json").read_text())[
             "target_modules"
-        ] == [hf_name]
+        ] == sorted(f"model.layers.0.self_attn.{name}" for name in expected)
         saved = load_file(tmp_path / "hf" / "adapter_model.safetensors")
-        torch.testing.assert_close(saved[f"base_model.model.{hf_name}.lora_A.weight"].float(), a)
-        torch.testing.assert_close(saved[f"base_model.model.{hf_name}.lora_B.weight"].float(), b)
+        for name, rows in expected.items():
+            prefix = f"base_model.model.model.layers.0.self_attn.{name}"
+            torch.testing.assert_close(saved[f"{prefix}.lora_A.weight"].float(), a)
+            torch.testing.assert_close(saved[f"{prefix}.lora_B.weight"].float(), rows)
     finally:
         Utils.destroy_model_parallel()
 
@@ -343,3 +368,41 @@ def test_nemotron_mamba_in_proj_gathers_each_lora_component(monkeypatch, request
     result = bridge.materialize_adapter_weights(tasks[prefix])[0].linear_out_weight.weight
     expected = torch.cat([part for c in rows.split([2, 2, 1, 1, 2]) for part in (c, c + 100)])
     torch.testing.assert_close(result, expected)
+
+
+def test_qkv_lora_uses_owner_config_on_both_pipeline_stages(monkeypatch, request):
+    from megatron.bridge.models.llama.llama_bridge import LlamaBridge
+    from megatron.core import parallel_state
+    from tests.unit_tests.test_utilities import Utils
+
+    if Utils.world_size < 2:
+        pytest.skip("Requires two pipeline stages")
+    Utils.initialize_model_parallel(pipeline_model_parallel_size=2)
+    request.addfinalizer(Utils.destroy_model_parallel)
+    bridge = LlamaBridge()
+    model = torch.nn.Module()
+    model.config = SimpleNamespace(num_moe_experts=None)
+    prefix = "decoder.layers.1.self_attention.linear_qkv"
+    monkeypatch.setattr(
+        bridge,
+        "_megatron_global_adapters_info_all_pp_ranks",
+        lambda _: [(prefix + ".adapter", prefix, False, True, False, 2, 2, 1, 0)],
+    )
+    # Only stage 1 owns the layer. Its QKV geometry need not match the root model's.
+    rows = torch.arange(16, dtype=torch.float32, device="cuda").reshape(8, 2)
+    if parallel_state.get_pipeline_model_parallel_rank() == 1:
+        module = SimpleNamespace(
+            config=SimpleNamespace(num_attention_heads=2, num_query_groups=1, kv_channels=2)
+        )
+        adapter = SimpleNamespace(
+            linear_in=SimpleNamespace(weight=torch.eye(2, device="cuda")),
+            linear_out=SimpleNamespace(weight=rows),
+        )
+        monkeypatch.setattr(bridge, "_get_adapter_wrap_module", lambda *_: (adapter, module))
+    exported = dict(
+        bridge.stream_adapter_weights_megatron_to_hf([model], cpu=False, show_progress=False)
+    )
+    for name, expected in zip(("q", "k", "v"), rows.split([4, 2, 2])):
+        torch.testing.assert_close(
+            exported[f"model.layers.1.self_attn.{name}_proj.lora_B.weight"], expected
+        )

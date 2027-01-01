@@ -67,6 +67,10 @@ class XiaomiMiMoQKVMapping(ColumnParallelMapping):
         )
         return torch.cat([x.reshape(-1, *tail) for x in pieces], dim=0)
 
+    def split_output_rows(self, rows, config, *, tp_size):
+        """The gathered LoRA B has the same KV-group row order as the base weight."""
+        return {self.hf_param: self.uninterleave(rows)}
+
     def hf_to_megatron(self, hf_weights, megatron_module):
         if hf_weights is not None:
             hf_weights = self.interleave(hf_weights)

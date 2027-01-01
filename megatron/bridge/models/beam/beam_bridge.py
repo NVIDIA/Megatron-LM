@@ -28,7 +28,7 @@ The Megatron model is a ``HybridModel`` with two hybrid layers per Beam layer ``
 attention at ``decoder.layers.{2i}`` and the dense MLP or MoE at ``decoder.layers.{2i+1}``.
 """
 
-from typing import Any, Collection, Iterable, Mapping
+from typing import Any, Collection, Mapping
 
 import torch
 
@@ -37,7 +37,7 @@ from megatron.bridge.conversion.mapping_registry import MegatronMappingRegistry
 from megatron.bridge.conversion.model_bridge import MegatronModelBridge
 from megatron.bridge.conversion.param_mapping import AutoMapping, GatedMLPMapping
 from megatron.bridge.models.beam.beam_config import BeamModelConfig
-from megatron.bridge.models.beam.beam_mappings import BeamQKVGateMapping, split_qkv_gate_weights
+from megatron.bridge.models.beam.beam_mappings import BeamQKVGateMapping
 from megatron.core.models.hybrid.hybrid_layer_allocation import Symbols
 from megatron.core.models.hybrid.hybrid_model import HybridModel
 
@@ -269,33 +269,6 @@ class BeamBridge(MegatronModelBridge):
     # Imports dequantize those weights and exports write plain ones, so saving skips the scales.
     DEQUANTIZED_SOURCE_KEY_SUFFIXES = (f".weight{FP8_WEIGHT_SCALE_SUFFIX}",)
 
-    def _is_fused_qkv(self, hf_weight_names: Iterable[str]) -> bool:
-        """Recognize Beam's four attention projections, including its independent gate."""
-        names = list(hf_weight_names)
-        expected = {"q_proj", "k_proj", "v_proj", "gate_proj"}
-        return (
-            len(names) == 4
-            and {name.rsplit(".", 2)[-2] for name in names if name.endswith(".weight")} == expected
-            and all(".self_attn." in name for name in names)
-        )
-
-    def _infer_qkv_projection_from_name(self, hf_name: str) -> str | None:
-        """Keep attention gate_proj distinct from the MLP gate."""
-        if hf_name.endswith(".self_attn.gate_proj.weight"):
-            return "gate_proj"
-        return super()._infer_qkv_projection_from_name(hf_name)
-
-    def _split_qkv_linear_out_weight(
-        self, megatron_model: HybridModel | list[HybridModel], linear_out_weight: torch.Tensor
-    ) -> dict[str, torch.Tensor]:
-        """Split fused LoRA B along the same Q/gate/K/V rows as the base weight.
-
-        The trailing dimension is the adapter rank, not the model hidden size.
-        The export and merged-weight paths both use this hook; LoRA A is shared.
-        """
-        model = megatron_model[0] if isinstance(megatron_model, list) else megatron_model
-        q, k, v, gate = split_qkv_gate_weights(model.config, linear_out_weight)
-        return {"q_proj": q, "k_proj": k, "v_proj": v, "gate_proj": gate}
 
     @staticmethod
     def get_hf_import_param_names(

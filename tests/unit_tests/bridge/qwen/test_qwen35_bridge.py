@@ -965,6 +965,84 @@ def test_adapter_export_reads_qwen35_checkpoint_expert_layout(tmp_path, monkeypa
     assert list(bridge.export_adapter_weights([])) == [packed]
 
 
+def _export_qwen35_lora(monkeypatch, prefix, adapter_key, layer_config, a, b, base):
+    """Use the Qwen mappings with local adapter factors in place of a distributed checkpoint."""
+    from megatron.core import parallel_state
+
+    bridge = Qwen35Bridge()
+    bridge.hf_config = _qwen35_text_config()
+    models = [SimpleNamespace(config=SimpleNamespace(num_moe_experts=None))]
+    adapter = SimpleNamespace(
+        linear_in=SimpleNamespace(weight=a), linear_out=SimpleNamespace(weight=b)
+    )
+    adapter_name = prefix + ".adapter" + (f".{adapter_key}" if adapter_key else "")
+    rank = a.shape[0]
+    monkeypatch.setattr(parallel_state, "get_pipeline_model_parallel_rank", lambda: 0)
+    monkeypatch.setattr(
+        bridge,
+        "_megatron_global_adapters_info_all_pp_ranks",
+        lambda _: [(adapter_name, prefix, False, False, False, rank, rank, 0, 0)],
+    )
+    monkeypatch.setattr(
+        bridge,
+        "_get_adapter_wrap_module",
+        lambda *_: (adapter, SimpleNamespace(config=layer_config)),
+    )
+    exported = dict(bridge.stream_adapter_weights_megatron_to_hf(models, show_progress=False))
+    tasks = bridge.build_adapter_conversion_tasks(models)[prefix]
+    merged = bridge._merge_lora_adapter_weights(
+        models, base.copy(), bridge.materialize_adapter_weights(tasks)
+    )
+    return exported, merged
+
+
+def test_qwen35_canonical_query_adapter_preserves_each_heads_gate(monkeypatch):
+    config = SimpleNamespace(
+        num_attention_heads=4, num_query_groups=2, kv_channels=2, attention_output_gate=True
+    )
+    a = torch.eye(2)
+    b = torch.arange(1, 17, dtype=torch.float32).reshape(8, 2)
+    q = "model.layers.3.self_attn.q_proj"
+    base = {q + ".weight": torch.ones(16, 2)}
+    exported, merged = _export_qwen35_lora(
+        monkeypatch, "decoder.layers.6.self_attention.linear_qkv", "adapter_q", config, a, b, base
+    )
+    # HF packs Q and gate together per head. Canonical LoRA leaves all gate rows unchanged.
+    expected_b = torch.zeros(4, 4, 2)
+    expected_b[:, :2] = b.reshape(4, 2, 2)
+    expected_b = expected_b.flatten(0, 1)
+    torch.testing.assert_close(exported[q + ".lora_B.weight"], expected_b)
+    torch.testing.assert_close(merged[q + ".weight"], base[q + ".weight"] + expected_b @ a)
+
+
+@pytest.mark.parametrize("adapter_dtype", [torch.float32, torch.bfloat16])
+def test_qwen35_gdn_adapter_merges_each_projection_in_fp32(monkeypatch, adapter_dtype):
+    config = SimpleNamespace(
+        hidden_size=4,
+        linear_key_head_dim=2,
+        linear_num_key_heads=2,
+        linear_value_head_dim=2,
+        linear_num_value_heads=2,
+    )
+    rng = torch.Generator().manual_seed(11)
+    a = torch.randn(2, 4, generator=rng).to(adapter_dtype)
+    b = torch.randn(20, 2, generator=rng).to(adapter_dtype)
+    prefix = "model.layers.0.linear_attn.in_proj_"
+    factors = dict(zip(("qkv", "z", "b", "a"), b.split((12, 4, 2, 2)), strict=True))
+    base = {
+        prefix + name + ".weight": torch.ones(len(rows), 4, dtype=torch.bfloat16)
+        for name, rows in factors.items()
+    }
+    exported, merged = _export_qwen35_lora(
+        monkeypatch, "decoder.layers.0.self_attention.in_proj", None, config, a, b, base
+    )
+    for name, rows in factors.items():
+        weight = prefix + name + ".weight"
+        torch.testing.assert_close(exported[prefix + name + ".lora_B.weight"], rows)
+        expected = (base[weight].float() + rows.float() @ a.float()).bfloat16()
+        torch.testing.assert_close(merged[weight], expected, atol=0, rtol=0)
+
+
 def _text_config_from_multimodal(multimodal_config, architecture: str):
     """Extract the language config of a multimodal checkpoint, as the Qwen3.5 text recipes do."""
     text_config = deepcopy(multimodal_config.text_config)

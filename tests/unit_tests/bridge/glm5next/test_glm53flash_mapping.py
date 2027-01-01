@@ -86,6 +86,31 @@ def test_mtp_final_layernorm_round_trips_through_the_mtp_shared_head_norm():
     assert exported.megatron_param == megatron_name
 
 
+@pytest.mark.parametrize("mtp_targets", [(), ("e_proj",), ("h_proj",), ("e_proj", "h_proj")])
+def test_lora_export_rejects_only_targeted_mtp_projection_halves(monkeypatch, mtp_targets):
+    bridge = GLM53FlashBridge()
+    bridge.hf_config = SimpleNamespace(
+        num_hidden_layers=1, layer_types=["indexed_attention"], num_nextn_predict_layers=1
+    )
+    attention = "language_model.decoder.layers.0.inner_layer.self_attention.linear_proj"
+    targets = [attention, *(f"language_model.mtp.layers.0.{name}" for name in mtp_targets)]
+    # Discover adapters on a different PP stage, without allocating their weights locally.
+    monkeypatch.setattr(
+        bridge,
+        "_megatron_global_adapters_info_all_pp_ranks",
+        lambda _: [(path + ".adapter", path, True, True, False, 1, 1, 1, 0) for path in targets],
+    )
+    monkeypatch.setattr("megatron.core.parallel_state.get_pipeline_model_parallel_rank", lambda: 0)
+    if mtp_targets:
+        with pytest.raises(ValueError, match=rf"{mtp_targets[0]}.*one HF eh_proj"):
+            bridge.build_adapter_conversion_tasks([torch.nn.Module()])
+    else:
+        tasks = bridge.build_adapter_conversion_tasks([torch.nn.Module()])
+        assert tasks[attention][0].linear_out_task.mapping.hf_param == (
+            "model.language_model.layers.0.self_attn.o_proj.lora_B.weight"
+        )
+
+
 @pytest.mark.parametrize("gate_lower_bound", [-5.0, -1.0])
 @pytest.mark.parametrize("kda_disable_fp8", [False, True])
 def test_glm5next_config_precision_contract(gate_lower_bound, kda_disable_fp8):
@@ -496,23 +521,13 @@ def test_fp8_source_import_dequantizes_and_export_drops_inverse_scales():
 
 
 @pytest.mark.parametrize("tp_size", [1, 2, 4])
-def test_glm53flash_kda_lora_preserves_qkv_rows(tp_size, monkeypatch):
-    bridge = GLM53FlashBridge()
-    model = SimpleNamespace(
-        config=SimpleNamespace(
-            kda_two_stage_gates=True,
-            linear_num_key_heads=4,
-            linear_key_head_dim=2,
-            linear_num_value_heads=4,
-            linear_value_head_dim=3,
-        )
-    )
-    sections = torch.arange(28 * 3).reshape(28, 3).split([8, 8, 12])
-    shards = [torch.cat(parts) for parts in zip(*(s.chunk(tp_size) for s in sections))]
-    monkeypatch.setattr(
-        glm53flash_bridge.parallel_state, "get_tensor_model_parallel_world_size", lambda: tp_size
-    )
+def test_glm53flash_kda_lora_preserves_qkv_rows(tp_size):
+    config = _kda_module().config
+    sections = _kda_sections(trailing_shape=(3,))
     names = [f"model.layers.0.self_attn.{p}_proj.weight" for p in "qkv"]
-    slices = bridge._get_fused_adapter_linear_out_slices([model], names, torch.cat(shards))
+    mapping = _ColumnParallelConcatMapping("in_proj.weight", names)
+    slices = mapping.split_output_rows(
+        torch.cat(_kda_rank_pieces(sections, tp_size)), config, tp_size=tp_size
+    )
     for name, expected in zip(names, sections):
         torch.testing.assert_close(slices[name], expected)

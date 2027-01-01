@@ -56,7 +56,6 @@ from megatron.bridge.models.glm.glm53flash.modeling.model import (
     GLM53FlashModel,
     glm5next_hybrid_stack_spec,
 )
-from megatron.core import parallel_state
 from megatron.core.models.hybrid.hybrid_layer_allocation import Symbols
 from megatron.core.transformer.enums import AttnBackend
 
@@ -276,34 +275,32 @@ class _ColumnParallelConcatMapping(MegatronParamMapping[dict]):
         )
         weights = self.maybe_dequantize(megatron_weights)
 
-        if self.tp_size == 1:
-            if sizes is None:
-                sizes = self._equal_sections(weights.shape[0])
-            parts = weights.split(sizes, dim=0)
-            return dict(zip(self._hf_order, parts, strict=True))
-
-        # Each TP rank holds [q_r | k_r | v_r]. A Megatron-FSDP tensor is already
-        # materialized as those rank pieces concatenated in rank order; plain shards
-        # need a TP gather. Either way, regroup the rank pieces section by section.
-        if materialized:
-            shards = list(weights.chunk(self.tp_size, dim=0))
+        if self.tp_size == 1 or materialized:
+            shards = weights.chunk(self.tp_size)
         else:
             shards = self._tp_mapping.gather_from_tp_ranks(weights)
+        return self._split_shards(shards, sizes)
+
+    def split_output_rows(self, rows, config, *, tp_size):
+        """A gathered adapter has the same per-rank [Q, K, V] sections as the base."""
+        return self._split_shards(rows.chunk(tp_size), self._section_sizes(config))
+
+    def _split_shards(self, shards, sizes):
         if sizes is None:
             local_sizes = self._equal_sections(shards[0].shape[0])
         else:
-            if any(size % self.tp_size for size in sizes):
+            if any(size % len(shards) for size in sizes):
                 raise ValueError(
                     "Each KDA Q/K/V section must be divisible by tensor parallel size."
                 )
-            local_sizes = [size // self.tp_size for size in sizes]
-        parts = [
-            torch.cat(section_shards, dim=0)
-            for section_shards in zip(
-                *(shard.split(local_sizes, dim=0) for shard in shards), strict=True
-            )
-        ]
-        return dict(zip(self._hf_order, parts, strict=True))
+            local_sizes = [size // len(shards) for size in sizes]
+        pieces = [shard.split(local_sizes, dim=0) for shard in shards]
+        sections = (
+            pieces[0]
+            if len(pieces) == 1
+            else [torch.cat(parts) for parts in zip(*pieces, strict=True)]
+        )
+        return dict(zip(self._hf_order, sections, strict=True))
 
     def _equal_sections(self, rows: int) -> list[int]:
         if rows % len(self._hf_order):
@@ -403,18 +400,18 @@ class GLM53FlashBridge(MegatronModelBridge):
     # vLLM's GLM-5.3-Flash MLA loads K/V-cache scales only under k_proj / v_proj names.
     KV_SCALES_ON_KV_PROJECTIONS = True
 
-    def _split_qkv_linear_out_weight(self, megatron_model, linear_out_weight):
-        """Gathered KDA LoRA B contains [Q_rank, K_rank, V_rank] on each TP rank."""
-        model = megatron_model[0] if isinstance(megatron_model, list) else megatron_model
-        config = model.config
-        if not config.kda_two_stage_gates:
-            return super()._split_qkv_linear_out_weight(megatron_model, linear_out_weight)
-        q_dim = config.linear_num_key_heads * config.linear_key_head_dim
-        v_dim = config.linear_num_value_heads * config.linear_value_head_dim
-        tp_size = parallel_state.get_tensor_model_parallel_world_size()
-        shards = linear_out_weight.reshape(tp_size, -1, *linear_out_weight.shape[1:])
-        q, k, v = shards.split((q_dim // tp_size, q_dim // tp_size, v_dim // tp_size), dim=1)
-        return {"q_proj": q.flatten(0, 1), "k_proj": k.flatten(0, 1), "v_proj": v.flatten(0, 1)}
+    def _resolve_hf_adapter_param_name(
+        self, base_mapping, megatron_adapter_suffix, base_suffix, adapter_key
+    ):
+        """Reject LoRA on either input half of the fused MTP projection."""
+        if isinstance(base_mapping, _EhProjSplitMapping):
+            raise ValueError(
+                f"Cannot export LoRA for {base_mapping.megatron_param}: "
+                "GLM MTP e_proj and h_proj form the two input halves of one HF eh_proj."
+            )
+        return super()._resolve_hf_adapter_param_name(
+            base_mapping, megatron_adapter_suffix, base_suffix, adapter_key
+        )
 
     def hf_config_to_model_config_kwargs(self, hf_config) -> dict[str, Any]:
         """Convert the Hugging Face GLM-5.3-Flash config to builder config kwargs.
