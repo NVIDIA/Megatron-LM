@@ -584,6 +584,7 @@ class DistributedDataParallel(_BaseDataParallel):
         # without use_distributed_optimizer.
         self.use_forward_hook = self.ddp_config.overlap_param_gather
         self.remove_forward_pre_hook_handles = {}
+        self.module_to_bucket_groups = {}
         if self.use_forward_hook:
             self.enable_forward_pre_hook()
         self.overlap_param_gather_with_optimizer_step = False
@@ -628,11 +629,24 @@ class DistributedDataParallel(_BaseDataParallel):
     def enable_forward_pre_hook(self):
         """
         Enable forward pre-hooks needed for param all-gather overlap with forward compute.
+
+        Hooks go only on modules that own bucketed params when this is called. Code that runs a
+        module with params it does not own (e.g., through ``torch.func.functional_call``) must
+        call ``megatron.core.utils.ensure_params_ready`` on those params first.
         """
         assert self.use_forward_hook
         assert len(self.remove_forward_pre_hook_handles) == 0
-        # Register forward pre-hook for all sub-modules.
+        # Register forward pre-hook for sub-modules with bucketed params.
+        self.module_to_bucket_groups = {}
         for module in self.module.modules():
+            bucket_groups = []
+            for param in module.parameters(recurse=False):
+                bucket_group = self.param_to_bucket_group.get(param)
+                if bucket_group is not None and bucket_group not in bucket_groups:
+                    bucket_groups.append(bucket_group)
+            if not bucket_groups:
+                continue
+            self.module_to_bucket_groups[module] = bucket_groups
             self.remove_forward_pre_hook_handles[module] = module.register_forward_pre_hook(
                 self._make_forward_pre_hook()
             )
@@ -643,8 +657,8 @@ class DistributedDataParallel(_BaseDataParallel):
         Skip synchronous param all-gather if `param_sync` is False.
         """
         assert self.use_forward_hook
-        # De-register forward pre-hook for all sub-modules.
-        for module in self.module.modules():
+        # De-register forward pre-hook for sub-modules with bucketed params.
+        for module in self.module_to_bucket_groups:
             assert self.remove_forward_pre_hook_handles[module] is not None
             self.remove_forward_pre_hook_handles[module].remove()
             del self.remove_forward_pre_hook_handles[module]
@@ -672,13 +686,8 @@ class DistributedDataParallel(_BaseDataParallel):
                 return
 
             # Make sure all parameters in this module have been all-gathered as necessary.
-            for param in module.parameters(recurse=False):
-                # Skip parameters without an associated buffer (such parameters have a
-                # .requires_grad field equal to False).
-                if param not in self.param_to_bucket_group:
-                    continue
-                assert param.requires_grad
-                self._finish_param_sync_for_bucket_group(self.param_to_bucket_group[param])
+            for bucket_group in self.module_to_bucket_groups.get(module, ()):
+                self._finish_param_sync_for_bucket_group(bucket_group)
 
         return hook
 
