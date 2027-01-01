@@ -85,23 +85,37 @@ def get_forward_backward_func(
 
         For example:
 
-        def loss_func(loss_mask, output_tensor):
+        def loss_func(loss_mask, cp_group, dp_group, output_tensor):
             losses = output_tensor.float()
             loss_mask = loss_mask.view(-1).float()
-            loss = torch.sum(losses.view(-1) * loss_mask) / loss_mask.sum()
+
+            # Each context parallel rank holds part of the sequence, so sum the loss and
+            # the token count over the CP group before dividing. If every token is masked,
+            # the loss sum is zero, so dividing by 1 keeps the loss at zero.
+            loss = torch.cat(
+                [torch.sum(losses.view(-1) * loss_mask).view(1), loss_mask.sum().view(1)]
+            )
+            torch.distributed.all_reduce(loss, group=cp_group)
+            loss = loss[0] / loss[1].clamp(min=1)
 
             # Reduce loss for logging.
-            averaged_loss = average_losses_across_data_parallel_group([loss])
+            averaged_loss = average_losses_across_data_parallel_group([loss], group=dp_group)
 
             return loss, {'lm loss': averaged_loss[0]}
 
         def forward_step(data_iterator, model):
             data, loss_mask = next(data_iterator)
             output = model(data)
-            return output, partial(loss_func, loss_mask)
+            pg_collection = get_attr_wrapped_model(model, 'pg_collection')
+            return output, partial(loss_func, loss_mask, pg_collection.cp, pg_collection.dp)
 
 
         forward_backward_func(forward_step_func=forward_step, ...)
+
+        A two-value loss must be the token mean over the whole CP group, as above,
+        because the schedule multiplies it by the CP size and the gradient reduction
+        averages over DP x CP. Alternatively, return (loss_sum, num_tokens, dict) and set
+        config.calculate_per_token_loss=True.
 
 
     data_iterator (required): an iterator over the data, will be
