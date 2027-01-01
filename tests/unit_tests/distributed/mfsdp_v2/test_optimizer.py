@@ -1,4 +1,4 @@
-# Copyright (c) 2026, NVIDIA CORPORATION. All rights reserved.
+# Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 
 """Unit tests for Megatron-FSDP optimizer behavior."""
 
@@ -15,6 +15,10 @@ from megatron.core.distributed.fsdp.src.megatron_fsdp.experimental import (
     fully_shard,
     fully_shard_context,
     fully_shard_optimizer,
+)
+from megatron.core.distributed.fsdp.src.megatron_fsdp.experimental.optimizer import (
+    OptimizerStateHostOffload,
+    _pinned_host_bytes,
 )
 from megatron.core.distributed.fsdp.src.megatron_fsdp.mixed_precision import MixedPrecisionPolicy
 
@@ -203,3 +207,100 @@ def test_optimizer_post_step_syncs_once_per_parameter_group(distributed_setup, m
         assert all(sync_count == step for sync_count in sync_counts.values())
         optimizer.step()
         assert all(sync_count == step + 1 for sync_count in sync_counts.values())
+
+
+def test_pinned_host_bytes_are_exact_and_copy_asynchronously(distributed_setup):
+    """Offload buffers are pinned at their exact size and support async D2H/H2D copies."""
+    device = distributed_setup.device
+    sizes = (1, 100, 4095, 4096, 4097, 3 * 2**20 + 5)
+    for nbytes, host in zip(sizes, [_pinned_host_bytes(n) for n in sizes]):
+        assert host.numel() == nbytes and host.is_pinned()
+        source = torch.randint(0, 256, (nbytes,), dtype=torch.uint8, device=device)
+        host.copy_(source, non_blocking=True)
+        target = torch.empty_like(source)
+        target.copy_(host, non_blocking=True)
+        torch.testing.assert_close(target, source, rtol=0, atol=0)
+
+
+def test_host_offload_matches_resident_training(distributed_setup):
+    """Offload/prefetch with chained optimizers sharing main weights matches resident training."""
+    device = distributed_setup.device
+    mesh = init_device_mesh(device.type, (distributed_setup.world_size,))
+    policy = MixedPrecisionPolicy(main_params_dtype=torch.float32)
+
+    def build():
+        torch.manual_seed(2026)
+        model = TinyModel().to(device=device, dtype=torch.bfloat16)
+        with fully_shard_context(FsdpContext(device=device)):
+            for module in (model.fc1, model.fc2):
+                fully_shard(
+                    module,
+                    mesh=mesh,
+                    placements=_default_placements(),
+                    mixed_precision_policy=policy,
+                )
+        optimizers = [
+            torch.optim.Adam([model.fc1.weight, model.fc2.weight], lr=0.01),
+            torch.optim.Adam([model.fc1.bias, model.fc2.bias], lr=0.02),
+        ]
+        for optimizer in optimizers:
+            fully_shard_optimizer(optimizer)
+        return model, optimizers
+
+    resident_model, resident_optimizers = build()
+    offload_model, offload_optimizers = build()
+    host_offloads = [OptimizerStateHostOffload(opt) for opt in offload_optimizers]
+    groups = (*offload_model.fc1.parameter_groups, *offload_model.fc2.parameter_groups)
+    torch.manual_seed(7 + torch.distributed.get_rank())
+    inputs = torch.randn(4, 6, 8, device=device, dtype=torch.bfloat16)
+
+    for step, x in enumerate(inputs):
+        losses = []
+        for model, optimizers, offloads in (
+            (resident_model, resident_optimizers, []),
+            (offload_model, offload_optimizers, host_offloads),
+        ):
+            for opt in optimizers:
+                opt.zero_grad(set_to_none=True)
+            for offload in offloads:
+                offload.offload()
+            if offloads:
+                assert all(
+                    g.main_weight.local_buffer.untyped_storage().nbytes() == 0 for g in groups
+                )
+                assert all(
+                    getattr(v, "_local_tensor", v).untyped_storage().nbytes() == 0
+                    for opt in optimizers
+                    for s in opt.state.values()
+                    for v in s.values()
+                    if isinstance(v, torch.Tensor) and getattr(v, "_local_tensor", v).is_cuda
+                )
+            loss = model(x).float().sum()
+            loss.backward()
+            if step > 0:
+                for offload in offloads:
+                    offload.prefetch()
+            if step == 0 or step == 1:
+                for offload in offloads:
+                    offload.reload()
+            elif step == 3 and offloads:
+                offloads[0].reload()
+            if step != 2:  # step 2: skipped update after prefetch
+                for opt in optimizers:
+                    opt.step()
+            losses.append(loss.detach())
+        torch.testing.assert_close(losses[0], losses[1], rtol=0, atol=0)
+
+    for res_opt, off_opt in zip(resident_optimizers, offload_optimizers):
+        res_params = res_opt.param_groups[0]["params"]
+        off_params = off_opt.param_groups[0]["params"]
+        for res_p, off_p in zip(res_params, off_params):
+            torch.testing.assert_close(off_p.to_local(), res_p.to_local(), rtol=0, atol=0)
+            for key, res_v in res_opt.state[res_p].items():
+                off_v = off_opt.state[off_p][key]
+                torch.testing.assert_close(
+                    getattr(off_v, "_local_tensor", off_v),
+                    getattr(res_v, "_local_tensor", res_v),
+                    rtol=0,
+                    atol=0,
+                )
