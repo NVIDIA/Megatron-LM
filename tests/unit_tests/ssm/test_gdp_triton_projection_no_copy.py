@@ -63,7 +63,7 @@ class TestGDPTritonProjectionNoCopy:
 
     @torch.inference_mode()
     def test_mixer_output_and_cache_match_copying_gemm(self, monkeypatch):
-        """A strided weight view gives the old copying path's exact bits."""
+        """Strided weight and gate views give the old copying path's exact bits."""
         case = self._case()
         with set_batch_invariant_mode(True, backend="triton"):
             model = case._create_model()
@@ -104,6 +104,7 @@ class TestGDPTritonProjectionNoCopy:
             hidden[len(prompts) - 1] = float("nan")
 
             original_mm = bik.mm_batch_invariant
+            gated_norm = mixer.norm.forward
 
             def copying_mm(a, b):
                 return original_mm(a, b.contiguous())
@@ -111,10 +112,13 @@ class TestGDPTritonProjectionNoCopy:
             # The old TE shim copied its transposed weight immediately before
             # mm_batch_invariant. Force exactly that copy for the reference.
             monkeypatch.setattr(bik, "mm_batch_invariant", copying_mm)
+            # The old mixer likewise copied the gated norm's gate out of the projection.
+            monkeypatch.setattr(mixer.norm, "forward", lambda y, z: gated_norm(y, z.contiguous()))
             expected, expected_bias = mixer.ssm_dynamic_inference(hidden, context)
             expected = expected.clone()
             expected_conv, expected_ssm = conv.clone(), ssm.clone()
             monkeypatch.setattr(bik, "mm_batch_invariant", original_mm)
+            monkeypatch.setattr(mixer.norm, "forward", gated_norm)
 
             conv.copy_(initial_conv)
             ssm.copy_(initial_ssm)
