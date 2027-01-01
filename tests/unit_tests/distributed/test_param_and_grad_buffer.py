@@ -472,6 +472,43 @@ def test_force_all_reduce_uses_correct_collective(force_all_reduce: bool):
     Utils.destroy_model_parallel()
 
 
+@pytest.mark.parametrize("num_distributed_optimizer_instances", [1, 2])
+def test_force_all_reduce_gives_full_grad_on_every_rank(num_distributed_optimizer_instances: int):
+    """With force_all_reduce=True, every data-parallel rank holds the whole reduced gradient."""
+    Utils.initialize_model_parallel(
+        num_distributed_optimizer_instances=num_distributed_optimizer_instances
+    )
+    data_parallel_size = parallel_state.get_data_parallel_world_size(with_context_parallel=True)
+    if data_parallel_size % (2 * num_distributed_optimizer_instances) != 0:
+        Utils.destroy_model_parallel()
+        pytest.skip("Needs at least two data-parallel ranks per optimizer instance")
+
+    model, param_and_grad_buffer, _ = get_model_and_buffers(
+        input_dim=100,
+        output_dim=100,
+        num_layers=2,
+        bias=True,
+        shared_embedding=False,
+        bucket_size=None,
+        use_distributed_optimizer=True,  # This normally reduce-scatters.
+        overlap_grad_reduce=False,
+        average_in_collective=False,
+        num_distributed_optimizer_instances=num_distributed_optimizer_instances,
+    )
+
+    # Rank r contributes r + 1 to every gradient element; the reduced value is their mean.
+    data_parallel_rank = parallel_state.get_data_parallel_rank(with_context_parallel=True)
+    param_and_grad_buffer.grad_data.data.fill_(float(data_parallel_rank + 1))
+    model.finish_grad_sync(force_all_reduce=True)
+
+    expected = (data_parallel_size + 1) / 2
+    torch.testing.assert_close(
+        param_and_grad_buffer.grad_data, torch.full_like(param_and_grad_buffer.grad_data, expected)
+    )
+
+    Utils.destroy_model_parallel()
+
+
 def test_start_param_sync_dp_size_1():
     """When dp_size == 1 (e.g., expt_dp_size == 1), start_param_sync should set
     param_gather_dispatched=True and return immediately without launching any

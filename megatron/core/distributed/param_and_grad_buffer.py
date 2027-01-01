@@ -794,7 +794,12 @@ class _ParamAndGradBucketGroup:
                 ) as cm,
             ):
                 for idx, bucket in enumerate(self.buckets):
-                    local_data_view = self._local_shard_view(idx, BufferType.GRAD)
+                    # With force_all_reduce, the intra-instance all-reduce above reduced the whole
+                    # bucket, so reduce the whole bucket across instances too.
+                    if force_all_reduce:
+                        local_data_view = bucket.grad_data
+                    else:
+                        local_data_view = self._local_shard_view(idx, BufferType.GRAD)
 
                     torch.distributed.all_reduce(
                         local_data_view,
