@@ -53,6 +53,31 @@ def _te_do_not_offload(tensor):
     )
 
 
+def _is_te_quantized_tensor(tensor):
+    """Return whether the tensor is a TE quantized tensor (e.g. MXFP8Tensor) backed by buffers."""
+    return (
+        type(tensor) is not torch.Tensor
+        and hasattr(tensor, "prepare_for_saving")
+        and hasattr(tensor, "restore_from_saved")
+    )
+
+
+def _te_quantized_buffers(tensor):
+    """Split a TE quantized tensor into its data/scale buffers and an emptied wrapper.
+
+    Works on a detach()-ed alias, which shares the buffers, so ``tensor`` itself stays intact.
+    """
+    return tensor.detach().prepare_for_saving()
+
+
+class _QuantizedOffloadState:
+    """Offloaded TE quantized tensor: its emptied wrapper and one offload state per buffer."""
+
+    def __init__(self, tensor_obj, states):
+        self.tensor_obj = tensor_obj
+        self.states = states
+
+
 def print_offload_summary_table(
     total_offload_bytes: Dict[str, int],
     local_duplicate_summary: Optional[Dict[str, Tuple[int, int]]] = None,
@@ -980,6 +1005,20 @@ class ChunkOffloadHandler:
         """
         debug_rank("--------offload")
 
+        if _is_te_quantized_tensor(src_tensor):
+            # Copying the wrapper dequantizes it with a blocking D2H copy, which also breaks
+            # CUDA graph capture; offload its buffers so reload restores the quantized tensor.
+            data_tensors, tensor_obj = _te_quantized_buffers(src_tensor)
+            states = []
+            for data in data_tensors:
+                if data is None:
+                    states.append(None)
+                    continue
+                states.append(self.offload(data, pin_memory, use_cpu_pool, stream))
+                data.record_stream(stream if stream is not None else torch.cuda.current_stream())
+            quantized_state = _QuantizedOffloadState(tensor_obj, states)
+            return (src_tensor.device, quantized_state, use_cpu_pool, None)
+
         view_meta = self._get_offload_view_meta(src_tensor)
         if view_meta is not None:
             # Flat alias of the full storage; contiguous by construction.
@@ -1022,6 +1061,11 @@ class ChunkOffloadHandler:
     def _allocate_reload_buffer(state):
         """An empty GPU buffer for an offloaded ``state``, allocated on the current stream."""
         dev, cpu_backup, _, _ = state
+        if isinstance(cpu_backup, _QuantizedOffloadState):
+            return [
+                None if s is None else ChunkOffloadHandler._allocate_reload_buffer(s)
+                for s in cpu_backup.states
+            ]
         return torch.empty(
             cpu_backup.size(), dtype=cpu_backup.dtype, layout=cpu_backup.layout, device=dev
         )
@@ -1035,6 +1079,14 @@ class ChunkOffloadHandler:
         """
         debug_rank("------reload")
         dev, cpu_backup, use_cpu_pool, view_meta = state
+        if isinstance(cpu_backup, _QuantizedOffloadState):
+            destinations = destination or [None] * len(cpu_backup.states)
+            data_tensors = [
+                None if s is None else self.reload(s, non_blocking, stream, destination=d)
+                for s, d in zip(cpu_backup.states, destinations)
+            ]
+            cpu_backup.tensor_obj.restore_from_saved(data_tensors)
+            return cpu_backup.tensor_obj
         gpu_tensor = self._allocate_reload_buffer(state) if destination is None else destination
         if non_blocking is None:
             non_blocking = cpu_backup.is_pinned()
@@ -1207,7 +1259,9 @@ class ChunkOffloadHandler:
                     )
                     # record_stream on the view marks the shared storage
                     # allocation, so this also covers base-storage offloads.
-                    tensor_on_device.record_stream(self.d2h_stream)
+                    # offload() already marked a quantized tensor's buffers.
+                    if not _is_te_quantized_tensor(tensor_on_device):
+                        tensor_on_device.record_stream(self.d2h_stream)
                     group_to_offload.push_tensor(tensor_tag, state)
             group_to_offload.record_offload_event(self.d2h_stream)
         nvtx_range_pop(nvtx_msg)
@@ -1232,18 +1286,25 @@ class ChunkOffloadHandler:
                 "transferred_bytes": 0,
             }
         )
-        for tensor in group._tensors.values():
-            if not self.tensor_need_offloading_checker(tensor):
+        for group_tensor in group._tensors.values():
+            if not self.tensor_need_offloading_checker(group_tensor):
                 continue
-            storage = tensor.untyped_storage()
-            full_storage = self._get_offload_view_meta(tensor) is not None
-            num_bytes = storage.nbytes() if full_storage else tensor.numel() * tensor.element_size()
-            group.update_offload_info(num_bytes)
-            record = storage_records[(tensor.device, storage.data_ptr(), storage.nbytes())]
-            record["storage_bytes"] = storage.nbytes()
-            record["transfer_count"] += 1
-            record["full_storage_count"] += int(full_storage)
-            record["transferred_bytes"] += num_bytes
+            if _is_te_quantized_tensor(group_tensor):
+                tensors = [t for t in _te_quantized_buffers(group_tensor)[0] if t is not None]
+            else:
+                tensors = [group_tensor]
+            for tensor in tensors:
+                storage = tensor.untyped_storage()
+                full_storage = self._get_offload_view_meta(tensor) is not None
+                num_bytes = (
+                    storage.nbytes() if full_storage else tensor.numel() * tensor.element_size()
+                )
+                group.update_offload_info(num_bytes)
+                record = storage_records[(tensor.device, storage.data_ptr(), storage.nbytes())]
+                record["storage_bytes"] = storage.nbytes()
+                record["transfer_count"] += 1
+                record["full_storage_count"] += int(full_storage)
+                record["transferred_bytes"] += num_bytes
         self._set_duplicate_storage_info(group, storage_records)
         group._offload_info_collected = True
 
