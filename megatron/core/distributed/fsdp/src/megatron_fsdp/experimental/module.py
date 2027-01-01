@@ -676,22 +676,31 @@ def bind_static_weight_buffers(modules: Sequence[FsdpModule]) -> None:
         return
 
     uses = _weight_lifetimes(context.execution_order)
+    bindings: list[tuple[DBuffer, int]] = []
+    nbytes = 0
     with torch.cuda.stream(context.allgather_stream):
         for views in pending.values():
-            pools: list[tuple[set[int], list[DBuffer]]] = []
+            regions: list[tuple[set[int], list[DBuffer]]] = []
             for module, plane in views:
                 times = uses[module]
                 if not times:
                     raise ValueError("Static weight buffers require a recorded use of each module.")
-                for busy, buffers in pools:
+                for busy, buffers in regions:
                     if busy.isdisjoint(times):
                         busy.update(times)
                         buffers.append(plane)
                         break
                 else:
-                    pools.append((times.copy(), [plane]))
-            for _, buffers in pools:
-                DBuffer.share_storage(buffers)
+                    regions.append((times.copy(), [plane]))
+            for _, buffers in regions:
+                # Keep each region aligned like a separate CUDA allocation.
+                nbytes = (nbytes + 255) // 256 * 256
+                bindings.extend((buffer, nbytes) for buffer in buffers)
+                nbytes += max(buffer.local_buffer.nbytes for buffer in buffers)
+
+        storage = torch.empty(nbytes, dtype=torch.uint8, device=context.allgather_stream.device)
+        for buffer, byte_offset in bindings:
+            buffer.bind_static_storage(storage, byte_offset)
 
 
 def _weight_prefetch_phase(kind: ExecutionEvent.Kind) -> Phase | None:
