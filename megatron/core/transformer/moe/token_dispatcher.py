@@ -3,6 +3,7 @@
 import logging
 import warnings
 from abc import ABC, abstractmethod
+from functools import partial
 from typing import List, Optional, Tuple
 
 import torch
@@ -23,7 +24,10 @@ from megatron.core.tensor_parallel import (
 )
 from megatron.core.transformer.enums import CudaGraphModule
 from megatron.core.transformer.moe.fused_a2a import (
+    HAVE_EP1_QUANTIZED_DISPATCH,
     HAVE_HYBRIDEP_DENSE_ROUTING,
+    HAVE_TE_MOE_UNPERMUTE,
+    HAVE_TE_MOE_UNPERMUTE_RESIDUAL,
     HYBRIDEP_TOKEN_ALIGNMENT,
     alloc_ep_symm_buffer,
     deepepv2_combine,
@@ -34,7 +38,10 @@ from megatron.core.transformer.moe.fused_a2a import (
     get_elastic_buffer,
     hybrid_ep_combine,
     hybrid_ep_dispatch,
+    hybrid_ep_local_padded_dispatch,
+    hybrid_ep_local_quantized_dispatch,
     is_nccl_ep_bootstrapped,
+    mxfp8_autocast_active,
     nccl_ep_combine,
     nccl_ep_dispatch,
     nccl_ep_finalize,
@@ -46,6 +53,7 @@ from megatron.core.transformer.moe.moe_utils import (
     ProcessGroupCollection,
     get_align_size_for_quantization,
     get_capacity,
+    get_moe_expert_padded_width,
     maybe_move_tensor_to_cpu,
     pad_routing_map,
     permute,
@@ -1130,6 +1138,46 @@ class _HybridEPManager(_DispatchManager):
                 "https://github.com/deepseek-ai/DeepEP/tree/hybrid-ep."
             )
 
+        # A single-rank group's combine is a local reduction: run it with TE's unpermute instead
+        # of HybridEP's combine kernel (bitwise equal). row_id_map comes with each dispatch.
+        self.local_combine = self.config.moe_hybridep_ep1_local_combine and self.group.size() == 1
+        if self.local_combine and not HAVE_TE_MOE_UNPERMUTE:
+            raise ImportError(
+                "moe_hybridep_ep1_local_combine requires Transformer Engine's "
+                "mask-map moe_unpermute."
+            )
+        self.local_combine_row_id_map: Optional[torch.Tensor] = None
+        # moe_expert_width_pad_multiple: the experts are wider than the tokens. The EP=1 dispatch
+        # gathers the tokens into zero-padded expert rows and the local combine reads back the
+        # logical columns, so the padding needs the local combine (a single-rank group).
+        self.expert_row_width: Optional[int] = None
+        if self.config.moe_expert_width_pad_multiple is not None:
+            if not self.local_combine:
+                raise RuntimeError(
+                    "moe_expert_width_pad_multiple requires the EP=1 local combine "
+                    "(moe_hybridep_ep1_local_combine with a HybridEP group of one rank), got a "
+                    f"group of {self.group.size()} ranks."
+                )
+            self.expert_row_width = get_moe_expert_padded_width(self.config.hidden_size, config)
+        if (
+            self.local_combine
+            and self.config.moe_hybridep_ep1_fused_residual_add
+            and not HAVE_TE_MOE_UNPERMUTE_RESIDUAL
+        ):
+            raise ImportError(
+                "moe_hybridep_ep1_fused_residual_add requires Transformer Engine's "
+                "moe_unpermute with a residual argument."
+            )
+        if (
+            self.config.moe_hybridep_ep1_quantized_dispatch
+            and self.group.size() == 1
+            and not HAVE_EP1_QUANTIZED_DISPATCH
+        ):
+            raise ImportError(
+                "moe_hybridep_ep1_quantized_dispatch requires Transformer Engine's group_quantize "
+                "with a row_index gather and HybridEPBuffer's metadata-preprocessing methods."
+            )
+
         self.moe_expert_rank_capacity_factor = self.config.moe_expert_rank_capacity_factor
         self.over_budget = torch.zeros(1, dtype=torch.bool, device='cuda')
         # HybridEP dispatch expects equal per-rank input sizes. When requested,
@@ -1258,6 +1306,24 @@ class _HybridEPManager(_DispatchManager):
                 (self.num_local_experts,), self.capacity * self.group.size(), dtype=torch.long
             )
 
+    def _use_local_quantized_dispatch(self, hidden_states: torch.Tensor) -> bool:
+        """Whether this dispatch takes the EP=1 gather + MXFP8 quantize path
+        (moe_hybridep_ep1_quantized_dispatch): a single-rank group, a static dispatch budget and
+        an unfused bf16 dispatch whose rows the TE fused grouped MLP quantizes to MXFP8, i.e. a
+        layer that runs under an MXFP8 autocast (not one kept in bf16)."""
+        return (
+            self.config.moe_hybridep_ep1_quantized_dispatch
+            and self.group.size() == 1
+            and self.num_permuted_tokens is not None
+            and not self.drop_and_pad
+            and not self.config.moe_permute_fusion_into_hybridep
+            and self.pad_multiple is not None
+            and self.pad_multiple % 128 == 0
+            and hidden_states.dtype == torch.bfloat16
+            and hidden_states.shape[-1] % 32 == 0
+            and mxfp8_autocast_active()
+        )
+
     def dispatch(
         self,
         hidden_states: torch.Tensor,
@@ -1288,25 +1354,50 @@ class _HybridEPManager(_DispatchManager):
             hidden_states = torch.cat(
                 [hidden_states, hidden_states.new_zeros((pad_rows, hidden_states.shape[-1]))], dim=0
             )
-        dispatched_hidden, self.dispatched_probs, _, tokens_per_expert, self.handle = (
-            hybrid_ep_dispatch(
-                x=hidden_states,
-                routing_map=self.routing_map,
-                probs=self.token_probs,
-                group=self.group,
-                num_local_experts=self.num_local_experts,
-                num_sms_dispatch_api=self.config.moe_flex_dispatcher_num_sms,
-                num_sms_combine_api=self.config.moe_flex_dispatcher_num_sms,
-                num_blocks_permute=self.config.moe_hybridep_num_blocks_permute,
-                num_blocks_unpermute=self.config.moe_hybridep_num_blocks_unpermute,
-                num_permuted_tokens=self.num_permuted_tokens,
-                pad_multiple=self.pad_multiple,
-                fused=self.config.moe_permute_fusion_into_hybridep,
-                num_sms_preprocessing_api=self.config.moe_hybridep_num_sms_preprocessing,
-                topk_idx=self.topk_idx,
-                num_of_experts=self.num_experts,
+        dispatch_fn = hybrid_ep_dispatch
+        if self.expert_row_width is not None and self.expert_row_width != hidden_states.shape[-1]:
+            # EP=1: gather the routed rows straight into the zero-padded expert rows.
+            dispatch_fn = partial(hybrid_ep_local_padded_dispatch, out_width=self.expert_row_width)
+        elif self._use_local_quantized_dispatch(hidden_states):
+            # EP=1: gather the routed rows (and, in the combine backward, the gradient rows)
+            # straight into the MXFP8 expert-GEMM operands.
+            # The combine backward hands TE a pre-quantized E4M3 gradient: only without an fc2
+            # bias (its gradient needs the bf16 rows), with E4M3 gradients (fp8='hybrid'
+            # quantizes them to E5M2) and when FC2 consumes the combine gradient directly
+            # (deterministic_mode scales the probabilities after FC2, so an autograd op would
+            # receive the quantized gradient; see experts._fused_forward).
+            dispatch_fn = partial(
+                hybrid_ep_local_quantized_dispatch,
+                columnwise=torch.is_grad_enabled(),
+                quantize_combine_grad=(
+                    not self.config.add_bias_linear
+                    and self.config.fp8 == "e4m3"
+                    and not self.config.deterministic_mode
+                ),
             )
+        dispatch_outputs = dispatch_fn(
+            x=hidden_states,
+            routing_map=self.routing_map,
+            probs=self.token_probs,
+            group=self.group,
+            num_local_experts=self.num_local_experts,
+            num_sms_dispatch_api=self.config.moe_flex_dispatcher_num_sms,
+            num_sms_combine_api=self.config.moe_flex_dispatcher_num_sms,
+            num_blocks_permute=self.config.moe_hybridep_num_blocks_permute,
+            num_blocks_unpermute=self.config.moe_hybridep_num_blocks_unpermute,
+            num_permuted_tokens=self.num_permuted_tokens,
+            pad_multiple=self.pad_multiple,
+            fused=self.config.moe_permute_fusion_into_hybridep,
+            num_sms_preprocessing_api=self.config.moe_hybridep_num_sms_preprocessing,
+            topk_idx=self.topk_idx,
+            num_of_experts=self.num_experts,
+            **({"local_combine": True} if self.local_combine else {}),
         )
+        dispatched_hidden, self.dispatched_probs, _, tokens_per_expert, self.handle = (
+            dispatch_outputs[:5]
+        )
+        if self.local_combine:
+            self.local_combine_row_id_map = dispatch_outputs[5]
         if has_rank_capacity:
             # Static-budget path only: handle[-1] is HybridEP overflow_flag when tokens were
             # dropped because the receive count exceeded num_permuted_tokens.
@@ -1322,18 +1413,44 @@ class _HybridEPManager(_DispatchManager):
             self.tokens_per_expert = tokens_per_expert.to(torch.int64)
         return dispatched_hidden
 
+    def supports_fused_residual_add(self) -> bool:
+        """Whether ``combine(..., residual=)`` adds the residual in the local combine kernel
+        (moe_hybridep_ep1_fused_residual_add with a single-rank group, without token padding)."""
+        return (
+            self.config.moe_hybridep_ep1_fused_residual_add
+            and self.local_combine
+            and not self.config.moe_hybridep_pad_uneven_dispatch_inputs
+        )
+
     def combine(
         self,
         hidden_states: torch.Tensor,
         async_finish: bool = True,
         allocate_on_comm_stream: bool = True,
+        residual: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
+        residual_kwargs = {}
+        if residual is not None:
+            # The combine kernel returns residual + combined tokens (bitwise equal to the add).
+            padded = (
+                self._padded_num_tokens is not None
+                and self._original_num_tokens is not None
+                and self._padded_num_tokens > self._original_num_tokens
+            )
+            if not self.supports_fused_residual_add() or padded:
+                raise RuntimeError(
+                    "This HybridEP combine cannot add a residual: it needs "
+                    "moe_hybridep_ep1_fused_residual_add, a single-rank group and no padding."
+                )
+            residual_kwargs["residual"] = residual
         hidden_states = hybrid_ep_combine(
             x=hidden_states,
             handle=self.handle,
             num_permuted_tokens=self.num_permuted_tokens,
             pad_multiple=self.pad_multiple,
             fused=self.config.moe_permute_fusion_into_hybridep,
+            **({"row_id_map": self.local_combine_row_id_map} if self.local_combine else {}),
+            **residual_kwargs,
         )
         if (
             self._padded_num_tokens is not None
@@ -1349,6 +1466,7 @@ class _HybridEPManager(_DispatchManager):
         self.topk_idx = None
         self.token_probs = None
         self.dispatched_probs = None
+        self.local_combine_row_id_map = None
         if not self.drop_and_pad:
             self.num_permuted_tokens = None
         self._original_num_tokens = None
@@ -1437,6 +1555,10 @@ class _VirtualExpertHybridEPManager(VirtualExpertLoadBalancer, _HybridEPManager)
             # Capacity includes each logical expert's final partial alignment block.
             rank_capacity=self.rank_capacity,
         )
+
+    def supports_fused_residual_add(self) -> bool:
+        """The virtual-expert combine post-processes the combined tokens: no fused residual."""
+        return False
 
     def combine(
         self,
@@ -2517,11 +2639,21 @@ class MoEFlexTokenDispatcher(MoETokenDispatcher):
         hidden_states = self._comm_manager.get_restored_hidden_states_by_experts(hidden_states)
         return hidden_states
 
+    def supports_fused_residual_add(self) -> bool:
+        """Whether ``token_combine(..., residual=)`` adds the residual inside the combine kernel
+        (moe_hybridep_ep1_fused_residual_add: HybridEP's EP=1 local combine)."""
+        return (
+            self.shared_experts is None
+            and isinstance(self._comm_manager, _HybridEPManager)
+            and self._comm_manager.supports_fused_residual_add()
+        )
+
     def token_combine(
         self,
         hidden_states: torch.Tensor,
         async_finish: bool = True,
         allocate_on_comm_stream: bool = True,
+        residual: Optional[torch.Tensor] = None,
     ):
         """Executes fused un-permutation and communication using DeepEP kernels.
 
@@ -2531,6 +2663,10 @@ class MoEFlexTokenDispatcher(MoETokenDispatcher):
             hidden_states (torch.Tensor): Expert outputs ready for combination
             async_finish (bool): Whether to use asynchronous communication completion
             allocate_on_comm_stream (bool): Whether to allocate buffers on communication stream
+            residual (torch.Tensor, optional): Tensor with the shape of the layer input to add to
+                the combined tokens inside the combine kernel (see
+                ``supports_fused_residual_add``). The result is bitwise equal to adding it to the
+                combined tokens afterwards.
 
         Returns:
             Combined tokens after fused un-permutation and communication.
@@ -2539,6 +2675,18 @@ class MoEFlexTokenDispatcher(MoETokenDispatcher):
         # when CUDA_DEVICE_MAX_CONNECTIONS>1.
         if self.shared_experts is not None:
             self.shared_experts.wait_current_stream()
+        if residual is not None:
+            if residual.shape != self.hidden_shape:
+                raise ValueError(
+                    f"residual has shape {tuple(residual.shape)}, expected the layer input's "
+                    f"{tuple(self.hidden_shape)}"
+                )
+            return self._comm_manager.combine(
+                hidden_states,
+                async_finish,
+                allocate_on_comm_stream,
+                residual=residual.reshape(-1, self.hidden_shape[-1]),
+            )
         return self._comm_manager.combine(hidden_states, async_finish, allocate_on_comm_stream)
 
     def combine_postprocess(self, hidden_states: torch.Tensor):

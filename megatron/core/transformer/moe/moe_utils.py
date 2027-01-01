@@ -1853,6 +1853,15 @@ def router_gating_linear(
     return RouterGatingLinearFunction.apply(inp, weight, bias, router_dtype)
 
 
+def get_moe_expert_padded_width(width: int, config: TransformerConfig) -> int:
+    """The physical width of an expert dimension (hidden or FFN width): ``width`` rounded up to
+    a multiple of ``config.moe_expert_width_pad_multiple``, or ``width`` without padding."""
+    multiple = getattr(config, "moe_expert_width_pad_multiple", None)
+    if not multiple:
+        return width
+    return -(-width // multiple) * multiple
+
+
 def get_align_size_for_quantization(config: TransformerConfig) -> int:
     """Get the alignment size for quantization.
 

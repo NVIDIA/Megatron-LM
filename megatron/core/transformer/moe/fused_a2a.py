@@ -6,6 +6,14 @@
 import inspect
 from typing import Callable, Optional
 
+from megatron.core.fusions.fused_hybridep_local_combine import (
+    fused_hybridep_local_combine_probs,
+    fused_hybridep_local_row_id_map,
+)
+from megatron.core.fusions.fused_hybridep_row_to_token import (
+    hybridep_local_gather_rows,
+    hybridep_local_row_to_token,
+)
 from megatron.core.parallel_state import TeardownStage, register_model_parallel_teardown
 from megatron.core.utils import internal_api
 
@@ -530,6 +538,142 @@ _hybrid_ep_buffer = None
 # HybridEP dispatch/combine kernels use 64-token chunks for their public APIs.
 HYBRIDEP_TOKEN_ALIGNMENT = 64
 
+try:
+    # The local (single-rank) HybridEP combine sums the expert rows with TE's mask-map unpermute.
+    from transformer_engine.pytorch.permutation import moe_unpermute as te_moe_unpermute
+
+    HAVE_TE_MOE_UNPERMUTE = True
+except ImportError:
+    te_moe_unpermute = None
+    HAVE_TE_MOE_UNPERMUTE = False
+
+# TE's unpermute that also adds a residual (moe_hybridep_ep1_fused_residual_add).
+HAVE_TE_MOE_UNPERMUTE_RESIDUAL = HAVE_TE_MOE_UNPERMUTE and _has_parameter(
+    te_moe_unpermute, "residual"
+)
+
+
+def _have_ep1_quantized_dispatch() -> bool:
+    """Whether moe_hybridep_ep1_quantized_dispatch can run: TE's group_quantize with a row_index
+    gather (and splits_to_offsets), and the HybridEPBuffer metadata-preprocessing methods that
+    HybridEPLocalQuantizedDispatch calls instead of dispatch_with_permute."""
+    if not HAVE_HYBRIDEP:
+        return False
+    try:
+        import transformer_engine_torch as tex
+    except ImportError:
+        return False
+    group_quantize = getattr(tex, "group_quantize", None)
+    if group_quantize is None or "row_index" not in (group_quantize.__doc__ or ""):
+        return False
+    return hasattr(tex, "splits_to_offsets") and all(
+        hasattr(HybridEPBuffer, name)
+        for name in (
+            "_prepare_routing_data",
+            "_resolve_token_slots",
+            "_pad_routing_rows",
+            "update_template_config",
+        )
+    )
+
+
+# moe_hybridep_ep1_quantized_dispatch: TE row-gather group_quantize and HybridEP's metadata APIs.
+HAVE_EP1_QUANTIZED_DISPATCH = _have_ep1_quantized_dispatch()
+
+
+def hybrid_ep_local_row_id_map(handle) -> torch.Tensor:
+    """Build TE's mask-map ``row_id_map`` from the handle of a single-rank HybridEP dispatch.
+
+    In a HybridEP group of one rank, ``combine_with_unpermute`` is a local reduction. For dense
+    token ``d``, HybridEP's unpermute kernel sums the permuted rows ``dense_to_expert_map[d, e]``
+    (``-1`` = not routed) in fp32, in ascending local expert order, starting from +0, and rounds
+    once to bf16. Its combine kernel then adds that row to a +0 fp32 accumulator for every token
+    ``t`` with ``rdma_to_attn_map[t]`` set, reading dense row ``sparse_to_dense_map[t, 0]``, and
+    writes zeros for the other tokens.
+
+    The returned map has TE's layout ``[num_token_slots, 2 * E + 1]``: per token, the first
+    ``n`` entries are its source rows, entries ``[E, E + n)`` their local expert ids and the last
+    entry is ``n``. The sources are listed in ascending expert order, so TE's unpermute, which
+    accumulates in fp32 in map order from +0, reproduces HybridEP's sum bit for bit.
+
+    Args:
+        handle (tuple): The 12-entry handle returned by ``HybridEPBuffer.dispatch_with_permute``.
+
+    Returns:
+        torch.Tensor: int32 ``row_id_map`` of shape ``[num_token_slots, 2 * E + 1]``.
+    """
+    return fused_hybridep_local_row_id_map(
+        sparse_to_dense_map=handle[0],
+        rdma_to_attn_map=handle[1],
+        dense_to_expert_map=handle[6],
+        num_tokens=handle[8],
+    )
+
+
+def hybrid_ep_local_combine(hidden, probs, handle, row_id_map, residual=None):
+    """``HybridEPBuffer.combine_with_unpermute`` of a single-rank group, computed locally.
+
+    Bitwise equal to HybridEP's result: the rows are summed by TE's unpermute in HybridEP's
+    order (see ``hybrid_ep_local_row_id_map``), and the probabilities are gathered back to
+    ``[tokens, E]`` with the +0 that HybridEP's combine kernel adds (it turns a -0 into +0).
+
+    With ``residual``, the combined rows come back as ``residual + combined`` from the same TE
+    kernel, bitwise equal to adding the residual afterwards: each combined row is rounded to bf16
+    first, as HybridEP's combine output is, then added to the residual in fp32 and rounded again.
+
+    Args:
+        hidden (torch.Tensor): Permuted rows ``[num_permuted_tokens, H]`` (bf16). After a padded
+            dispatch (``_LocalPaddedHandle``) the rows may be wider; only their first
+            ``handle.hidden_size`` columns are combined.
+        probs (torch.Tensor, optional): Permuted probabilities ``[num_permuted_tokens]`` (fp32).
+        handle (tuple): The handle of the matching dispatch.
+        row_id_map (torch.Tensor): ``hybrid_ep_local_row_id_map(handle)``.
+        residual (torch.Tensor, optional): ``[num_valid_tokens, H]`` tensor with the dtype of
+            ``hidden``, added to the combined rows (only without ``probs``: the MoE combine).
+
+    Returns:
+        Tuple of the combined rows ``[num_valid_tokens, H]`` (plus ``residual`` if given) and the
+        combined probabilities ``[num_valid_tokens, E]`` (None without ``probs``).
+    """
+    num_token_slots, num_valid_tokens = handle[8], handle[10]
+    hidden_size = getattr(handle, "hidden_size", None)
+    if hidden_size is not None and hidden.size(1) != hidden_size:
+        # moe_expert_width_pad_multiple: the expert rows are wider than the tokens. Only their
+        # logical columns are combined: TE's unpermute reads the rows of the strided view.
+        hidden = hidden.narrow(1, 0, hidden_size)
+    if residual is not None:
+        assert probs is None, "the residual is only added in the MoE combine (no probs)"
+        if residual.shape != (num_valid_tokens, hidden.size(1)):
+            raise ValueError(
+                f"residual has shape {tuple(residual.shape)}, expected the combine output's "
+                f"{(num_valid_tokens, hidden.size(1))}"
+            )
+        if hidden.size(0) == 0:
+            # Nothing was dispatched: the combined rows are +0.
+            return residual + torch.zeros_like(residual), None
+        # The first num_valid_tokens rows of the map: the narrowed combine output.
+        combined_hidden = te_moe_unpermute(
+            hidden, row_id_map, restore_shape=tuple(residual.shape), residual=residual
+        )
+        return combined_hidden, None
+    if hidden.size(0) == 0:
+        # Nothing was dispatched: every token row is +0 (TE's unpermute returns its empty input).
+        combined_hidden = hidden.new_zeros((num_token_slots, hidden.size(1)))
+    else:
+        combined_hidden = te_moe_unpermute(
+            hidden, row_id_map, restore_shape=(num_token_slots, hidden.size(1))
+        )
+    combined_probs = None
+    if probs is not None:
+        combined_probs = fused_hybridep_local_combine_probs(
+            probs, handle[0], handle[1], handle[6], num_token_slots
+        )
+    if num_valid_tokens != num_token_slots:
+        combined_hidden = combined_hidden.narrow(0, 0, num_valid_tokens)
+        if combined_probs is not None:
+            combined_probs = combined_probs.narrow(0, 0, num_valid_tokens)
+    return combined_hidden, combined_probs
+
 
 def init_hybrid_ep_buffer(
     group: torch.distributed.ProcessGroup,
@@ -644,6 +788,7 @@ class HybridEPDispatch(torch.autograd.Function):
         num_sms_preprocessing_api=108,
         topk_idx=None,
         num_of_experts=None,
+        local_combine=False,
     ):
         '''
         Forward pass of fused dispatch of the HybridEP backend
@@ -712,31 +857,54 @@ class HybridEPDispatch(torch.autograd.Function):
         ctx.handle = handle
         ctx.pad_multiple = pad_multiple
         ctx.fused = fused
-        return (
+        ctx.row_id_map = None
+        outputs = (
             dispatched_hidden,
             dispatched_probs,
             dispatched_scaling_factor,
             tokens_per_expert,
             handle,
         )
+        if not local_combine:
+            return outputs
+        # Single-rank group: the combines of this dispatch (the backward below and the forward
+        # combine, which gets the map as a sixth output) run locally with TE.
+        row_id_map = hybrid_ep_local_row_id_map(handle)
+        ctx.row_id_map = row_id_map
+        ctx.mark_non_differentiable(row_id_map)
+        return outputs + (row_id_map,)
 
     @staticmethod
-    def backward(ctx, grad_x, grad_probs, grad_scaling_factor, grad_tokens_per_expert, grad_handle):
+    def backward(
+        ctx,
+        grad_x,
+        grad_probs,
+        grad_scaling_factor,
+        grad_tokens_per_expert,
+        grad_handle,
+        grad_row_id_map=None,
+    ):
         '''
         Backward pass of fused dispatch of the HybridEP backend
         '''
         handle = ctx.handle
-        combined_hidden, combined_probs = _hybrid_ep_buffer.combine_with_unpermute(
-            hidden=grad_x,
-            probs=grad_probs,
-            handle=handle,
-            pad_multiple=ctx.pad_multiple,
-            **({"fuse_unpermute_combine": ctx.fused} if ctx.fused else {}),
-        )
+        if ctx.row_id_map is not None:
+            combined_hidden, combined_probs = hybrid_ep_local_combine(
+                grad_x, grad_probs, handle, ctx.row_id_map
+            )
+        else:
+            combined_hidden, combined_probs = _hybrid_ep_buffer.combine_with_unpermute(
+                hidden=grad_x,
+                probs=grad_probs,
+                handle=handle,
+                pad_multiple=ctx.pad_multiple,
+                **({"fuse_unpermute_combine": ctx.fused} if ctx.fused else {}),
+            )
         return (
             combined_hidden,
             None,
             combined_probs,
+            None,
             None,
             None,
             None,
@@ -759,16 +927,35 @@ class HybridEPCombine(torch.autograd.Function):
     '''
 
     @staticmethod
-    def forward(ctx, x, handle, num_permuted_tokens=None, pad_multiple=None, fused=False):
+    def forward(
+        ctx,
+        x,
+        handle,
+        num_permuted_tokens=None,
+        pad_multiple=None,
+        fused=False,
+        row_id_map=None,
+        residual=None,
+    ):
         '''
-        Forward pass of fused combine of the HybridEP backend
+        Forward pass of fused combine of the HybridEP backend. With ``residual`` (local combine
+        only) it returns ``residual + combine(x)``, bitwise equal to a separate add.
         '''
-        combined_hidden, _ = _hybrid_ep_buffer.combine_with_unpermute(
-            hidden=x,
-            handle=handle,
-            pad_multiple=pad_multiple,
-            **({"fuse_unpermute_combine": fused} if fused else {}),
-        )
+        ctx.with_residual = residual is not None
+        if residual is not None:
+            assert row_id_map is not None, "the residual add needs the EP=1 local combine"
+            combined_hidden, _ = hybrid_ep_local_combine(
+                x, None, handle, row_id_map, residual=residual
+            )
+        elif row_id_map is not None:
+            combined_hidden, _ = hybrid_ep_local_combine(x, None, handle, row_id_map)
+        else:
+            combined_hidden, _ = _hybrid_ep_buffer.combine_with_unpermute(
+                hidden=x,
+                handle=handle,
+                pad_multiple=pad_multiple,
+                **({"fuse_unpermute_combine": fused} if fused else {}),
+            )
         ctx.handle = handle
         ctx.pad_multiple = pad_multiple
         ctx.num_permuted_tokens = num_permuted_tokens
@@ -778,9 +965,24 @@ class HybridEPCombine(torch.autograd.Function):
     @staticmethod
     def backward(ctx, grad_x):
         '''
-        Backward pass of fused combine of the HybridEP backend
+        Backward pass of fused combine of the HybridEP backend. The residual's gradient is
+        ``grad_x`` itself, as the backward of a separate add passes it on.
         '''
         handle = ctx.handle
+        # getattr: callers that run this backward with their own ctx (no residual) keep working.
+        grad_residual = grad_x if getattr(ctx, "with_residual", False) else None
+        if isinstance(handle, _LocalPaddedHandle):
+            # EP=1 padded dispatch: gather the gradient rows into the zero-padded expert rows,
+            # as the dispatch did for the forward.
+            dispatched_hidden = _gather_rows_padded(grad_x, handle)
+            return dispatched_hidden, None, None, None, None, None, grad_residual
+        if isinstance(handle, _LocalQuantizedHandle) and handle.quantize_combine_grad:
+            # EP=1 quantized dispatch: gather the gradient rows straight into the MXFP8 operand
+            # of the expert GEMM backward, as the dispatch did for the forward.
+            dispatched_hidden = _group_quantize_rows(
+                grad_x, handle.row_to_token, handle.tokens_per_expert, columnwise=True
+            )
+            return dispatched_hidden, None, None, None, None, None, grad_residual
         dispatched_hidden, _, _, _, _ = _hybrid_ep_buffer.dispatch_with_permute(
             hidden=grad_x,
             scaling_factor=None,
@@ -789,7 +991,359 @@ class HybridEPCombine(torch.autograd.Function):
             num_permuted_tokens=ctx.num_permuted_tokens,
             **({"fuse_permute_dispatch": ctx.fused} if ctx.fused else {}),
         )
-        return dispatched_hidden, None, None, None, None
+        return dispatched_hidden, None, None, None, None, None, grad_residual
+
+
+class _LocalQuantizedHandle(tuple):
+    '''
+    HybridEP handle of an EP=1 quantized dispatch (HybridEPLocalQuantizedDispatch). It is the
+    usual 12-entry handle, so HybridEP's combine accepts it, and it also carries the row_to_token
+    map and the padded tokens per expert. With quantize_combine_grad, the combine backward uses them
+    to gather the expert-output gradient rows straight into an MXFP8 GroupedTensor.
+    '''
+
+    row_to_token: torch.Tensor
+    tokens_per_expert: torch.Tensor
+    quantize_combine_grad: bool
+
+
+def _group_quantize_rows(x, row_to_token, tokens_per_expert, columnwise):
+    '''
+    Gather rows of x through row_to_token (-1: zero row) and quantize them to the MXFP8 operand of
+    the TE fused grouped MLP: E4M3, rowwise (+ columnwise), GEMM-swizzled scales, one group per
+    local expert. Bitwise equal to tex.group_quantize of the gathered bf16 rows.
+    '''
+    import transformer_engine_torch as tex
+    from transformer_engine.pytorch import DType
+    from transformer_engine.pytorch.tensor.mxfp8_tensor import MXFP8Quantizer
+
+    quantizer = MXFP8Quantizer(DType.kFloat8E4M3, rowwise=True, columnwise=columnwise)
+    quantizer.optimize_for_gemm = True
+    quantizer.internal = False  # a GroupedTensor (a torch.Tensor), so it can flow through autograd
+    return tex.group_quantize(
+        x.contiguous(),
+        quantizer,
+        tokens_per_expert.numel(),
+        tokens_per_expert,
+        tensor_offsets=tex.splits_to_offsets(tokens_per_expert, x.shape[-1]),
+        row_index=row_to_token,
+    )
+
+
+def mxfp8_autocast_active() -> bool:
+    '''
+    Whether Transformer Engine's quantized autocast is active with an MXFP8 recipe, i.e. whether
+    the TE expert GEMMs of the running layer consume MXFP8 operands. False for a layer kept in
+    bf16 (first_last_layers_bf16) and for a forward outside the FP8 context: their experts expect
+    bf16 rows and would otherwise silently dequantize the MXFP8 operand of the quantized dispatch.
+    '''
+    try:
+        from transformer_engine.pytorch.fp8 import FP8GlobalStateManager
+    except ImportError:
+        return False
+    if not FP8GlobalStateManager.is_fp8_enabled():
+        return False
+    recipe = FP8GlobalStateManager.get_fp8_recipe()
+    return recipe is not None and recipe.mxfp8()
+
+
+def _hybridep_local_metadata(
+    x,
+    routing_map,
+    probs,
+    group,
+    num_local_experts,
+    num_sms_dispatch_api,
+    num_sms_combine_api,
+    num_blocks_permute,
+    num_blocks_unpermute,
+    num_permuted_tokens,
+    pad_multiple,
+    num_sms_preprocessing_api,
+    topk_idx,
+    num_of_experts,
+):
+    '''
+    The routing metadata of a single-rank (EP=1) HybridEP dispatch without its data movement:
+    the same routing-data preparation and metadata preprocessing as
+    HybridEPBuffer.dispatch_with_permute(non_blocking=True).
+
+    Returns:
+        The 12-entry HybridEP handle, the padded tokens per local expert, the token of every
+        permuted row (``row_to_token``, -1 on padding rows) and the permuted probabilities.
+    '''
+    num_tokens, hidden_dim = x.shape
+    if _hybrid_ep_buffer is None or _hybrid_ep_buffer.group != group:
+        init_hybrid_ep_buffer(
+            group,
+            hidden_dim,
+            num_tokens,
+            num_local_experts,
+            num_sms_dispatch_api,
+            num_sms_combine_api,
+            num_blocks_permute,
+            num_blocks_unpermute,
+            False,
+            num_sms_preprocessing_api,
+        )
+    buffer = _hybrid_ep_buffer
+    use_dense = topk_idx is not None and HAVE_HYBRIDEP_DENSE_ROUTING
+    topk, routing_data, probs, _ = buffer._prepare_routing_data(
+        topk_idx=topk_idx if use_dense else None,
+        topk_weights=None,
+        num_of_tokens=num_tokens,
+        num_of_experts=num_of_experts if use_dense else None,
+        probs=probs,
+        routing_map=None if use_dense else routing_map,
+        num_of_experts_per_rank=num_local_experts,
+    )
+    num_of_token_slots = buffer._resolve_token_slots(None, num_tokens)
+    routing_data = buffer._pad_routing_rows(routing_data, topk, num_of_token_slots)
+    config = buffer.update_template_config(
+        hidden_dim=hidden_dim,
+        num_of_tokens_per_rank=num_of_token_slots,
+        num_local_experts=num_local_experts,
+        pad_multiple=pad_multiple,
+        fuse_permute_dispatch=False,
+        topk=topk,
+    )
+    handle_impl = buffer.runtime.metadata_preprocessing(
+        config=config,
+        routing_map=routing_data,
+        num_of_tokens_per_rank=num_of_token_slots,
+        num_of_valid_tokens=num_tokens,
+        num_permuted_tokens=num_permuted_tokens,
+        pad_multiple=pad_multiple,
+        enable_permute=True,
+        fuse_permute_dispatch=False,
+        non_blocking=True,
+    )
+    handle = (
+        handle_impl.sparse_to_dense_map,
+        handle_impl.rdma_to_attn_map,
+        handle_impl.attn_to_rdma_map,
+        handle_impl.num_dispatched_tokens_tensor,
+        handle_impl.local_expert_routing_map,
+        handle_impl.dense_chunk_layout,
+        handle_impl.dense_to_expert_map,
+        handle_impl.tokens_per_expert,
+        handle_impl.num_of_tokens_per_rank,
+        handle_impl.config,
+        handle_impl.num_of_valid_tokens,
+        handle_impl.overflow_flag,
+    )
+    # Token of every permuted row (-1 on padding), from the handle's maps.
+    row_to_token, permuted_probs = hybridep_local_row_to_token(
+        handle_impl.sparse_to_dense_map,
+        handle_impl.dense_to_expert_map,
+        probs.float(),
+        num_tokens,
+        num_permuted_tokens,
+    )
+    return handle, handle_impl.padded_tokens_per_expert, row_to_token, permuted_probs
+
+
+class _LocalPaddedHandle(tuple):
+    '''
+    HybridEP handle of an EP=1 padded dispatch (HybridEPLocalPaddedDispatch,
+    moe_expert_width_pad_multiple): the usual 12-entry handle plus the row_to_token map, the
+    logical token width (hidden_size) and the padded width of the expert rows (out_width). The
+    local combine reads only the logical columns of the expert rows; its backward gathers the
+    gradient rows into zero-padded rows of out_width.
+    '''
+
+    row_to_token: torch.Tensor
+    hidden_size: int
+    out_width: int
+
+
+def _gather_rows_padded(x, handle):
+    '''Gather the token rows of x into the zero-padded permuted rows of a padded handle.'''
+    if x.stride(-1) != 1:
+        x = x.contiguous()
+    return hybridep_local_gather_rows(x, handle.row_to_token, handle.out_width)
+
+
+@internal_api
+class HybridEPLocalPaddedDispatch(torch.autograd.Function):
+    '''
+    EP=1 HybridEP dispatch into zero-padded expert rows (moe_expert_width_pad_multiple).
+
+    HybridEP's routing metadata as in HybridEPLocalQuantizedDispatch; the routed token rows
+    [num_tokens, H] are gathered in one kernel into the permuted expert input
+    [num_permuted_tokens, out_width] with zero columns H..out_width and zero padding rows. The
+    rows are bitwise HybridEP's permuted rows (zero-padded). The combines of this dispatch run
+    locally with TE (moe_hybridep_ep1_local_combine) and read only the logical columns; the
+    row_id_map for hybrid_ep_combine is returned as a sixth output.
+    '''
+
+    @staticmethod
+    def forward(
+        ctx,
+        x,
+        routing_map,
+        probs,
+        group,
+        num_local_experts,
+        num_sms_dispatch_api,
+        num_sms_combine_api,
+        num_blocks_permute,
+        num_blocks_unpermute,
+        num_permuted_tokens,
+        pad_multiple,
+        num_sms_preprocessing_api,
+        topk_idx,
+        num_of_experts,
+        out_width,
+    ):
+        '''
+        Forward pass of the EP=1 padded dispatch of the HybridEP backend
+        '''
+        handle, tokens_per_expert, row_to_token, permuted_probs = _hybridep_local_metadata(
+            x,
+            routing_map,
+            probs,
+            group,
+            num_local_experts,
+            num_sms_dispatch_api,
+            num_sms_combine_api,
+            num_blocks_permute,
+            num_blocks_unpermute,
+            num_permuted_tokens,
+            pad_multiple,
+            num_sms_preprocessing_api,
+            topk_idx,
+            num_of_experts,
+        )
+        handle = _LocalPaddedHandle(handle)
+        handle.row_to_token = row_to_token
+        handle.hidden_size = x.shape[-1]
+        handle.out_width = out_width
+        dispatched_hidden = _gather_rows_padded(x, handle)
+        row_id_map = hybrid_ep_local_row_id_map(handle)
+        ctx.handle = handle
+        ctx.row_id_map = row_id_map
+        ctx.mark_non_differentiable(row_id_map)
+        return dispatched_hidden, permuted_probs, None, tokens_per_expert, handle, row_id_map
+
+    @staticmethod
+    def backward(
+        ctx,
+        grad_x,
+        grad_probs,
+        grad_scaling_factor,
+        grad_tokens_per_expert,
+        grad_handle,
+        grad_row_id_map=None,
+    ):
+        '''
+        Backward pass of the EP=1 padded dispatch: the local combine of the logical columns
+        '''
+        combined_hidden, combined_probs = hybrid_ep_local_combine(
+            grad_x, grad_probs, ctx.handle, ctx.row_id_map
+        )
+        # One gradient per forward input (15).
+        return (combined_hidden, None, combined_probs) + (None,) * 12
+
+
+@internal_api
+class HybridEPLocalQuantizedDispatch(torch.autograd.Function):
+    '''
+    Single-rank (EP=1) HybridEP dispatch that quantizes while it permutes.
+
+    HybridEP's metadata preprocessing builds the usual handle, so tokens_per_expert, the overflow
+    flag, the combine and this function's backward are unchanged. The token rows are not copied
+    and permuted in bf16: Transformer Engine's group_quantize gathers them through row_to_token
+    and writes the MXFP8 operand of the grouped expert GEMMs (rowwise and, for training,
+    columnwise data with GEMM-swizzled scales) in one kernel. The result is bitwise equal to
+    quantizing HybridEP's permuted rows, and it is returned as a TE GroupedTensor that the TE
+    fused grouped MLP consumes without requantizing. The returned handle (_LocalQuantizedHandle)
+    lets the backward of hybrid_ep_combine do the same for the expert-output gradient.
+    '''
+
+    @staticmethod
+    def forward(
+        ctx,
+        x,
+        routing_map,
+        probs,
+        group,
+        num_local_experts,
+        num_sms_dispatch_api,
+        num_sms_combine_api,
+        num_blocks_permute,
+        num_blocks_unpermute,
+        num_permuted_tokens,
+        pad_multiple,
+        num_sms_preprocessing_api,
+        topk_idx,
+        num_of_experts,
+        columnwise,
+        quantize_combine_grad,
+        local_combine=False,
+    ):
+        '''
+        Forward pass of the EP=1 quantized dispatch of the HybridEP backend
+        '''
+        handle, tokens_per_expert, row_to_token, permuted_probs = _hybridep_local_metadata(
+            x,
+            routing_map,
+            probs,
+            group,
+            num_local_experts,
+            num_sms_dispatch_api,
+            num_sms_combine_api,
+            num_blocks_permute,
+            num_blocks_unpermute,
+            num_permuted_tokens,
+            pad_multiple,
+            num_sms_preprocessing_api,
+            topk_idx,
+            num_of_experts,
+        )
+        dispatched_hidden = _group_quantize_rows(x, row_to_token, tokens_per_expert, columnwise)
+        handle = _LocalQuantizedHandle(handle)
+        handle.row_to_token = row_to_token
+        handle.tokens_per_expert = tokens_per_expert
+        handle.quantize_combine_grad = quantize_combine_grad
+
+        ctx.handle = handle
+        ctx.pad_multiple = pad_multiple
+        ctx.row_id_map = None
+        outputs = (dispatched_hidden, permuted_probs, None, tokens_per_expert, handle)
+        if not local_combine:
+            return outputs
+        # moe_hybridep_ep1_local_combine: as in HybridEPDispatch, the combines of this dispatch
+        # (the backward below and the forward combine, which gets the map as a sixth output) run
+        # locally with TE. The map is built from the same 12-entry HybridEP handle.
+        row_id_map = hybrid_ep_local_row_id_map(handle)
+        ctx.row_id_map = row_id_map
+        ctx.mark_non_differentiable(row_id_map)
+        return outputs + (row_id_map,)
+
+    @staticmethod
+    def backward(
+        ctx,
+        grad_x,
+        grad_probs,
+        grad_scaling_factor,
+        grad_tokens_per_expert,
+        grad_handle,
+        grad_row_id_map=None,
+    ):
+        '''
+        Backward pass of the EP=1 quantized dispatch: the same combine as HybridEPDispatch
+        '''
+        if ctx.row_id_map is not None:
+            combined_hidden, combined_probs = hybrid_ep_local_combine(
+                grad_x, grad_probs, ctx.handle, ctx.row_id_map
+            )
+        else:
+            combined_hidden, combined_probs = _hybrid_ep_buffer.combine_with_unpermute(
+                hidden=grad_x, probs=grad_probs, handle=ctx.handle, pad_multiple=ctx.pad_multiple
+            )
+        # One gradient per forward input (17 with local_combine).
+        return (combined_hidden, None, combined_probs) + (None,) * 14
 
 
 if HAVE_HYBRIDEP:
@@ -811,6 +1365,7 @@ if HAVE_HYBRIDEP:
         num_sms_preprocessing_api=108,
         topk_idx=None,
         num_of_experts=None,
+        local_combine=False,
     ):
         '''
         Perform fused dispatch for "permute + dispatch a2a + permute" using the
@@ -848,6 +1403,10 @@ if HAVE_HYBRIDEP:
                 Dense top-k expert indices with shape [num_tokens, topk].
             num_of_experts (int, optional):
                 Total number of experts. Required when topk_idx is provided.
+            local_combine (bool):
+                The group has a single rank: compute the combine in this dispatch's backward
+                locally with TE (bitwise equal to HybridEP's combine) and also return the
+                ``row_id_map`` for ``hybrid_ep_combine`` as a sixth output.
         '''
         return HybridEPDispatch.apply(
             x,
@@ -865,10 +1424,13 @@ if HAVE_HYBRIDEP:
             num_sms_preprocessing_api,
             topk_idx,
             num_of_experts,
+            local_combine,
         )
 
     @internal_api
-    def hybrid_ep_combine(x, handle, num_permuted_tokens, pad_multiple, fused=False):
+    def hybrid_ep_combine(
+        x, handle, num_permuted_tokens, pad_multiple, fused=False, row_id_map=None, residual=None
+    ):
         '''
         Perform fused combine operation for unpermute + combine a2a + unpermute
         using the HybridEP backend
@@ -884,12 +1446,157 @@ if HAVE_HYBRIDEP:
             pad_multiple (int):
                 The alignment multiple required for FP8 GEMM. If not provided, no padding
                 is performed.
+            row_id_map (torch.Tensor, optional):
+                The ``row_id_map`` returned by ``hybrid_ep_dispatch(..., local_combine=True)``
+                of a single-rank group. If given, the combine runs locally with TE (bitwise equal
+                to HybridEP's combine); its backward is HybridEP's dispatch either way.
+            residual (torch.Tensor, optional):
+                ``[num_tokens, H]`` tensor (the dtype of ``x``) to add to the combined tokens in
+                the local combine kernel (requires ``row_id_map``): the result is bitwise equal to
+                ``residual + hybrid_ep_combine(...)``, and the residual's gradient is the
+                incoming gradient.
         '''
-        return HybridEPCombine.apply(x, handle, num_permuted_tokens, pad_multiple, fused)
+        if residual is None:
+            return HybridEPCombine.apply(
+                x, handle, num_permuted_tokens, pad_multiple, fused, row_id_map
+            )
+        if row_id_map is None:
+            raise ValueError("hybrid_ep_combine adds a residual only in the EP=1 local combine")
+        return HybridEPCombine.apply(
+            x, handle, num_permuted_tokens, pad_multiple, fused, row_id_map, residual
+        )
+
+    @internal_api
+    def hybrid_ep_local_quantized_dispatch(
+        x,
+        routing_map,
+        probs,
+        group,
+        num_local_experts,
+        num_sms_dispatch_api=None,
+        num_sms_combine_api=None,
+        num_blocks_permute=None,
+        num_blocks_unpermute=None,
+        fused=False,
+        num_permuted_tokens=None,
+        pad_multiple=None,
+        num_sms_preprocessing_api=108,
+        topk_idx=None,
+        num_of_experts=None,
+        columnwise=True,
+        quantize_combine_grad=False,
+        local_combine=False,
+    ):
+        '''
+        Single-rank (EP=1) counterpart of hybrid_ep_dispatch that fuses the permutation into the
+        MXFP8 quantization of the expert GEMM input (see HybridEPLocalQuantizedDispatch).
+
+        Takes the arguments of hybrid_ep_dispatch (num_blocks_permute and num_blocks_unpermute only
+        configure the HybridEP buffer if this call creates it; fused must be False).
+        num_permuted_tokens (the static dispatch budget) is required, and pad_multiple must be a
+        multiple of 128.
+
+        Args:
+            columnwise (bool): Also produce the columnwise MXFP8 copy for the wgrad GEMM.
+            quantize_combine_grad (bool): The backward of hybrid_ep_combine with the returned
+                handle gathers the gradient rows straight into an MXFP8 GroupedTensor as well
+                (requires an expert MLP without fc2 bias, which needs the bf16 gradient).
+            local_combine (bool): As in hybrid_ep_dispatch (moe_hybridep_ep1_local_combine): the
+                combine in this dispatch's backward runs locally with TE, and the ``row_id_map``
+                for ``hybrid_ep_combine`` is returned as a sixth output.
+
+        Returns:
+            The tuple of hybrid_ep_dispatch, with the dispatched hidden states as an MXFP8
+            Transformer Engine GroupedTensor of shape [num_permuted_tokens, hidden].
+        '''
+        assert not fused, "The EP=1 quantized dispatch does not fuse the permute into HybridEP"
+        assert num_permuted_tokens is not None, "The EP=1 quantized dispatch needs a static budget"
+        assert (
+            pad_multiple is not None and pad_multiple % 128 == 0
+        ), f"The EP=1 quantized dispatch needs 128-row aligned experts, got {pad_multiple}"
+        return HybridEPLocalQuantizedDispatch.apply(
+            x,
+            routing_map,
+            probs,
+            group,
+            num_local_experts,
+            num_sms_dispatch_api,
+            num_sms_combine_api,
+            num_blocks_permute,
+            num_blocks_unpermute,
+            num_permuted_tokens,
+            pad_multiple,
+            num_sms_preprocessing_api,
+            topk_idx,
+            num_of_experts,
+            columnwise,
+            quantize_combine_grad,
+            local_combine,
+        )
+
+    @internal_api
+    def hybrid_ep_local_padded_dispatch(
+        x,
+        routing_map,
+        probs,
+        group,
+        num_local_experts,
+        num_sms_dispatch_api=None,
+        num_sms_combine_api=None,
+        num_blocks_permute=None,
+        num_blocks_unpermute=None,
+        fused=False,
+        num_permuted_tokens=None,
+        pad_multiple=None,
+        num_sms_preprocessing_api=108,
+        topk_idx=None,
+        num_of_experts=None,
+        local_combine=True,
+        out_width=None,
+    ):
+        '''
+        Single-rank (EP=1) counterpart of hybrid_ep_dispatch whose permuted rows are
+        ``out_width`` wide (moe_expert_width_pad_multiple): the routed token rows are gathered
+        straight into zero-padded expert rows (see HybridEPLocalPaddedDispatch).
+
+        Takes the arguments of hybrid_ep_dispatch (fused must be False, local_combine True:
+        the combines of a padded dispatch run locally and read the logical columns only).
+        num_permuted_tokens (the static dispatch budget) is required.
+
+        Args:
+            out_width (int): Width of the permuted rows (>= the token width).
+
+        Returns:
+            The six outputs of hybrid_ep_dispatch(..., local_combine=True), the dispatched hidden
+            states being ``[num_permuted_tokens, out_width]``.
+        '''
+        assert not fused, "The EP=1 padded dispatch does not fuse the permute into HybridEP"
+        assert local_combine, "The EP=1 padded dispatch requires the local combine"
+        assert num_permuted_tokens is not None, "The EP=1 padded dispatch needs a static budget"
+        assert out_width is not None and out_width >= x.shape[-1], (x.shape, out_width)
+        return HybridEPLocalPaddedDispatch.apply(
+            x,
+            routing_map,
+            probs,
+            group,
+            num_local_experts,
+            num_sms_dispatch_api,
+            num_sms_combine_api,
+            num_blocks_permute,
+            num_blocks_unpermute,
+            num_permuted_tokens,
+            pad_multiple,
+            num_sms_preprocessing_api,
+            topk_idx,
+            num_of_experts,
+            out_width,
+        )
 
 else:
     hybrid_ep_dispatch = None
     hybrid_ep_combine = None
+    hybrid_ep_local_quantized_dispatch = None
+    hybrid_ep_local_padded_dispatch = None
 
 
 try:

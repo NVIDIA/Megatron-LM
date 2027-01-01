@@ -1739,3 +1739,172 @@ class TestMHCWithOffloading:
             f"Gradients differ: max diff = "
             f"{(grad_no_offload - grad_offload).abs().max().item()}"
         )
+
+
+def _hybridep_fused_residual_add_available():
+    try:
+        from megatron.core.transformer.moe import fused_a2a
+    except ImportError:
+        return False
+    return (
+        torch.cuda.is_available()
+        and fused_a2a.HAVE_HYBRIDEP
+        and fused_a2a.HAVE_TE_MOE_UNPERMUTE_RESIDUAL
+    )
+
+
+@pytest.mark.skipif(
+    not _hybridep_fused_residual_add_available(),
+    reason="requires CUDA, HybridEP and TE's moe_unpermute with a residual",
+)
+class TestMoEFusedResidualAdd:
+    """moe_hybridep_ep1_fused_residual_add: the MoE layer of a TransformerLayer adds the MLP
+    residual in its EP=1 local combine kernel and the layer skips its bias-dropout-add. The layer
+    output, the input gradient and every parameter gradient must be bitwise equal to the flag-off
+    layer (combine, then bias-dropout-add)."""
+
+    def setup_method(self, method):
+        Utils.initialize_model_parallel(1, 1)
+        model_parallel_cuda_manual_seed(123)
+
+    def teardown_method(self, method):
+        from megatron.core.transformer.moe.fused_a2a import reset_hybrid_ep_buffer
+
+        reset_hybrid_ep_buffer()
+        Utils.destroy_model_parallel()
+
+    @staticmethod
+    def _layer(fused, **extra):
+        config = TransformerConfig(
+            num_layers=1,
+            hidden_size=512,
+            num_attention_heads=8,
+            ffn_hidden_size=1024,
+            moe_ffn_hidden_size=1024,
+            num_moe_experts=8,
+            moe_router_topk=2,
+            moe_router_load_balancing_type="aux_loss",
+            moe_aux_loss_coeff=0.01,
+            moe_router_dtype="fp32",
+            moe_token_dispatcher_type="flex",
+            moe_flex_dispatcher_backend="hybridep",
+            moe_grouped_gemm=True,
+            moe_hybridep_ep1_local_combine=True,
+            moe_hybridep_ep1_fused_residual_add=fused,
+            add_bias_linear=False,
+            hidden_dropout=0.0,
+            bias_dropout_fusion=False,
+            bf16=True,
+            params_dtype=torch.bfloat16,
+            use_cpu_initialization=True,
+            **extra,
+        )
+        spec = get_gpt_layer_with_transformer_engine_submodules(
+            num_experts=8, moe_grouped_gemm=True
+        )
+        # An MLP-only layer (as in hybrid models): no attention, so the backward is deterministic.
+        submodules = TransformerLayerSubmodules(
+            pre_mlp_layernorm=spec.pre_mlp_layernorm, mlp=spec.mlp, mlp_bda=spec.mlp_bda
+        )
+        assert submodules.mlp_bda is get_bias_dropout_add
+        return TransformerLayer(config, submodules).cuda()
+
+    @staticmethod
+    def _run(layer, x, out_grad):
+        layer.train()
+        inp = x.clone().requires_grad_(True)
+        out, _ = layer(inp, attention_mask=None)
+        out.backward(out_grad)
+        grads = {name: param.grad.clone() for name, param in layer.named_parameters()}
+        return out.detach(), inp.grad, grads
+
+    @staticmethod
+    def _assert_bitwise(actual, expected, what):
+        assert actual.dtype == expected.dtype and actual.shape == expected.shape, what
+        int_dtype = {torch.bfloat16: torch.int16, torch.float32: torch.int32}[actual.dtype]
+        diff = int((actual.view(int_dtype) != expected.view(int_dtype)).sum())
+        assert diff == 0, f"{what}: {diff} of {actual.numel()} elements differ"
+
+    def _compare(self, layer_ref, layer_var, x, out_grad):
+        ref, var = self._run(layer_ref, x, out_grad), self._run(layer_var, x, out_grad)
+        self._assert_bitwise(var[0], ref[0], "output")
+        self._assert_bitwise(var[1], ref[1], "input grad")
+        assert var[2].keys() == ref[2].keys()
+        for name, grad in ref[2].items():
+            self._assert_bitwise(var[2][name], grad, name)
+
+    def _inputs(self):
+        gen = torch.Generator(device="cuda").manual_seed(5)
+        shape = (64, 4, 512)
+        x = torch.randn(shape, device="cuda", generator=gen)
+        x = (x * torch.exp2(torch.randint(-12, 13, shape, device="cuda", generator=gen))).to(
+            torch.bfloat16
+        )
+        x[::7] = -0.0
+        out_grad = torch.randn(shape, device="cuda", generator=gen).to(torch.bfloat16)
+        return x, out_grad
+
+    def test_fused_residual_add_bitwise(self, monkeypatch):
+        from megatron.core.fusions import fused_bias_dropout
+        from megatron.core.transformer.moe import fused_a2a
+
+        layer_ref = self._layer(fused=False)
+        layer_var = self._layer(fused=True)
+        layer_var.load_state_dict(layer_ref.state_dict())
+        assert layer_var._mlp_residual_add_fused_into_moe((), None, None)
+        assert not layer_ref._mlp_residual_add_fused_into_moe((), None, None)
+
+        calls = {"bda": 0, "residual_unpermute": 0}
+        bda_func = fused_bias_dropout._bias_dropout_add_func
+        te_unpermute = fused_a2a.te_moe_unpermute
+
+        def counting_bda(*args, **kwargs):
+            calls["bda"] += 1
+            return bda_func(*args, **kwargs)
+
+        def counting_unpermute(*args, **kwargs):
+            if kwargs.get("residual") is not None:
+                calls["residual_unpermute"] += 1
+            return te_unpermute(*args, **kwargs)
+
+        monkeypatch.setattr(fused_bias_dropout, "_bias_dropout_add_func", counting_bda)
+        monkeypatch.setattr(fused_a2a, "te_moe_unpermute", counting_unpermute)
+        x, out_grad = self._inputs()
+        ref = self._run(layer_ref, x, out_grad)
+        assert calls == {"bda": 1, "residual_unpermute": 0}
+        var = self._run(layer_var, x, out_grad)
+        assert calls == {"bda": 1, "residual_unpermute": 1}, "the MLP bda must be fused"
+        self._assert_bitwise(var[0], ref[0], "output")
+        self._assert_bitwise(var[1], ref[1], "input grad")
+        assert var[2].keys() == ref[2].keys()
+        for name, grad in ref[2].items():
+            self._assert_bitwise(var[2][name], grad, name)
+
+        # Inference-style forward (eval, no grad): also fused, also bitwise.
+        layer_ref.eval()
+        layer_var.eval()
+        with torch.no_grad():
+            out_ref, _ = layer_ref(x, attention_mask=None)
+            out_var, _ = layer_var(x, attention_mask=None)
+        assert calls == {"bda": 2, "residual_unpermute": 2}
+        self._assert_bitwise(out_var, out_ref, "eval output")
+
+    def test_fused_residual_add_falls_back_with_moe_recompute(self, monkeypatch):
+        """A MoE layer that cannot fuse (here: MoE recompute) keeps the separate bda."""
+        from megatron.core.fusions import fused_bias_dropout
+
+        recompute = dict(recompute_granularity="selective", recompute_modules=["moe"])
+        layer_ref = self._layer(fused=False, **recompute)
+        layer_var = self._layer(fused=True, **recompute)
+        layer_var.load_state_dict(layer_ref.state_dict())
+        assert not layer_var._mlp_residual_add_fused_into_moe((), None, None)
+        calls = []
+        bda_func = fused_bias_dropout._bias_dropout_add_func
+        monkeypatch.setattr(
+            fused_bias_dropout,
+            "_bias_dropout_add_func",
+            lambda *a, **k: calls.append(1) or bda_func(*a, **k),
+        )
+        x, out_grad = self._inputs()
+        self._compare(layer_ref, layer_var, x, out_grad)
+        assert len(calls) == 2

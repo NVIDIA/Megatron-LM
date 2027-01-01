@@ -366,6 +366,24 @@ KERNELS: Tuple[KernelEntry, ...] = (
         notes="Copy with unique stores; bit-identical to Tensor.contiguous.",
     ),
     KernelEntry(
+        name="fused_hybridep_local_combine",
+        sources=("megatron/core/fusions/fused_hybridep_local_combine.py",),
+        tests=(K + "test_moe_kernels.py",),
+        kind="triton",
+        notes="EP=1 HybridEP handle to TE row_id_map and the combine probability gather: one "
+        "program per token block, unique stores, no accumulation; replayed under contention and "
+        "matched against a torch reference.",
+    ),
+    KernelEntry(
+        name="fused_hybridep_row_to_token",
+        sources=("megatron/core/fusions/fused_hybridep_row_to_token.py",),
+        tests=(K + "test_moe_kernels.py",),
+        kind="triton",
+        notes="EP=1 HybridEP handle inverted to the token and weight of every permuted row, and the "
+        "padded row gather of moe_expert_width_pad_multiple: scattered stores to distinct rows, no "
+        "accumulation; bit-identical to their torch references.",
+    ),
+    KernelEntry(
         name="fused_float_upcast",
         sources=("megatron/core/fusions/fused_float_upcast.py",),
         tests=(K + "test_fused_triton_kernels.py",),
@@ -704,8 +722,11 @@ KERNELS: Tuple[KernelEntry, ...] = (
         sources=("megatron/core/transformer/moe/fused_a2a.py",),
         tests=(K + "test_moe_kernels.py",),
         kind="external-lib",
-        notes="DeepEP flex dispatcher cell (skipped without deep_ep / >=2 GPUs). HybridEP and NCCL-EP backends are not yet "
-        "replayed bit-exactly here.",
+        notes="DeepEP flex dispatcher cell (skipped without deep_ep / >=2 GPUs). The EP=1 HybridEP local combine (TE "
+        "mask-map unpermute, with and without the fused residual) and the MXFP8 row-gather quantize of the quantized "
+        "dispatch replay bit-exactly on synthetic handles, and a MoELayer with padded expert widths "
+        "(moe_expert_width_pad_multiple) replays bit-exactly end to end; HybridEP's own kernels and NCCL-EP are not yet "
+        "replayed here.",
     ),
     KernelEntry(
         name="moe_shared_experts",

@@ -57,6 +57,7 @@ from megatron.core.transformer.moe.ep_invariant_combine import (
 from megatron.core.transformer.moe.moe_utils import (
     ProcessGroupCollection,
     get_align_size_for_quantization,
+    get_moe_expert_padded_width,
     skip_routed_expert_padding,
 )
 from megatron.core.transformer.moe.paged_stash import (
@@ -266,6 +267,74 @@ def _te_grouped_tensor_supports_sharded_weights() -> bool:
     return "is_dist_weight" in signature.parameters
 
 
+@dataclass(frozen=True)
+class _ExpertWidthPadding:
+    """Where the logical [rows, cols] weight of an expert linear sits in its padded weight
+    (moe_expert_width_pad_multiple): ``segments`` lists (padded row, logical row, row count)
+    blocks of logical rows; every other row, and every column from ``cols`` on, is padding."""
+
+    logical_shape: Tuple[int, int]
+    segments: Tuple[Tuple[int, int, int], ...]
+
+    @property
+    def cols(self) -> int:
+        """Number of logical input columns (the first columns of the padded weight)."""
+        return self.logical_shape[1]
+
+    def padding_row_ranges(self, num_rows: int):
+        """[start, end) ranges of the padded weight's padding rows."""
+        start = 0
+        for dst, _, count in sorted(self.segments):
+            if dst > start:
+                yield start, dst
+            start = dst + count
+        if num_rows > start:
+            yield start, num_rows
+
+    def init_method(self, init_method: Callable) -> Callable:
+        """Initialize a padded weight like the unpadded one: ``init_method`` draws the logical
+        weight (the same random numbers as without the padding), which is copied to the logical
+        rows and columns; the padding is zero."""
+
+        def init(weight: torch.Tensor) -> None:
+            if weight.device.type == "meta":
+                return
+            logical = torch.empty(self.logical_shape, dtype=weight.dtype, device=weight.device)
+            init_method(logical)
+            with torch.no_grad():
+                weight.zero_()
+                for dst, src, count in self.segments:
+                    weight[dst : dst + count, : self.cols].copy_(logical[src : src + count])
+
+        return init
+
+    @torch.no_grad()
+    def zero_padding(self, weight: torch.Tensor, bias: Optional[torch.Tensor] = None) -> None:
+        """Zero the padding rows and columns of a padded expert weight (and its bias rows)."""
+        weight[:, self.cols :].zero_()
+        for start, end in self.padding_row_ranges(weight.shape[0]):
+            weight[start:end].zero_()
+            if bias is not None:
+                bias[start:end].zero_()
+
+
+def _expert_tensors(linear: torch.nn.Module, name: str) -> list:
+    """The per-expert ``weight`` / ``bias`` tensors of a TE GroupedLinear (views into a single
+    grouped parameter when it has one)."""
+    if getattr(linear, f"{name}0", None) is not None:
+        return [getattr(linear, f"{name}{idx}") for idx in range(linear.num_gemms)]
+    grouped = getattr(linear, name, None)
+    if grouped is None:
+        return []
+    tensors = grouped.split_into_quantized_tensors()
+    if any(type(t) is not torch.Tensor and not isinstance(t, torch.nn.Parameter) for t in tensors):
+        raise RuntimeError(
+            "moe_expert_width_pad_multiple requires high-precision expert weights, found "
+            f"{type(tensors[0]).__name__}."
+        )
+    return tensors
+
+
 class _VirtualExpertFC2WgradStore:
     """Start the FC2 virtual-expert gradient reduction when TE enqueues FC2's wgrad GEMM.
 
@@ -322,8 +391,12 @@ class TEGroupedMLP(MegatronModule):
         self.ep_group = pg_collection.ep
         self.tp_group = pg_collection.expt_tp
 
+        # moe_expert_width_pad_multiple: the experts are built with padded hidden and FFN widths
+        # whose padding rows and columns are zero (see _init_expert_width_padding).
+        self._init_expert_width_padding()
+
         # Double the output width with gated linear unit, see https://arxiv.org/pdf/2002.05202.pdf
-        ffn_hidden_size = not_none(self.config.moe_ffn_hidden_size)
+        ffn_hidden_size = self.expert_ffn_hidden_size
         if self.config.gated_linear_unit:
             ffn_hidden_size *= 2
 
@@ -332,11 +405,15 @@ class TEGroupedMLP(MegatronModule):
         )
         self.linear_fc1 = submodules.linear_fc1(
             self.num_local_experts,
-            self.input_size if self.config.moe_latent_size is None else self.config.moe_latent_size,
+            (
+                self.expert_hidden_size
+                if self.config.moe_latent_size is None
+                else self.config.moe_latent_size
+            ),
             ffn_hidden_size,
             num_virtual_experts=num_virtual_experts,
             config=self.config,
-            init_method=not_none(self.config.init_method),
+            init_method=self._padded_init_method(0, not_none(self.config.init_method)),
             bias=self.config.add_bias_linear,
             skip_bias_add=False,
             is_expert=True,
@@ -352,15 +429,15 @@ class TEGroupedMLP(MegatronModule):
 
         self.linear_fc2 = submodules.linear_fc2(
             self.num_local_experts,
-            not_none(self.config.moe_ffn_hidden_size),
+            self.expert_ffn_hidden_size,
             (
-                self.config.hidden_size
+                self.expert_hidden_size
                 if self.config.moe_latent_size is None
                 else self.config.moe_latent_size
             ),
             num_virtual_experts=num_virtual_experts,
             config=self.config,
-            init_method=not_none(self.config.output_layer_init_method),
+            init_method=self._padded_init_method(1, not_none(self.config.output_layer_init_method)),
             bias=self.config.add_bias_linear,
             skip_bias_add=True,
             is_expert=True,
@@ -368,6 +445,7 @@ class TEGroupedMLP(MegatronModule):
             pg_collection=pg_collection,
             name=(name + ".linear_fc2") if name is not None else None,
         )
+        self._zero_expert_width_padding()
 
         # Keep BF16 overrides on the TE ops path. _fused_forward applies the resolved
         # precision context, and TE selects either a joint fusion or its basic operations.
@@ -491,6 +569,71 @@ class TEGroupedMLP(MegatronModule):
             self.quantization_unpadding = Fp8Unpadding(
                 self.num_local_experts, align_size=align_size
             )
+
+    def _init_expert_width_padding(self) -> None:
+        """Set the physical expert widths and, with moe_expert_width_pad_multiple, where the
+        logical weights sit in the padded fc1 / fc2 weights.
+
+        fc1 [(2 x) F', H'] holds the logical [(2 x) F, H] weight in its first H columns: the gate
+        rows first, then, for a gated linear unit, the linear rows at F' (with GLU interleaving the
+        logical rows are a prefix of the padded ones, as F and F' are multiples of the interleave
+        size). fc2 [H', F'] holds [H, F] in its top-left corner. Every other row and column is
+        zero, and stays zero: the padded input columns are zero, so the padded FFN channels'
+        pre-activations are zero and the activation (f(0) = 0 for the supported SiLU, GELU, quick
+        GELU and squared-ReLU families, gated or not) outputs zero there; the padded output
+        columns are cropped by the combine, whose backward passes zero gradients for them. All
+        gradients of padding entries are therefore exactly zero, and Adam with decoupled weight
+        decay keeps zero weights at zero.
+        """
+        hidden = self.config.hidden_size
+        ffn = not_none(self.config.moe_ffn_hidden_size)
+        self.expert_hidden_size = get_moe_expert_padded_width(hidden, self.config)
+        self.expert_ffn_hidden_size = get_moe_expert_padded_width(ffn, self.config)
+        self._expert_width_padding: Optional[Tuple[_ExpertWidthPadding, _ExpertWidthPadding]] = None
+        if (self.expert_hidden_size, self.expert_ffn_hidden_size) == (hidden, ffn):
+            return
+        if self.config.moe_latent_size is not None:
+            raise ValueError("moe_expert_width_pad_multiple does not support moe_latent_size.")
+        padded_ffn = self.expert_ffn_hidden_size
+        if self.config.gated_linear_unit:
+            interleave = self.config.moe_mlp_glu_interleave_size
+            if interleave:
+                if ffn % interleave or padded_ffn % interleave:
+                    raise ValueError(
+                        "moe_expert_width_pad_multiple with moe_mlp_glu_interleave_size="
+                        f"{interleave} needs FFN widths that are multiples of it ({ffn}, "
+                        f"{padded_ffn})."
+                    )
+                fc1_segments = ((0, 0, 2 * ffn),)
+            else:
+                fc1_segments = ((0, 0, ffn), (padded_ffn, ffn, ffn))
+            fc1_rows = 2 * ffn
+        else:
+            fc1_segments = ((0, 0, ffn),)
+            fc1_rows = ffn
+        self._expert_width_padding = (
+            _ExpertWidthPadding((fc1_rows, hidden), fc1_segments),
+            _ExpertWidthPadding((hidden, ffn), ((0, 0, hidden),)),
+        )
+
+    def _padded_init_method(self, fc: int, init_method: Callable) -> Callable:
+        """The init method of fc1 (fc=0) / fc2 (fc=1) weights: init_method, or, with padded
+        expert widths, init_method applied to the logical weight inside the zero padding."""
+        if self._expert_width_padding is None:
+            return init_method
+        return self._expert_width_padding[fc].init_method(init_method)
+
+    def _zero_expert_width_padding(self) -> None:
+        """Zero the padding of the expert weights and biases (also when they were not
+        initialized, e.g. config.perform_initialization=False)."""
+        if self._expert_width_padding is None:
+            return
+        for linear, padding in zip((self.linear_fc1, self.linear_fc2), self._expert_width_padding):
+            weights = _expert_tensors(linear, "weight")
+            biases = _expert_tensors(linear, "bias") if linear.use_bias else [None] * len(weights)
+            for weight, bias in zip(weights, biases):
+                if weight.device.type != "meta":
+                    padding.zero_padding(weight, bias)
 
     def bind_virtual_experts(self, load_balancer) -> None:
         """Bind native and virtual runtime weights after main gradients are initialized."""

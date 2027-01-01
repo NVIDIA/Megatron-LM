@@ -247,6 +247,7 @@ GOLDEN_CONFIG: Dict[str, Any] = {
     "moe_combine_bwd_dtype": "bf16",
     "moe_dispatch_fwd_dtype": "bf16",
     "moe_expert_rank_capacity_factor": None,
+    "moe_expert_width_pad_multiple": None,
     "moe_ffn_hidden_size": 1856,
     "moe_flex_dispatcher_backend": None,
     "moe_flex_dispatcher_num_sms": None,
@@ -457,6 +458,9 @@ GOLDEN_CONFIG: Dict[str, Any] = {
     "moe_hybridep_pad_uneven_dispatch_inputs": False,
     "sequence_packing_scheduler": None,
     "moe_hybridep_routing_map_mode": "indices",
+    "moe_hybridep_ep1_quantized_dispatch": False,
+    "moe_hybridep_ep1_local_combine": False,
+    "moe_hybridep_ep1_fused_residual_add": False,
 }
 # Fields to ignore entirely (ephemeral, environment-specific, very large).
 SKIP_FIELDS = set()
