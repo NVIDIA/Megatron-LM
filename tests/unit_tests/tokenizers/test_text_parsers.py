@@ -220,6 +220,17 @@ def test_qwen3_coder_coercion_matches_vllm(param, value, expected):
     assert coerce(param, value) == expected
 
 
+@pytest.mark.parametrize("value", [2**53 + 1, -(2**53 + 1), 2**63 - 1])
+def test_qwen3_coder_number_keeps_large_integers_exact(value):
+    """A `number` argument keeps every digit of an integer, as vLLM's does.
+
+    vLLM 0.35.0's coerce_to_schema_type tries int() before float() for
+    `number`. Going through float() alone rounds above 2**53, so a 64-bit ID
+    of 9007199254740993 would reach the tool as 9007199254740992.
+    """
+    assert coerce("n", str(value)) == value
+
+
 def test_qwen3_coder_arguments_are_always_valid_json():
     """inf/nan cannot be serialized as JSON, so such values stay strings.
 
