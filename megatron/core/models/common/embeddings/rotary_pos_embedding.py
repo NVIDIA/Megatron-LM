@@ -295,6 +295,16 @@ class RotaryEmbedding(nn.Module):
         self.register_buffer("cos_cached", emb.cos().to(dtype).contiguous(), persistent=False)
         self.register_buffer("sin_cached", emb.sin().to(dtype).contiguous(), persistent=False)
 
+    def _cached_cos_sin_views(self, seq_len):
+        """Return the read-only rotation tables that this embedding already retains."""
+        cos = self.cos_cached[:seq_len, ...]
+        sin = self.sin_cached[:seq_len, ...]
+        # The packed rotary operation saves these exact views in its backward.
+        # A host backup would duplicate buffers already held by the embedding.
+        cos._do_not_offload = True
+        sin._do_not_offload = True
+        return cos, sin
+
     def get_cached_cos_sin(
         self,
         seq_len,
@@ -323,7 +333,7 @@ class RotaryEmbedding(nn.Module):
             or packed_seq != self.packed_seq_cached
         ):
             self._set_cos_sin_cache(seq_len, offset, dtype, packed_seq, cp_group)
-        return (self.cos_cached[:seq_len, ...], self.sin_cached[:seq_len, ...])
+        return self._cached_cos_sin_views(seq_len)
 
     def _load_from_state_dict(self, state_dict, prefix, *args, **kwargs):
         state_dict.pop(f'{prefix}inv_freq', None)
