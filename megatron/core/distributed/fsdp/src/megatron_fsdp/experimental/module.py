@@ -33,6 +33,7 @@ from torch.distributed.tensor.placement_types import Placement
 from ..mixed_precision import MixedPrecisionPolicy
 from .context import FsdpContext, GradientFinalizationMode
 from .countdown import Countdown
+from .dbuffer import DBuffer
 from .execution_order import ExecutionEvent, ExecutionOrder
 from .module_utils import get_parameter_owner, is_in_backward
 from .parameter_group import (
@@ -625,7 +626,12 @@ class FsdpModule:
 
 def bind_static_weight_buffers(modules: Sequence[FsdpModule]) -> None:
     """Give sequential, resharded units fixed gather addresses before their first capture."""
-    if not modules or all(g.static_peers is not None for m in modules for g in m.parameter_groups):
+    if all(
+        plane.is_static
+        for module in modules
+        for group in module.parameter_groups
+        for plane in group.gathered_weight_planes()
+    ):
         return
 
     # The scheduler gathers whole successors until it reaches the element budget.
@@ -658,17 +664,18 @@ def bind_static_weight_buffers(modules: Sequence[FsdpModule]) -> None:
                 remaining -= other.num_parameter_elements
 
     slots: dict[FsdpModule, int] = {}
-    pools: dict[tuple[int, torch.dtype, bool], list[FsdpParameterGroup]] = defaultdict(list)
+    pools: dict[tuple[int, torch.dtype, bool, int], list[DBuffer]] = defaultdict(list)
     for module in modules:
         busy = {slots[m] for m in conflicts[module] if m in slots}
         slot = next(i for i in range(len(busy) + 1) if i not in busy)
         slots[module] = slot
         for group in module.parameter_groups:
-            pools[slot, group.dtype, group.requires_grad].append(group)
+            for index, plane in enumerate(group.gathered_weight_planes()):
+                pools[slot, group.dtype, group.requires_grad, index].append(plane)
 
     with torch.cuda.stream(modules[0].context.allgather_stream):
-        for groups in pools.values():
-            FsdpParameterGroup.bind_static_storage(groups)
+        for planes in pools.values():
+            DBuffer.share_storage(planes)
 
 
 def _weight_prefetch_phase(kind: ExecutionEvent.Kind) -> Phase | None:
