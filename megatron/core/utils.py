@@ -1,4 +1,4 @@
-# Copyright (c) 2023, NVIDIA CORPORATION. All rights reserved.
+# Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 
 """Utility functions used throughout Megatron core"""
 
@@ -1336,8 +1336,7 @@ def make_tp_sharded_tensor_for_checkpoint(
         # Marker used downstream for FSDP2-related logic, such as TP-DP
         # sharding / loading for non-trivial parameters like SwiGLU.
         sharded_tensor.is_torch_fsdp2_param = is_torch_fsdp2_param
-    # Plain attribute (not a ShardedTensor field, so DCP never serializes it): global_shape minus
-    # this gives the true unpadded dim0. Read later by grant_shape_mismatch_for_gtp_padding.
+    # Subtract this padding from global_shape[0] to recover the logical row count.
     sharded_tensor.gtp_pad_length = gtp_pad_length
     return sharded_tensor
 

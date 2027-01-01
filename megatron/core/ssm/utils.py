@@ -1,4 +1,4 @@
-# Copyright (c) 2026, NVIDIA CORPORATION. All rights reserved.
+# Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 
 from dataclasses import replace
 from typing import Optional
@@ -8,13 +8,20 @@ import torch
 from megatron.core.context_parallel.groups import get_valid_dynamic_context_parallel_group_sizes
 from megatron.core.dist_checkpointing import ShardedTensor
 from megatron.core.dist_checkpointing.mapping import ReplicaId, ShardedTensorFactory
+from megatron.core.dist_checkpointing.optimizer import attach_optimizer_factory
 from megatron.core.model_parallel_config import ModelParallelConfig
 from megatron.core.process_groups_config import ProcessGroupCollection
 from megatron.core.transformer.utils import cat_with_oom_fallback
 
 
 def _split_tensor_factory(
-    orig_sh_ten: ShardedTensor, split_sections: list[int], split_names: list[str], split_dim: int
+    orig_sh_ten: ShardedTensor,
+    split_sections: list[int],
+    split_names: list[str],
+    split_dim: int,
+    *,
+    optimizer_source: Optional[ShardedTensor] = None,
+    shard_offset: int = 0,
 ) -> ShardedTensorFactory:
     """Builds a factory that splits a given ShardedTensor into several independent chunks."""
     assert isinstance(orig_sh_ten, ShardedTensor), type(orig_sh_ten)
@@ -64,12 +71,20 @@ def _split_tensor_factory(
         )
         return chunk_sh_tens
 
-    return ShardedTensorFactory(
+    factory = ShardedTensorFactory(
         orig_sh_ten.key,
         orig_sh_ten.data,
         sh_ten_build_fn,
         cat_with_oom_fallback,
         orig_sh_ten.replica_id,
+    )
+    if split_dim != 0:
+        return factory
+    # Gathered model weights still use their original physical shard for Adam.
+    return attach_optimizer_factory(
+        factory,
+        orig_sh_ten if optimizer_source is None else optimizer_source,
+        shard_offset=shard_offset,
     )
 
 

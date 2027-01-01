@@ -1554,3 +1554,48 @@ def test_conv_decode_bias_matches_training():
     actual = forward(x)
     assert torch.equal(actual.view(torch.int16), expected.contiguous().view(torch.int16))
     assert_replays_bit_exact(forward, (x,), contention=True, what="shared conv bias order")
+
+
+@pytest.mark.single_rank
+def test_gdn_projection_replays_after_gtp_checkpoint_merge():
+    """A section boundary inside a shard must preserve all live projection rows."""
+    from tests.unit_tests.ssm.test_gdn_gtp_checkpoint import _in_proj_factory
+
+    seeded()
+    inputs = torch.randn(8, 32, device="cuda")
+    weight = torch.randn(16, 32, device="cuda")
+    weight[12:].zero_()
+    # The second shard covers rows 16..27 of a 28-row projection and four pad rows.
+    factory = _in_proj_factory([10, 10, 8], ["q", "k", "v"], weight, 0, 1, 1, 2)
+    expected = torch.nn.functional.linear(inputs, weight)
+
+    def replay(x):
+        restored = factory.merge_fn([part.data.clone() for part in factory.build()])
+        return torch.nn.functional.linear(x, restored)
+
+    outputs, _ = assert_replays_bit_exact(
+        replay, (inputs,), replays=3, backward=False, what="GDN checkpoint projection"
+    )
+    assert torch.equal(outputs["out"], expected)
+
+
+@pytest.mark.single_rank
+def test_ssm_adam_fragment_replays_after_section_merge():
+    """Replay a first-moment update after restoring a fragment across SSM sections."""
+    from dataclasses import replace
+
+    from tests.unit_tests.dist_checkpointing import test_gtp_adam_sections as adam
+
+    seeded()
+    template = adam._gdp_conv_state("cuda")["exp_avg"]
+    moment = torch.randn_like(template.data)
+    grad = torch.randn_like(moment)
+
+    def update(value):
+        entry = replace(template, data=value)
+        return adam._restore(entry, entry.build()).lerp_(grad, 0.1)
+
+    outputs, _ = assert_replays_bit_exact(
+        update, (moment,), replays=3, backward=False, what="SSM Adam first moment"
+    )
+    assert torch.equal(outputs["out"], moment.clone().lerp_(grad, 0.1))
