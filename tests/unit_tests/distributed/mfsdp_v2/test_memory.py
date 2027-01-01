@@ -109,6 +109,31 @@ def test_shared_gather_address(distributed_setup, budget, live):
     assert weights[0].data_ptr() == addresses[0]
 
 
+def test_static_prefetch_out_of_order(distributed_setup):
+    """A full intervening budget permits sharing, even if the two users run consecutively."""
+    if distributed_setup.world_size < 2:
+        pytest.skip("Gathering requires at least two ranks.")
+    device = distributed_setup.device
+    mesh = init_device_mesh(device.type, (distributed_setup.world_size,))
+    a, b, c = [nn.Linear(8, n, bias=False, device=device) for n in (8, 16, 8)]
+    first, middle, last = [
+        nn.init.constant_(layer.weight, i) for i, layer in enumerate((a, b, c), 1)
+    ]
+    policy = SchedulePolicy(forward_prefetch_size=128, backward_prefetch_size=128)
+    with fully_shard_context(FsdpContext(device=device)):
+        for layer in (a, b, c):
+            fully_shard(layer, mesh, _default_placements(), schedule_policy=policy)
+    bind_static_weight_buffers([a, b, c])
+    # The second pass prefetches in execution order rather than binding order.
+    for _ in range(2):
+        x = torch.eye(8, device=device, requires_grad=True)
+        y = b(c(a(x)))
+        torch.testing.assert_close(y, torch.full_like(y, 384))
+        y.sum().backward()
+        torch.testing.assert_close(x.grad, torch.full_like(x, 6144))
+    assert first.data_ptr() == last.data_ptr() != middle.data_ptr()
+
+
 def test_shared_layer_releases_storage(distributed_setup):
     """Release weights per invocation while accumulating gradients from both uses."""
     device = distributed_setup.device

@@ -17,7 +17,7 @@
 # Postpone annotations so FsdpModule can refer to itself in method signatures.
 from __future__ import annotations
 
-from collections import defaultdict
+from collections import defaultdict, deque
 from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager
 from functools import cached_property
@@ -53,6 +53,7 @@ class FsdpModule:
     _parameter_groups: tuple[FsdpParameterGroup, ...]
     _context: FsdpContext
     _schedule_policy: SchedulePolicy
+    _static_weight_planes: tuple[DBuffer, ...] | None = None
     # Called once per backward, after every owned trainable gradient completes.
     _post_accumulate_grad_hooks: list[Callable[[FsdpModule], None]]
     # Recorded after preallocating and zeroing fused partial_grad buffers.
@@ -348,31 +349,24 @@ class FsdpModule:
     def _prefetch_parameter_groups(self, order: ExecutionOrder, prefetch_size: int | None) -> None:
         """Prefetch weights for future hooks in this pass."""
 
-        def weight_successors() -> Iterator[tuple[FsdpModule, Phase]]:
-            for event in order.remaining():
-                phase = _weight_prefetch_phase(event.kind)
-                if phase is not None:
-                    yield cast(FsdpModule, event.module), phase
-
-        successors = weight_successors()
-        if prefetch_size is None:
-            # An unspecified budget prefetches just one successor.
-            successor = next(successors, None)
-            if successor is not None:
-                module, phase = successor
-                module.unshard(phase, wait=False)
+        if prefetch_size == 0:
             return
-
-        while prefetch_size > 0:
-            successor = next(successors, None)
-            if successor is None:
-                return
-            module, phase = successor
-            # If we're below the target, gather the entire next module.
-            # That gather can put us over the target. Keep this behavior from
-            # MFSDP v1 for now to avoid changing which gathers are issued.
+        for event in order.remaining():
+            phase = _weight_prefetch_phase(event.kind)
+            if phase is None:
+                continue
+            module = cast(FsdpModule, event.module)
+            # Recomputation can visit layers out of order. Stop before issuing any
+            # part of a conflicting gather; the normal hook will gather on demand.
+            planes = module._static_weight_planes
+            if planes and any(p.in_use_by_peer for p in planes):
+                break
             module.unshard(phase, wait=False)
+            if prefetch_size is None:
+                break  # An unspecified budget prefetches just one successor.
             prefetch_size -= module.num_parameter_elements
+            if prefetch_size <= 0:
+                break
 
     def _preallocate_partial_gradients(self) -> None:
         """Prepare the destination for fused weight gradients before backward."""
@@ -626,16 +620,11 @@ class FsdpModule:
 
 def bind_static_weight_buffers(modules: Sequence[FsdpModule]) -> None:
     """Give sequential, resharded units fixed gather addresses before their first capture."""
-    if all(
-        plane.is_static
-        for module in modules
-        for group in module.parameter_groups
-        for plane in group.gathered_weight_planes()
-    ):
+    modules = [m for m in modules if m._static_weight_planes is None]
+    if not modules:
         return
 
-    # The scheduler gathers whole successors until it reaches the element budget.
-    # Only intervening weights count: the last gather can overshoot the budget.
+    # None prefetches one successor. A positive budget always gathers a whole layer.
     budget = max(
         1 if size is None else size
         for m in modules
@@ -644,38 +633,30 @@ def bind_static_weight_buffers(modules: Sequence[FsdpModule]) -> None:
             m._schedule_policy.backward_prefetch_size,
         )
     )
-    conflicts: dict[FsdpModule, set[FsdpModule]] = {m: set() for m in modules}
-    trace = [
-        cast(FsdpModule, event.module)
-        for event in modules[0].context.execution_order
-        if event.module in conflicts and _weight_prefetch_phase(event.kind) is not None
-    ]
-    # Include the declared order even before warmup, and any recompute or backward
-    # transitions in the recorded order. Omitting other units only widens the window.
-    for order in (modules, trace):
-        for i, module in enumerate(order):
-            remaining = budget
-            for j in range(i + 1, len(order)):
-                if remaining <= 0:
-                    break
-                other = order[j]
-                conflicts[module].add(other)
-                conflicts[other].add(module)
-                remaining -= other.num_parameter_elements
-
-    slots: dict[FsdpModule, int] = {}
-    pools: dict[tuple[int, torch.dtype, bool, int], list[DBuffer]] = defaultdict(list)
+    # Reuse the oldest allocation once the layers strictly between its two users
+    # cover the budget. This also works in reverse, including a final oversized gather.
+    Pool = dict[tuple[torch.dtype, bool, int], list[DBuffer]]
+    pools: deque[tuple[int, Pool]] = deque()
+    offset = 0
     for module in modules:
-        busy = {slots[m] for m in conflicts[module] if m in slots}
-        slot = next(i for i in range(len(busy) + 1) if i not in busy)
-        slots[module] = slot
+        if pools and pools[0][0] <= offset:
+            _, pool = pools.popleft()
+        else:
+            pool = defaultdict(list)
         for group in module.parameter_groups:
             for index, plane in enumerate(group.gathered_weight_planes()):
-                pools[slot, group.dtype, group.requires_grad, index].append(plane)
+                pool[group.dtype, group.requires_grad, index].append(plane)
+        offset += module.num_parameter_elements
+        pools.append((offset + budget, pool))
 
     with torch.cuda.stream(modules[0].context.allgather_stream):
-        for planes in pools.values():
-            DBuffer.share_storage(planes)
+        for _, pool in pools:
+            for planes in pool.values():
+                DBuffer.share_storage(planes)
+    for module in modules:
+        module._static_weight_planes = tuple(
+            p for group in module.parameter_groups for p in group.gathered_weight_planes()
+        )
 
 
 def _weight_prefetch_phase(kind: ExecutionEvent.Kind) -> Phase | None:
