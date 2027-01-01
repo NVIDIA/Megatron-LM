@@ -145,6 +145,13 @@ workload rather than generalizing from any single comparison.
 > deprecated and runs as `te_native`) selects the GEMM backend, and `batch_invariant_collective` (`ordered` by
 > default, or `multimem`) selects the cross-rank expert-combine reduction.
 >
+> To use cuDNN for dense BF16 GEMMs, set `MCORE_BI_CUDNN_GEMM=1` before enabling
+> the `triton` backend. Install a TE build with
+> [`general_gemm(..., batch_invariant=True)`](https://github.com/NVIDIA/TransformerEngine/pull/4076)
+> and a cuDNN Frontend and GPU that support the batch-invariant GEMM engine.
+> The local input and output feature counts must be multiples of eight. This
+> also selects cuDNN for each eligible row-parallel shard before the ordered reduction.
+>
 > Both dense and MoE models are supported. Batch-invariant MoE supports BF16 and
 > MXFP8 squared-ReLU/SwiGLU experts, requires unfused permute/unpermute, and under
 > `--transformer-impl inference_optimized` requires
