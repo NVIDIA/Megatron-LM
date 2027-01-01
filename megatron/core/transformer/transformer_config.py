@@ -731,7 +731,7 @@ class TransformerConfig(ModelParallelConfig):
 
     recompute_modules: Optional[List[str]] = None
     """The submodules to recompute.
-    choices: "core_attn", "moe_act", "layernorm", "mla_up_proj", "mlp", "moe",
+    choices: "core_attn", "moe_act", "layernorm", "mla_up_proj", "mlp", "mlp_fc1_act", "moe",
     "shared_experts", "gdn", "gdn_norm_out", "gdp_in_proj", "gdp_qkv", "mhc",
     "shortcut_pre_mlp_layernorm", "residual_stream", "dsa_simple_routing",
     "dsa_indexer_k", "dsa_selected_scores".
@@ -741,6 +741,12 @@ class TransformerConfig(ModelParallelConfig):
     "layernorm": recompute the input_layernorm and pre_mlp_layernorm.
     "mla_up_proj": recompute the MLA up projection and RoPE applying parts.
     "mlp": recompute the dense MLP submodule.
+    "mlp_fc1_act": recompute linear_fc1 and the activation function inside dense MLP layers
+            using output-discarding checkpointing, releasing the activation output after
+            linear_fc2 so linear_fc2 is not replayed during backward. Evaluated at module
+            construction time. Supports BF16 and FP8 (tensorwise and blockwise); excludes
+            SharedExpertMLP and expert MLPs. Mutually exclusive with "mlp"; coordinates
+            automatically with unfused pre-MLP "layernorm" via CheckpointWithoutOutputManager.
     "moe": recompute the MoE layer.
     "shared_experts": recompute the shared experts in the MoE layer.
     "gdn": recompute the full GDN-family layer, including gated norm.
@@ -766,8 +772,8 @@ class TransformerConfig(ModelParallelConfig):
             instead of saving roughly O(batch * seq_len * dsa_indexer_topk) of them. Only the
             sparse KL objective materializes these, so this has no effect without
             dsa_indexer_use_sparse_loss.
-    "moe_act", "layernorm", "mla_up_proj", "gdn_norm_out", "gdp_in_proj", "gdp_qkv", "mhc",
-    "shortcut_pre_mlp_layernorm", and "residual_stream" use output-discarding checkpointing;
+    "moe_act", "layernorm", "mla_up_proj", "mlp_fc1_act", "gdn_norm_out", "gdp_in_proj", "gdp_qkv",
+    "mhc", "shortcut_pre_mlp_layernorm", and "residual_stream" use output-discarding checkpointing;
     "core_attn", "mlp", "moe", "shared_experts", and "gdn" use normal checkpointing.
     """
 
@@ -3968,6 +3974,7 @@ class TransformerConfig(ModelParallelConfig):
                     "layernorm",
                     "mla_up_proj",
                     "mlp",
+                    "mlp_fc1_act",
                     "moe",
                     "shared_experts",
                     "gdn",
@@ -4047,18 +4054,19 @@ class TransformerConfig(ModelParallelConfig):
                 fp8_output_discarding_modules = {
                     "moe_act",
                     "layernorm",
+                    "mlp_fc1_act",
                     "shortcut_pre_mlp_layernorm",
                 }
                 if fp8_output_discarding_modules & set(self.recompute_modules):
                     if self.fp8_recipe == 'delayed':
                         raise ValueError(
-                            "Delayed scaling does not support moe_act, layernorm, or "
+                            "Delayed scaling does not support moe_act, layernorm, mlp_fc1_act, or "
                             "shortcut_pre_mlp_layernorm recompute for fp8."
                         )
                     if not is_te_min_version("2.6.0dev0"):
                         raise ValueError(
-                            "moe_act, layernorm, and shortcut_pre_mlp_layernorm recompute for "
-                            "fp8 need "
+                            "moe_act, layernorm, mlp_fc1_act, and shortcut_pre_mlp_layernorm "
+                            "recompute for fp8 need "
                             "transformer-engine>=2.6.0dev0, "
                             f"but your version is {get_te_version()}."
                         )
@@ -4075,6 +4083,9 @@ class TransformerConfig(ModelParallelConfig):
             self.recompute_granularity = "selective"
             if "moe" not in self.recompute_modules:
                 self.recompute_modules.append("moe")
+
+        if "mlp_fc1_act" in (self.recompute_modules or ()):
+            self._validate_mlp_fc1_act_recompute()
 
         if (
             self.moe_megakernel_backend == "te"
@@ -6273,6 +6284,66 @@ class TransformerConfig(ModelParallelConfig):
         found = [name for name, bad in unsupported.items() if bad]
         if found:
             raise ValueError("moe_fuse_input_grad is not supported with: " + ", ".join(found) + ".")
+
+    def _validate_mlp_fc1_act_recompute(self) -> None:
+        """Validate configuration constraints for selective 'mlp_fc1_act' recomputation."""
+        if self.recompute_granularity != "selective":
+            raise ValueError(
+                "'mlp_fc1_act' in recompute_modules requires recompute_granularity='selective', "
+                f"got {self.recompute_granularity!r}."
+            )
+        recompute_modules = set(self.recompute_modules or ())
+        if "mlp" in recompute_modules:
+            raise ValueError(
+                "'mlp_fc1_act' and 'mlp' in recompute_modules cannot be used together; "
+                "'mlp' already checkpoints the entire dense MLP."
+            )
+        if "mhc" in recompute_modules or self.enable_mhc_connections:
+            raise ValueError(
+                "'mlp_fc1_act' in recompute_modules is not supported with "
+                "enable_mhc_connections or 'mhc' recomputation."
+            )
+        if "residual_stream" in recompute_modules or self.wide_residual is not None:
+            raise ValueError(
+                "'mlp_fc1_act' in recompute_modules is not supported with "
+                "wide_residual or 'residual_stream' recomputation."
+            )
+        if self.fp8:
+            if self.fp8_recipe == "delayed":
+                raise ValueError(
+                    "Delayed scaling does not support 'mlp_fc1_act' recompute for fp8."
+                )
+            if self.fp8_recipe not in ("tensorwise", "blockwise"):
+                raise ValueError(
+                    "'mlp_fc1_act' recompute for fp8 currently supports only 'tensorwise' and "
+                    f"'blockwise' recipes, got fp8_recipe={self.fp8_recipe!r}."
+                )
+            if not is_te_min_version("2.6.0dev0"):
+                raise ValueError(
+                    "'mlp_fc1_act' recompute for fp8 needs transformer-engine>=2.6.0dev0, "
+                    f"but your version is {get_te_version()}."
+                )
+        unsupported = {
+            "mlp_chunks_for_training > 1": self.mlp_chunks_for_training > 1,
+            f"cuda_graph_impl={self.cuda_graph_impl!r}": self.cuda_graph_impl != "none",
+            "enable_cuda_graph": bool(self.enable_cuda_graph),
+            "external_cuda_graph": bool(self.external_cuda_graph),
+            "fine_grained_activation_offloading": bool(self.fine_grained_activation_offloading),
+            "cpu_offloading": bool(self.cpu_offloading),
+            "delay_wgrad_compute": bool(self.delay_wgrad_compute),
+            "overlap_moe_expert_parallel_comm": bool(self.overlap_moe_expert_parallel_comm),
+            "use_transformer_engine_op_fuser": bool(self.use_transformer_engine_op_fuser),
+            "use_grouped_gemm_for_dense_mlp": bool(self.use_grouped_gemm_for_dense_mlp),
+            "fp4": bool(self.fp4),
+            "quant_recipe": self.quant_recipe is not None,
+        }
+        found = [name for name, bad in unsupported.items() if bad]
+        if found:
+            raise ValueError(
+                "'mlp_fc1_act' in recompute_modules is not supported with: "
+                + ", ".join(found)
+                + "."
+            )
 
 
 @dataclass

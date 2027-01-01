@@ -443,6 +443,12 @@ class _RecomputeRegion:
         self._layout = _ArgLayout(args)
         # Taken before the function draws any random number.
         self._rng_states, self._rng_contents = _tp_random()._get_recompute_rng_states()
+        # Capture PyTorch autocast policy so backward rebuild matches forward dtypes.
+        self._cuda_autocast_enabled = torch.is_autocast_enabled("cuda")
+        self._cuda_autocast_dtype = torch.get_autocast_dtype("cuda")
+        self._cpu_autocast_enabled = torch.is_autocast_enabled("cpu")
+        self._cpu_autocast_dtype = torch.get_autocast_dtype("cpu")
+        self._autocast_cache_enabled = torch.is_autocast_cache_enabled()
         self._te_context = _TERecomputeContext(use_te_context)
         self._retained_storage_ptrs = (
             frozenset(t.untyped_storage().data_ptr() for t in self._layout.tensors_of(args))
@@ -497,9 +503,23 @@ class _RecomputeRegion:
             )
 
         leaves = self._unstash_inputs()
+        cuda_autocast = torch.autocast(
+            device_type="cuda",
+            dtype=self._cuda_autocast_dtype,
+            enabled=self._cuda_autocast_enabled,
+            cache_enabled=self._autocast_cache_enabled,
+        )
+        cpu_autocast = torch.autocast(
+            device_type="cpu",
+            dtype=self._cpu_autocast_dtype,
+            enabled=self._cpu_autocast_enabled,
+            cache_enabled=self._autocast_cache_enabled,
+        )
         with _tp_random()._replay_rng_states(self._rng_states, self._rng_contents):
             with (
                 torch.enable_grad(),
+                cuda_autocast,
+                cpu_autocast,
                 self._te_context.second_pass(),
                 activation_recompute_context(),
                 suspend_tensor_observations(),
@@ -539,13 +559,47 @@ class _RecomputeRegion:
         #   - ALL views / reshapes that reference the output's StorageImpl see the data
         #     (e.g. TE GroupedLinear's inp.reshape() + torch.split() saved for backward)
         #   - No tensor version-counter bump (no autograd complaint)
-        share_storage = _get_share_storage()
-        for alias, output in zip(self._output_aliases, outputs):
-            if alias is None or not isinstance(output, torch.Tensor):
+        # Validate every output slot atomically before mutating any storage so a mismatch
+        # in a later slot cannot leave earlier storages half-repointed, and a Tensor-vs-
+        # non-Tensor type change fails loudly instead of silently skipping restoration.
+        pairs_to_share: list[tuple[torch.Tensor, torch.Tensor]] = []
+        for idx, (alias, output) in enumerate(zip(self._output_aliases, outputs)):
+            if alias is None:
+                if isinstance(output, torch.Tensor):
+                    raise RuntimeError(
+                        f"CheckpointWithoutOutput: output {idx} was non-Tensor during forward "
+                        f"but recomputation returned a Tensor ({type(output).__name__})."
+                    )
                 continue
+            if not isinstance(output, torch.Tensor):
+                raise RuntimeError(
+                    f"CheckpointWithoutOutput: output {idx} was a Tensor during forward "
+                    f"but recomputation returned {type(output).__name__}."
+                )
+            if (
+                alias.dtype != output.dtype
+                or alias.device != output.device
+                or alias.shape != output.shape
+                or alias.stride() != output.stride()
+                or alias.storage_offset() != output.storage_offset()
+            ):
+                raise RuntimeError(
+                    "CheckpointWithoutOutput: recomputed output metadata does not match "
+                    f"forward output (forward: dtype={alias.dtype}, device={alias.device}, "
+                    f"shape={tuple(alias.shape)}, stride={alias.stride()}, "
+                    f"offset={alias.storage_offset()}; recomputed: dtype={output.dtype}, "
+                    f"device={output.device}, shape={tuple(output.shape)}, "
+                    f"stride={output.stride()}, offset={output.storage_offset()})."
+                )
             # Outputs viewing one buffer share a storage that is re-pointed only once.
             if alias.untyped_storage().data_ptr() != output.untyped_storage().data_ptr():
-                share_storage(alias, output)
+                pairs_to_share.append((alias, output))
+        if pairs_to_share:
+            share_storage = _get_share_storage()
+            for alias, output in pairs_to_share:
+                # Re-check after earlier swaps so views sharing one storage are re-pointed once.
+                if alias.untyped_storage().data_ptr() != output.untyped_storage().data_ptr():
+                    share_storage(alias, output)
 
     def backpropagate(self, grad_outputs: tuple) -> tuple:
         """Route the output gradients through the rebuilt graph; return the input gradients."""

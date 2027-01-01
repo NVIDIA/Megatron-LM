@@ -375,6 +375,12 @@ class FullyShardedDataParallelV2(_BaseDataParallel):
             raise ValueError("MFSDP v2 requires an explicit dp_cp process group.")
 
         if (
+            config.recompute_granularity == "selective"
+            and "mlp_fc1_act" in (config.recompute_modules or [])
+        ) or any(getattr(m, "recompute_mlp_fc1_act", False) for m in module.modules()):
+            raise ValueError("MFSDP v2 does not yet support selective 'mlp_fc1_act' recomputation.")
+
+        if (
             "residual_stream" in (config.recompute_modules or [])
             and config.residual_stream_recompute_num_layers != 1
         ):

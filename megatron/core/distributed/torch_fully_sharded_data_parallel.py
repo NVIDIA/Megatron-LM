@@ -70,6 +70,14 @@ class TorchFullyShardedDataParallel(_BaseDataParallel):
         assert (
             HAVE_FSDP
         ), 'TorchFullyShardedDataParallel requires PyTorch >= 2.4.0 with FSDP 2 support.'
+        if (
+            config.recompute_granularity == "selective"
+            and "mlp_fc1_act" in (config.recompute_modules or [])
+        ) or any(getattr(m, "recompute_mlp_fc1_act", False) for m in module.modules()):
+            raise ValueError(
+                "TorchFullyShardedDataParallel does not yet support selective "
+                "'mlp_fc1_act' recomputation."
+            )
 
         ddp_config.finalize()
         super().__init__(config=config, module=module)

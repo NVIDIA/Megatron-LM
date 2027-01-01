@@ -9,9 +9,6 @@ from contextlib import AbstractContextManager, nullcontext
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Dict, Optional, Protocol, Union
 
-if TYPE_CHECKING:
-    from megatron.core.tensor_parallel.random import CheckpointWithoutOutputManager
-
 import torch
 import torch.distributed
 from torch import Tensor
@@ -28,6 +25,7 @@ except ImportError:
     from megatron.core.telemetry.fallbacks import managed_span as _otel_managed_span
 
 from megatron.core import parallel_state, tensor_parallel
+from megatron.core.activation_policy.recompute.checkpointing import CheckpointWithoutOutputManager
 from megatron.core.dist_checkpointing.mapping import ShardedStateDict
 from megatron.core.dist_checkpointing.utils import apply_prefix_mapping
 from megatron.core.enums import Fp8Recipe
@@ -594,11 +592,22 @@ class _TransformerLayer(GraphableMegatronModule, BaseTransformerLayer, TwoStageA
             if "mlp" in self.config.recompute_modules:
                 if not self.is_moe_layer:
                     self.recompute_mlp = True
+            if (
+                "mlp_fc1_act" in self.config.recompute_modules
+                and not self.is_moe_layer
+                and not isinstance(self.mlp, IdentityOp)
+                and not getattr(self.mlp, "recompute_mlp_fc1_act", False)
+            ):
+                raise ValueError(
+                    "Selective 'mlp_fc1_act' recomputation is only supported with dense MLP "
+                    f"modules, got {type(self.mlp).__name__}."
+                )
 
         self._set_offload_modules()
         self._moe_input_num_reads = self._moe_input_multi_read_num_reads()
         self.off_interface = _get_offloading_interface()
         self.mlp_norm_manager = None
+        self._active_mlp_recompute_manager: Optional[CheckpointWithoutOutputManager] = None
         # @jcasper how should we handle nvfuser?
         # Set bias+dropout+add fusion grad_enable execution handler.
         # TORCH_MAJOR = int(torch.__version__.split('.')[0])
@@ -1398,12 +1407,17 @@ class _TransformerLayer(GraphableMegatronModule, BaseTransformerLayer, TwoStageA
             or (mhc_recompute_manager is not None and self.mhc_checkpoint_pre_mlp_layernorm)
         )
         if checkpoint_pre_mlp_layernorm:
+            ckpt_manager = (
+                residual_stream_recompute_context.manager
+                if replay_pre_mlp_layernorm
+                else (
+                    mhc_recompute_manager
+                    if mhc_recompute_manager is not None
+                    else getattr(self, "_active_mlp_recompute_manager", None)
+                )
+            )
             self.pre_mlp_norm_checkpoint = tensor_parallel.CheckpointWithoutOutput(
-                ckpt_manager=(
-                    residual_stream_recompute_context.manager
-                    if replay_pre_mlp_layernorm
-                    else mhc_recompute_manager
-                ),
+                ckpt_manager=ckpt_manager,
                 retain_input_tensors=(
                     self._pre_mlp_layernorm_returns_residual
                     and self._get_residual_connection_for_mlp(operation="read") is None
@@ -1670,62 +1684,116 @@ class _TransformerLayer(GraphableMegatronModule, BaseTransformerLayer, TwoStageA
         Returns:
             output (Tensor): Transformed hidden states of shape [s, b, h].
         """
-        moe_reads = (
-            self._moe_input_multi_read(hidden_states, inference_context, packed_seq_params)
-            if residual_stream_recompute_context is None
-            else None
+        # Defer pre_mlp_layernorm output release until after _apply_mlp_bda_step whenever
+        # dense mlp_fc1_act is configured alongside pre_mlp_layernorm recompute. This both
+        # orders backward restoration (pre_mlp_layernorm -> fc1+act) and keeps any non-alias
+        # residual returned by a tuple-output pre_mlp_layernorm alive through forward BDA
+        # even when FC1 recompute itself is bypassed (e.g., mlp.eval() or outer activation replay).
+        has_coordinated_norm_fc1 = self.recompute_pre_mlp_layernorm and getattr(
+            self.mlp, "recompute_mlp_fc1_act", False
         )
-        if moe_reads is not None:
-            pre_mlp_layernorm_output, router_input, shared_expert_input, residual = moe_reads
-            mlp_state = ()
-            moe_reads = (router_input, shared_expert_input)
-        elif residual_stream_recompute_context is None:
-            pre_mlp_layernorm_output, residual, mlp_state = self._pre_mlp_layernorm_and_residual(
-                hidden_states
-            )
-        else:
-            pre_mlp_layernorm_output, residual, mlp_state = self._pre_mlp_layernorm_and_residual(
-                hidden_states, residual_stream_recompute_context=residual_stream_recompute_context
-            )
-
-        pre_mlp_layernorm_output, padding_mask, input_ids, moe_unflatten_mbs = (
-            self._maybe_unflatten_for_moe(
-                pre_mlp_layernorm_output, padding_mask, input_ids, packed_seq_params
-            )
+        defer_pre_mlp_norm_release = (
+            has_coordinated_norm_fc1
+            and residual_stream_recompute_context is None
+            and torch.is_grad_enabled()
+            and not InferenceMode.is_active()
+            and self.config.cuda_graph_impl != "transformer_engine"
+        )
+        mlp_ckpt_manager = CheckpointWithoutOutputManager() if defer_pre_mlp_norm_release else None
+        prev_pre_mlp_norm_ckpt = (
+            getattr(self, "pre_mlp_norm_checkpoint", None) if has_coordinated_norm_fc1 else None
         )
 
-        mlp_output_with_bias = self._run_mlp(
-            pre_mlp_layernorm_output,
-            residual,
-            padding_mask,
-            inference_context,
-            input_ids=input_ids,
-            packed_seq_params=packed_seq_params,
-            moe_reads=moe_reads,
-        )
-
-        if moe_unflatten_mbs is not None:
-            mlp_output, mlp_bias = mlp_output_with_bias
-            mlp_output = self._maybe_reflatten_from_moe(
-                mlp_output, packed_seq_params, moe_unflatten_mbs
+        try:
+            moe_reads = (
+                self._moe_input_multi_read(hidden_states, inference_context, packed_seq_params)
+                if residual_stream_recompute_context is None
+                else None
             )
-            mlp_output_with_bias = (mlp_output, mlp_bias)
+            if moe_reads is not None:
+                pre_mlp_layernorm_output, router_input, shared_expert_input, residual = moe_reads
+                mlp_state = ()
+                moe_reads = (router_input, shared_expert_input)
+            elif residual_stream_recompute_context is None:
+                prev_layer_mgr = getattr(self, "_active_mlp_recompute_manager", None)
+                if mlp_ckpt_manager is not None:
+                    self._active_mlp_recompute_manager = mlp_ckpt_manager
+                try:
+                    pre_mlp_layernorm_output, residual, mlp_state = (
+                        self._pre_mlp_layernorm_and_residual(hidden_states)
+                    )
+                finally:
+                    if mlp_ckpt_manager is not None:
+                        self._active_mlp_recompute_manager = prev_layer_mgr
+            else:
+                pre_mlp_layernorm_output, residual, mlp_state = (
+                    self._pre_mlp_layernorm_and_residual(
+                        hidden_states,
+                        residual_stream_recompute_context=residual_stream_recompute_context,
+                    )
+                )
 
-        if self.config.cuda_graph_impl == "transformer_engine":
-            cuda_graph_output = self._te_cuda_graph_mlp_capture_output(
-                mlp_output_with_bias, residual, mlp_state
+            pre_mlp_layernorm_output, padding_mask, input_ids, moe_unflatten_mbs = (
+                self._maybe_unflatten_for_moe(
+                    pre_mlp_layernorm_output, padding_mask, input_ids, packed_seq_params
+                )
             )
-            if cuda_graph_output is not None:
-                return cuda_graph_output
 
-        if residual_stream_recompute_context is None:
-            return self._apply_mlp_bda_step(mlp_output_with_bias, residual, mlp_state)
-        return self._apply_mlp_bda_step(
-            mlp_output_with_bias,
-            residual,
-            mlp_state,
-            residual_stream_recompute_context=residual_stream_recompute_context,
-        )
+            prev_mlp_mgr = getattr(self.mlp, "_active_ckpt_manager", None)
+            if mlp_ckpt_manager is not None:
+                self.mlp._active_ckpt_manager = mlp_ckpt_manager
+            try:
+                mlp_output_with_bias = self._run_mlp(
+                    pre_mlp_layernorm_output,
+                    residual,
+                    padding_mask,
+                    inference_context,
+                    input_ids=input_ids,
+                    packed_seq_params=packed_seq_params,
+                    moe_reads=moe_reads,
+                )
+            finally:
+                if mlp_ckpt_manager is not None:
+                    self.mlp._active_ckpt_manager = prev_mlp_mgr
+
+            if moe_unflatten_mbs is not None:
+                mlp_output, mlp_bias = mlp_output_with_bias
+                mlp_output = self._maybe_reflatten_from_moe(
+                    mlp_output, packed_seq_params, moe_unflatten_mbs
+                )
+                mlp_output_with_bias = (mlp_output, mlp_bias)
+
+            if self.config.cuda_graph_impl == "transformer_engine":
+                cuda_graph_output = self._te_cuda_graph_mlp_capture_output(
+                    mlp_output_with_bias, residual, mlp_state
+                )
+                if cuda_graph_output is not None:
+                    return cuda_graph_output
+
+            if residual_stream_recompute_context is None:
+                output = self._apply_mlp_bda_step(mlp_output_with_bias, residual, mlp_state)
+            else:
+                output = self._apply_mlp_bda_step(
+                    mlp_output_with_bias,
+                    residual,
+                    mlp_state,
+                    residual_stream_recompute_context=residual_stream_recompute_context,
+                )
+            if mlp_ckpt_manager is not None and mlp_ckpt_manager.checkpoints:
+                # Release after BDA so any non-alias residual returned by pre_mlp_layernorm
+                # stays valid during forward BDA, while still restoring in forward order
+                # (pre_mlp_layernorm -> fc1+act) when mlp_output_with_bias[0] receives grad.
+                mlp_ckpt_manager.discard_all_outputs_and_register_unified_recompute(
+                    mlp_output_with_bias[0]
+                )
+            return output
+        except Exception:
+            if mlp_ckpt_manager is not None:
+                mlp_ckpt_manager.checkpoints.clear()
+            raise
+        finally:
+            if has_coordinated_norm_fc1:
+                self.pre_mlp_norm_checkpoint = prev_pre_mlp_norm_ckpt
 
     def _call_mlp_forward_interface(
         self,
