@@ -99,9 +99,27 @@ ROOT_DIR=$(realpath $SCRIPT_DIR/../../../)
 IS_NEMO_TEST=$([[ $(echo "$TRAINING_SCRIPT_PATH" | tr '[:upper:]' '[:lower:]') == *nemo* ]] && echo "true" || echo "false")
 export IS_NEMO_TEST
 
+# Native recipe tests run examples/bridge/recipes/run_recipe.py with a recipe and dotted KEY=VALUE
+# config overrides instead of Megatron-LM arguments (see tests/test_utils/recipes/h100/native-recipes.yaml).
+IS_RECIPE_TEST=$([[ $(basename "$TRAINING_SCRIPT_PATH") == "run_recipe.py" ]] && echo "true" || echo "false")
+export IS_RECIPE_TEST
+if [[ "$IS_RECIPE_TEST" == "true" && ("$MODE" != "pretraining" || "$TEST_TYPE" != "regular") ]]; then
+    echo "Native recipe tests support only MODE pretraining with TEST_TYPE regular."
+    exit 1
+fi
+
 # Adjust model_config for lightweight mode
 if [[ "$MODE" == "pretraining" && "$TEST_TYPE" != "release" ]]; then
-    if [[ "$ENABLE_LIGHTWEIGHT_MODE" == "true" && "$IS_NEMO_TEST" == "true" ]]; then
+    if [[ "$IS_RECIPE_TEST" == "true" ]]; then
+        if [[ "$ENABLE_LIGHTWEIGHT_MODE" == "true" ]]; then
+            /usr/local/bin/yq -i '.ENV_VARS."SKIP_PYTEST" = 1' $TRAINING_PARAMS_PATH
+            /usr/local/bin/yq -i '.MODEL_ARGS."train.exit_interval" = 4' $TRAINING_PARAMS_PATH
+            N_REPEAT=1
+        fi
+        TRAIN_ITERS=$(cat $TRAINING_PARAMS_PATH |
+            /usr/local/bin/yq '.MODEL_ARGS."train.exit_interval" // .MODEL_ARGS."train.train_iters"')
+
+    elif [[ "$ENABLE_LIGHTWEIGHT_MODE" == "true" && "$IS_NEMO_TEST" == "true" ]]; then
         /usr/local/bin/yq -i '.MODEL_ARGS."trainer.max_steps" = 2' $TRAINING_PARAMS_PATH
         TRAIN_ITERS=$(cat $TRAINING_PARAMS_PATH |
             /usr/local/bin/yq '.MODEL_ARGS."trainer.max_steps // "100"')

@@ -1,0 +1,30 @@
+# Llama 3 8B native recipe at full size (32 layers, 8,192-token sequences) for 100 steps,
+# with the batch cut from 512 to 64 so it fits one 8-GPU node in the nightly budget.
+# Deterministic, so the golden values are compared bit for bit.
+# The recipe reads the gated meta-llama/Meta-Llama-3-8B config, so the CI Hugging Face cache must hold it.
+ENV_VARS:
+  CUDA_DEVICE_MAX_CONNECTIONS: 1
+  NVTE_ALLOW_NONDETERMINISTIC_ALGO: 0
+  NCCL_ALGO: Ring
+  CUBLAS_WORKSPACE_CONFIG: :4096:8
+  HF_HUB_OFFLINE: 1
+TEST_TYPE: regular
+RECIPE: megatron.bridge.models.llama.recipes.h100.llama:llama3_8b_pretrain_config
+MODEL_ARGS:
+  model.transformer.deterministic_mode: true
+  model.transformer.cross_entropy_loss_fusion: false
+  train.train_iters: 100
+  train.global_batch_size: 64
+  scheduler.lr_warmup_iters: 10
+  validation.eval_iters: 0
+  checkpoint.save: null
+  checkpoint.load: null
+  optimizer.log_num_zeros_in_grad: true
+  logger.log_interval: 1
+  logger.log_memory_to_tensorboard: true
+  logger.tensorboard_dir: ${TENSORBOARD_PATH}
+METRICS:
+  - "lm loss"
+  - "num-zeros"
+  - "mem-allocated-bytes"
+  - "mem-max-allocated-bytes"
