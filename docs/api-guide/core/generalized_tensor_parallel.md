@@ -1147,7 +1147,7 @@ As shown in the architecture diagram below, both `RowShardPlacement` (`row_shard
 
 - **Orthogonal storage formats:** Supports **BF16** and **native MXFP8** (`--fp8-recipe mxfp8 --fp8-param-gather`) through the same placement API. Initialization redistributes dense weights with one all-to-all (preserving `row_shard` RNG order), leaving empty zero-row local shards on non-owners that are excluded from optimizer groups; MXFP8 transports native data, block scales, and rowwise/columnwise orientations.
 - **Checkpoints:** Distributed checkpoints convert bidirectionally between `row_shard` and `whole_matrix` (model and optimizer state) with no offline conversion.
-- **Current limitations:** Requires `num_moe_experts % (EP * EGTP) == 0` (`EGTP=1` is a no-op), `TP=ETP=PP=CP=1`, eager execution (no CUDA graphs), bias-free TE grouped experts, and BF16 or native MXFP8 (`--fp8-recipe mxfp8 --fp8-param-gather`).
+- **Current limitations:** Requires `num_moe_experts % (EP * EGTP) == 0` (`EGTP=1` is a no-op), `TP=ETP=PP=CP=1`, eager, `full_iteration`, or partial CUDA graphs where routed MoE stays eager (`moe` excluded from `cuda_graph_modules`), bias-free TE grouped experts, and BF16 or native MXFP8 (`--fp8-recipe mxfp8 --fp8-param-gather`).
 
 ## 4. Testing
 
