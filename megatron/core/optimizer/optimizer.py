@@ -2385,6 +2385,7 @@ class ChainedOptimizer(MegatronOptimizer):
         if found_inf_flag:
             return False, None, None
 
+        should_skip_update = False
         self._last_dsa_split_grad_norms = None
         if self.config.dsa_indexer_clip_grad is not None:
             indexer_grad_norm, non_indexer_grad_norm = self.get_dsa_split_grad_norms()
@@ -2394,7 +2395,19 @@ class ChainedOptimizer(MegatronOptimizer):
             if any(param_group.get('is_dsa_indexer', False) for param_group in self.param_groups):
                 self._last_dsa_split_grad_norms = self.get_dsa_split_grad_norms()
             grad_norm = self.get_grad_norm()
-        should_skip_update = False
+
+            # The main norm is already reduced. Even ranks that own only MTP shards
+            # must skip the same updates as ranks that own main parameters.
+            threshold = self.config.grad_norm_skip_threshold
+            if math.isfinite(threshold) and grad_norm > threshold:
+                should_skip_update = True
+                log_single_rank(
+                    logger,
+                    logging.INFO,
+                    "Skipping optimizer step: grad norm %s exceeds %s",
+                    grad_norm,
+                    threshold,
+                )
 
         should_clip = any(
             not (hasattr(optimizer, 'is_stub_optimizer') and optimizer.is_stub_optimizer)
@@ -2459,17 +2472,6 @@ class ChainedOptimizer(MegatronOptimizer):
                         total_norm=group_grad_norm,
                         use_decoupled_grad=use_decoupled_grad,
                     )
-
-            grad_norm_skip_threshold = optimizer.config.grad_norm_skip_threshold
-            if (
-                main_params
-                and math.isfinite(grad_norm_skip_threshold)
-                and grad_norm > grad_norm_skip_threshold
-            ):
-                log_single_rank(
-                    logger, logging.INFO, "skipping grad norm because it's too large %s", grad_norm
-                )
-                should_skip_update = True
 
         # Count the zeros in the grads.
         num_zeros_in_grad = self.count_zeros() if self.config.log_num_zeros_in_grad else None
