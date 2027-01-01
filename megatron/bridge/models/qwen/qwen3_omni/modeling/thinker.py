@@ -58,7 +58,7 @@ class ThinkerMoELayer(MoETransformerLayer):
 
 
 class ThinkerLanguageModel(Qwen35VLHybridLanguageModel):
-    """Use absolute multimodal positions in the Hybrid stack."""
+    """Use absolute multimodal positions and the native Hybrid output processor."""
 
     def forward(
         self,
@@ -69,9 +69,13 @@ class ThinkerLanguageModel(Qwen35VLHybridLanguageModel):
         visual_pos_masks=None,
         deepstack_visual_embeds=None,
         packed_seq_params=None,
+        output_processor=None,
+        output_processor_context=None,
         **kwargs,
     ):
         """Scope sparse visual features to this invocation of the language model."""
+        if output_processor is None and output_processor_context is not None:
+            raise ValueError("output_processor_context requires output_processor")
         if (visual_pos_masks is None) != (deepstack_visual_embeds is None):
             raise ValueError("DeepStack requires both visual positions and features")
         if position_ids.shape != (3, *input_ids.shape):
@@ -121,6 +125,8 @@ class ThinkerLanguageModel(Qwen35VLHybridLanguageModel):
                 position_ids,
                 attention_mask,
                 packed_seq_params=packed_seq_params,
+                output_processor=output_processor,
+                output_processor_context=output_processor_context,
                 **kwargs,
             )
         finally:

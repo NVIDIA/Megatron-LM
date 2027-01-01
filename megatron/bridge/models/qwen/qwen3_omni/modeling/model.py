@@ -131,9 +131,15 @@ class Qwen3OmniThinker(ThinkerLanguageModel):
         video_grid_thw=None,
         input_features=None,
         feature_attention_mask=None,
+        output_processor=None,
+        output_processor_context=None,
         **kwargs,
     ):
-        """Accept either raw inputs or the local slice of previously composed embeddings."""
+        """Accept raw or composed inputs and return logits or the processor's result.
+
+        Pass the per-rank targets as output_processor_context. The processor receives
+        Core's hidden states and output projection. It owns the loss mask and token shift.
+        """
         raw = (
             pixel_values,
             image_grid_thw,
@@ -168,5 +174,7 @@ class Qwen3OmniThinker(ThinkerLanguageModel):
             decoder_input=decoder_input,
             visual_pos_masks=visual_pos_masks,
             deepstack_visual_embeds=deepstack_visual_embeds,
+            output_processor=output_processor,
+            output_processor_context=output_processor_context,
             **kwargs,
         )
