@@ -145,6 +145,19 @@ def is_single_shape(x) -> bool:
     return False
 
 
+def fixed_packed_sequence_length(config: ModelParallelConfig) -> int | None:
+    """Return the CP-local length before sequence parallelism for fixed packed graphs."""
+    if (
+        getattr(config, "cuda_graph_impl", None) == "full_iteration"
+        and config.sequence_packing_scheduler == "dp_balanced"
+        and config.pad_packed_seq_alignment == "max"
+        and not config.dynamic_context_parallel
+        and not config.mtp_standalone
+    ):
+        return config.max_seqlen_per_dp_cp_rank
+    return None
+
+
 class P2PCommunicator:
     """P2P (Point-to-Point) Communicator for pipeline parallelism.
 
@@ -309,7 +322,10 @@ class P2PCommunicator:
         tensor_recv_prev_func = None
         tensor_recv_next_func = None
 
-        if config.variable_seq_lengths or config.mtp_standalone:
+        # The shape exchange reads a device tensor on the host, which capture forbids.
+        if config.mtp_standalone or (
+            config.variable_seq_lengths and fixed_packed_sequence_length(config) is None
+        ):
             recv_prev_shape, recv_next_shape = self._communicate_shapes(
                 tensor_send_next, tensor_send_prev, recv_prev, recv_next
             )
