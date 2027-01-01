@@ -216,6 +216,32 @@ def _allreduce_word_embedding_grads(
     )
 
 
+def _gather_embedding_grad_from_layout(
+    weight: torch.nn.Parameter, grad: "DTensor"
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Use MFSDP v2's flat layout to gather embedding rows without host collectives."""
+    from megatron.core.distributed.fsdp.src.megatron_fsdp.experimental.parameter_group import (
+        get_containing_parameter_group,
+    )
+    from megatron.core.distributed.fsdp.src.megatron_fsdp.experimental.range import intersect_ranges
+
+    owner = get_containing_parameter_group(weight)
+    buffer = owner.pre_optimizer_main_grad
+    index = next(i for i, p in enumerate(owner.fsdp_parameters) if p.sharded is weight)
+    group = buffer.mesh.get_group(0)
+    logical = buffer.layout.get_tensor_range(index)
+    full = grad._local_tensor.new_empty(grad.shape)
+    shards = []
+    for rank in torch.distributed.get_process_group_ranks(group):
+        extent = buffer.layout.get_rank_range(buffer.mesh, buffer.placements, rank)
+        part = intersect_ranges(logical, extent)
+        offset = part.start - logical.start if part.numel else 0
+        shards.append(full.view(-1).narrow(0, offset, part.numel))
+    local = grad._local_tensor.view(-1)
+    torch.distributed.all_gather(shards, local, group=group)
+    return full, shards[group.rank()]
+
+
 def _full_embedding_grad(orig_grad):
     """Expand an MFSDP v2 uneven (flat-buffer) sharded embedding grad to the full logical gradient.
 
@@ -297,7 +323,17 @@ def _allreduce_embedding_grad(
 
         grad_attr = _get_main_grad_attr(weight)
         orig_grad = getattr(weight, grad_attr)
-        if ddp_config.use_megatron_fsdp:
+        local_embedding = None
+        if (
+            ddp_config.use_megatron_fsdp
+            and ddp_config.megatron_fsdp_version == 2
+            and getattr(config, "cuda_graph_impl", None) == "full_iteration"
+            and orig_grad is not None
+            and len(orig_grad.placements) == 1
+            and orig_grad.placements[0].is_shard()
+        ):
+            grad, local_embedding = _gather_embedding_grad_from_layout(weight, orig_grad)
+        elif ddp_config.use_megatron_fsdp:
             # Expand the uneven (flat-buffer) sharded embedding grad to the full logical gradient
             # so the cross-stage all-reduce below combines matching rows (see _full_embedding_grad).
             grad = _full_embedding_grad(orig_grad)
@@ -324,7 +360,9 @@ def _allreduce_embedding_grad(
             torch.distributed.all_reduce(
                 grad.view(-1)[shard_range[0] : shard_range[1]], group=embd_group
             )
-        if ddp_config.use_megatron_fsdp:
+        if local_embedding is not None:
+            orig_grad._local_tensor.view(-1).copy_(local_embedding)
+        elif ddp_config.use_megatron_fsdp:
             _copy_embedding_grad_back(orig_grad, grad)
         else:
             setattr(weight, grad_attr, _reshard_if_dtensor(grad, orig_grad))

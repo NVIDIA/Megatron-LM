@@ -209,3 +209,51 @@ def test_shared_context_across_virtual_pipeline_chunks(distributed_setup, proces
                     torch.testing.assert_close(
                         parameter.grad, torch.full_like(parameter.grad, 4), rtol=0, atol=0
                     )
+
+
+@pytest.mark.skipif(torch.cuda.device_count() < 2, reason="Requires two pipeline stages.")
+def test_shared_embedding_full_iteration(distributed_setup, process_group_collection):
+    """Replayed pipeline gradients combine both shared embedding contributions."""
+    device = distributed_setup.device
+    config = TransformerConfig(
+        num_layers=2,
+        hidden_size=4,
+        num_attention_heads=1,
+        pipeline_model_parallel_size=2,
+        pipeline_dtype=torch.float32,
+        cuda_graph_impl="full_iteration",
+        attention_dropout=0.0,
+        hidden_dropout=0.0,
+    )
+    chunk = _SharedEmbeddingChunk(config, process_group_collection, device)
+    ddp = _mfsdp_v2_ddp_config()
+    ddp.megatron_fsdp_padded_shards = False
+    ddp.megatron_fsdp_cuda_graph_mode = True
+    model = FullyShardedDataParallel(
+        config=config, ddp_config=ddp, module=chunk, pg_collection=process_group_collection
+    )
+    optimizer = get_megatron_optimizer(
+        OptimizerConfig(optimizer="sgd", lr=1.0e-3), [model], pg_collection=process_group_collection
+    )
+    scale = torch.ones((), device=device)
+
+    def backward():
+        (model() * scale).backward()
+        finalize_model_grads([model], pg_collection=process_group_collection)
+
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(stream):
+        backward()
+        expected = torch.tensor(800.0, device=device).sqrt()
+        torch.testing.assert_close(optimizer.get_grad_norm(), expected)
+        optimizer.zero_grad()
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph, stream=stream):
+            backward()
+        for step in (2, 3):
+            optimizer.zero_grad()
+            scale.fill_(step)
+            graph.replay()
+            torch.testing.assert_close(optimizer.get_grad_norm(), expected * step)
+    torch.cuda.current_stream().wait_stream(stream)
