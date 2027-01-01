@@ -401,7 +401,7 @@ class TestSubmitDoesNotDecodePrompt:
     UNDECODABLE_MEDIA = b"\xc1not-valid-msgpack-either"
     UNDECODABLE_OFFLOAD = b"\xc1not-valid-msgpack-at-all"
 
-    def _submit(self, coordinator, block_hashes=None, media_meta=None):
+    def _submit(self, coordinator, block_hashes=None, media_meta=None, prompt_frame=None):
         """Drive handle_submit_request once and return the frames sent onward."""
         coordinator.known_clients = {b"client-A"}
         coordinator.next_request_id = 0
@@ -414,7 +414,7 @@ class TestSubmitDoesNotDecodePrompt:
 
         metadata = [Headers.SUBMIT_REQUEST.value, 7, {"temperature": 1.0}, media_meta]
         bodies = [
-            self.UNDECODABLE_PROMPT,
+            self.UNDECODABLE_PROMPT if prompt_frame is None else prompt_frame,
             msgpack.packb(block_hashes, use_bin_type=True),
             self.UNDECODABLE_MEDIA,
             self.UNDECODABLE_OFFLOAD,
@@ -511,6 +511,23 @@ class TestSubmitDoesNotDecodePrompt:
 
         # Text-prefix and media affinity are computed independently.
         coordinator.compute_request_hashes.assert_called_once_with([1, 2, 3])
+
+    def test_tokenization_error_falls_back_to_load_balancing(self):
+        coordinator = make_coordinator_direct()
+        coordinator.prefix_caching_coordinator_policy = (
+            PrefixCachingCoordinatorPolicy.LONGEST_PREFIX
+        )
+        coordinator._pending_counts[0] = 1
+        # DummyTokenizer accepts only whitespace-separated integers.
+        prompt_frame = msgpack.packb("not an integer", use_bin_type=True)
+        identity, _, prompt, _, _ = self._submit(coordinator, prompt_frame=prompt_frame)
+        assert identity == coordinator._identities_list[1]
+        assert prompt is prompt_frame
+        assert not coordinator._hash_table
+
+        # A subsequent string request can still populate prefix affinity.
+        self._submit(coordinator, prompt_frame=msgpack.packb("1 2 3 4", use_bin_type=True))
+        assert len(coordinator._hash_table) == 1
 
     def test_empty_hash_list_is_not_a_fallback(self):
         """An empty list means "hashed, no complete blocks" -- do not re-hash.

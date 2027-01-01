@@ -545,7 +545,13 @@ class DataParallelInferenceCoordinator:
             List of integer routing hashes, one per complete block in the prompt.
         """
         if isinstance(prompt, str):
-            tokens = self.tokenizer.tokenize(prompt)
+            try:
+                tokens = self.tokenizer.tokenize(prompt)
+            except ValueError:
+                # Prefix affinity is optional. Let the engine handle admission
+                # and report a per-request failure if it rejects the prompt.
+                logging.warning("Coordinator: skipping prefix affinity after tokenization failed")
+                return []
         else:
             tokens = list(prompt)
         return compute_routing_block_hashes(
