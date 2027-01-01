@@ -616,6 +616,20 @@ class Utils:
         ps.set_pipeline_model_parallel_world_size(pipeline_model_parallel_size)
 
 
+def destroy_test_pg_collection(pg_collection):
+    """Destroy the distinct groups owned by a test collection. Call on every rank."""
+    # Every rank finishes its collectives before any communicator goes away.
+    torch.cuda.synchronize()
+    torch.distributed.barrier()
+    groups = {
+        id(group): group
+        for group in vars(pg_collection).values()
+        if isinstance(group, torch.distributed.ProcessGroup)
+    }
+    for group in groups.values():
+        torch.distributed.destroy_process_group(group)
+
+
 def sync_checkpoint_config(args):
     """Give the registered run config the checkpoint section these arguments describe.
 

@@ -73,7 +73,7 @@ class MegatronCheckpointLoaderBase:
         # Expert parallelism requires sequence parallelism
         if margs.expert_model_parallel_size > 1:
             margs.sequence_parallel = True
-        
+
         margs = self._maybe_parse_additional_megatron_args(margs, checkpoint_args)
 
         # Validate final arguments
@@ -159,7 +159,7 @@ class MegatronCheckpointLoaderBase:
         mpu.set_pipeline_model_parallel_world_size(self.margs.pipeline_model_parallel_size)
         mpu.set_virtual_pipeline_model_parallel_world_size(self.margs.virtual_pipeline_model_parallel_size)
         mpu.set_expert_model_parallel_world_size(self.margs.expert_model_parallel_size)
-        
+
         initialize_checkpoint_converter_fake_process_groups(
             mpu,
             self.margs.tensor_model_parallel_size,
@@ -258,11 +258,13 @@ class MegatronCheckpointLoaderBase:
         mpu.set_virtual_pipeline_model_parallel_rank(0)
         for pp_rank in range(pp_size):
             mpu.set_pipeline_model_parallel_rank(pp_rank)
+            # load_checkpoint names the shard of this stage by the rank of the model's pipeline
+            # group, which is this stand-in group.
             mpu.get_pipeline_model_parallel_group().set_rank(pp_rank)
             all_models.append(get_models_for_pipeline_stage(tp_size, dtype))
 
         return all_models, consumed_train_samples, consumed_valid_samples
-    
+
     def send_metadata_over_queue(self):
         from megatron.training import get_train_state
 
