@@ -341,6 +341,29 @@ class TestT5ModelAttentionDimensions:
         self.decoder_mask = torch.ones([self.bs, self.seq_len_dec]) < 0.5
 
     @pytest.mark.internal
+    @pytest.mark.parametrize("use_local", [True, False])
+    def test_expanded_masks_use_padding_positions(self, monkeypatch, use_local):
+        """Token zero is valid here and the padding token is seven."""
+        monkeypatch.setenv("NVTE_FLASH_ATTN", "0")
+        monkeypatch.setenv("NVTE_FUSED_ATTN", "0")
+        encoder = torch.tensor([[0, 7]])
+        decoder = torch.tensor([[3, 0, 7]])
+        enc, dec, cross = T5MaskedWordPieceDataset.config_attention_mask(
+            encoder, decoder, encoder == 7, decoder == 7, use_local=use_local, test_te_version="1.8"
+        )
+
+        assert enc[0, 0].tolist() == [[False, True], [True, True]]
+        assert cross[0, 0].tolist() == [[False, True], [False, True], [True, True]]
+        if use_local:
+            assert dec[0, 0].tolist() == [
+                [False, True, True],
+                [False, False, True],
+                [True, True, True],
+            ]
+        else:
+            assert dec is None
+
+    @pytest.mark.internal
     def test_local_spec(self):
         encoder_mask, decoder_mask, encoder_decoder_mask = (
             T5MaskedWordPieceDataset.config_attention_mask(
