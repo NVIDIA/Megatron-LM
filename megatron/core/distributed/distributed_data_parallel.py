@@ -22,7 +22,12 @@ except ImportError:
 
 from .data_parallel_base import _BaseDataParallel
 from .distributed_data_parallel_config import DistributedDataParallelConfig
-from .param_and_grad_buffer import _ParamAndGradBuffer, group_params_for_buffers, partition_buckets
+from .param_and_grad_buffer import (
+    _ParamAndGradBuffer,
+    group_params_for_buffers,
+    partition_buckets,
+    resolve_domain_bucket_sizes,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -343,6 +348,9 @@ class DistributedDataParallel(_BaseDataParallel):
             gtp_remat=self.gtp_remat_group,
             expt_gtp_remat=self.expt_gtp_remat_group,
         )
+        domain_bucket_sizes = resolve_domain_bucket_sizes(
+            buffer_groups, self.bucket_size, self.ddp_config
+        )
         for buffer_key, (params, param_indices) in buffer_groups.items():
             if buffer_key.is_expert_parallel:
                 data_parallel_group = self.intra_expt_dp_group
@@ -389,7 +397,7 @@ class DistributedDataParallel(_BaseDataParallel):
                 buffer_key.grad_dtype,
                 params_with_names,
                 data_parallel_group,
-                self.bucket_size,
+                domain_bucket_sizes[buffer_key.is_expert_parallel],
                 param_to_name,
                 scaling_factor,
                 param_indices,
