@@ -63,7 +63,7 @@ def test_materialize_cached_bindings_reads_current_main_weights(monkeypatch, dty
         assert param is sharded
         return main.clone()
 
-    monkeypatch.setattr(experimental, "uneven_dtensor_to_full_tensor", gather)
+    monkeypatch.setattr(experimental, "parameter_to_full_tensor", gather)
     for scale in [1, 2]:
         main.mul_(scale)
         for param in [sharded, compute]:
@@ -72,17 +72,14 @@ def test_materialize_cached_bindings_reads_current_main_weights(monkeypatch, dty
             torch.testing.assert_close(actual, main.to(expected_dtype), rtol=0, atol=0)
 
 
-def test_materialize_dependency_and_unsupported_plain_shard(monkeypatch):
+def test_materialize_rejects_unowned_plain_shard(monkeypatch):
     param = torch.nn.Parameter(torch.ones(2))
     group = SimpleNamespace(
         dtype=torch.bfloat16, fsdp_parameters=[SimpleNamespace(sharded=param, unsharded=param)]
     )
     monkeypatch.setattr(utils, "_get_v2_parameter_group", lambda p: group)
-    # Detection alone does not promise support for a future plain-shard Core API.
-    with pytest.raises(TypeError, match="DTensor"):
-        utils._materialize_full_weight(param)
-    monkeypatch.delattr(experimental, "uneven_dtensor_to_full_tensor")
-    with pytest.raises(ImportError, match="NVIDIA/Megatron-LM#10324"):
+    # Core rejects a parameter that no Megatron-FSDP parameter group owns.
+    with pytest.raises(TypeError, match="sharded parameter owned by Megatron-FSDP"):
         utils._materialize_full_weight(param)
 
 

@@ -593,15 +593,10 @@ def _materialize_full_weight(param: torch.Tensor | None) -> torch.Tensor | None:
     _reject_meta_parameters((param,))
     group = _get_v2_parameter_group(param)
     if group is not None:
-        try:
-            from megatron.core.distributed.fsdp.src.megatron_fsdp.experimental import (
-                uneven_dtensor_to_full_tensor as v2_full_tensor,
-            )
-        except ImportError as exc:
-            raise ImportError(
-                "Exporting HF weights from Megatron-FSDP v2 requires Megatron-Core with "
-                "NVIDIA/Megatron-LM#10324."
-            ) from exc
+        from megatron.core.distributed.fsdp.src.megatron_fsdp.experimental import (
+            parameter_to_full_tensor as v2_full_tensor,
+        )
+
         # Resolve by identity, never by a module name that may have been rebound.
         # The Core API accepts only the sharded binding, even for cached tasks.
         for parameter in group.fsdp_parameters:
