@@ -2,10 +2,12 @@
 from __future__ import annotations
 
 import inspect
+import math
 import warnings
 from contextlib import AbstractContextManager, nullcontext
 from copy import copy, deepcopy
 from dataclasses import dataclass, replace
+from numbers import Real
 from typing import TYPE_CHECKING, Callable, List, Optional, Sequence, Union
 
 import torch
@@ -1183,6 +1185,8 @@ def process_mtp_loss(
     mtp_input_mask: Optional[Tensor] = None,
     metric_avg_group: Optional[torch.distributed.ProcessGroup] = None,
     main_hidden_states: Optional[Tensor] = None,
+    *,
+    mtp_loss_normalization_factor: float | None = None,
 ) -> Tensor:
     """Process Multi-Token Prediction (MTP) loss computation.
 
@@ -1213,10 +1217,25 @@ def process_mtp_loss(
         metric_avg_group (Optional[ProcessGroup]): Group used to average MTP logging metrics.
         main_hidden_states (Optional[Tensor]): Hidden states returned to the main model.
             Defaults to the first chunk of ``hidden_states``.
+        mtp_loss_normalization_factor (float, optional): Non-negative finite host scalar.
+            Scales only the attached MTP loss, not its logged metrics or the main loss.
+            None means 1.0. Supply the same factor on every rank in the context-parallel
+            group for the logical microbatch. Not supported by full-iteration CUDA graphs.
 
     Returns:
         Tensor: Main-model hidden states with the MTP loss attached.
     """
+    factor = mtp_loss_normalization_factor
+    if factor is not None:
+        # Full-iteration replay does not call Python, so it would reuse the captured scalar.
+        if getattr(config, "cuda_graph_impl", "none") == "full_iteration":
+            raise ValueError(
+                "mtp_loss_normalization_factor is not supported with full-iteration CUDA graphs"
+            )
+        if isinstance(factor, bool) or not isinstance(factor, Real):
+            raise TypeError("mtp_loss_normalization_factor must be a real host scalar")
+        if not math.isfinite(factor) or factor < 0:
+            raise ValueError("mtp_loss_normalization_factor must be finite and non-negative")
     cp_group = resolve_cp_group(cp_group, packed_seq_params)
     hidden_states_list = torch.chunk(hidden_states, 1 + config.mtp_num_layers, dim=0)
     hidden_states = hidden_states_list[0] if main_hidden_states is None else main_hidden_states
@@ -1507,6 +1526,8 @@ def process_mtp_loss(
                     kd_sum, num_tokens, mtp_layer_number, config.mtp_num_layers, metric_avg_group
                 )
         mtp_loss_scale = config.mtp_loss_scaling_factor / config.mtp_num_layers
+        if factor is not None:
+            mtp_loss_scale *= factor
         if config.calculate_per_token_loss and getattr(
             config, "mtp_normalize_loss_by_main_tokens", False
         ):
