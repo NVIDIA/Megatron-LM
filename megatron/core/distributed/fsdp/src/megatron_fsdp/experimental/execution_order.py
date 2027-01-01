@@ -14,10 +14,11 @@
 
 """Weak hook trace with one sequential cursor."""
 
+from collections import defaultdict
 from collections.abc import Iterable, Iterator
 from dataclasses import dataclass
 from enum import Enum, auto
-from weakref import ref
+from weakref import WeakSet, ref
 
 from torch import nn
 
@@ -48,7 +49,7 @@ class ExecutionOrder:
     def __init__(self, items: Iterable[ExecutionEvent] = ()) -> None:
         """Create a weak sequence, preserving every repeated occurrence."""
         self._items: list[tuple[ref[nn.Module], ExecutionEvent.Kind]] = []
-        self._weight_releases: dict[int, list[ref[nn.Module]]] = {}
+        self.weight_releases: defaultdict[int, WeakSet[nn.Module]] = defaultdict(WeakSet)
         self._position = 0
         for item in items:
             self.append(item)
@@ -64,13 +65,7 @@ class ExecutionOrder:
 
     def record_weight_release(self, module: nn.Module) -> None:
         """Mark the end of a gather lifetime without adding a hook to replay."""
-        self._weight_releases.setdefault(len(self._items) - 1, []).append(ref(module))
-
-    def released_after(self, index: int) -> Iterator[nn.Module]:
-        """Yield weights released between this hook and the next one."""
-        for entry in self._weight_releases.get(index, ()):
-            if (module := entry()) is not None:
-                yield module
+        self.weight_releases[len(self._items) - 1].add(module)
 
     def __iter__(self) -> Iterator[ExecutionEvent]:
         """Iterate over live occurrences without retaining their modules."""
