@@ -1563,6 +1563,50 @@ class TestBuildTokenizer:
         with pytest.raises(ValueError, match="tokenizer_type UnknownTokenizer is not supported"):
             tokenizer = build_tokenizer(config)
 
+    @staticmethod
+    def _build_hf_tokenizer_with_chat_template(tmp_path, chat_template):
+        """`--tokenizer-type HuggingFaceTokenizer --chat-template <chat_template>`."""
+        tokenizer_dir = tmp_path / "tokenizer"
+        backend = Tokenizer(models.WordLevel(vocab={"[UNK]": 0, "<eos>": 1}, unk_token="[UNK]"))
+        backend.pre_tokenizer = pre_tokenizers.Whitespace()
+        PreTrainedTokenizerFast(
+            tokenizer_object=backend, unk_token="[UNK]", eos_token="<eos>"
+        ).save_pretrained(tokenizer_dir)
+        config = TokenizerConfig(
+            tokenizer_type="HuggingFaceTokenizer",
+            tokenizer_model=str(tokenizer_dir),
+            pad_vocab_size=False,
+            chat_template=chat_template,
+        )
+        return build_tokenizer(config)
+
+    @pytest.mark.skipif(not HAVE_TRANSFORMERS, reason="transformers not installed")
+    def test_build_hf_tokenizer_reads_chat_template_file(self, tmp_path):
+        template_file = tmp_path / "chatml.jinja"
+        template_file.write_text(
+            "{% for m in messages %}<|im_start|>{{ m.role }}\n{{ m.content }}<|im_end|>\n"
+            "{% endfor %}{% if add_generation_prompt %}<|im_start|>assistant\n{% endif %}"
+        )
+
+        tokenizer = self._build_hf_tokenizer_with_chat_template(tmp_path, str(template_file))
+
+        # The file's template renders the conversation; the path itself is not the template.
+        prompt = tokenizer.apply_chat_template(
+            [{"role": "user", "content": "What is 2+2?"}],
+            tokenize=False,
+            add_generation_prompt=True,
+        )
+        assert prompt == "<|im_start|>user\nWhat is 2+2?<|im_end|>\n<|im_start|>assistant\n"
+
+    @pytest.mark.skipif(not HAVE_TRANSFORMERS, reason="transformers not installed")
+    def test_build_hf_tokenizer_rejects_missing_chat_template_path(self, tmp_path):
+        # A path that names no file is refused at startup, rather than becoming the text of
+        # every prompt.
+        missing = str(tmp_path / "does" / "not" / "exist")
+
+        with pytest.raises(ValueError, match="is not an existing file"):
+            self._build_hf_tokenizer_with_chat_template(tmp_path, missing)
+
 
 # ---------------------------------------------------------------------------
 # Unit tests for SFTTokenizer._extract_token_ids (no GPU / real tokenizer needed)

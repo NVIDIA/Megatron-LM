@@ -46,6 +46,7 @@ from megatron.core.inference.text_generation_server.dynamic_text_gen_server impo
     start_text_gen_server,
     stop_text_gen_server,
 )
+from megatron.core.tokenizers.utils.build_tokenizer import load_chat_template  # noqa: E402
 from megatron.core.utils import (  # noqa: E402
     configure_nvtx_profiling,
     get_pg_size,
@@ -106,7 +107,7 @@ def add_text_generation_server_args(parser: argparse.ArgumentParser):
     # NOTE: --chat-template is already declared by upstream's TrainingConfig
     # (megatron/training/config/training_config.py); we don't re-register it.
     # The chat_completions endpoint reads it from args.chat_template via
-    # _load_chat_template, which accepts either a file path or an inline string.
+    # load_chat_template, which accepts either a file path or an inline template.
     parser.add_argument(
         "--default-temperature",
         type=float,
@@ -460,20 +461,6 @@ async def run_text_generation_server(
         stop_text_gen_server()
 
 
-def _load_chat_template(value):
-    """Resolve a --chat-template arg into the template string itself.
-
-    If the value is a path to an existing file, read it. Otherwise treat the
-    value as the inline template.
-    """
-    if value is None:
-        return None
-    if os.path.isfile(value):
-        with open(value) as f:
-            return f.read()
-    return value
-
-
 if __name__ == "__main__":
     with torch.inference_mode():
         os.environ.setdefault("CUDA_DEVICE_MAX_CONNECTIONS", "1")
@@ -533,7 +520,7 @@ if __name__ == "__main__":
         # explicit assignment for clarity / belt-and-braces with the engine.
         args.return_log_probs = True
 
-        chat_template = _load_chat_template(getattr(args, 'chat_template', None))
+        chat_template = load_chat_template(getattr(args, 'chat_template', None))
 
         engine = _build_engine_for_vlm_or_gpt(cfg, is_vlm=is_vlm)
 
