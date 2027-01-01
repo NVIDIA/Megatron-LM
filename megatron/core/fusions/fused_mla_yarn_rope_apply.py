@@ -96,11 +96,12 @@ def _mla_rope_fwd_inplace_kernel(
         seq_num: number of sequences for thd format, not used for sbhd format
         cu_seqlens_q: [seq_num + 1] accumulated sequence lengths for thd format
     """
-    pid_m = tl.program_id(axis=0)
+    # Row offsets are pid_m * row stride; keep them 64-bit for inputs of 2**31+ elements.
+    pid_m = tl.program_id(axis=0).to(tl.int64)
     pid_head = tl.program_id(axis=1)
 
     if position_ids is not None:
-        token_idx = tl.load(position_ids + pid_m)
+        token_idx = tl.load(position_ids + pid_m).to(tl.int64)
     elif cu_seqlens_q is None:
         token_idx = pid_m // batch_size
     else:
@@ -202,11 +203,12 @@ def _mla_rope_bwd_inplace_kernel(
 
         batch_size, seq_num, and cu_seqlens_q are the same as in the forward pass
     """
-    pid_m = tl.program_id(axis=0)
+    # Row offsets are pid_m * row stride; keep them 64-bit for inputs of 2**31+ elements.
+    pid_m = tl.program_id(axis=0).to(tl.int64)
     pid_head = tl.program_id(axis=1)
 
     if position_ids is not None:
-        token_idx = tl.load(position_ids + pid_m)
+        token_idx = tl.load(position_ids + pid_m).to(tl.int64)
     elif cu_seqlens_q is None:
         token_idx = pid_m // batch_size
     else:
@@ -567,7 +569,8 @@ def _mla_rope_fwd_kv_split_kernel(
             or [total_seq_len, head_num, emb_dim + k_dim]
         O_VALUE: [seq_len, batch_size, head_num, v_dim] or [total_seq_len, head_num, v_dim]
     """
-    pid_m = tl.program_id(axis=0)
+    # Row offsets are pid_m * row stride; keep them 64-bit for inputs of 2**31+ elements.
+    pid_m = tl.program_id(axis=0).to(tl.int64)
     pid_head = tl.program_id(axis=1)
 
     if cu_seqlens_kv is None:
@@ -686,7 +689,8 @@ def _mla_rope_bwd_kv_split_kernel(
     With STORE_D_KV=False only dEMB is computed (by the programs with pid_head == 0); dV and dKV
     are not accessed.
     """
-    pid_m = tl.program_id(axis=0)
+    # Row offsets are pid_m * row stride; keep them 64-bit for inputs of 2**31+ elements.
+    pid_m = tl.program_id(axis=0).to(tl.int64)
     pid_head = tl.program_id(axis=1)
 
     if cu_seqlens_kv is None:

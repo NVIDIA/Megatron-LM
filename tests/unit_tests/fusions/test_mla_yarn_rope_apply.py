@@ -1,6 +1,7 @@
 # Copyright (c) 2025, NVIDIA CORPORATION. All rights reserved.
 
 import contextlib
+import os
 import warnings
 from unittest.mock import MagicMock, patch
 
@@ -1117,3 +1118,123 @@ class TestApplyRotaryPosEmbMlaFusionConflict:
             call_kw = unfused_spy.call_args[1]
             assert call_kw["mla_rotary_interleaved"] is True
         assert out.shape == t.shape
+
+
+def _skip_unless_free_gpu_memory(num_bytes):
+    """Select this rank's GPU and skip unless it has ``num_bytes`` of free memory."""
+    torch.cuda.set_device(int(os.environ.get("LOCAL_RANK", "0")) % torch.cuda.device_count())
+    torch.cuda.empty_cache()
+    free_bytes, _ = torch.cuda.mem_get_info()
+    if free_bytes < num_bytes:
+        pytest.skip(
+            f"Needs {num_bytes / 2**30:.1f} GiB of free GPU memory, "
+            f"{free_bytes / 2**30:.1f} GiB available."
+        )
+
+
+@pytest.mark.large
+@pytest.mark.single_rank
+@pytest.mark.experimental
+@pytest.mark.internal
+@pytest.mark.skipif(not is_torch_min_version("2.5.0"), reason="Requires PyTorch >= 2.5.0")
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA not available")
+@pytest.mark.skipif(not HAVE_TRITON, reason="Triton not available")
+def test_mla_rope_inplace_rows_past_int32_element_offsets():
+    """Rows starting at element 2**31 or later must be rotated in place in fwd and bwd."""
+    assert fused_mla_rope_inplace is not None
+    num_heads, nope_dim, emb_dim = 64, 192, 64
+    head_dim = nope_dim + emb_dim
+    first_wrapped_row = 2**31 // (num_heads * head_dim)
+    rows = first_wrapped_row + 16
+    guard_rows = first_wrapped_row
+    _skip_unless_free_gpu_memory((guard_rows + 2 * rows) * num_heads * head_dim * 2 + (1 << 30))
+
+    torch.manual_seed(1234)
+    freqs = torch.randn(rows, emb_dim, dtype=torch.float32, device="cuda")
+    cos = freqs.cos().to(torch.bfloat16)
+    sin = freqs.sin().to(torch.bfloat16)
+
+    buffer = torch.empty(
+        guard_rows + rows, num_heads, head_dim, dtype=torch.bfloat16, device="cuda"
+    ).normal_()
+    x = buffer[guard_rows:]
+    guard = buffer[: rows - first_wrapped_row]
+    guard_before = guard.clone()
+    checked = slice(first_wrapped_row - 16, rows)
+    cu_small = torch.tensor([0, 32], dtype=torch.int32, device="cuda")
+    cu_full = torch.tensor([0, rows], dtype=torch.int32, device="cuda")
+
+    # Direct in-place forward must match small-tensor reference and keep guard region intact.
+    expected_fwd = fused_mla_rope_inplace(
+        x[checked].clone(),
+        cos[checked],
+        sin[checked],
+        nope_dim,
+        emb_dim,
+        cu_seqlens_q=cu_small,
+        remove_interleaving=True,
+    )
+    fused_mla_rope_inplace(
+        x, cos, sin, nope_dim, emb_dim, cu_seqlens_q=cu_full, remove_interleaving=True
+    )
+    torch.testing.assert_close(x[checked], expected_fwd, rtol=0, atol=0)
+    torch.testing.assert_close(guard, guard_before, rtol=0, atol=0)
+
+    # Autograd forward + backward must match small-tensor reference at rows >= 2**31 elements.
+    grad_full = torch.randn_like(x)
+    grad_small = grad_full[checked].clone()
+
+    x_small = x[checked].clone().detach().requires_grad_(True)
+    out_small = fused_mla_rope_inplace(
+        x_small * 1, cos[checked], sin[checked], nope_dim, emb_dim, cu_seqlens_q=cu_small
+    )
+    out_small.backward(grad_small)
+
+    x_full = x.clone().detach().requires_grad_(True)
+    out_full = fused_mla_rope_inplace(x_full * 1, cos, sin, nope_dim, emb_dim, cu_seqlens_q=cu_full)
+    out_full.backward(grad_full)
+
+    torch.testing.assert_close(out_full[checked], out_small, rtol=0, atol=0)
+    torch.testing.assert_close(x_full.grad[checked], x_small.grad, rtol=0, atol=0)
+
+
+@pytest.mark.large
+@pytest.mark.single_rank
+@pytest.mark.experimental
+@pytest.mark.internal
+@pytest.mark.skipif(not is_torch_min_version("2.5.0"), reason="Requires PyTorch >= 2.5.0")
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA not available")
+@pytest.mark.skipif(not HAVE_TRITON, reason="Triton not available")
+def test_mla_rope_kv_split_rows_past_int32_element_offsets():
+    """The MLA key/value split fwd and bwd must not wrap once inputs pass 2**31 elements."""
+    assert fused_mla_rope_kv_split is not None
+    num_heads, k_dim, v_dim, emb_dim = 128, 128, 128, 64
+    first_wrapped_row = 2**31 // (num_heads * (k_dim + v_dim))
+    seqlen = first_wrapped_row + 16
+    _skip_unless_free_gpu_memory(
+        seqlen * num_heads * (4 * (k_dim + v_dim) + 2 * emb_dim) * 2 + (1 << 30)
+    )
+
+    torch.manual_seed(1234)
+    freqs = torch.randn(seqlen, emb_dim, dtype=torch.float32, device="cuda")
+    cos = freqs.cos().to(torch.bfloat16)
+    sin = freqs.sin().to(torch.bfloat16)
+    shape = (seqlen, 1, num_heads)
+    kv = torch.randn(*shape, k_dim + v_dim, dtype=torch.bfloat16, device="cuda")
+    k_pos_emb = torch.randn(seqlen, 1, 1, emb_dim, dtype=torch.bfloat16, device="cuda")
+    grad_key = torch.randn(*shape, k_dim + emb_dim, dtype=torch.bfloat16, device="cuda")
+    grad_value = torch.randn(*shape, v_dim, dtype=torch.bfloat16, device="cuda")
+
+    def run(rows):
+        kv_input = kv[rows].detach().requires_grad_(True)
+        emb_input = k_pos_emb[rows].detach().requires_grad_(True)
+        key, value = fused_mla_rope_kv_split(
+            kv_input, emb_input, cos[rows], sin[rows], emb_dim, k_dim, v_dim
+        )
+        torch.autograd.backward((key, value), (grad_key[rows], grad_value[rows]))
+        return key.detach(), value.detach(), kv_input.grad, emb_input.grad
+
+    checked = slice(first_wrapped_row - 16, seqlen)
+    expected = run(checked)
+    for actual, reference in zip(run(slice(None)), expected):
+        torch.testing.assert_close(actual[checked], reference, rtol=0, atol=0)

@@ -191,7 +191,8 @@ if _TRITON_AVAILABLE:
         inp_ptr, out_ptr, M_init_ptr, N_batch, eps, HC: tl.constexpr, NUM_ITERS: tl.constexpr
     ):
         """Grid: (N_batch,). Each program handles one [HC, HC] matrix."""
-        pid = tl.program_id(0)
+        # Widen pid to int64 so batch * HC * HC cannot overflow int32.
+        pid = tl.program_id(0).to(tl.int64)
         if pid >= N_batch:
             return
 
@@ -235,7 +236,8 @@ if _TRITON_AVAILABLE:
         NUM_ITERS: tl.constexpr,
     ):
         """Grid: (N_batch,). Each program handles one [HC, HC] backward."""
-        pid = tl.program_id(0)
+        # Widen pid to int64 so workspace offsets (pid * 2 * NUM_ITERS * HC * HC) do not wrap.
+        pid = tl.program_id(0).to(tl.int64)
         if pid >= N_batch:
             return
 
@@ -572,7 +574,8 @@ if _TRITON_AVAILABLE:
         """g_x = hp @ go, g_orig = hr @ go."""
         pid_s = tl.program_id(0)
         pid_c = tl.program_id(1)
-        offs_s = pid_s * BLOCK_S + tl.arange(0, BLOCK_S)
+        # Widen token offsets to int64 so offs_s * stride_{go,orig}_s cannot overflow int32.
+        offs_s = pid_s.to(tl.int64) * BLOCK_S + tl.arange(0, BLOCK_S)
         offs_c = pid_c * BLOCK_C + tl.arange(0, BLOCK_C)
         mask_s = offs_s < sb
         mask_c = offs_c < C
@@ -648,7 +651,8 @@ if _TRITON_AVAILABLE:
     ):
         """g_hp = sum_c go*(x+bias), g_hr = orig @ go.T."""
         pid_s = tl.program_id(0)
-        offs_s = pid_s * BLOCK_S + tl.arange(0, BLOCK_S)
+        # Widen token offsets to int64 so offs_s * stride_{go,orig}_s cannot overflow int32.
+        offs_s = pid_s.to(tl.int64) * BLOCK_S + tl.arange(0, BLOCK_S)
         mask_s = offs_s < sb
 
         g_hp_acc = tl.zeros((BLOCK_S, N), dtype=tl.float32)

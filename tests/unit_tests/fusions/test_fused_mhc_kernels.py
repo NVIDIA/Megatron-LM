@@ -1761,3 +1761,133 @@ class TestCutileHAggregateBackwardReduction:
         assert torch.equal(c_gx, t_gx)
         # A bf16 product before the fp32 accumulate showed up here as ~2.5x.
         assert rel(c_gh, ref_gh) <= rel(t_gh, ref_gh) * 1.1
+
+
+class TestTritonInt64Offsets:
+    """Regression tests for 64-bit token/batch offset arithmetic in mHC Triton kernels."""
+
+    @staticmethod
+    def _requires_free_memory(nbytes: int):
+        torch.cuda.empty_cache()
+        free_bytes, _ = torch.cuda.mem_get_info()
+        if free_bytes < nbytes:
+            pytest.skip(
+                f"Needs {nbytes / 2**30:.1f} GiB of free GPU memory, "
+                f"{free_bytes / 2**30:.1f} GiB available."
+            )
+
+    @pytest.mark.large
+    @pytest.mark.single_rank
+    @_require_triton
+    @pytest.mark.parametrize("with_bias", [False, True])
+    def test_h_post_bda_bwd_offsets_past_int32(self, with_bias):
+        """Triton h_post_bda backward must not wrap token offsets past 2**31 elements."""
+        from megatron.core.fusions.fused_mhc_kernels import _triton_h_post_bda_bwd
+        from megatron.core.tuning import AutotunePolicy, active_policy, install
+
+        tokens, streams, hidden = 74900, 4, 7168
+        pad = 2**31
+        elem_bytes = 2
+        res_bytes = tokens * streams * hidden * elem_bytes
+        x_bytes = tokens * hidden * elem_bytes
+        self._requires_free_memory(2 * pad * elem_bytes + 3 * res_bytes + 2 * x_bytes + (1 << 30))
+
+        previous = active_policy()
+        install(AutotunePolicy(mode="pinned"))
+        try:
+            gen = torch.Generator(device=DEVICE).manual_seed(42)
+            buf_go = torch.empty(pad + tokens * streams * hidden, dtype=DTYPE, device=DEVICE)
+            buf_go[:pad].fill_(100.0)
+            go = (
+                buf_go[pad:]
+                .view(tokens, 1, streams, hidden)
+                .uniform_(RAND_LO, RAND_HI, generator=gen)
+            )
+
+            buf_orig = torch.empty(pad + tokens * streams * hidden, dtype=DTYPE, device=DEVICE)
+            buf_orig[:pad].fill_(100.0)
+            orig = (
+                buf_orig[pad:]
+                .view(tokens, 1, streams, hidden)
+                .uniform_(RAND_LO, RAND_HI, generator=gen)
+            )
+
+            hr = torch.empty(tokens, 1, streams, streams, dtype=DTYPE, device=DEVICE).uniform_(
+                RAND_LO, RAND_HI, generator=gen
+            )
+            hp = torch.empty(tokens, 1, streams, dtype=DTYPE, device=DEVICE).uniform_(
+                RAND_LO, RAND_HI, generator=gen
+            )
+            x = torch.empty(tokens, 1, hidden, dtype=DTYPE, device=DEVICE).uniform_(
+                RAND_LO, RAND_HI, generator=gen
+            )
+            bias = (
+                torch.empty(hidden, dtype=DTYPE, device=DEVICE).uniform_(
+                    RAND_LO, RAND_HI, generator=gen
+                )
+                if with_bias
+                else None
+            )
+
+            g_hr, g_res, g_hp, g_x, g_bias = _triton_h_post_bda_bwd(go, hr, orig, hp, x, bias)
+        finally:
+            install(previous)
+
+        sel = torch.cat([torch.arange(64), torch.arange(tokens - 64, tokens)]).to(DEVICE)
+        hr_r = hr[sel].detach().requires_grad_(True)
+        orig_r = orig[sel].detach().requires_grad_(True)
+        hp_r = hp[sel].detach().requires_grad_(True)
+        x_r = x[sel].detach().requires_grad_(True)
+        bias_r = bias.detach().requires_grad_(True) if with_bias else None
+        out_r = _ref_h_post_bda(hr_r, orig_r, hp_r, x_r, bias_r)
+        out_r.backward(go[sel])
+
+        for name, got, ref in [
+            ("h_res", g_hr[sel], hr_r.grad),
+            ("orig_res", g_res[sel], orig_r.grad),
+            ("h_post", g_hp[sel], hp_r.grad),
+            ("x", g_x[sel], x_r.grad),
+        ]:
+            torch.testing.assert_close(
+                got, ref, atol=BWD_ATOL, rtol=BWD_RTOL, msg=f"backward mismatch on {name}"
+            )
+        if with_bias:
+            # bias gradient reduces over all tokens; check finiteness and non-NaN.
+            assert g_bias is not None and torch.isfinite(g_bias).all()
+
+    @pytest.mark.large
+    @pytest.mark.single_rank
+    @_require_triton
+    def test_sinkhorn_fwd_bwd_offsets_past_int32(self):
+        """Triton Sinkhorn backward must not wrap workspace offsets past 2**31 elements."""
+        from megatron.core.fusions.fused_mhc_kernels import triton_fused_sinkhorn
+        from megatron.core.tuning import AutotunePolicy, active_policy, install
+
+        # ws_M has N_batch * 2 * num_iters * hc * hc float32 elements (> 2**31 at 3_355_450).
+        n_batch, hc, num_iters = 3_355_450, 4, 20
+        ws_bytes = n_batch * 2 * num_iters * hc * hc * 4
+        self._requires_free_memory(ws_bytes + (2 << 30))
+
+        previous = active_policy()
+        install(AutotunePolicy(mode="pinned"))
+        try:
+            gen = torch.Generator(device=DEVICE).manual_seed(42)
+            logits = torch.empty(n_batch, hc, hc, dtype=DTYPE, device=DEVICE).uniform_(
+                RAND_LO, RAND_HI, generator=gen
+            )
+            grad_out = torch.empty(n_batch, hc, hc, dtype=DTYPE, device=DEVICE).uniform_(
+                RAND_LO, RAND_HI, generator=gen
+            )
+            inp_t = logits.detach().requires_grad_(True)
+            out_t = triton_fused_sinkhorn(inp_t, num_iters, 1e-6)
+            out_t.backward(grad_out)
+        finally:
+            install(previous)
+
+        sel = slice(n_batch - 64, n_batch)
+        inp_r = logits[sel].detach().requires_grad_(True)
+        out_r = _ref_sinkhorn(inp_r, num_iters, 1e-6)
+        out_r.backward(grad_out[sel])
+
+        torch.testing.assert_close(out_t[sel], out_r, atol=FWD_ATOL, rtol=FWD_RTOL)
+        torch.testing.assert_close(inp_t.grad[sel], inp_r.grad, atol=BWD_ATOL, rtol=BWD_RTOL)
