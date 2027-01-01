@@ -80,14 +80,15 @@ class SharedWeightBuffer:
             for group in module.parameter_groups:
                 group.retain_unsharded_storage = True
 
-    def acquire(self, module: FsdpModule, *, required: bool) -> bool:
-        """Claim the buffer, skipping only speculative prefetches on contention."""
-        if self.owner is None or self.owner is module:
-            self.owner = module
-            return True
-        if required:
-            raise RuntimeError(f"{self.owner.name} still owns the gather buffer.")
-        return False
+    def available(self, module: FsdpModule) -> bool:
+        """Whether this module can gather without overwriting another unit's weights."""
+        return self.owner is None or self.owner is module
+
+    def acquire(self, module: FsdpModule) -> None:
+        """Claim the buffer for a required gather."""
+        if not self.available(module):
+            raise RuntimeError(f"Shared gather buffer is busy while unsharding {module.name}.")
+        self.owner = module
 
     def close(self) -> None:
         """Restore ordinary gather allocation after the last use of the shared weights."""
@@ -388,8 +389,8 @@ class FsdpModule:
                     f"Unsharding requires a FORWARD, BACKWARD, or None phase, got {phase!r}."
                 )
             buffer = self._shared_weight_buffer
-            if buffer is not None and not buffer.acquire(self, required=wait):
-                return
+            if buffer is not None:
+                buffer.acquire(self)
             # Recomputation that does not re-enter this module's pre_forward reads MXFP8 rowwise
             # planes in backward, so gather them together with columnwise ones. Other dtype
             # weights serve both phases already.
@@ -409,31 +410,23 @@ class FsdpModule:
     def _prefetch_parameter_groups(self, order: ExecutionOrder, prefetch_size: int | None) -> None:
         """Prefetch weights for future hooks in this pass."""
 
-        def weight_successors() -> Iterator[tuple[FsdpModule, Phase]]:
-            for event in order.remaining():
-                phase = _weight_prefetch_phase(event.kind)
-                if phase is not None:
-                    yield cast(FsdpModule, event.module), phase
-
-        successors = weight_successors()
-        if prefetch_size is None:
-            # An unspecified budget prefetches just one successor.
-            successor = next(successors, None)
-            if successor is not None:
-                module, phase = successor
-                module.unshard(phase, wait=False)
+        if prefetch_size == 0:
             return
-
-        while prefetch_size > 0:
-            successor = next(successors, None)
-            if successor is None:
-                return
-            module, phase = successor
-            # If we're below the target, gather the entire next module.
-            # That gather can put us over the target. Keep this behavior from
-            # MFSDP v1 for now to avoid changing which gathers are issued.
+        for event in order.remaining():
+            phase = _weight_prefetch_phase(event.kind)
+            if phase is None:
+                continue
+            module = cast(FsdpModule, event.module)
+            buffer = module._shared_weight_buffer
+            if buffer is not None and not buffer.available(module):
+                break
             module.unshard(phase, wait=False)
+            if prefetch_size is None:
+                break  # An unspecified budget prefetches just one successor.
+            # Gather whole modules even if the last one exceeds the budget.
             prefetch_size -= module.num_parameter_elements
+            if prefetch_size <= 0:
+                break
 
     def _preallocate_partial_gradients(self) -> None:
         """Prepare the destination for fused weight gradients before backward."""

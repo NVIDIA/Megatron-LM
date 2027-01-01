@@ -98,6 +98,9 @@ def test_shared_gather_address(distributed_setup):
     buffer = SharedWeightBuffer([a, b])
     torch.testing.assert_close(a(x), torch.ones_like(x))
     address = first.data_ptr()
+    b.unshard(wait=False)
+    with pytest.raises(RuntimeError, match="gather buffer is busy"):
+        a.unshard(wait=False)
     torch.testing.assert_close(b(x), torch.zeros_like(x))
     assert second.data_ptr() == address != 0
     torch.testing.assert_close(a(x), torch.ones_like(x))
