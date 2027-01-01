@@ -81,6 +81,13 @@ class BlendedMegatronDatasetConfig:
        Requires all the dataset caches to be built.
     """
 
+    node_local_cache: bool = False
+    """Build dataset index caches once per node instead of once globally (rank 0).
+       Use when ``path_to_cache`` points to node-local storage such as ``/dev/shm`` or local NVMe
+       to avoid shared-filesystem write/read contention. Each node elects the lowest-rank dataset
+       consumer sharing that node-local cache directory as its cache writer.
+    """
+
     def validate(self) -> None:
         """Check a complete config: assertions only, idempotent.
 
@@ -111,6 +118,10 @@ class BlendedMegatronDatasetConfig:
             assert (
                 self.path_to_cache is not None
             ), "--data-cache-path must be provided when using --dataloader-defer-npy-index-mmap."
+        if self.node_local_cache:
+            assert (
+                self.path_to_cache is not None
+            ), "--data-cache-path must be provided when using node_local_cache."
         if self.blend_per_split is not None and any(self.blend_per_split):
             assert self.blend is None, "blend and blend_per_split are incompatible"
             assert self.split is None, "split and blend_per_split are incompatible"

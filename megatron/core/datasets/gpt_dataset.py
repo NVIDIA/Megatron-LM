@@ -14,7 +14,7 @@ from megatron.core.datasets.blended_megatron_dataset_config import BlendedMegatr
 from megatron.core.datasets.indexed_dataset import IndexedDataset
 from megatron.core.datasets.megatron_dataset import MegatronDataset
 from megatron.core.datasets.object_storage_utils import ObjectStorageConfig, is_object_storage_path
-from megatron.core.datasets.utils import Split
+from megatron.core.datasets.utils import Split, is_cache_builder_rank
 from megatron.core.safe_globals import safe_numpy_load
 from megatron.core.tokenizers import MegatronTokenizerBase
 from megatron.core.utils import log_single_rank
@@ -554,8 +554,7 @@ class GPTDataset(MegatronDataset):
             cache_hit = False
 
         if not path_to_cache or (
-            not cache_hit
-            and (not torch.distributed.is_initialized() or torch.distributed.get_rank() == 0)
+            not cache_hit and is_cache_builder_rank(self.config.node_local_cache)
         ):
             log_single_rank(
                 logger,
@@ -771,17 +770,23 @@ def _build_document_index(
     Returns:
         numpy.ndarray: The document index
     """
+    try:
+        from megatron.core.datasets import helpers
 
+        return helpers.build_document_idx(
+            documents, num_epochs, numpy_random_state, separate_final_epoch
+        )
+    except ImportError:
+        pass
+
+    docs_i32 = numpy.asarray(documents, dtype=numpy.int32)
     if not separate_final_epoch or num_epochs == 1:
-        document_index = numpy.mgrid[0:num_epochs, 0 : len(documents)][1]
-        document_index[:] = documents
-        document_index = document_index.reshape(-1)
-        document_index = document_index.astype(numpy.int32)
+        document_index = numpy.tile(docs_i32, num_epochs)
         numpy_random_state.shuffle(document_index)
         return document_index
 
-    doc_idx_first = _build_document_index(documents, num_epochs - 1, numpy_random_state, False)
-    doc_idx_last = _build_document_index(documents, 1, numpy_random_state, False)
+    doc_idx_first = _build_document_index(docs_i32, num_epochs - 1, numpy_random_state, False)
+    doc_idx_last = _build_document_index(docs_i32, 1, numpy_random_state, False)
     return numpy.concatenate((doc_idx_first, doc_idx_last))
 
 
@@ -801,6 +806,12 @@ def _build_shuffle_index(
     Returns:
         numpy.ndarray: The shuffle index
     """
+    try:
+        from megatron.core.datasets import helpers
+
+        return helpers.build_shuffle_idx(num_samples, total_size, numpy_random_state)
+    except ImportError:
+        pass
 
     dtype_ = numpy.uint32
     if total_size >= (numpy.iinfo(numpy.uint32).max - 1):

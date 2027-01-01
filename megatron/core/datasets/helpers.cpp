@@ -4,6 +4,8 @@
 
 #include <algorithm>
 #include <cassert>
+#include <cstdint>
+#include <cstring>
 #include <iostream>
 #include <limits>
 #include <math.h>
@@ -838,6 +840,165 @@ py::array build_blocks_mapping(const py::array_t<int64_t> &docs_,
   }
 }
 
+namespace {
+
+// Exact match for NumPy legacy RandomState (MT19937 + rk_interval + Fisher-Yates shuffle).
+struct NumpyMT19937State {
+  uint32_t* key;
+  int pos;
+
+  inline uint32_t next_u32() {
+    constexpr uint32_t kUpperMask = 0x80000000u;
+    constexpr uint32_t kLowerMask = 0x7fffffffu;
+    constexpr uint32_t kMatrixA = 0x9908b0dfu;
+    if (pos == 624) {
+      int i = 0;
+      uint32_t y;
+      for (; i < 624 - 397; ++i) {
+        y = (key[i] & kUpperMask) | (key[i + 1] & kLowerMask);
+        key[i] = key[i + 397] ^ (y >> 1) ^ ((y & 1u) ? kMatrixA : 0u);
+      }
+      for (; i < 623; ++i) {
+        y = (key[i] & kUpperMask) | (key[i + 1] & kLowerMask);
+        key[i] = key[i + (397 - 624)] ^ (y >> 1) ^ ((y & 1u) ? kMatrixA : 0u);
+      }
+      y = (key[623] & kUpperMask) | (key[0] & kLowerMask);
+      key[623] = key[396] ^ (y >> 1) ^ ((y & 1u) ? kMatrixA : 0u);
+      pos = 0;
+    }
+    uint32_t y = key[pos++];
+    y ^= (y >> 11);
+    y ^= (y << 7) & 0x9d2c5680u;
+    y ^= (y << 15) & 0xefc60000u;
+    y ^= (y >> 18);
+    return y;
+  }
+
+  inline uint64_t random_interval(uint64_t max_inclusive) {
+    if (max_inclusive == 0) {
+      return 0;
+    }
+    uint64_t mask = max_inclusive;
+    mask |= mask >> 1;
+    mask |= mask >> 2;
+    mask |= mask >> 4;
+    mask |= mask >> 8;
+    mask |= mask >> 16;
+    if (max_inclusive <= 0xffffffffULL) {
+      uint32_t m32 = static_cast<uint32_t>(mask);
+      uint32_t val;
+      while ((val = (next_u32() & m32)) > static_cast<uint32_t>(max_inclusive)) {
+      }
+      return static_cast<uint64_t>(val);
+    }
+    mask |= mask >> 32;
+    while (true) {
+      // Matches NumPy's 64-bit rk_ulong: (rk_random << 32) | rk_random
+      uint64_t hi = static_cast<uint64_t>(next_u32());
+      uint64_t lo = static_cast<uint64_t>(next_u32());
+      uint64_t val = ((hi << 32) | lo) & mask;
+      if (val <= max_inclusive) {
+        return val;
+      }
+    }
+  }
+
+  template <typename T>
+  void shuffle(T* data, size_t n) {
+    if (n <= 1) {
+      return;
+    }
+    for (size_t i = n - 1; i >= 1; --i) {
+      size_t j = static_cast<size_t>(random_interval(static_cast<uint64_t>(i)));
+      std::swap(data[i], data[j]);
+    }
+  }
+};
+
+}  // namespace
+
+py::tuple build_document_idx(
+    const py::array_t<int32_t, py::array::c_style | py::array::forcecast>& documents_,
+    const int64_t num_epochs,
+    const bool separate_final_epoch,
+    py::array_t<uint32_t, py::array::c_style>& mt_key_,
+    const int pos) {
+  if (mt_key_.ndim() != 1 || mt_key_.shape(0) != 624) {
+    throw std::invalid_argument("mt_key must be a 1-D uint32 array of length 624");
+  }
+  if (num_epochs < 0) {
+    throw std::invalid_argument("num_epochs must be non-negative");
+  }
+  const size_t n_docs = static_cast<size_t>(documents_.size());
+  const size_t total = static_cast<size_t>(num_epochs) * n_docs;
+  const int32_t* src = documents_.data();
+  uint32_t* key_ptr = mt_key_.mutable_data();
+
+  int32_t* out = new int32_t[total];
+  NumpyMT19937State rng{key_ptr, pos};
+  {
+    py::gil_scoped_release release;
+    for (int64_t ep = 0; ep < num_epochs; ++ep) {
+      if (n_docs > 0) {
+        std::memcpy(out + static_cast<size_t>(ep) * n_docs, src, n_docs * sizeof(int32_t));
+      }
+    }
+    if (!separate_final_epoch || num_epochs <= 1) {
+      rng.shuffle(out, total);
+    } else {
+      const size_t first_n = static_cast<size_t>(num_epochs - 1) * n_docs;
+      rng.shuffle(out, first_n);
+      rng.shuffle(out + first_n, n_docs);
+    }
+  }
+
+  py::capsule free_when_done(out, [](void* p) { delete[] reinterpret_cast<int32_t*>(p); });
+  py::array_t<int32_t> arr(
+      {static_cast<py::ssize_t>(total)},
+      {static_cast<py::ssize_t>(sizeof(int32_t))},
+      out,
+      free_when_done);
+  return py::make_tuple(arr, rng.pos);
+}
+
+template <typename T>
+py::tuple build_shuffle_idx_impl(
+    const int64_t num_samples,
+    const int64_t total_size,
+    py::array_t<uint32_t, py::array::c_style>& mt_key_,
+    const int pos) {
+  if (mt_key_.ndim() != 1 || mt_key_.shape(0) != 624) {
+    throw std::invalid_argument("mt_key must be a 1-D uint32 array of length 624");
+  }
+  if (num_samples < 0 || total_size < num_samples) {
+    throw std::invalid_argument("Require 0 <= num_samples <= total_size");
+  }
+  uint32_t* key_ptr = mt_key_.mutable_data();
+  const size_t total = static_cast<size_t>(total_size);
+  const size_t first_n = static_cast<size_t>(num_samples);
+
+  T* out = new T[total];
+  NumpyMT19937State rng{key_ptr, pos};
+  {
+    py::gil_scoped_release release;
+    for (size_t i = 0; i < total; ++i) {
+      out[i] = static_cast<T>(i);
+    }
+    rng.shuffle(out, first_n);
+    if (first_n < total) {
+      rng.shuffle(out + first_n, total - first_n);
+    }
+  }
+
+  py::capsule free_when_done(out, [](void* p) { delete[] reinterpret_cast<T*>(p); });
+  py::array_t<T> arr(
+      {static_cast<py::ssize_t>(total)},
+      {static_cast<py::ssize_t>(sizeof(T))},
+      out,
+      free_when_done);
+  return py::make_tuple(arr, rng.pos);
+}
+
 PYBIND11_MODULE(helpers_cpp, m)
 {
   m.def("build_mapping", &build_mapping);
@@ -846,4 +1007,7 @@ PYBIND11_MODULE(helpers_cpp, m)
   m.def("build_sample_idx_int64", &build_sample_idx<int64_t>);
   m.def("build_blending_indices", &build_blending_indices);
   m.def("build_exhaustive_blending_indices", &build_exhaustive_blending_indices);
+  m.def("build_document_idx", &build_document_idx);
+  m.def("build_shuffle_idx_uint32", &build_shuffle_idx_impl<uint32_t>);
+  m.def("build_shuffle_idx_int64", &build_shuffle_idx_impl<int64_t>);
 }
