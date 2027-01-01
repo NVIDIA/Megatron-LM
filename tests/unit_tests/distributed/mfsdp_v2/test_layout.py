@@ -116,6 +116,25 @@ def test_build_row_atomic_layout_dispatches_on_shard_layout():
         layout_builder.build_row_atomic_layout(shapes, dp_size=2, shard_layout="padded")
 
 
+def test_hybrid_layout_keeps_blocks_whole_and_bounds_padding():
+    """Five blocks fit into six inner slots. A single block would double in size."""
+
+    def build(blocks):
+        return layout_builder.build_row_atomic_layout(
+            [(blocks * 32, 64)], dp_size=(2, 2), block_size=32, shard_layout=ShardLayout.HYBRID
+        )
+
+    layout = build(5)
+    assert layout == layout_builder.build_for_row_atomic_hybrid(
+        [(5 * 32, 64)], (2, 2), block_size=32
+    )
+    assert layout.size == 6 * 32 * 64
+    assert layout.rank_to_offset[::2] == (0, 3 * 32 * 64)
+    assert not layout.has_equal_shard_sizes
+    layout.validate_for_row_atomic(block_size=32)
+    assert build(1).size == 32 * 64
+
+
 def test_validate_for_row_atomic_checks_boundaries_not_segment_sizes():
     """Unequal segments pass when every boundary is a whole number of rows into its tensor."""
     shapes = (torch.Size((4, 4)), torch.Size((2, 4)))
@@ -273,3 +292,10 @@ def test_get_tensor_range():
         rank_to_offset=(0, 12),
     )
     assert layout.get_tensor_range(1) == Range(12, 8)
+
+
+def test_hybrid_layout_handles_mixed_empty_tensors():
+    """Mixed empty and nonempty tensors fall back to the compact layout."""
+    shapes = [(5, 4), (1, 4), (1, 6), (0, 2)]
+    expected = layout_builder.build_for_row_atomic_unpadding(shapes, dp_size=4)
+    assert layout_builder.build_for_row_atomic_hybrid(shapes, mesh_shape=(2, 2)) == expected

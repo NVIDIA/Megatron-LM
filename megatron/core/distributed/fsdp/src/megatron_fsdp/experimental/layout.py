@@ -174,6 +174,27 @@ class GlobalLayout:
         return len({self.rank_size(rank) for rank in range(self.dp_size)}) == 1
 
     @functools.cached_property
+    def _equal_peer_sizes_cache(self) -> dict[tuple[DeviceMesh, tuple[Placement, ...], int], bool]:
+        return {}
+
+    def has_equal_peer_sizes(
+        self, mesh: DeviceMesh, placements: Iterable[Placement], axis: int
+    ) -> bool:
+        """Whether all peers along ``axis`` have equal shard sizes under ``placements``."""
+        if self.has_equal_shard_sizes:
+            return True
+        placements_tuple = tuple(placements)
+        key = (mesh, placements_tuple, axis)
+        cache = self._equal_peer_sizes_cache
+        if key not in cache:
+            peers = dist.get_process_group_ranks(mesh.get_group(axis))
+            cache[key] = (
+                len({self.get_rank_range(mesh, placements_tuple, rank).numel for rank in peers})
+                == 1
+            )
+        return cache[key]
+
+    @functools.cached_property
     def _rank_range_cache(self) -> dict[tuple[DeviceMesh, tuple[Placement, ...], int], Range]:
         return {}
 

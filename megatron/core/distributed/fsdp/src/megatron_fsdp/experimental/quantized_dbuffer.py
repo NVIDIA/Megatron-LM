@@ -220,7 +220,7 @@ class QuantizedDBuffer:
         """
         layout = layout_builder.build_row_atomic_layout(
             tensor_shapes,
-            dp_size=mesh.size(),
+            dp_size=mesh.shape,
             block_size=_MXFP8_BLOCK_SIZE,
             shard_layout=shard_layout,
         )

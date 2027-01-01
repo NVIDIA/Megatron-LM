@@ -273,11 +273,7 @@ class FullyShardedDataParallelV2(_BaseDataParallel):
         )
         common_fully_shard_kwargs = dict(
             mixed_precision_policy=self.mp_policy,
-            shard_layout=(
-                ShardLayout.PADDED
-                if ddp_config.megatron_fsdp_padded_shards
-                else ShardLayout.UNPADDED
-            ),
+            shard_layout=self._resolve_shard_layout(ddp_config),
         )
         # Join the caller's ambient context when one is active (VPP chunks); otherwise
         # open and finalize our own. MCore's finalize_model_grads() owns the wait
@@ -333,6 +329,14 @@ class FullyShardedDataParallelV2(_BaseDataParallel):
         # buffers have separate storage and must be refreshed before the first
         # resumed forward, just as they are after every optimizer step.
         sync_model_weights_from_main_weights(self.module.parameters())
+
+    @staticmethod
+    def _resolve_shard_layout(ddp_config: DistributedDataParallelConfig) -> ShardLayout:
+        if ddp_config.megatron_fsdp_shard_layout is not None:
+            return ShardLayout(ddp_config.megatron_fsdp_shard_layout)
+        return (
+            ShardLayout.PADDED if ddp_config.megatron_fsdp_padded_shards else ShardLayout.UNPADDED
+        )
 
     @staticmethod
     def _validate_config(
@@ -505,11 +509,12 @@ class FullyShardedDataParallelV2(_BaseDataParallel):
             )
         if ddp_config.nccl_ub and ddp_config.disable_symmetric_registration:
             raise ValueError("MFSDP v2 requires symmetric registration when nccl_ub is enabled.")
-        if ddp_config.nccl_ub and not ddp_config.megatron_fsdp_padded_shards:
+        shard_layout = FullyShardedDataParallelV2._resolve_shard_layout(ddp_config)
+        if ddp_config.nccl_ub and shard_layout is not ShardLayout.PADDED:
             raise ValueError(
-                "MFSDP v2 megatron_fsdp_padded_shards=False is incompatible with nccl_ub: "
+                f"MFSDP v2 shard layout {shard_layout.value!r} is incompatible with nccl_ub: "
                 "symmetric-memory collectives require equal shard sizes for unsharding. "
-                "Remove --no-megatron-fsdp-padded-shards or disable --use-nccl-ub."
+                "Use --megatron-fsdp-shard-layout padded or disable --use-nccl-ub."
             )
         if ddp_config.fsdp_manual_registration:
             raise ValueError("MFSDP v2 does not support fsdp_manual_registration.")

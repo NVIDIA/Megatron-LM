@@ -3698,12 +3698,17 @@ def _add_experimental_args(parser):
                              "model gradients during FSDP. If 'auto', then the main gradient data-type will "
                              "be used for the gradient communication / reduction data-type. When using NCCL "
                              "v2.27+, reduction is always computed in FP32 if using NCCL Symmetric kernels.")
+    group.add_argument("--megatron-fsdp-shard-layout", default=None,
+                       choices=["padded", "unpadded", "hybrid"],
+                       help="Megatron-FSDP v2 only. How RowAtomic/BlockAtomic parameter groups "
+                            "are sharded: 'padded' pads every rank to equal shards (default), "
+                            "'unpadded' packs without padding at row/block boundaries, and "
+                            "'hybrid' allows up to 20%% padding to equalize inner shards on a "
+                            "2D mesh while keeping outer optimizer shards unpadded.")
     group.add_argument("--no-megatron-fsdp-padded-shards", action="store_false",
                        dest="megatron_fsdp_padded_shards",
-                       help="Megatron-FSDP v2 only. If not set, pad every parameter group so each "
-                       "rank gets an equal shard. If set, pack each group without padding and split "
-                       "it into generally unequal per-rank shards at row boundaries (32-row block "
-                       "boundaries for MXFP8).")
+                       help="Megatron-FSDP v2 only. Legacy alias for "
+                            "--megatron-fsdp-shard-layout unpadded.")
     group.add_argument(
             '--megatron-fsdp-enable-fine-grained-param-gather',
             action='store_true',

@@ -28,13 +28,28 @@ TENSOR_ALIGNMENT = 64
 
 
 def build_row_atomic_layout(
-    shapes: Iterable[Shape], dp_size: int, *, block_size: int = 1, shard_layout: ShardLayout
+    shapes: Iterable[Shape],
+    dp_size: int | tuple[int, ...],
+    *,
+    block_size: int = 1,
+    shard_layout: ShardLayout,
 ) -> GlobalLayout:
-    """Build a RowAtomic/BlockAtomic layout with the builder selected by ``shard_layout``."""
+    """Build a RowAtomic/BlockAtomic layout with the builder selected by ``shard_layout``.
+
+    ``dp_size`` may be a total shard count or a ``DeviceMesh.shape`` tuple. Two-dimensional
+    ``(outer_size, inner_size)`` shapes allow ``ShardLayout.HYBRID`` to equalize inner shards.
+    """
+    mesh_shape = (dp_size,) if isinstance(dp_size, int) else tuple(dp_size)
+    total_dp = math.prod(mesh_shape)
+
     if shard_layout is ShardLayout.PADDED:
-        return build_for_row_atomic(shapes, dp_size=dp_size, block_size=block_size)
-    if shard_layout is ShardLayout.UNPADDED:
-        return build_for_row_atomic_unpadding(shapes, dp_size=dp_size, block_size=block_size)
+        return build_for_row_atomic(shapes, dp_size=total_dp, block_size=block_size)
+    if shard_layout is ShardLayout.HYBRID and len(mesh_shape) == 2:
+        return build_for_row_atomic_hybrid(
+            shapes, (mesh_shape[0], mesh_shape[1]), block_size=block_size
+        )
+    if shard_layout in (ShardLayout.UNPADDED, ShardLayout.HYBRID):
+        return build_for_row_atomic_unpadding(shapes, dp_size=total_dp, block_size=block_size)
     raise ValueError(f"Unsupported shard layout: {shard_layout!r}.")
 
 
@@ -234,6 +249,61 @@ def build_for_row_atomic_unpadding(
         size=size,
         rank_to_offset=rank_to_offset,
     )
+    layout.validate_for_row_atomic(block_size=block_size)
+    return layout
+
+
+_HYBRID_MAX_PADDING_RATIO = 0.2
+
+
+def build_for_row_atomic_hybrid(
+    shapes: Iterable[Shape], mesh_shape: tuple[int, int], *, block_size: int = 1
+) -> GlobalLayout:
+    """Pad for equal inner shards (up to 20%) and split each across outer ranks."""
+    outer_size, inner_size = mesh_shape
+    tensor_shapes = tuple(shapes)
+    compact = build_for_row_atomic_unpadding(
+        tensor_shapes, outer_size * inner_size, block_size=block_size
+    )
+    # Skip padding if there is no inner sharding or any tensor is empty (padded
+    # layout does not pack mixed empty and nonempty tensors).
+    if inner_size == 1 or any(shape.numel() == 0 for shape in compact.tensor_shapes):
+        return compact
+
+    # Pad only for equal inner shards (which run every microbatch); fall back to
+    # compact when padding a small or skewed group would exceed the 20% budget.
+    inner = build_for_row_atomic(tensor_shapes, inner_size, block_size=block_size)
+    if inner.size > compact.size * (1.0 + _HYBRID_MAX_PADDING_RATIO):
+        return compact
+
+    # Index each tensor's (start, end, row/block stride) in buffer order so
+    # outer cuts that fall inside a tensor can snap to a valid row/block boundary.
+    spans = sorted(
+        (start, start + shape.numel(), block_size * non_leading_numel(shape))
+        for start, shape in zip(inner.tensor_to_offset, inner.tensor_shapes)
+    )
+    starts = [span[0] for span in spans]
+
+    # Keep inner boundaries verbatim and split each inner segment across outer ranks.
+    # Measure targets in whole block_size units so cuts in padding stay divisible by
+    # block_size (required for MXFP8 scale planes, whose offsets divide by 32).
+    inner_blocks = inner.size // inner_size // block_size
+    offsets = []
+    for inner_start in inner.rank_to_offset:
+        offsets.append(inner_start)
+        for outer_rank in range(1, outer_size):
+            target = (
+                inner_start
+                + (inner_blocks * outer_rank + outer_size // 2) // outer_size * block_size
+            )
+            # If the target falls inside a tensor, snap to its nearest row/block boundary.
+            pos = bisect.bisect_right(starts, target) - 1
+            if pos >= 0 and target < spans[pos][1]:
+                start, _, stride = spans[pos]
+                target = start + (target - start + stride // 2) // stride * stride
+            offsets.append(target)
+
+    layout = GlobalLayout(inner.tensor_shapes, inner.tensor_to_offset, inner.size, offsets)
     layout.validate_for_row_atomic(block_size=block_size)
     return layout
 

@@ -1,13 +1,14 @@
 # Copyright (c) 2024, NVIDIA CORPORATION. All rights reserved.
 
 from dataclasses import dataclass
-from typing import Optional
+from typing import Literal, Optional
 
 import torch
 
 from .utils import is_torch_min_version
 
 VALID_SHARDING_STRATEGIES = ("no_shard", "optim", "optim_grads", "optim_grads_params")
+VALID_SHARD_LAYOUTS = ("padded", "unpadded", "hybrid")
 
 
 @dataclass
@@ -199,6 +200,12 @@ class DistributedDataParallelConfig:
     FSDP units, such as models with hybrid architectures (e.g. Mamba and MoE).
     """
 
+    megatron_fsdp_shard_layout: Optional[Literal["padded", "unpadded", "hybrid"]] = None
+    """Megatron-FSDP v2 shard layout for RowAtomic/BlockAtomic parameter groups: 'padded',
+    'unpadded', or 'hybrid'. Defaults to 'padded', or 'unpadded' when
+    megatron_fsdp_padded_shards=False.
+    """
+
     megatron_fsdp_padded_shards: bool = True
     """Megatron-FSDP v2 only. If true (default), pad each parameter group so every rank
     gets an equal shard. If false, pack the group without padding and split it into
@@ -237,6 +244,23 @@ class DistributedDataParallelConfig:
                     "PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True is currently not supported "
                     "with nccl_ub due to compatibility issue with torch.cuda.MemPool API."
                 )
+
+        if (
+            self.megatron_fsdp_shard_layout is not None
+            and self.megatron_fsdp_shard_layout not in VALID_SHARD_LAYOUTS
+        ):
+            raise ValueError(
+                f"[Megatron-FSDP] Invalid megatron_fsdp_shard_layout: "
+                f"{self.megatron_fsdp_shard_layout}. Valid values are {VALID_SHARD_LAYOUTS}."
+            )
+        if not self.megatron_fsdp_padded_shards and self.megatron_fsdp_shard_layout not in (
+            None,
+            "unpadded",
+        ):
+            raise ValueError(
+                "Cannot combine megatron_fsdp_padded_shards=False with "
+                f"megatron_fsdp_shard_layout={self.megatron_fsdp_shard_layout!r}."
+            )
 
         if self.megatron_fsdp_max_pool_double_buffer:
             # MaxPoolAllocator is a type of double-buffer allocator.

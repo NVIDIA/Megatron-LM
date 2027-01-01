@@ -203,9 +203,9 @@ class FsdpParameterGroup:
         self.mesh = mesh
         self.grad_scale = grad_scale
         self.shard_layout = shard_layout
-        if shard_layout is ShardLayout.UNPADDED and use_symmetric_memory:
+        if shard_layout is not ShardLayout.PADDED and use_symmetric_memory:
             raise ValueError(
-                "ShardLayout.UNPADDED is incompatible with use_symmetric_memory: NCCL "
+                f"ShardLayout.{shard_layout.name} is incompatible with use_symmetric_memory: NCCL "
                 "symmetric-memory collectives require equal shard sizes."
             )
         # An FsdpModule can own parameters from nested modules with different wgrad fusion
@@ -290,7 +290,7 @@ class FsdpParameterGroup:
             # MXFP8 groups keep 32-row blocks on one rank; other dtypes pack rows.
             return layout_builder.build_row_atomic_layout(
                 shapes,
-                dp_size=self.mesh.size(),
+                dp_size=self.mesh.shape,
                 block_size=32 if self.dtype == torch.uint8 else 1,
                 shard_layout=self.shard_layout,
             )

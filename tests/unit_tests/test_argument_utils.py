@@ -244,6 +244,17 @@ def test_no_megatron_fsdp_padded_shards_flag_reaches_ddp_config():
     assert disabled_args.megatron_fsdp_padded_shards is False
     ddp_config = get_megatron_ddp_config(disabled_args, use_torch_fsdp2=False)
     assert ddp_config.megatron_fsdp_padded_shards is False
+    assert ddp_config.megatron_fsdp_shard_layout is None
+
+    hybrid_args = parser.parse_args(["--megatron-fsdp-shard-layout", "hybrid"])
+    hybrid_ddp_config = get_megatron_ddp_config(hybrid_args, use_torch_fsdp2=False)
+    assert hybrid_ddp_config.megatron_fsdp_shard_layout == "hybrid"
+
+    conflict_args = parser.parse_args(
+        ["--no-megatron-fsdp-padded-shards", "--megatron-fsdp-shard-layout", "hybrid"]
+    )
+    with pytest.raises(ValueError, match="Cannot combine megatron_fsdp_padded_shards=False"):
+        get_megatron_ddp_config(conflict_args, use_torch_fsdp2=False).validate()
 
 
 @pytest.mark.parametrize('explicit_hash_vocab_size', [None, 100007])

@@ -2,7 +2,7 @@
 
 import os
 from dataclasses import asdict, dataclass, field
-from typing import Optional, Tuple
+from typing import Literal, Optional, Tuple
 
 import torch
 
@@ -11,6 +11,7 @@ from ..utils import is_torch_min_version
 # Sharding strategy names, ordered as the ZeRO ladder: each level shards one more
 # buffer than the last. Both data-parallel axes take a value from this set.
 _SHARDING_STRATEGIES = ("no_shard", "optim", "optim_grads", "optim_grads_params")
+_SHARD_LAYOUTS = ("padded", "unpadded", "hybrid")
 
 
 @dataclass
@@ -321,8 +322,16 @@ class DistributedDataParallelConfig:
       will be unsharded.
     """
 
+    megatron_fsdp_shard_layout: Optional[Literal["padded", "unpadded", "hybrid"]] = None
+    """Megatron-FSDP v2 shard layout for RowAtomic/BlockAtomic parameter groups: 'padded'
+    (equal per-rank shards), 'unpadded' (row/block-aligned without padding), or 'hybrid'
+    (equal inner shards on a 2D mesh with up to 20% padding and uneven outer optimizer
+    shards). Defaults to 'padded', or 'unpadded' when megatron_fsdp_padded_shards=False.
+    """
+
     megatron_fsdp_padded_shards: bool = True
-    """Megatron-FSDP v2 only. If true (default), pad each parameter group so every rank
+    """Legacy boolean alias for megatron_fsdp_shard_layout ('padded' vs 'unpadded').
+    Megatron-FSDP v2 only. If true (default), pad each parameter group so every rank
     gets an equal shard. If false, pack the group without padding and split it into
     generally unequal per-rank shards at row boundaries (32-row block boundaries for
     MXFP8), which saves the padding memory and communication but is incompatible with
@@ -426,6 +435,22 @@ class DistributedDataParallelConfig:
                 )
         if self.megatron_fsdp_version not in (1, 2):
             raise ValueError("megatron_fsdp_version must be either 1 or 2")
+        if (
+            self.megatron_fsdp_shard_layout is not None
+            and self.megatron_fsdp_shard_layout not in _SHARD_LAYOUTS
+        ):
+            raise ValueError(
+                f"megatron_fsdp_shard_layout must be one of {list(_SHARD_LAYOUTS)}, "
+                f"got {self.megatron_fsdp_shard_layout!r}."
+            )
+        if not self.megatron_fsdp_padded_shards and self.megatron_fsdp_shard_layout not in (
+            None,
+            "unpadded",
+        ):
+            raise ValueError(
+                "Cannot combine megatron_fsdp_padded_shards=False with "
+                f"megatron_fsdp_shard_layout={self.megatron_fsdp_shard_layout!r}."
+            )
         if self.overlap_outer_communication:
             if not self.use_megatron_fsdp:
                 raise ValueError("overlap_outer_communication requires Megatron-FSDP.")

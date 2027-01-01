@@ -164,7 +164,7 @@ class DBuffer:
                 generally unequal segments.
         """
         layout = layout_builder.build_row_atomic_layout(
-            tensor_shapes, dp_size=mesh.size(), block_size=block_size, shard_layout=shard_layout
+            tensor_shapes, dp_size=mesh.shape, block_size=block_size, shard_layout=shard_layout
         )
         return cls(mesh, placements, layout, dtype, device)
 
@@ -556,7 +556,7 @@ class DBuffer:
             placements[axis] = Replicate()
             view = out.view(placements)
             group = self.mesh.get_group(axis)
-            if self.layout.has_equal_shard_sizes:
+            if self.layout.has_equal_peer_sizes(self.mesh, input_placements, axis):
                 # Symmetric-memory registration is scoped to the collective's process
                 # group, so rendezvous both buffers on the all-gather's mesh axis.
                 if out.is_symmetric_memory:
@@ -622,7 +622,7 @@ class DBuffer:
         if scale_after:
             reduce_op = dist.ReduceOp.SUM
 
-        if self.layout.has_equal_shard_sizes:
+        if self.layout.has_equal_peer_sizes(self.mesh, placements, axis):
             if symmetric:
                 self.rendezvous(axis)
             dist.reduce_scatter_tensor(
