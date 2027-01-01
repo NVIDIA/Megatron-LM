@@ -168,17 +168,20 @@ async def test_add_request_with_kv_handoff_streaming_returns_stream():
     params = SamplingParams(temperature=0.5)
 
     stream = client.add_request_with_kv_handoff_streaming(
-        [1, 2, 3], params, {"agent": "prefill"}, [10, 11]
+        [1, 2, 3], params, {"agent": "prefill"}, [10, 11], offload_params={"call": 4}
     )
 
     assert isinstance(stream, AsyncStream)
     assert params.streaming is True
     assert client.streams == {0: stream}
     assert client.completion_futures == {}
-    # Framed as [metadata, prompt, src_block_ids]: src_block_ids names one block
-    # per block_size_tokens of prompt, so it grows with the prompt and travels as
-    # its own body rather than in the metadata frame the coordinator decodes.
-    meta_frame, prompt_frame, blocks_frame = fake_socket.send_multipart.call_args.args[0]
+    # Framed as [metadata, prompt, src_block_ids, offload_params]: src_block_ids
+    # names one block per block_size_tokens of prompt, so it grows with the prompt
+    # and travels as its own body rather than in the metadata frame the coordinator
+    # decodes; offload_params are for the decode engine's payload stager.
+    meta_frame, prompt_frame, blocks_frame, offload_frame = (
+        fake_socket.send_multipart.call_args.args[0]
+    )
     metadata = msgpack.unpackb(meta_frame, raw=False)
     assert metadata[0] == Headers.SUBMIT_REQUEST_WITH_KV.value
     assert metadata[1] == 0
@@ -186,5 +189,6 @@ async def test_add_request_with_kv_handoff_streaming_returns_stream():
     assert metadata[3] == {"agent": "prefill"}
     assert msgpack.unpackb(prompt_frame, raw=False) == [1, 2, 3]
     assert msgpack.unpackb(blocks_frame, raw=False) == [10, 11]
+    assert msgpack.unpackb(offload_frame, raw=False) == {"call": 4}
 
     await stream.aclose()

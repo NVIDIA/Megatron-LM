@@ -11,6 +11,7 @@ from collections import deque
 from dataclasses import asdict, dataclass
 from typing import TYPE_CHECKING, Any, Dict
 
+import numpy as np
 import torch
 
 from megatron.core.inference.config import KVCacheManagementMode
@@ -50,6 +51,7 @@ from megatron.core.inference.inference_request import (
     Status,
     compute_block_hashes_batched,
 )
+from megatron.core.transformer.moe.router_replay import RouterReplay
 from megatron.core.utils import get_pg_rank, get_pg_size
 
 if TYPE_CHECKING:
@@ -123,6 +125,7 @@ class InferenceStateHandoffMixin:
         """Initialize state without importing or constructing a transfer backend."""
 
         self._disagg_config: NativeDisaggregationConfig | None = None
+        self._warned_unstaged_routing = False
         self._require_handoff_claim = False
         self._pinned_handoff_blocks: Dict[int, list] = {}  # Request ID -> pinned KV block IDs.
         self._pinned_handoff_ssm_slots: Dict[int, int] = {}  # Request ID -> detached live slot.
@@ -344,10 +347,14 @@ class InferenceStateHandoffMixin:
                 "Disaggregated KV transfer requires kv_cache_management_mode='persist'; "
                 "offload and recompute invalidate registered transfer buffers"
             )
-        if self.context.moe_enable_routing_replay:
+        if self.context.moe_enable_routing_replay and get_pg_size(self.pg_collection.pp) > 1:
+            # Each engine reports the routing it records (a prefill engine through its
+            # payload stager, with handoff=True); a handoff carries none. Routing is
+            # recorded per pipeline stage and reported from the first one, which would
+            # hold only that stage's layers.
             raise ValueError(
-                "Disaggregated KV transfer does not support MoE routing replay; "
-                "handoffs do not transfer the prompt's routing-replay buffers"
+                "Disaggregated KV transfer supports MoE routing replay only with "
+                "pipeline_model_parallel_size=1"
             )
         if role == "decode":
             # Shared launch flags still apply to prefill workers. Disable only
@@ -1466,6 +1473,8 @@ class InferenceStateHandoffMixin:
                 request.generated_log_probs = list(pending.resume_log_probs)
             finished = self._accept_prefilled_token(request, first_token)
             request.num_cached_tokens = len(pending.prompt)
+            if getattr(self.context, "moe_enable_routing_replay", False):
+                self._start_routing_at_prompt_end(request, finished)
             if pending.request_metadata is not None:
                 pending.request_metadata.restore(
                     request, None if finished else self._generation_epoch
@@ -1503,6 +1512,34 @@ class InferenceStateHandoffMixin:
                 pending.future.set_result(src.result())
 
         request_future.add_done_callback(_relay_result)
+
+    def _start_routing_at_prompt_end(
+        self, request: DynamicInferenceRequest, finished: bool
+    ) -> None:
+        """Report an imported request's routing from the end of its prompt.
+
+        Side: decode engine. The prefill engine ran the prompt forward and reports its
+        routing itself (``payload_stager``, ``handoff=True``); the handoff carries none,
+        so this engine's prompt blocks hold no routing. Its routing starts at the first
+        generated token, which may sit in the middle of the prompt's last block.
+
+        Args:
+            request (DynamicInferenceRequest): The admitted import.
+            finished (bool): The transferred token already finishes the request, so it
+                completes without a forward step and routes no token here.
+        """
+        request.routing_token_offset = len(request.prompt_tokens)
+        if finished:
+            # No forward step reconstructs it, and a consumer must tell "no rows" from
+            # "routing replay off".
+            request.routing_indices = np.zeros(
+                (
+                    0,
+                    len(RouterReplay.get_instances(is_mtp_layer=False)),
+                    self.context.moe_routing_metadata.moe_router_topk,
+                ),
+                dtype=np.int32,
+            )
 
     def _release_pending_kv_import(self, pending: PendingKvImport) -> None:
         """Release storage owned by an unadmitted decode import.

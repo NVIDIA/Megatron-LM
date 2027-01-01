@@ -455,10 +455,10 @@ class StepPostProcessingMixin:
                     # Reconstruct routing from per-block storage before popping.
                     if finished_routing_block_ids and request_id in finished_routing_block_ids:
                         block_ids = finished_routing_block_ids[request_id]
-                        total_tokens = len(request.prompt_tokens) + len(request.generated_tokens)
+                        start, end = request.routing_token_range()
                         routing_replay = self.context.kv_block_allocator.routing_replay
                         request.routing_indices = routing_replay.reconstruct_routing_from_blocks(
-                            block_ids, total_tokens - 1
+                            block_ids, end, start_token=start
                         )
 
                     # Request finished by normal means (termination_id, max_length, or stop word from previous step)

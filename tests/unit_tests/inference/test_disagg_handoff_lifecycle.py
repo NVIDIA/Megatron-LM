@@ -10,6 +10,7 @@ from types import SimpleNamespace
 from unittest import mock
 
 import msgpack
+import numpy as np
 import pytest
 import torch
 import torch.distributed as dist
@@ -785,6 +786,8 @@ def test_handoff_records_rl_metadata_only_on_final_decode(
     prefill.socket_for_receiving_requests = mock.Mock()
     prefill.finished_request_count = 0
     prefill.context = mock.Mock()
+    prefill._staging_tasks = set()
+    prefill._staging_tasks_peak = 0
     source = DynamicInferenceRequest(
         request_id=7,
         uid="chatcmpl-source",
@@ -816,9 +819,16 @@ def test_handoff_records_rl_metadata_only_on_final_decode(
             completed = prefill._complete_request(entry)
             merge.assert_called_once_with()
     assert entry.future.result() is completed
-    prefill._send_requests_to_coordinator([completed])
+
+    async def send_and_drain():
+        prefill._send_requests_to_coordinator([completed])
+        await prefill._drain_staging_tasks()
+
+    handoff_loop.run_until_complete(send_and_drain())
     assert prefill.local_metadata_ledger == {}
-    prefill.payload_stager.stage.assert_not_called()
+    # A handoff is never staged as a completion: the stager sees it only as a handoff.
+    prefill.payload_stager.stage.assert_called_once()
+    assert prefill.payload_stager.stage.call_args.kwargs["handoff"] is True
     wire = msgpack.unpackb(
         prefill.socket_for_receiving_requests.send_multipart.call_args.args[0][1]
     )
@@ -2286,7 +2296,12 @@ def test_decode_role_rejects_prompt_scheduling(handoff_loop):
             False,
             "requires kv_cache_management_mode='persist'",
         ),
-        (KVCacheManagementMode.PERSIST, True, False, "does not support MoE routing replay"),
+        (
+            KVCacheManagementMode.PERSIST,
+            True,
+            False,
+            "supports MoE routing replay only with pipeline_model_parallel_size=1",
+        ),
         (KVCacheManagementMode.PERSIST, False, True, "does not support DSA models with MTP"),
     ],
 )
@@ -2294,6 +2309,8 @@ def test_decode_role_rejects_prompt_scheduling(handoff_loop):
 def test_transfer_rejects_unsupported_cache_state(mode, routing_replay, dsa, error, role):
     engine = object.__new__(InferenceStateHandoffMixin)
     engine._initialize_disaggregation_state()
+    # Routing replay is rejected only with pipeline parallelism (two stages here).
+    engine.pg_collection = SimpleNamespace(pp=SimpleNamespace(size=lambda: 2))
     engine.context = SimpleNamespace(
         config=SimpleNamespace(cuda_graph_all_prefills=False),
         is_hybrid_model=False,
@@ -2302,7 +2319,10 @@ def test_transfer_rejects_unsupported_cache_state(mode, routing_replay, dsa, err
         cache_dsa_indexer_keys=dsa,
         num_speculative_tokens=1 if dsa else 0,  # DSA itself is supported; DSA + MTP is not.
     )
-    with pytest.raises(ValueError, match=error):
+    with (
+        mock.patch.object(dist, "is_initialized", return_value=True),
+        pytest.raises(ValueError, match=error),
+    ):
         engine.setup_kv_transfer(role)
     assert engine._kv_transfer_agent is None
     assert engine._kv_transfer_role is None
@@ -2715,3 +2735,102 @@ def test_idle_expert_parallel_rank_keeps_amortized_consensus_dummy_forward(hando
     assert engine.step_calls == 1
     assert dummy_forward.call_count == 3
     assert engine.context.step_count == 3
+
+
+def _routing_prefill(cls, *, stager):
+    engine = object.__new__(cls)
+    engine._initialize_disaggregation_state()
+    engine._disagg_config = object() if cls is DisaggDynamicInferenceEngine else None
+    engine._kv_transfer_role = "prefill"
+    engine.context = SimpleNamespace(moe_enable_routing_replay=True)
+    engine.local_metadata_ledger_enabled = False
+    engine.payload_stager = stager
+    engine.socket_for_receiving_requests = mock.Mock()
+    engine._staging_tasks = set()
+    engine._staging_tasks_peak = 0
+    return engine
+
+
+def _routed_handoff(routing):
+    request = DynamicInferenceRequest(
+        request_id=7,
+        uid="chatcmpl-source",
+        prompt_tokens=torch.tensor([1, 2, 3, 4, 5, 6]),
+        sampling_params=SamplingParams(num_tokens_to_generate=0, do_kv_handoff=True),
+        offload_params={"call": "gym-1"},
+        policy_epoch=[(0, 2)],
+        routing_indices=routing,
+    )
+    request.status = Status.COMPLETED
+    request.disaggregated_params = {"request_id": 7, "block_ids": [100, 101], "kv_meta": {}}
+    return request
+
+
+@pytest.mark.parametrize("stage_fails", [False, True], ids=["staged", "staging_fails"])
+@pytest.mark.parametrize(
+    "engine_cls", [DisaggDynamicInferenceEngine, StateHandoffDynamicInferenceEngine]
+)
+def test_prefill_stages_prompt_routing_as_a_handoff_and_keeps_it_out_of_the_reply(
+    handoff_loop, engine_cls, stage_fails
+):
+    routing = np.arange(6 * 3 * 2, dtype=np.int32).reshape(6, 3, 2)
+    stager = mock.Mock()
+    if stage_fails:
+        stager.stage.side_effect = RuntimeError("store down")
+    prefill = _routing_prefill(engine_cls, stager=stager)
+
+    async def send_and_drain():
+        prefill._send_requests_to_coordinator([_routed_handoff(routing)])
+        await prefill._drain_staging_tasks()
+
+    handoff_loop.run_until_complete(send_and_drain())
+    stager.stage.assert_called_once()
+    (uid, payload), kwargs = stager.stage.call_args
+    assert uid == "chatcmpl-source"
+    assert kwargs["handoff"] is True
+    assert kwargs["offload_params"] == {"call": "gym-1"}
+    assert kwargs["finished_metadata"].policy_epoch == [(0, 2)]
+    assert payload.routing_token_offset == 0
+    np.testing.assert_array_equal(payload.routing_indices, routing)
+    # The handoff reply goes out even if staging fails, and carries no routing.
+    prefill.socket_for_receiving_requests.send_multipart.assert_called_once()
+    frames = prefill.socket_for_receiving_requests.send_multipart.call_args.args[0]
+    reply = msgpack.unpackb(frames[1], raw=False)
+    assert reply.get("routing_indices") is None
+
+
+@pytest.mark.parametrize("budget", [1, 3])
+def test_decode_import_routes_from_the_prompt_end(handoff_loop, budget):
+    decode = _HandoffHarness(handoff_loop)
+    decode.context.moe_enable_routing_replay = True
+    decode.context.moe_routing_metadata = SimpleNamespace(moe_router_topk=2)
+    decode._complete_without_forward = mock.Mock()
+    decode.add_request_with_kv_handoff(
+        70,
+        [1, 2, 3, 4, 5, 6],
+        SamplingParams(num_tokens_to_generate=budget),
+        {"request_id": 70, "resume_tokens": [99]},
+        [100, 101],
+    )
+    with (
+        mock.patch(
+            "megatron.core.inference.disaggregation.inference_state_handoff."
+            "admit_prefilled_decode"
+        ),
+        mock.patch(
+            "megatron.core.inference.disaggregation.inference_state_handoff."
+            "RouterReplay.get_instances",
+            return_value=[object()] * 3,
+        ),
+    ):
+        decode._finalize_kv_handoff_import(decode._pending_kv_imports[0])
+    request = decode.get_request(70)
+    assert request.routing_token_offset == 6
+    if budget == 1:
+        # The transferred token finishes the request: no forward step routes a token here.
+        decode._complete_without_forward.assert_called_once_with(70)
+        assert request.routing_indices.shape == (0, 3, 2)
+        assert request.routing_token_range() == (6, 6)
+    else:
+        assert request.routing_indices is None  # Reconstructed from blocks at completion.
+    _drain_loop(handoff_loop)

@@ -12,7 +12,11 @@ from collections.abc import Iterable
 
 from megatron.core.inference.inference_request import unwrap_serialized_tensors
 
-from .endpoints.common import generation_finish_reason
+from .endpoints.common import (
+    add_response_metadata,
+    generation_finish_reason,
+    merge_payload_stage_metadata,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -307,7 +311,7 @@ async def openai_stream(
 
     tasks = [asyncio.create_task(pump(index, stream)) for index, stream in enumerate(streams)]
 
-    def sse(choices, usage=None):
+    def sse(choices, usage=None, response_metadata=None):
         payload = {
             "id": response_id,
             "object": "chat.completion.chunk" if chat else "text_completion",
@@ -317,6 +321,8 @@ async def openai_stream(
         }
         if usage is not None:
             payload["usage"] = usage
+        if response_metadata:
+            add_response_metadata(payload, response_metadata)
         return f"data: {json.dumps(payload)}\n\n"
 
     try:
@@ -440,6 +446,12 @@ async def openai_stream(
                 choice["delta" if chat else "text"] = {"content": delta} if chat else delta
                 yield sse([choice])
 
+        # A staged stream's final reply carries the stager's response metadata (e.g. a
+        # storage handle) in place of its payload. Like the non-streaming response, the
+        # merged metadata goes at the top level, here of the last record before [DONE].
+        response_metadata = merge_payload_stage_metadata(
+            [state["final"] for state in states if state["final"] is not None]
+        )
         prompt_tokens = completion_tokens = cached_token_count = 0
         for index, state in enumerate(states):
             result = state["final"] or {}
@@ -465,7 +477,8 @@ async def openai_stream(
                 "generated_length": len(state["tokens"]),
             }
             choice["delta" if chat else "text"] = {} if chat else ""
-            yield sse([choice])
+            is_last = not include_usage and index == len(states) - 1
+            yield sse([choice], response_metadata=response_metadata if is_last else None)
 
         if include_usage:
             yield sse(
@@ -476,6 +489,7 @@ async def openai_stream(
                     "total_tokens": prompt_tokens + completion_tokens,
                     "prompt_tokens_details": {"cached_tokens": cached_token_count},
                 },
+                response_metadata=response_metadata,
             )
         yield "data: [DONE]\n\n"
     finally:

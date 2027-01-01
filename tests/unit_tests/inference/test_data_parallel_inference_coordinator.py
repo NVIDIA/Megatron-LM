@@ -232,10 +232,17 @@ def test_kv_handoff_round_trip_keeps_prompt_in_its_own_frame(native_disaggregati
     client = InferenceClient.__new__(InferenceClient)
     client.next_request_id = 5
     request_id, frames = InferenceClient._make_kv_handoff_request(
-        client, prompt_tokens, SamplingParams(num_tokens_to_generate=4), kv_meta, src_block_ids
+        client,
+        prompt_tokens,
+        SamplingParams(num_tokens_to_generate=4),
+        kv_meta,
+        src_block_ids,
+        {"call": 3},
     )
     assert request_id == 5
-    assert len(frames) == 3, "KV handoff must be framed as [metadata, prompt, src_block_ids]"
+    assert (
+        len(frames) == 4
+    ), "KV handoff must be framed as [metadata, prompt, src_block_ids, offload_params]"
 
     metadata = msgpack.unpackb(frames[0], raw=False)
     assert metadata[0] == Headers.SUBMIT_REQUEST_WITH_KV.value
@@ -244,6 +251,7 @@ def test_kv_handoff_round_trip_keeps_prompt_in_its_own_frame(native_disaggregati
     assert metadata[3] == kv_meta
     assert msgpack.unpackb(frames[1], raw=False) == prompt_tokens
     assert msgpack.unpackb(frames[2], raw=False) == src_block_ids
+    assert msgpack.unpackb(frames[3], raw=False) == {"call": 3}
 
     # --- coordinator side: route it ---
     coordinator = _StubCoordinator()
@@ -274,10 +282,10 @@ def test_kv_handoff_round_trip_keeps_prompt_in_its_own_frame(native_disaggregati
     assert len(coordinator.sent) == 1
     identity, out_frames = coordinator.sent[0]
     assert identity == b"engine-0"
-    assert len(out_frames) == 3
-    # Both body frames are forwarded untouched -- not re-packed.
-    assert out_frames[1] is frames[1]
-    assert out_frames[2] is frames[2]
+    assert len(out_frames) == 4
+    # Every body frame is forwarded untouched -- not re-packed.
+    assert out_frames[1:] == frames[1:]
+    assert all(out is sent for out, sent in zip(out_frames[1:], frames[1:]))
 
     engine_metadata = msgpack.unpackb(out_frames[0], raw=False)
     assert engine_metadata[0] == Headers.SUBMIT_REQUEST_WITH_KV.value

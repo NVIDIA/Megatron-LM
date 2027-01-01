@@ -955,9 +955,20 @@ the admission gate so eviction recovery can prefill without a matching graph.
 This does not disable CUDA-graph replay on decode workers.
 
 For RL, only the final decode completion writes to the request metadata ledger
-or payload stager. Handoffs preserve the request UID, policy/KV epoch history,
-and prefill eviction history. MoE routing replay is not supported: transfer
-setup rejects it because handoffs do not transfer the prompt's routing buffers.
+or stages as a completion. Handoffs preserve the request UID, policy/KV epoch
+history, and prefill eviction history. A prefill engine also passes each handoff
+to its payload stager, with `handoff=True`, without waiting for it or using its
+result. With MoE routing replay, each engine reports the routing it records, and
+no handoff carries routing: that handoff payload holds the prompt's
+`[prompt_len, layers, topk]` routing, its only record. The decode completion reports
+routing from the prompt's end: `routing_indices` holds `generated - 1` rows from
+position `routing_token_offset`, the prompt length. A consumer joins the two by
+request uid, which the handoff keeps. To stage the decode completion in the engine,
+submit it with `offload_params` (`InferenceClient.add_request_with_kv_handoff_streaming`):
+a streamed request is staged when it carries them, and once its stage succeeds its reply
+carries the stager's response metadata instead of its routing. Without a payload stager,
+or when the stage fails or declines, the reply keeps its routing. Transfer setup rejects routing replay with
+pipeline parallelism, because routing is recorded per pipeline stage.
 
 Shard models require a distributed checkpoint format such as `torch_dist`; legacy `torch`
 checkpoints are rejected. For native RL, configure parallelism in
