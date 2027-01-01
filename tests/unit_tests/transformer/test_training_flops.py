@@ -6,15 +6,10 @@ from types import SimpleNamespace
 
 import pytest
 
-from megatron.core.ssm.mamba_mixer import MambaMixer, mamba_mixer_flops
-from megatron.core.transformer.experimental_attention_variant.absorbed_mla import (
-    AbsorbedMLASelfAttention,
-)
-from megatron.core.transformer.experimental_attention_variant.deepseek_v4_hybrid_attention import (
-    DSv4HybridSelfAttention,
-    dsv4_attention_flops,
-)
-from megatron.core.transformer.experimental_attention_variant.dsa import DSAIndexer, DSAttention
+from megatron.core.ops.attention.dsa.modules import DSAIndexer, DSAttention
+from megatron.core.ops.attention.dsv4 import DSv4HybridSelfAttention, dsv4_attention_flops
+from megatron.core.ops.attention.mla import AbsorbedMLASelfAttention
+from megatron.core.ops.ssm.mamba2.mixer import MambaMixer, mamba_mixer_flops
 from megatron.core.transformer.multi_latent_attention import MLASelfAttention
 from tests.unit_tests.test_utilities import make_flops_test_layer
 

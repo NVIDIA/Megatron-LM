@@ -68,9 +68,7 @@ class WideResidualTransformerLayer(TransformerLayer):
 
     def seam_read_consumers(self):
         """Return the modules consuming the fused branch input."""
-        from megatron.core.transformer.experimental_attention_variant.dsa_gqa import (
-            DSGroupedSelfAttention,
-        )
+        from megatron.core.ops.attention.dsa.dsa_gqa import DSGroupedSelfAttention
         from megatron.core.transformer.moe.moe_layer import MoELayer
 
         if isinstance(self.mlp, MoELayer):

@@ -6,19 +6,19 @@ import pytest
 import torch
 
 from megatron.core.extensions.transformer_engine import TELinear
-from megatron.core.process_groups_config import ProcessGroupCollection
-from megatron.core.tensor_parallel.random import model_parallel_cuda_manual_seed
-from megatron.core.transformer.enums import AttnMaskType, AttnType
-from megatron.core.transformer.experimental_attention_variant.dsa_gqa import (
+from megatron.core.ops.attention.dsa.dsa_gqa import (
     DSGQAAttentionSubmodules,
     DSGQACoreAttention,
     SimplifiedDSGQAIndexer,
     SimplifiedDSGQAIndexerSubmodules,
 )
-from megatron.core.transformer.experimental_attention_variant.dsa_min_memory import (
+from megatron.core.ops.attention.dsa.dsa_min_memory import (
     dsa_dense_indexer_loss,
     dsa_min_memory_gqa_forward_only,
 )
+from megatron.core.process_groups_config import ProcessGroupCollection
+from megatron.core.tensor_parallel.random import model_parallel_cuda_manual_seed
+from megatron.core.transformer.enums import AttnMaskType, AttnType
 from megatron.core.transformer.spec_utils import ModuleSpec
 from megatron.core.transformer.transformer_config import TransformerConfig
 from tests.unit_tests.determinism.kernels.harness import seeded

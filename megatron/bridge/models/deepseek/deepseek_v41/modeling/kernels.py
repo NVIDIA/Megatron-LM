@@ -80,7 +80,7 @@ def unavailable_reason(config: Any, requested: bool = False) -> str | None:
         return f"FlashMLA needs {HEAD_DIM}-wide attention heads, not {config.v_head_dim}"
     if config.params_dtype != torch.bfloat16:
         return f"the kernels run in BF16, not {config.params_dtype}"
-    from megatron.core.transformer.experimental_attention_variant import dsa_cudnn_kernels
+    from megatron.core.ops.attention.dsa import dsa_cudnn_kernels
     from megatron.core.utils import _missing_cudnn_dsa_kernel_dependencies
 
     missing = _missing_cudnn_dsa_kernel_dependencies()
@@ -122,9 +122,7 @@ def sparse_attention(
         log-sum-exp of each head's logits over its keys, the sink excluded and detached.
     """
     from megatron.core.ops.attention.csa import output_rope
-    from megatron.core.transformer.experimental_attention_variant.csa_utils import (
-        packed_sparse_attention,
-    )
+    from megatron.core.ops.attention.csa.kernels import packed_sparse_attention
 
     batch, seq_len, heads, dim = query.shape
     in_kernel = None
@@ -188,7 +186,7 @@ class _SparseIndexerLoss(torch.autograd.Function):
         scale: float,
     ) -> Tensor:
         """See :func:`sparse_indexer_loss` for the arguments."""
-        from megatron.core.transformer.experimental_attention_variant import dsa_cudnn_kernels
+        from megatron.core.ops.attention.dsa import dsa_cudnn_kernels
 
         dsa_cudnn_kernels._ensure_dsa_namespace()
         batch, seq_len, slots = selected.shape
@@ -404,7 +402,7 @@ def select_topk_positions(
     """
     from cudnn import DSA
 
-    from megatron.core.transformer.experimental_attention_variant.csa_utils import packed_layout
+    from megatron.core.ops.attention.csa.kernels import packed_layout
 
     batch, seq_len, positions = scores.shape
     slots = min(topk, positions)

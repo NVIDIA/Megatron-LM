@@ -16,8 +16,8 @@ from megatron.core.context_parallel.module import (
 )
 from megatron.core.models.common.embeddings.rotary_pos_embedding import RotaryEmbedding
 from megatron.core.models.hybrid.hybrid_block import HybridStack
+from megatron.core.ops.ssm.gdp.mixer import GatedDeltaProductMixer
 from megatron.core.packed_seq_params import PackedSeqParams
-from megatron.core.ssm.gated_delta_product import GatedDeltaProductMixer
 from megatron.core.transformer.layer_interface import AuxInputs
 from megatron.core.transformer.module import TwoStageAttentionLayer
 from megatron.core.transformer.multi_token_prediction import MultiTokenPredictionBlock

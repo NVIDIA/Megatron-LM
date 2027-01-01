@@ -32,10 +32,10 @@ from megatron.bridge.models.deepseek.deepseek_v41.modeling.model import DeepSeek
 from megatron.bridge.models.deepseek.deepseek_v41.modeling.sparse_attention import CSA2State
 from megatron.core import parallel_state
 from megatron.core.fp8_utils import get_fp8_context
+from megatron.core.ops.attention.dsa.modules import DSAIndexerLossAutoScaler
 from megatron.core.packed_seq_params import PackedSeqParams
 from megatron.core.pipeline_parallel import get_forward_backward_func
 from megatron.core.tensor_parallel.random import model_parallel_cuda_manual_seed
-from megatron.core.transformer.experimental_attention_variant.dsa import DSAIndexerLossAutoScaler
 from tests.unit_tests.bridge.deepseek import deepseek_v41_reference as reference
 from tests.unit_tests.bridge.deepseek.deepseek_v41_utils import uncalled_parameter_owners
 from tests.unit_tests.dist_checkpointing import TempNamedDir

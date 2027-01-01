@@ -16,7 +16,7 @@ from megatron.core.inference.contexts.attention_context.dsa_flashinfer_metadata 
 from megatron.core.inference.contexts.attention_context.dsa_metadata import DSAMetadata
 from megatron.core.inference.inference_request import DynamicInferenceRequest
 from megatron.core.inference.sampling_params import SamplingParams
-from megatron.core.transformer.experimental_attention_variant import dsa_gqa_flashinfer
+from megatron.core.ops.attention.dsa import dsa_gqa_flashinfer
 from megatron.core.transformer.transformer_config import TransformerConfig
 from tests.unit_tests.test_utilities import Utils
 

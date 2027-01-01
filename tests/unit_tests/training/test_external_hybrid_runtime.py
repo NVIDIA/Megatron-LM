@@ -15,7 +15,7 @@ from megatron.core.models.hybrid import MTPSplit, PipelineSplit
 from megatron.core.models.hybrid.hybrid_model import HybridModel
 from megatron.core.models.hybrid.layers.utils import create_layer_config
 from megatron.core.models.multimodal.llava_model import LLaVAModel
-from megatron.core.ssm.gated_delta_net.kda import KimiDeltaAttention
+from megatron.core.ops.ssm.gated_delta.kda import KimiDeltaAttention
 from megatron.core.transformer.mlp import MLP
 from megatron.core.transformer.module import Float16Module, MegatronModule
 from megatron.core.transformer.moe.moe_layer_config import MoELayerConfig

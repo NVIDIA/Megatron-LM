@@ -15,7 +15,7 @@ import pytest
 import torch
 import torch.nn.functional as F
 
-from megatron.core.transformer.experimental_attention_variant.dsa_min_memory import (
+from megatron.core.ops.attention.dsa.dsa_min_memory import (
     _MAX_KEY_CHUNK,
     _MAX_QUERY_CHUNK,
     _SCORE_TILE_BUDGET_BYTES,
@@ -28,7 +28,7 @@ from megatron.core.transformer.experimental_attention_variant.dsa_min_memory imp
     dsa_min_memory_gqa,
     dsa_min_memory_gqa_forward_only,
 )
-from megatron.core.transformer.experimental_attention_variant.dsa_min_memory_triton import (
+from megatron.core.ops.attention.dsa.kernels.dsa_min_memory_triton import (
     HAVE_TRITON,
     triton_indexer_loss_grad,
     triton_linear_wgrad,
@@ -109,7 +109,7 @@ def test_simplified_learned_k_only_persists_full_k_when_cached():
 
 
 def test_simplified_learned_k_bounds_selected_k_scratch(monkeypatch):
-    import megatron.core.transformer.experimental_attention_variant.dsa_min_memory as min_memory
+    import megatron.core.ops.attention.dsa.dsa_min_memory as min_memory
 
     torch.manual_seed(120)
     seqlen, batch_size, hidden_size = 70, 1, 11
@@ -714,9 +714,7 @@ def test_dense_teacher_allocation_stays_within_the_budget(num_query_heads, num_q
     change to _dense_teacher_logits_block that reintroduces an extra full-size copy fails here
     rather than at a user's OOM.
     """
-    from megatron.core.transformer.experimental_attention_variant.dsa_min_memory import (
-        _dense_teacher_logits_block,
-    )
+    from megatron.core.ops.attention.dsa.dsa_min_memory import _dense_teacher_logits_block
 
     torch.manual_seed(31)
     device = torch.device("cuda")
@@ -793,7 +791,7 @@ def test_sparse_attention_rejects_partial_qkv_gradients(needs_grad):
 
 def test_min_memory_sequence_parallel_gathers_sharded_hidden_states(monkeypatch):
     """Min-memory sparse, dense-loss and eval paths match full hidden_states when SP-sharded."""
-    from megatron.core.transformer.experimental_attention_variant import dsa_min_memory
+    from megatron.core.ops.attention.dsa import dsa_min_memory
 
     torch.manual_seed(23)
     seqlen, batch_size, hidden_size = 8, 1, 12
@@ -989,8 +987,8 @@ def test_min_memory_sequence_parallel_gathers_sharded_hidden_states(monkeypatch)
 
     # Sparse forward + default dense indexer loss reuses one forward SP gather across both calls
     # while still saving only the local shard for backward (1 gather in fwd, 1 in bwd).
+    from megatron.core.ops.attention.dsa import dsa_gqa
     from megatron.core.transformer.enums import AttnMaskType
-    from megatron.core.transformer.experimental_attention_variant import dsa_gqa
 
     gather_calls.clear()
     for idx in (ref_indexer, sp_indexer):

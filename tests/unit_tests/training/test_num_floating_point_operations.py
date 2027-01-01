@@ -5,13 +5,11 @@
 import pytest
 import torch
 
-from megatron.core.ssm.gated_delta_net import GatedDeltaNet2
+from megatron.core.ops.attention.dsv4 import DSv4HybridSelfAttention
+from megatron.core.ops.ssm.gated_delta.gdn2 import GatedDeltaNet2
 from megatron.core.transformer import TransformerConfig
 from megatron.core.transformer.attention import SelfAttention
 from megatron.core.transformer.enums import AttnBackend
-from megatron.core.transformer.experimental_attention_variant.deepseek_v4_hybrid_attention import (
-    DSv4HybridSelfAttention,
-)
 from megatron.core.transformer.mlp import MLP
 from megatron.core.transformer.moe.moe_layer import MoELayer
 from megatron.core.transformer.multi_latent_attention import mla_attention_flops

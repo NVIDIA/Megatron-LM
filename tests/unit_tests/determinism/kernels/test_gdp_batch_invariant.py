@@ -8,14 +8,14 @@ import torch
 import triton
 import triton.language as tl
 
-from megatron.core.ssm.ops.gdp.batch_invariant import (
+from megatron.core.ops.ssm.gdp.kernels.batch_invariant import (
     GDPCache,
     _ordered_row_sum,
     append,
     prefill,
     train,
 )
-from megatron.core.ssm.ops.gdp.batch_invariant_mixer import _causal_conv as causal_conv
+from megatron.core.ops.ssm.gdp.kernels.batch_invariant_mixer import _causal_conv as causal_conv
 from tests.unit_tests.determinism.kernels.harness import assert_replays_bit_exact, seeded
 
 pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
@@ -234,7 +234,7 @@ def test_packed_convolution_gradients(with_bias):
 @pytest.mark.parametrize("updates,block_size", [(1, 32), (3, 16), (3, 32)])
 def test_packed_prefix_snapshots_and_restore(updates, block_size):
     """Snapshots preserve partial blocks and remain valid when graph hit counts change."""
-    from megatron.core.ssm.ops.gdp.batch_invariant import append_packed
+    from megatron.core.ops.ssm.gdp.kernels.batch_invariant import append_packed
     from tests.unit_tests.ssm.test_gdp_batch_invariant_recurrence import inputs as recurrence_inputs
 
     prefix = recurrence_inputs(2, 7, 2, 32, 32, updates)
@@ -325,7 +325,7 @@ def test_convolution_more_than_65535_rows():
 
 def test_packed_convolution_input_offsets_beyond_int32():
     """Packed input rows need 64-bit addresses even when token counts fit int32."""
-    from megatron.core.ssm.ops.common.causal_conv1d_varlen import (
+    from megatron.core.ops.ssm.common.kernels.causal_conv1d_varlen import (
         causal_conv1d_varlen_carry_states,
         causal_conv1d_varlen_fn,
     )
@@ -354,7 +354,7 @@ def test_packed_convolution_input_offsets_beyond_int32():
 
 def test_packed_convolution_more_than_65535_token_tiles():
     """Token tiles run on grid X; 524,288 eight-token tiles exceed grid Y's limit."""
-    from megatron.core.ssm.ops.common.causal_conv1d_varlen import causal_conv1d_varlen_fn
+    from megatron.core.ops.ssm.common.kernels.causal_conv1d_varlen import causal_conv1d_varlen_fn
 
     tokens, channels, width = 524288, 16, 4
     x = torch.randn(tokens, channels, device="cuda", dtype=torch.bfloat16)
@@ -435,8 +435,8 @@ def test_no_grad_and_initial_state_only_gradient():
 @pytest.mark.parametrize("block_size", [16, 32])
 def test_bucketed_packed_training_replays_and_graph(block_size):
     """Length buckets preserve per-sequence arithmetic, gradients, and graph replay."""
+    from megatron.core.ops.ssm.gdp.kernels.batch_invariant_mixer import _packed_plan, _packed_train
     from megatron.core.packed_seq_params import PackedSeqParams
-    from megatron.core.ssm.ops.gdp.batch_invariant_mixer import _packed_plan, _packed_train
     from megatron.core.transformer.cuda_graphs import tree_map
 
     cu = torch.tensor([0, 5, 5, 14, 79], device="cuda", dtype=torch.int32)
@@ -520,7 +520,7 @@ def test_large_batch_head_grid_forward_and_backward():
 
 @pytest.mark.parametrize("block_size", [16, 32])
 def test_segmented_training_preserves_state_and_gradients(monkeypatch, block_size):
-    from megatron.core.ssm.ops.gdp import batch_invariant as gdp
+    from megatron.core.ops.ssm.gdp.kernels import batch_invariant as gdp
 
     xs = tuple(x.requires_grad_() for x in inputs(2, 113, heads=2))
     initial = torch.randn(2, 2, 128, 64, device="cuda", requires_grad=True)
@@ -548,8 +548,8 @@ def test_segmented_training_preserves_state_and_gradients(monkeypatch, block_siz
 
 def test_uniform_packed_training_uses_dense_views():
     """Equal-length sequences need neither input gathers nor output restoration."""
+    from megatron.core.ops.ssm.gdp.kernels.batch_invariant_mixer import _packed_plan, _packed_train
     from megatron.core.packed_seq_params import PackedSeqParams
-    from megatron.core.ssm.ops.gdp.batch_invariant_mixer import _packed_plan, _packed_train
 
     cu = torch.tensor([0, 17, 17, 34], device="cuda", dtype=torch.int32)
     params = PackedSeqParams(qkv_format="thd", cu_seqlens_q=cu)

@@ -34,11 +34,11 @@ from megatron.core.inference.text_generation_controllers.text_generation_control
     TextGenerationController,
 )
 from megatron.core.models.hybrid.hybrid_model import HybridModel
+from megatron.core.ops.attention.dsa import dsa_gqa_flashinfer
 from megatron.core.tensor_parallel.random import model_parallel_cuda_manual_seed
 from megatron.core.transformer.cuda_graphs import delete_cuda_graphs
 from megatron.core.transformer.custom_layers import batch_invariant_kernels as bik
 from megatron.core.transformer.enums import AttnBackend
-from megatron.core.transformer.experimental_attention_variant import dsa_gqa_flashinfer
 from megatron.core.transformer.experimental_attention_variant.dsa_layer_specs import dsa_stack_spec
 from megatron.core.transformer.transformer_config import TransformerConfig
 from megatron.core.tuning import set_deterministic_mode

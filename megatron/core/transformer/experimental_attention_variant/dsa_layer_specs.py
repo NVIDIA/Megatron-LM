@@ -40,7 +40,7 @@ from megatron.core.models.hybrid.hybrid_layer_specs import (
     hybrid_inference_stack_spec,
     hybrid_stack_spec,
 )
-from megatron.core.transformer.experimental_attention_variant.dsa_gqa import (
+from megatron.core.ops.attention.dsa.dsa_gqa import (
     DSGQAAttentionSubmodules,
     DSGQACoreAttention,
     DSGroupedSelfAttention,

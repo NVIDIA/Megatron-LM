@@ -8,7 +8,7 @@ from torch import Tensor
 
 if TYPE_CHECKING:
     from megatron.core.context_parallel.module import CPLayoutViews
-    from megatron.core.ssm.ops.gdp.batch_invariant_mixer import GDPPackedTrainingPlan
+    from megatron.core.ops.ssm.gdp.kernels.batch_invariant_mixer import GDPPackedTrainingPlan
 
 
 @dataclass

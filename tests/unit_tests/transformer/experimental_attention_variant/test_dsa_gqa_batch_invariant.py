@@ -5,7 +5,7 @@
 import pytest
 import torch
 
-from megatron.core.transformer.experimental_attention_variant import dsa_gqa_inference_kernels
+from megatron.core.ops.attention.dsa.kernels import dsa_gqa_inference_kernels
 
 pytestmark = [
     pytest.mark.launch_on_gb200,
@@ -35,9 +35,7 @@ def _reference_canonical(scores: torch.Tensor, lengths: torch.Tensor, topk: int)
 
 
 def test_canonical_topk_breaks_ties_toward_smaller_positions():
-    from megatron.core.transformer.experimental_attention_variant.dsa_gqa_batch_invariant import (
-        canonicalize_topk,
-    )
+    from megatron.core.ops.attention.dsa.kernels.dsa_gqa_batch_invariant import canonicalize_topk
 
     torch.manual_seed(0)
     rows, width = 6, 3000
@@ -87,7 +85,7 @@ def _rows_for(lengths, query_rows):
 
 
 def _attend(rows, table, keys, values, index_keys, query, index_query, width):
-    from megatron.core.transformer.experimental_attention_variant import dsa_gqa_batch_invariant
+    from megatron.core.ops.attention.dsa.kernels import dsa_gqa_batch_invariant
 
     requests, lengths = rows
     return dsa_gqa_batch_invariant.sparse_attention_rows(
@@ -137,7 +135,7 @@ def test_rows_do_not_depend_on_the_batch():
 
 def test_training_tiles_match_paged_rows():
     """SBHD training tiles reproduce generation's paged rows bitwise."""
-    from megatron.core.transformer.experimental_attention_variant import dsa_gqa_batch_invariant
+    from megatron.core.ops.attention.dsa.kernels import dsa_gqa_batch_invariant
 
     torch.manual_seed(1)
     seq, batch, groups = 1300, 2, 2
@@ -265,12 +263,9 @@ def test_dsa_gqa_cp_config_validation():
 
 
 def _build_core_attention(config, cp_comm_type="all_gather"):
+    from megatron.core.ops.attention.dsa.dsa_gqa import DSGQAAttentionSubmodules, DSGQACoreAttention
     from megatron.core.process_groups_config import ProcessGroupCollection
     from megatron.core.transformer.enums import AttnMaskType
-    from megatron.core.transformer.experimental_attention_variant.dsa_gqa import (
-        DSGQAAttentionSubmodules,
-        DSGQACoreAttention,
-    )
     from megatron.core.transformer.experimental_attention_variant.dsa_layer_specs import (
         _get_dsa_gqa_indexer_spec,
     )
@@ -324,7 +319,7 @@ def _packed_thd_params(
 def _cp_local_indices(
     qkv_format: str, seq_len: int, cu_seqlens, cp_size: int, cp_rank: int, device: torch.device
 ) -> torch.Tensor:
-    from megatron.core.transformer.experimental_attention_variant.dsa_layout import (
+    from megatron.core.ops.attention.dsa.dsa_layout import (
         build_packed_allgather_cp_local_positions,
         build_zigzag_cp_local_positions,
     )
@@ -335,7 +330,7 @@ def _cp_local_indices(
 
 
 def _cp_gather(local: torch.Tensor, cp_group, cu_seqlens=None) -> torch.Tensor:
-    from megatron.core.transformer.experimental_attention_variant.dsa_layout import (
+    from megatron.core.ops.attention.dsa.dsa_layout import (
         build_packed_allgather_cp_query_positions_and_key_reorder,
         build_zigzag_allgather_cp_key_reorder,
     )
@@ -365,14 +360,14 @@ def _cp_gather(local: torch.Tensor, cp_group, cu_seqlens=None) -> torch.Tensor:
 def test_dsa_gqa_all_gather_cp_matches_cp1(qkv_format, cp_size, sparse_loss):
     """All-gather CP forward is bitwise equal to CP=1 (SBHD and packed THD); grads agree."""
     from megatron.core import parallel_state
+    from megatron.core.ops.attention.dsa.modules import (
+        DSAIndexerLossAutoScaler,
+        DSAIndexerLossLoggingHelper,
+    )
     from megatron.core.transformer.custom_layers.batch_invariant_kernels import (
         set_batch_invariant_mode,
     )
     from megatron.core.transformer.enums import AttnMaskType
-    from megatron.core.transformer.experimental_attention_variant.dsa import (
-        DSAIndexerLossAutoScaler,
-        DSAIndexerLossLoggingHelper,
-    )
     from tests.unit_tests.test_utilities import Utils
 
     if Utils.world_size < cp_size:
@@ -553,7 +548,7 @@ def _dsa_gpt_layer_spec():
     from dataclasses import replace
 
     from megatron.core.models.gpt.gpt_layer_specs import get_gpt_layer_with_transformer_engine_spec
-    from megatron.core.transformer.experimental_attention_variant.dsa_gqa import (
+    from megatron.core.ops.attention.dsa.dsa_gqa import (
         DSGQAAttentionSubmodules,
         DSGQACoreAttention,
         DSGroupedSelfAttention,
@@ -612,13 +607,11 @@ def test_dsa_gqa_gpt_model_train_matches_dynamic_generation_logprobs():
         TextGenerationController,
     )
     from megatron.core.models.gpt.gpt_model import GPTModel
+    from megatron.core.ops.attention.dsa.dsa_layout import build_packed_allgather_cp_local_positions
     from megatron.core.process_groups_config import ProcessGroupCollection
     from megatron.core.tensor_parallel.random import model_parallel_cuda_manual_seed
     from megatron.core.transformer.custom_layers.batch_invariant_kernels import (
         set_batch_invariant_mode,
-    )
-    from megatron.core.transformer.experimental_attention_variant.dsa_layout import (
-        build_packed_allgather_cp_local_positions,
     )
     from megatron.core.transformer.module import Float16Module
     from megatron.rl.rl_utils import selective_log_softmax
@@ -817,14 +810,14 @@ def test_dsa_gqa_gpt_model_train_matches_dynamic_generation_logprobs():
 def test_dsa_gqa_packed_padding_excluded_from_indexer_loss(sparse_loss):
     """Packed padding rows must not affect indexer loss or gradients (CP=1 and CP=2)."""
     from megatron.core import parallel_state
+    from megatron.core.ops.attention.dsa.modules import (
+        DSAIndexerLossAutoScaler,
+        DSAIndexerLossLoggingHelper,
+    )
     from megatron.core.transformer.custom_layers.batch_invariant_kernels import (
         set_batch_invariant_mode,
     )
     from megatron.core.transformer.enums import AttnMaskType
-    from megatron.core.transformer.experimental_attention_variant.dsa import (
-        DSAIndexerLossAutoScaler,
-        DSAIndexerLossLoggingHelper,
-    )
     from tests.unit_tests.test_utilities import Utils
 
     real_lengths = [160, 96]
@@ -1013,13 +1006,11 @@ def test_dsa_gqa_packed_padding_excluded_from_indexer_loss(sparse_loss):
 @pytest.mark.parametrize("sparse_loss", [True, False], ids=["sparse-loss", "dense-loss"])
 def test_dsa_gqa_runtime_cp1_under_static_cp2(sparse_loss):
     """Static CP=2 with runtime local_cp_size=1 runs each rank's microbatch independently."""
+    from megatron.core.ops.attention.dsa.modules import DSAIndexerLossLoggingHelper
     from megatron.core.transformer.custom_layers.batch_invariant_kernels import (
         set_batch_invariant_mode,
     )
     from megatron.core.transformer.enums import AttnMaskType
-    from megatron.core.transformer.experimental_attention_variant.dsa import (
-        DSAIndexerLossLoggingHelper,
-    )
     from tests.unit_tests.test_utilities import Utils
 
     if Utils.world_size < 2:
@@ -1121,14 +1112,12 @@ def test_dsa_gqa_runtime_cp1_under_static_cp2(sparse_loss):
 
 def test_dsa_gqa_bi_skips_rescore_without_sparse_loss_and_chunks_torch_fallback(monkeypatch):
     """BI routing skips selected-key rescoring when sparse loss is off, and chunks torch fallback."""
+    from megatron.core.ops.attention.dsa import dsa_min_memory
+    from megatron.core.ops.attention.dsa.modules import DSAIndexerLossLoggingHelper
     from megatron.core.transformer.custom_layers.batch_invariant_kernels import (
         set_batch_invariant_mode,
     )
     from megatron.core.transformer.enums import AttnMaskType
-    from megatron.core.transformer.experimental_attention_variant import dsa_min_memory
-    from megatron.core.transformer.experimental_attention_variant.dsa import (
-        DSAIndexerLossLoggingHelper,
-    )
     from tests.unit_tests.test_utilities import Utils
 
     # 1. Chunked torch fallback in _simplified_selected_index_scores matches unchunked einsum.
@@ -1211,14 +1200,14 @@ def test_dsa_gqa_bi_skips_rescore_without_sparse_loss_and_chunks_torch_fallback(
 def test_dsa_gqa_per_token_loss_gradients_and_normalized_logging(dense_warmup, sparse_loss):
     """Per-token loss scales indexer grads by valid token count while keeping logged loss mean."""
     from megatron.core import parallel_state
+    from megatron.core.ops.attention.dsa.modules import (
+        DSAIndexerLossAutoScaler,
+        DSAIndexerLossLoggingHelper,
+    )
     from megatron.core.transformer.custom_layers.batch_invariant_kernels import (
         set_batch_invariant_mode,
     )
     from megatron.core.transformer.enums import AttnMaskType
-    from megatron.core.transformer.experimental_attention_variant.dsa import (
-        DSAIndexerLossAutoScaler,
-        DSAIndexerLossLoggingHelper,
-    )
     from tests.unit_tests.test_utilities import Utils
 
     def _attach_dummy_dense_attn(core):
