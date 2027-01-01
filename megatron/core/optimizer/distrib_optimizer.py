@@ -3365,6 +3365,121 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
         copy_group_params(self.shard_fp32_from_float16_groups, self.model_float16_groups)
         copy_group_params(self.shard_fp32_groups, self.model_fp32_groups)
 
+    def _leading_pre_gather_bucket_groups(self) -> List[Any]:
+        """Return the leading DDP bucket group(s) owned by this optimizer (leading embedding
+        bucket(s) plus the first bucket of each active dtype/quantization buffer) that can be
+        all-gathered concurrently with subsequent chained optimizers inside optimizer.step()."""
+        if (
+            self.is_stub_optimizer
+            or self.ddp_config.use_megatron_fsdp
+            or not self.ddp_config.overlap_param_gather
+            or not self.ddp_config.param_gather_in_forward_order
+            or self.config.use_precision_aware_optimizer_no_fp8_or_ds_fp8
+        ):
+            return []
+        cached = getattr(self, "_cached_leading_pre_gather_bgs", None)
+        if cached is not None:
+            return cached
+        bucket_to_buf = {id(bucket): id(buf) for buf in self.buffers for bucket in buf.buckets}
+        leading = []
+        for model_chunk in self.model_chunks:
+            if not hasattr(model_chunk, "param_gather_bucket_groups"):
+                continue
+            bucket_groups = model_chunk.param_gather_bucket_groups()
+            seen_layer_bufs: set[int] = set()
+            for bg in bucket_groups:
+                if not bg.can_pre_gather_in_optimizer():
+                    break
+                # Only the optimizer that owns every bucket in this leading bucket group may
+                # stage and all-gather it (avoids duplicate AG across ChainedOptimizer sub-opts,
+                # and stays rank-uniform even when individual params shard onto a subset of ranks).
+                if not bg.buckets or not all(id(b) in bucket_to_buf for b in bg.buckets):
+                    break
+                bg_bufs = {bucket_to_buf[id(b)] for b in bg.buckets}
+                is_emb_or_out = bool(bg.params) and all(
+                    getattr(p, "is_embedding_or_output_parameter", False) for p in bg.params
+                )
+                if is_emb_or_out:
+                    if seen_layer_bufs:
+                        # Reached output_layer after layer buckets; stop.
+                        break
+                else:
+                    # Stop as soon as any buffer repeats (moved past Layer 0's leading bucket
+                    # for each active dtype/quantization buffer into subsequent layers).
+                    if bg_bufs & seen_layer_bufs:
+                        break
+                    seen_layer_bufs.update(bg_bufs)
+                leading.append(bg)
+        self._cached_leading_pre_gather_bgs = leading
+        return leading
+
+    def _start_leading_pre_gather_in_optimizer(self) -> List[Any]:
+        """Stage and launch async param all-gather for eligible leading bucket group(s).
+
+        Returns the launched bucket groups so the caller can finish them after subsequent
+        chained optimizer steps complete, hiding the leading AG completely inside
+        OptimizerCudaGraphWrapper for both NVFP4 and MXFP8.
+        """
+        leading_bgs = self._leading_pre_gather_bucket_groups()
+        if not leading_bgs:
+            return []
+        if self.config.reuse_grad_buf_for_mxfp8_param_ag:
+            # When grad/param reuse is active, step_with_ready_grads() skipped staging master
+            # shards into param_data; stage the params in leading_bgs now. When reuse is inactive,
+            # _copy_main_params_to_model_params() already staged all params.
+            target_params = {p for bg in leading_bgs for p in bg.params}
+            self._stage_bucket_group_params_from_main_params(target_params)
+        for bg in leading_bgs:
+            bg._pre_gathered_in_optimizer = False
+            bg.param_gather_dispatched = False
+            bg.start_param_sync(force_sync=False)
+        return leading_bgs
+
+    def _clear_pre_gathered_in_optimizer(self) -> None:
+        """Clear optimizer pre-gather flags before explicit full param staging/sync."""
+        for model_chunk in self.model_chunks:
+            for bg in getattr(model_chunk, "bucket_groups", []) + getattr(
+                model_chunk, "expert_parallel_bucket_groups", []
+            ):
+                bg._pre_gathered_in_optimizer = False
+
+    def _stage_bucket_group_params_from_main_params(self, target_params: set) -> None:
+        """Stage FP32 master shards for ``target_params`` into their DDP param buffers."""
+        for shard_groups, model_groups in (
+            (self.shard_fp32_from_float16_groups, self.model_float16_groups),
+            (self.shard_fp32_groups, self.model_fp32_groups),
+        ):
+            for shard_main_group, model_group in zip(shard_groups, model_groups):
+                for shard_main_param, model_param in zip(shard_main_group, model_group):
+                    if model_param not in target_params:
+                        continue
+                    if (
+                        model_param not in self.model_param_gbuf_map
+                        or is_nvfp4tensor(model_param)
+                        or self._is_grouped_nvfp4_param(model_param)
+                    ):
+                        continue
+                    param_range_map = self._get_model_param_range_map(model_param)
+                    world_range = param_range_map["gbuf_world_in_bucket"]
+                    gbuf_index, _, bucket_id = self.model_param_gbuf_map[model_param]
+                    param_buffer = self.buffers[gbuf_index].buckets[bucket_id].param_data
+                    param_buffer.view(-1)[world_range.start : world_range.end].copy_(
+                        shard_main_param
+                    )
+
+        if self.ddp_config.fp4_param_gather:
+            nvfp4_params, shard_fp32, shard_offsets = (
+                self._get_nvfp4_params_and_shard_fp32_from_nvfp4()
+            )
+            sel = [i for i, p in enumerate(nvfp4_params) if p in target_params]
+            if sel:
+                quantize_nvfp4_param_shard(
+                    [nvfp4_params[i] for i in sel],
+                    [shard_fp32[i] for i in sel],
+                    [shard_offsets[i] for i in sel],
+                    self.data_parallel_group,
+                )
+
     @torch.no_grad()
     def prepare_model_params_for_param_sync(self) -> None:
         """Stage FP32 master shards into DDP param buffers before explicit param sync."""
@@ -3373,6 +3488,7 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
         if not (self.config.reuse_grad_buf_for_mxfp8_param_ag and self.config.overlap_param_gather):
             return
 
+        self._clear_pre_gathered_in_optimizer()
         for model_chunk in self.model_chunks:
             model_chunk.zero_grad_buffer()
         self._copy_main_params_to_param_buffer()
@@ -3381,6 +3497,7 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
     def _stage_model_params_from_main_params(self) -> None:
         if self.is_stub_optimizer:
             return
+        self._clear_pre_gathered_in_optimizer()
         if self.config.reuse_grad_buf_for_mxfp8_param_ag:
             # MXFP8 reuses the grad buffer for the param all-gather; the quantization
             # happens after the all-gather, in _post_param_sync.
@@ -3420,12 +3537,25 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
                 "optimizer in this precision mode (use_precision_aware_optimizer without an "
                 "FP8 recipe other than delayed, non-FP32 main params, or optimizer CPU offload)."
             )
+        skip_params = {
+            param
+            for model_chunk in self.model_chunks
+            for bg in getattr(model_chunk, "bucket_groups", [])
+            + getattr(model_chunk, "expert_parallel_bucket_groups", [])
+            if getattr(bg, "_pre_gathered_in_optimizer", False)
+            for param in bg.params
+        }
         for shard_main_group, model_group in zip(
             self.shard_fp32_from_float16_groups, self.model_float16_groups
         ):
             for shard_main_param, model_param in zip(shard_main_group, model_group):
-                if is_nvfp4tensor(model_param) or self._is_grouped_nvfp4_param(model_param):
-                    # Quantized below.
+                if (
+                    model_param in skip_params
+                    or is_nvfp4tensor(model_param)
+                    or self._is_grouped_nvfp4_param(model_param)
+                ):
+                    # Pre-gathered params were already staged inside optimizer.step(); NVFP4
+                    # params are quantized below.
                     continue
                 # Get position in param buffer
                 param_range_map = self._get_model_param_range_map(model_param)
@@ -3443,9 +3573,18 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
         if self.ddp_config.fp4_param_gather:
             # Quantize FP32 master shards back to the NVFP4 model params (rowwise only), whose
             # packed storage is the param buffer, as _copy_main_params_to_model_params does.
-            quantize_nvfp4_param_shard(
-                *self._get_nvfp4_params_and_shard_fp32_from_nvfp4(), self.data_parallel_group
+            nvfp4_params, shard_fp32, shard_offsets = (
+                self._get_nvfp4_params_and_shard_fp32_from_nvfp4()
             )
+            if skip_params:
+                sel = [i for i, p in enumerate(nvfp4_params) if p not in skip_params]
+                nvfp4_params = [nvfp4_params[i] for i in sel]
+                shard_fp32 = [shard_fp32[i] for i in sel]
+                shard_offsets = [shard_offsets[i] for i in sel]
+            if nvfp4_params:
+                quantize_nvfp4_param_shard(
+                    nvfp4_params, shard_fp32, shard_offsets, self.data_parallel_group
+                )
 
         # Staging params into the DDP param buffer invalidates any prior "already
         # dispatched" state. The next forward pre-hook must run post-sync cleanup,

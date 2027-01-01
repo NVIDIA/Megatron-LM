@@ -299,6 +299,9 @@ class _ParamAndGradBucketGroup:
                 self.params.add(param)
 
         self.next_param_gather_bucket_group = None
+        # True when this bucket group was already all-gathered and post-processed inside
+        # optimizer.step() ahead of the next forward pass. Survives zero_grad_buffer()/reset().
+        self._pre_gathered_in_optimizer = False
         # Set in DistributedDataParallel.__init__ when reduce_scatter_with_fp32_accumulation is on:
         # points to the bucket group whose grad-reduce was dispatched immediately before mine in
         # the backward pass. start_grad_sync drains this predecessor before dispatching its own
@@ -521,6 +524,41 @@ class _ParamAndGradBucketGroup:
                     fatal=False,
                 )
 
+    def can_pre_gather_in_optimizer(self) -> bool:
+        """True when this bucket group can safely be staged, all-gathered, and post-processed
+        inside optimizer.step() ahead of the next forward pass (including both non-aliased
+        persistent buckets and pure-quantized MXFP8 buckets whose _post_param_sync() copies
+        gathered weights into separate TE quantized storage and zeroes the aliased grad buffer)."""
+        if (
+            not self.ddp_config.overlap_param_gather
+            or not self.ddp_config.param_gather_in_forward_order
+            or self.ddp_config.align_param_gather
+            or getattr(self.ddp_config, "grad_buffer_offload", False)
+            or not self.buckets
+        ):
+            return False
+        if self.buckets[0].params_list and getattr(
+            self.buckets[0].params_list[0], "is_managed_by_layer_wise_optimizer", False
+        ):
+            return False
+        for bucket in self.buckets:
+            if bucket.param_data is None:
+                return False
+            aliases_grad = (
+                bucket.grad_data is not None
+                and bucket.param_data.untyped_storage().data_ptr()
+                == bucket.grad_data.untyped_storage().data_ptr()
+            )
+            if aliases_grad:
+                bucket_params = getattr(bucket, "params", None) or getattr(
+                    bucket, "params_list", ()
+                )
+                if not getattr(bucket, "uses_mxfp8_grad_buf_ag", False) or not bucket_params:
+                    return False
+                if not all(_param_uses_quantized_storage(p) for p in bucket_params):
+                    return False
+        return True
+
     def start_param_sync(self, force_sync: bool = False):
         """
         Initiates all necessary param all-gathers for this bucket.
@@ -536,6 +574,7 @@ class _ParamAndGradBucketGroup:
         assert self.param_sync_via_bucket_group
 
         if force_sync:
+            self._pre_gathered_in_optimizer = False
             if self.param_gather_handle is not None:
                 self.param_gather_handle.wait()
                 self.param_gather_handle = None
@@ -627,6 +666,18 @@ class _ParamAndGradBucketGroup:
                 bucket's communication if available.
         """
         assert self.ddp_config.overlap_param_gather
+
+        if self._pre_gathered_in_optimizer and not self.param_gather_dispatched:
+            # Already gathered and post-processed inside optimizer.step(); mark dispatched for
+            # this iteration and kick off the first non-pre-gathered successor immediately.
+            self.param_gather_dispatched = True
+            if not skip_next_bucket_dispatch:
+                nxt = self.next_param_gather_bucket_group
+                while nxt is not None and nxt._pre_gathered_in_optimizer:
+                    nxt = nxt.next_param_gather_bucket_group
+                if nxt is not None and not nxt.param_gather_dispatched:
+                    nxt.start_param_sync()
+            return
 
         # If current bucket's param AG has not been dispatched, dispatch it now (e.g., first
         # AG bucket in first model chunk if ddp_config.align_param_gather is False).
