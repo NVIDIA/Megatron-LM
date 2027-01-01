@@ -1,12 +1,12 @@
 # Copyright (c) 2024, NVIDIA CORPORATION. All rights reserved.
 
-from typing import Optional, Set
+from typing import Optional, Set, Union
 
 import torch
 
 try:
     from torch.distributed import DeviceMesh
-    from torch.distributed.fsdp import fully_shard
+    from torch.distributed.fsdp import MixedPrecisionPolicy, fully_shard
 
     HAVE_FSDP = True
 except ImportError:
@@ -21,6 +21,7 @@ from ..models.common.embeddings.language_model_embedding import LanguageModelEmb
 from ..models.common.embeddings.rotary_pos_embedding import RotaryEmbedding
 from ..transformer.transformer_config import TransformerConfig
 from ..transformer.transformer_layer import TransformerLayer
+from ..utils import is_torch_min_version, to_local_if_dtensor
 from .data_parallel_base import _BaseDataParallel
 from .distributed_data_parallel_config import DistributedDataParallelConfig
 
@@ -79,11 +80,23 @@ class TorchFullyShardedDataParallel(_BaseDataParallel):
         else:
             self.process_group = process_group
 
+        sum_gradients = config.calculate_per_token_loss and self.process_group.size() > 1
+        if sum_gradients and not is_torch_min_version("2.6.0"):
+            raise RuntimeError(
+                "Per-token loss requires PyTorch >= 2.6.0 to set the FSDP2 gradient divide factor "
+                "to 1.0."
+            )
+
         self.device_mesh = DeviceMesh.from_group(self.process_group, "cuda")
         kwargs = {
             "mesh": self.device_mesh,
             "reshard_after_forward": getattr(ddp_config, "reshard_after_forward", True),
         }
+        use_legacy_divide_factor = sum_gradients and not is_torch_min_version("2.8.0")
+        if use_legacy_divide_factor:
+            # In PyTorch 2.6/2.7, NCCL PreMulSum rejects BF16 and FSDP still
+            # divides FP16 gradients by the group size despite the custom divisor.
+            kwargs["mp_policy"] = MixedPrecisionPolicy(reduce_dtype=torch.float32)
 
         self.ddp_config = ddp_config
 
@@ -125,6 +138,15 @@ class TorchFullyShardedDataParallel(_BaseDataParallel):
             for f in fsdp_modules:
                 sub_modules_to_wrap.add(f)
 
+        def shard_module(module):
+            fully_shard(module, **kwargs)
+            # Sum each FSDP group's gradients; finalize_model_grads divides by global tokens.
+            if use_legacy_divide_factor:
+                module.set_reduce_scatter_divide_factor(1.0)
+            elif sum_gradients:
+                module.set_gradient_divide_factor(1.0)
+                module.set_force_sum_reduction_for_comms(True)
+
         prev_module = None
         for sub_module in self.module.modules():
             # Wrap individual submodules to fetch parameters just-in-time rather than
@@ -134,7 +156,7 @@ class TorchFullyShardedDataParallel(_BaseDataParallel):
                 isinstance(sub_module, sub_module_to_wrap)
                 for sub_module_to_wrap in sub_modules_to_wrap
             ):
-                fully_shard(sub_module, **kwargs)
+                shard_module(sub_module)
 
                 # Explicitly set the FSDP backward prefetch schedule to prevent activation
                 # recomputation from disrupting the automatically generated default schedule.
@@ -146,9 +168,28 @@ class TorchFullyShardedDataParallel(_BaseDataParallel):
 
         # Wrap the root module as required by the FSDP API.
         # See https://github.com/pytorch/pytorch/issues/114299.
-        fully_shard(self.module, **kwargs)
+        shard_module(self.module)
 
         restore_custom_attrs(self.module, attrs)
+
+    @torch.no_grad()
+    def scale_gradients(self, scaling_factor: Union[float, torch.Tensor]) -> None:
+        """Scale local gradient shards in place without changing DTensor placements."""
+        if (
+            isinstance(scaling_factor, torch.Tensor)
+            and scaling_factor.is_cuda
+            and scaling_factor.ndim == 0
+        ):
+            # A dimensioned factor preserves FP32 precision for FP16/BF16 gradients.
+            scaling_factor = scaling_factor.reshape(1)
+
+        for param in self.module.parameters():
+            if param.grad is None:
+                continue
+            local_grad = to_local_if_dtensor(param.grad)
+            if local_grad.ndim == 0:
+                local_grad = local_grad.view(1)
+            local_grad.mul_(scaling_factor)
 
     def finish_grad_sync(self, force_all_reduce=False):
         """
