@@ -333,6 +333,9 @@ class FsdpModule:
             gather_phase = phase
             if phase is Phase.BACKWARD and self._schedule_policy.unshard_all_planes_in_backward:
                 gather_phase = None
+            # Some forwards save MXFP8 weights for backward and need both planes up front.
+            if phase is Phase.FORWARD and self._schedule_policy.unshard_all_planes_in_forward:
+                gather_phase = None
             with torch.cuda.stream(self.context.allgather_stream):
                 for group in self._parameter_groups:
                     group.unshard_parameters(gather_phase)
@@ -341,7 +344,7 @@ class FsdpModule:
                 return
             with torch.cuda.stream(self.context.current_stream()):
                 for group in self._parameter_groups:
-                    group.wait_for_unshard(phase)
+                    group.wait_for_unshard(gather_phase)
 
     def _prefetch_parameter_groups(self, order: ExecutionOrder, prefetch_size: int | None) -> None:
         """Prefetch weights for future hooks in this pass."""

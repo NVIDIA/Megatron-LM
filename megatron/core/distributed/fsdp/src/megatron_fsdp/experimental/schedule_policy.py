@@ -35,12 +35,15 @@ class SchedulePolicy:
             re-entering this module's forward hooks, e.g. a checkpointed submodule.
             Otherwise, backward unshards gather only columnwise planes, and the
             recomputation fails in Transformer Engine.
+        unshard_all_planes_in_forward: Gather both MXFP8 weight orientations when the
+            forward operation saves a grouped weight view for backward.
     """
 
     forward_prefetch_size: int | None = None
     backward_prefetch_size: int | None = None
     register_hooks: bool = True
     unshard_all_planes_in_backward: bool = False
+    unshard_all_planes_in_forward: bool = False
 
     def __post_init__(self) -> None:
         """Validate non-negative prefetch budgets."""

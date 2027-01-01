@@ -297,8 +297,9 @@ def test_mxfp8_mlp_training_matches_reference(
 
 @pytest.mark.launch_on_gb200
 @requires_mxfp8
-def test_mxfp8_unshard_gathers_rowwise_for_forward_and_columnwise_for_backward(distributed_setup):
-    """Forward unshards and prefetches only rowwise planes; backward only columnwise ones.
+@pytest.mark.parametrize("both_in_forward", [False, True])
+def test_mxfp8_unshard_gathers_requested_weight_planes(distributed_setup, both_in_forward):
+    """A prefetched successor can request both orientations without changing its predecessor.
 
     fc1 and fc2 are separate FsdpModules, so each phase checks both a module unsharded
     for its own compute and the successor it prefetched.
@@ -313,7 +314,12 @@ def test_mxfp8_unshard_gathers_rowwise_for_forward_and_columnwise_for_backward(d
     mesh = init_device_mesh(device.type, (distributed_setup.world_size,))
     with fully_shard_context(FsdpContext(device=device)):
         fully_shard(model.fc1, mesh=mesh, placements=_ZERO3_PLACEMENTS)
-        fully_shard(model.fc2, mesh=mesh, placements=_ZERO3_PLACEMENTS)
+        fully_shard(
+            model.fc2,
+            mesh=mesh,
+            placements=_ZERO3_PLACEMENTS,
+            schedule_policy=SchedulePolicy(unshard_all_planes_in_forward=both_in_forward),
+        )
         fully_shard(model, mesh=mesh, placements=_ZERO3_PLACEMENTS)
 
     def installed_planes(module):
@@ -329,8 +335,9 @@ def test_mxfp8_unshard_gathers_rowwise_for_forward_and_columnwise_for_backward(d
         # fc1 runs forward GEMMs and prefetches fc2 for its forward GEMMs.
         for module in (model.fc1, model.fc2):
             assert _is_rowwise_allocated(module)
-            assert not _is_columnwise_allocated(module)
-            assert installed_planes(module) == (True, False)
+            need_column = both_in_forward and module is model.fc2
+            assert _is_columnwise_allocated(module) == need_column
+            assert installed_planes(module) == (True, need_column)
         checked_phases.append("forward")
 
     def check_backward(_module, _grad_output):
