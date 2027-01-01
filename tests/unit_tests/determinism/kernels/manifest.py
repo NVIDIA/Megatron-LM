@@ -478,6 +478,14 @@ KERNELS: Tuple[KernelEntry, ...] = (
         "incl. apex fused_weight_gradient_mlp_cuda gradient-accumulation fusion.",
     ),
     KernelEntry(
+        name="qwen3_omni_deepstack",
+        sources=("megatron/bridge/models/qwen/qwen3_omni/modeling/deepstack.py",),
+        tests=(K + "test_qwen3_omni_deepstack.py",),
+        kind="torch-op",
+        notes="DeepStack adds one feature per visual token in batch order. Replay forward "
+        "and backward on mixed-media and text-only sequence shards.",
+    ),
+    KernelEntry(
         name="muse_glimmer_vision_position_table",
         sources=("megatron/bridge/models/muse/muse_glimmer/modeling/model.py",),
         tests=(K + "test_muse_glimmer_vision.py",),
