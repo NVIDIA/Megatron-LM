@@ -16,7 +16,15 @@ bitwise bar as everything else.
 import pytest
 import torch
 
-from megatron.core.ssm.gated_delta_product import HAVE_FLA
+from megatron.core.ssm import gated_delta_product as gdp_module
+from megatron.core.ssm.gated_delta_product import (
+    HAVE_CUDNN_GDP,
+    HAVE_EINOPS,
+    HAVE_FLA,
+    HAVE_MAMBA_SSM,
+    causal_conv1d_fn,
+    cudnn_causal_conv1d,
+)
 from megatron.core.tensor_parallel.random import model_parallel_cuda_manual_seed
 from megatron.core.transformer import TransformerConfig
 from megatron.core.transformer.module import Float16Module
@@ -167,3 +175,130 @@ def test_in_proj_recompute_rejects_qkv_offload():
             fine_grained_activation_offloading=True,
             offload_modules=["gdp_qkv"],
         )
+
+
+HAVE_CUDNN_CONV_GDP_DEPS = (
+    HAVE_MAMBA_SSM
+    and HAVE_EINOPS
+    and HAVE_CUDNN_GDP
+    and causal_conv1d_fn is not None
+    and cudnn_causal_conv1d is not None
+)
+
+
+@pytest.mark.launch_on_gb200
+@pytest.mark.skipif(
+    not HAVE_CUDNN_CONV_GDP_DEPS,
+    reason="requires cuDNN GDP with strided cudnn.ops.causal_conv1d, mamba-ssm, einops, and causal-conv1d",
+)
+@pytest.mark.parametrize("recompute_modules", [[], ["gdp_in_proj", "gdp_qkv"]])
+def test_cudnn_backend_uses_cudnn_causal_conv1d_and_matches_reference(
+    monkeypatch, recompute_modules
+):
+    """cuDNN GDP dispatches _prepare_qkv to zero-copy cudnn.ops.causal_conv1d and matches reference."""
+    if torch.cuda.get_device_capability()[0] < 10:
+        pytest.skip("cuDNN GDP requires an SM100+ GPU")
+
+    Utils.initialize_model_parallel(tensor_model_parallel_size=1, context_parallel_size=1)
+    model_parallel_cuda_manual_seed(123)
+    try:
+        config = _make_config(recompute_modules)
+        config.gdp_backend = "cudnn"
+        mixer_cudnn = _build_mixer(config)
+        mixer_ref = _build_mixer(config, state_dict=mixer_cudnn.state_dict())
+
+        sequence_length, micro_batch_size = 256, 1
+        hidden_states = torch.randn(
+            (sequence_length, micro_batch_size, HIDDEN_SIZE), dtype=torch.bfloat16, device="cuda"
+        )
+        grads = torch.randn_like(hidden_states)
+
+        calls = []
+        orig_cudnn_conv = gdp_module.cudnn_causal_conv1d
+
+        def _spy_cudnn_conv(*args, **kwargs):
+            x_arg = kwargs["x"] if "x" in kwargs else args[0]
+            calls.append(x_arg.transpose(1, 2).is_contiguous())
+            return orig_cudnn_conv(*args, **kwargs)
+
+        monkeypatch.setattr(gdp_module, "cudnn_causal_conv1d", _spy_cudnn_conv)
+        out_cudnn, dx_cudnn, pgrads_cudnn = _run(mixer_cudnn, hidden_states, grads)
+        assert len(calls) == (2 if "gdp_qkv" in recompute_modules else 1)
+        assert all(is_contig is False for is_contig in calls)
+
+        monkeypatch.setattr(gdp_module, "cudnn_causal_conv1d", None)
+        out_ref, dx_ref, pgrads_ref = _run(mixer_ref, hidden_states, grads)
+
+        torch.testing.assert_close(out_cudnn, out_ref, rtol=2e-2, atol=2e-2)
+        torch.testing.assert_close(dx_cudnn, dx_ref, rtol=2e-2, atol=2e-2)
+        for name, ref_grad in pgrads_ref.items():
+            torch.testing.assert_close(pgrads_cudnn[name], ref_grad, rtol=5e-2, atol=5e-2)
+    finally:
+        Utils.destroy_model_parallel()
+
+
+@pytest.mark.launch_on_gb200
+@pytest.mark.skipif(
+    not HAVE_CUDNN_CONV_GDP_DEPS,
+    reason="requires cuDNN GDP with strided cudnn.ops.causal_conv1d, mamba-ssm, einops, and causal-conv1d",
+)
+def test_cudnn_backend_causal_conv1d_cuda_graph_capture_and_replay():
+    """cuDNN GDP with cudnn.ops.causal_conv1d and gdp_qkv recompute captures and replays cleanly."""
+    if torch.cuda.get_device_capability()[0] < 10:
+        pytest.skip("cuDNN GDP requires an SM100+ GPU")
+
+    Utils.initialize_model_parallel(tensor_model_parallel_size=1, context_parallel_size=1)
+    model_parallel_cuda_manual_seed(123)
+    graph = torch.cuda.CUDAGraph()
+    try:
+        config = _make_config(["gdp_in_proj", "gdp_qkv"])
+        config.gdp_backend = "cudnn"
+        mixer = _build_mixer(config)
+
+        sequence_length, micro_batch_size = 256, 1
+        static_x = torch.randn(
+            (sequence_length, micro_batch_size, HIDDEN_SIZE),
+            dtype=torch.bfloat16,
+            device="cuda",
+            requires_grad=True,
+        )
+        static_dy = torch.randn_like(static_x)
+
+        capture_stream = torch.cuda.Stream()
+        capture_stream.wait_stream(torch.cuda.current_stream())
+        with torch.cuda.stream(capture_stream):
+            for _ in range(3):
+                mixer.zero_grad(set_to_none=False)
+                static_x.grad = None
+                out, _ = mixer(static_x)
+                out.backward(static_dy)
+        torch.cuda.current_stream().wait_stream(capture_stream)
+
+        mixer.zero_grad(set_to_none=False)
+        static_x.grad = torch.zeros_like(static_x)
+        with torch.cuda.graph(graph, stream=capture_stream):
+            out_cap, _ = mixer(static_x)
+            out_cap.backward(static_dy)
+
+        with torch.no_grad():
+            static_x.normal_()
+            static_dy.normal_()
+            for param in mixer.parameters():
+                if param.grad is not None:
+                    param.grad.zero_()
+            static_x.grad.zero_()
+        graph.replay()
+        torch.cuda.synchronize()
+
+        out_graph = out_cap.detach().clone()
+        dx_graph = static_x.grad.detach().clone()
+        dw_graph = mixer.conv1d.weight.grad.detach().clone()
+
+        mixer.zero_grad(set_to_none=True)
+        out_eager, dx_eager, pgrads_eager = _run(mixer, static_x.detach(), static_dy)
+        torch.testing.assert_close(out_graph, out_eager, rtol=1e-2, atol=1e-2)
+        torch.testing.assert_close(dx_graph, dx_eager, rtol=1e-2, atol=1e-2)
+        torch.testing.assert_close(dw_graph, pgrads_eager["conv1d.weight"], rtol=2e-2, atol=2e-2)
+    finally:
+        graph.reset()
+        Utils.destroy_model_parallel()

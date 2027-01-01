@@ -109,6 +109,13 @@ except ImportError:
     HAVE_CUDNN_GDP = False
 
 try:
+    from cudnn.ops import causal_conv1d as cudnn_causal_conv1d
+    from cudnn.ops import causal_conv1d_is_supported as cudnn_causal_conv1d_is_supported
+except ImportError:
+    cudnn_causal_conv1d = None
+    cudnn_causal_conv1d_is_supported = None
+
+try:
     from megatron.core.ssm.context_parallel.gdp_cudnn import CuDNNGatedDeltaProductCPBackend
 
     HAVE_CUDNN_GDP_CP = True
@@ -782,6 +789,7 @@ class GatedDeltaProductMixer(SSMDynamicInferenceMixin, MegatronModule, TwoStageA
             )
 
         conv_seq_idx, kernel_cu_seqlens = self._packed_metadata(packed_seq_params)
+        conv_cu_seqlens = kernel_cu_seqlens
         preceding_rank_start = 0
         following_rank_stop = runtime_cp.group.size()
         if runtime_cp.chunkwise:
@@ -810,6 +818,7 @@ class GatedDeltaProductMixer(SSMDynamicInferenceMixin, MegatronModule, TwoStageA
                         self._prepare_qkv,
                         conv_state=conv_state,
                         seq_idx=conv_seq_idx,
+                        cu_seqlens=conv_cu_seqlens,
                         l2_norm_in_kernel=backend == "cudnn",
                         backend=backend,
                         runtime_cp=runtime_cp,
@@ -822,6 +831,7 @@ class GatedDeltaProductMixer(SSMDynamicInferenceMixin, MegatronModule, TwoStageA
                     VKQ,
                     conv_state=conv_state,
                     seq_idx=conv_seq_idx,
+                    cu_seqlens=conv_cu_seqlens,
                     l2_norm_in_kernel=backend == "cudnn",
                     backend=backend,
                     runtime_cp=runtime_cp,
@@ -1010,6 +1020,7 @@ class GatedDeltaProductMixer(SSMDynamicInferenceMixin, MegatronModule, TwoStageA
         x,
         conv_state=None,
         seq_idx=None,
+        cu_seqlens=None,
         l2_norm_in_kernel=False,
         backend: str | None = None,
         *,
@@ -1059,15 +1070,37 @@ class GatedDeltaProductMixer(SSMDynamicInferenceMixin, MegatronModule, TwoStageA
                 # If we just take x[:, :, -self.d_conv :], it errors if seqlen < d_conv.
                 # Instead F.pad pads with zeros if seqlen < d_conv, and truncates otherwise.
                 conv_state.copy_(F.pad(x, (self.d_conv - x.shape[-1], 0)))  # state (B D W)
-            if causal_conv1d_fn is None:
+            conv_weight = rearrange(runtime_cp.helper.get_conv1d_weight(), "d 1 w -> d w")
+            conv_bias = runtime_cp.helper.get_conv1d_bias()
+            use_cudnn_conv = (
+                backend == "cudnn"
+                and cudnn_causal_conv1d is not None
+                and (seq_idx is None or cu_seqlens is not None)
+                and cudnn_causal_conv1d_is_supported(
+                    x=x,
+                    weight=conv_weight,
+                    bias=conv_bias,
+                    activation=self.activation,
+                    cu_seqlens=cu_seqlens,
+                )
+            )
+            if use_cudnn_conv:
+                x = cudnn_causal_conv1d(
+                    x=x,
+                    weight=conv_weight,
+                    bias=conv_bias,
+                    activation=self.activation,
+                    cu_seqlens=cu_seqlens,
+                )
+            elif causal_conv1d_fn is None:
                 seqlen = x.size(2)
                 x = self.act(runtime_cp.helper.conv1d(x)[..., :seqlen])
             else:
                 # causal_conv1d uses seq_idx to reset the convolution boundaries
                 x = causal_conv1d_fn(
                     x=x,
-                    weight=rearrange(runtime_cp.helper.get_conv1d_weight(), "d 1 w -> d w"),
-                    bias=runtime_cp.helper.get_conv1d_bias(),
+                    weight=conv_weight,
+                    bias=conv_bias,
                     activation=self.activation,
                     seq_idx=seq_idx,
                 )
