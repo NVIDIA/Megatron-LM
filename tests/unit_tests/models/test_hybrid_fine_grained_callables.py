@@ -93,6 +93,33 @@ def _node(layer, layer_state, function, name):
     )
 
 
+@pytest.mark.parametrize(
+    "gather_output, runtime_gather_output, expected",
+    [(True, None, True), (False, None, False), (False, True, True), (True, False, False)],
+)
+def test_hybrid_output_node_passes_logits_layout_to_loss(
+    gather_output, runtime_gather_output, expected
+):
+    """The overlap schedule must use the effective output layout for cross entropy."""
+    state = _chunk_state()
+    state.output_processor = None
+    state.runtime_gather_output = runtime_gather_output
+    state.labels = torch.tensor([[1, 2]])
+    model = state.model
+    model.share_embeddings_and_output_weights = False
+    logits = torch.zeros(2, 1, 4)
+    model.output_layer = Mock(gather_output=gather_output, return_value=(logits, None))
+    model._scale_logits = torch.nn.Identity()
+    model.compute_language_model_loss = Mock(return_value=torch.zeros(1, 2))
+
+    node = hybrid_callables.HybridOutputNode(model, state, event=None, stream=None)
+    node.forward_impl(torch.zeros(2, 1, 8))
+
+    model.compute_language_model_loss.assert_called_once_with(
+        state.labels, logits, logits_are_gathered=expected
+    )
+
+
 @pytest.mark.parametrize("shared", [False, True])
 @pytest.mark.parametrize("latent", [False, True])
 def test_delayed_wgrad_hooks_belong_to_the_slot_that_computes_them(cpu_streams, shared, latent):
