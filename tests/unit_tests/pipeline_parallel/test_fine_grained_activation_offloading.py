@@ -46,6 +46,39 @@ DELTA = 20  # MiB
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is required for offloading tests.")
+@pytest.mark.parametrize(
+    "group_names", [("core_attn", "attn_proj"), ("core_attn", "core_attn"), ("core_attn",)]
+)
+def test_margin_only_chunk_keeps_forward_groups_and_backward_identity(group_names):
+    """An early backward chunk can contain only resident margin groups under VPP."""
+    PipelineOffloadManager.reset_instance()
+    try:
+        manager = PipelineOffloadManager.get_instance()
+        chunks = [ChunkOffloadHandler(0, None) for _ in range(2)]
+        for chunk, margin in zip(chunks, (True, False)):
+            chunk.is_warmup = False
+            chunk.offload_groups = [
+                SimpleNamespace(_name=n, is_offload_margin=margin, offload=False)
+                for n in group_names
+            ]
+            chunk._max_group_size = len(group_names)
+        manager._is_warmup = False
+        manager._cached_chunks_forward = list(chunks)
+        manager._cached_chunks_backward = list(chunks)
+
+        for name in group_names:
+            assert manager.pop_forward_chunk(name) is chunks[0]
+            chunks[0].on_group_start_forward(name)
+            chunks[0].bulk_offload(name, [])
+        assert manager.pop_forward_chunk(group_names[0]) is chunks[1]
+        for name in reversed(group_names):
+            chunks[0].on_group_commit_backward(name)
+            assert manager.cur_backward_chunk() is chunks[0]
+    finally:
+        PipelineOffloadManager.reset_instance()
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is required for offloading tests.")
 @pytest.mark.parametrize("fraction", [0.0, 0.5, 0.7, 0.8, 1.0])
 def test_partial_offload_backward_does_not_accumulate_reloaded_groups(monkeypatch, fraction):
     """Actual H2D reloads must stay one group ahead of a sequential backward pass.
