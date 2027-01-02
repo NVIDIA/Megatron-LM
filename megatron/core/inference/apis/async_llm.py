@@ -173,6 +173,7 @@ class MegatronAsyncLLM(_MegatronLLMBase):
         if self._shutdown_called:
             return
         self._shutdown_called = True
+        self._cancel_shutdown_on_drop()
 
         self._stop_frontend_if_started()
 
@@ -243,6 +244,9 @@ class MegatronAsyncLLM(_MegatronLLMBase):
                     self._context.config.prefix_caching_coordinator_policy
                 ),
             )
+            # Detach the drop hook only once the frontend is up: if it failed to start, nothing
+            # serves from the runtime, and dropping this instance must still shut it down.
+            self._cancel_shutdown_on_drop()
             # shutdown() may have run while the replicas were coming up.
             if self._shutdown_called:
                 stop_text_gen_server()
