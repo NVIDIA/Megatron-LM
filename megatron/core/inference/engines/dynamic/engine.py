@@ -947,6 +947,7 @@ class DynamicInferenceEngine(
                     req.prompt_top_n_logprobs = None
                     req.cached_prompt_log_probs.clear()
                     req.num_matched_prefix_blocks = 0
+                    req.prefix_cache_hit_counted = False
 
             # Reset the chunked prefill request id
             self.context.chunked_prefill_request_id = -1

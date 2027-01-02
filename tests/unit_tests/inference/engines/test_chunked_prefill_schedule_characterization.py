@@ -219,6 +219,36 @@ class TestChunkedPrefillScheduleCharacterization(PrefixCachingTestBase):
         assert (final["remaining"], final["computed"], final["skipped"]) == (0, 8, 8)
         assert final["cache_hits"] == 1 and final["cached_tokens"] == 8
 
+    @pytest.mark.parametrize("model", ["prompt-logprobs", "hybrid"])
+    def test_prefix_matched_over_several_chunks_counts_one_cache_hit(self, model):
+        """A request whose cached prefix spans several chunks is one prefix-cache hit.
+
+        Prompt log-probs can skip only blocks that cached them, and a hybrid model without a
+        Mamba cache skips no block. So each one-block chunk inherits its own cached block.
+        """
+        hybrid = model == "hybrid"
+        context = self._context(max_tokens=8 if hybrid else 4, prefix=True, mamba=hybrid)
+        engine = self._engine(context)
+        block_size = context.block_size_tokens
+        assert context.max_tokens == block_size
+        request = self._request(context, 1, 4 * block_size)
+        request.sampling_params.return_log_probs = not hybrid
+        self._prime_prefix(context, request, 3)
+        self._queue(engine, request)
+
+        steps = []
+        while engine.waiting_request_ids:
+            if steps:
+                self._consume_step(context)
+            engine.schedule_chunked_prefill()
+            state = self._state(engine, request)
+            steps.append((state["finished"], context.prefix_cache_blocks_matched))
+            hits = state["cache_hits"]
+
+        assert request.num_cached_tokens == 0
+        assert [blocks for _, blocks in steps] == [1, 2, 3, 3], steps
+        assert hits == 1, f"one request counted {hits} times, chunks {steps}"
+
     def test_cached_single_token_chunk_uses_last_available_token(self):
         context = self._context(max_tokens=5, prefix=True)
         engine = self._engine(context)
