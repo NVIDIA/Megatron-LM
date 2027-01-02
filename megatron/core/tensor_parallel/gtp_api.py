@@ -14,6 +14,7 @@ try:
         GTP_CONFIG,
         HAVE_TE,
         GTPChain,
+        GTPEmbeddingLookup,
         GTPEmbeddingWeight,
     )
     from megatron.core.tensor_parallel.generalized_tensor_parallelism import (
@@ -101,6 +102,7 @@ __all__ = [
     "register_gtp_symm_pool",
     "GTP_CONFIG",
     "GTPChain",
+    "GTPEmbeddingLookup",
     "GTPEmbeddingWeight",
     "apply_gtp_checkpoint_offsets",
     "attach_gtp_to_presharded_module",

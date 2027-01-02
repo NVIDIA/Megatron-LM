@@ -349,12 +349,12 @@ def _worker_wgrad_accum_matches_per_backward_rs(
 ):
     """Summing a weight's repeated backwards before ONE reduce-scatter must not change grads.
 
-    output_layer takes one backward per MTP depth plus one for the main head. Today each issues
-    its own reduce-scatter and adds the resulting shard into main_grad. With
-    accumulation on, the GEMM epilogue sums them in the wgrad buffer instead and a
-    single RS runs at the end-of-backward flush. Same total, different order of summation, so the
-    reduced gradients must agree -- and output_layer's RS count must actually drop, or the test
-    is passing on a feature that never ran.
+    output_layer and the embedding take one backward per MTP depth plus one for the main model.
+    Without accumulation each issues its own reduce-scatter and adds the resulting shard into
+    main_grad. With accumulation on, output_layer's GEMM epilogue and the embedding's lookup
+    backward sum them in the wgrad buffer instead, and a single RS runs once the window closes.
+    Same total, different order of summation, so the reduced gradients must agree -- and both
+    RS counts must actually drop, or the test is passing on a feature that never ran.
 
     ``symm=True`` covers the OTHER wgrad path. Which branch of the backward computes the wgrad is
     chosen by dtype: fp32 main_grad against bf16 activations widens the GEMM epilogue, while a
@@ -454,6 +454,13 @@ def _worker_wgrad_accum_matches_per_backward_rs(
     ol = [n for n in ref_counts if n.endswith("output_layer.weight")]
     assert len(ol) == 1, f"expected one output_layer weight, got {ol}"
     name = ol[0]
+    emb = "embedding.word_embeddings.weight"
+    # The embedding is the chain head: it reduce-scatters at its last use, so the count still
+    # has to collapse to one per iteration.
+    assert ref_counts.get(emb, 0) > 1 and acc_counts.get(emb, 0) == 1, (
+        f"embedding reduce-scatters {ref_counts.get(emb, 0)} -> {acc_counts.get(emb, 0)}, "
+        "expected several -> 1"
+    )
 
     # The wgrad path is selected by dtype + pool registration, so assert the intended branch was
     # reached -- otherwise the variant silently re-tests the default one.
@@ -496,7 +503,8 @@ def _worker_wgrad_accum_matches_per_backward_rs(
             max_err, worst = rel, n
     print(
         f"[wgrad-accum repeated={repeated_layer} moe={moe}] "
-        f"RS {ref_counts[name]} -> {acc_counts[name]} for output_layer; "
+        f"RS {ref_counts[name]} -> {acc_counts[name]} for output_layer, "
+        f"{ref_counts[emb]} -> {acc_counts[emb]} for the embedding; "
         f"max rel grad diff={max_err:.3e} ({worst})",
         flush=True,
     )
@@ -725,9 +733,8 @@ def _worker_ddp_grad_ready_counts(rank, world_size, port, repeated_layer=False, 
         return
 
     # DDP's golden gate needs the count IDENTICAL every iteration, not equal to 1.
-    # Scoped to output_layer, so only it collapses; the embedding keeps one fire per backward.
     expected = {
-        "embedding.word_embeddings.weight": 1 + MTP_NUM_LAYERS,
+        "embedding.word_embeddings.weight": 1 if accumulate else 1 + MTP_NUM_LAYERS,
         "output_layer.weight": 1 if accumulate else 1 + MTP_NUM_LAYERS,
     }
     for name, exp in expected.items():
