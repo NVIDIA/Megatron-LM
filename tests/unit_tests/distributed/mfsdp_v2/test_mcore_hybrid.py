@@ -335,3 +335,54 @@ def test_moe_with_independent_hybrid_placements(
             else:
                 assert parameter.grad.placements == (Shard(0),), name
     assert seen_expert == {False, True}
+
+
+@pytest.mark.parametrize("enabled", [False, True])
+def test_attention_only_placement(model_parallel_cleanup, enabled):
+    """A split hybrid stack keeps only the attention unit fully sharded when enabled."""
+    Utils.initialize_model_parallel(1, 1)
+    pg = ProcessGroupCollection.use_mpu_process_groups()
+    model_parallel_cuda_manual_seed(1234)
+    config = _config()
+    config.gradient_accumulation_fusion = False
+    config.attention_backend = AttnBackend.unfused
+    module = HybridModel(
+        config=config,
+        hybrid_stack_spec=hybrid_stack_spec,
+        vocab_size=128,
+        max_sequence_length=8,
+        hybrid_layer_pattern="*-",
+        pg_collection=pg,
+    ).cuda()
+    ddp = DistributedDataParallelConfig(
+        use_megatron_fsdp=True,
+        megatron_fsdp_version=2,
+        data_parallel_sharding_strategy="optim_grads_params",
+        megatron_fsdp_shard_attention_only=enabled,
+    )
+    wrapped = FullyShardedDataParallel(
+        config=config, ddp_config=ddp, module=module, pg_collection=pg
+    )
+    attention, mlp = wrapped.module.decoder.layers
+    for unit in (attention, mlp):
+        assert unit.parameter_groups
+        for group in unit.parameter_groups:
+            replicated = enabled and unit is mlp
+            assert group.model_weight.placements[0].is_replicate() == replicated
+            assert group.main_grad.placements[0].is_partial() == replicated
+            assert group.main_weight.placements[0].is_shard()
+    tokens = torch.arange(8, device="cuda").view(1, 8)
+
+    def forward():
+        return (
+            wrapped(input_ids=tokens, position_ids=tokens, attention_mask=None)
+            .float()
+            .square()
+            .mean()
+        )
+
+    run_forward_backward_on_microbatches(wrapped, forward, num_microbatches=2)
+    for unit in (attention, mlp):
+        for param in unit.parameters():
+            assert param.grad is not None
+            assert param.grad.placements[0].is_shard()

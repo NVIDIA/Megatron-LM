@@ -321,6 +321,9 @@ class DistributedDataParallelConfig:
       will be unsharded.
     """
 
+    megatron_fsdp_shard_attention_only: bool = False
+    """MFSDP v2 only. Shard attention units and keep other dense compute weights replicated."""
+
     megatron_fsdp_padded_shards: bool = True
     """Megatron-FSDP v2 only. If true (default), pad each parameter group so every rank
     gets an equal shard. If false, pack the group without padding and split it into
