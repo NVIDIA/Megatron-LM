@@ -1,5 +1,7 @@
 # Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 
+import gc
+import weakref
 from types import SimpleNamespace
 
 import pytest
@@ -34,6 +36,35 @@ def _lm_head(head_cls, params_dtype):
     head = object.__new__(head_cls)
     head.config = SimpleNamespace(params_dtype=params_dtype)
     return head
+
+
+class _FakeMoELayer(torch.nn.Module):
+    """Stands in for `MoELayer`, with what the MoE layer cache's users read and set."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._inference_token_dispatcher = SimpleNamespace(_runs_metadata_sync=True)
+        self.token_dispatcher = SimpleNamespace(drop_and_pad=False)
+        self.router = SimpleNamespace()
+        self.experts = torch.nn.Linear(8, 8, bias=False)  # stands in for the expert weights
+
+
+class _FakeMoEModel(torch.nn.Module):
+    def __init__(self) -> None:
+        super().__init__()
+        self.config = SimpleNamespace()
+        self.layers = torch.nn.ModuleList([_FakeMoELayer(), _FakeMoELayer()])
+
+
+@pytest.fixture
+def fake_moe_layers(monkeypatch):
+    """`_FakeMoELayer` counts as an MoE layer, and the MoE layer cache starts empty."""
+    from megatron.core.transformer.moe import moe_layer as moe_layer_module
+
+    monkeypatch.setattr(moe_layer_module, "MoELayer", _FakeMoELayer)
+    monkeypatch.setattr(inference_utils, "moe_layer_cache", None)
+    monkeypatch.setattr(inference_utils, "_moe_layer_cache_owner", None)
+    monkeypatch.setattr(inference_utils, "_moe_metadata_sync_initialized", False)
 
 
 def _tokenizer(generation_config=None):
@@ -84,30 +115,9 @@ class TestInferenceUtils:
         tokenizer = _tokenizer()
         assert detokenize_tokens(tokenizer, [5, 11, 2]) == "5 11"
 
-    def test_moe_cache_follows_the_current_model(self, monkeypatch):
+    def test_moe_cache_follows_the_current_model(self, fake_moe_layers):
         """Metadata sync and decode padding act on a replacement model, not a stale cache."""
-        from megatron.core.inference import utils as inference_utils
-        from megatron.core.transformer.moe import moe_layer as moe_layer_module
-
-        class FakeMoELayer(torch.nn.Module):
-            def __init__(self):
-                super().__init__()
-                self._inference_token_dispatcher = SimpleNamespace(_runs_metadata_sync=True)
-                self.token_dispatcher = SimpleNamespace(drop_and_pad=False)
-                self.router = SimpleNamespace()
-
-        class FakeModel(torch.nn.Module):
-            def __init__(self):
-                super().__init__()
-                self.config = SimpleNamespace()
-                self.layers = torch.nn.ModuleList([FakeMoELayer(), FakeMoELayer()])
-
-        monkeypatch.setattr(moe_layer_module, "MoELayer", FakeMoELayer)
-        monkeypatch.setattr(inference_utils, "moe_layer_cache", None)
-        monkeypatch.setattr(inference_utils, "_moe_layer_cache_owner", None)
-        monkeypatch.setattr(inference_utils, "_moe_metadata_sync_initialized", False)
-
-        first, replacement = FakeModel(), FakeModel()
+        first, replacement = _FakeMoEModel(), _FakeMoEModel()
         for model in (first, replacement):
             inference_utils.set_moe_metadata_sync(model)
             flags = [
@@ -115,11 +125,40 @@ class TestInferenceUtils:
             ]
             assert flags == [True, False]
         assert inference_utils._moe_layer_cache_owner() is replacement
-        assert inference_utils.moe_layer_cache == list(replacement.layers)
+        assert inference_utils._cached_moe_layers() == list(replacement.layers)
 
         inference_utils.set_decode_expert_padding(replacement, set_to=True, capacity_factor=2)
         assert all(layer.token_dispatcher.drop_and_pad for layer in replacement.layers)
         assert not any(layer.token_dispatcher.drop_and_pad for layer in first.layers)
+
+    def test_moe_cache_does_not_keep_a_dropped_model_alive(self, fake_moe_layers):
+        """A dropped model's MoE layers and expert weights are freed, though the cache was built
+        from them, and the next model's layers are still found."""
+        model = _FakeMoEModel()
+        inference_utils.set_moe_metadata_sync(model)
+        inference_utils.set_decode_expert_padding(model, set_to=True, capacity_factor=2)
+        # The cache was built from this model's layers: both were set through it.
+        assert [layer.token_dispatcher.drop_and_pad for layer in model.layers] == [True, True]
+        model_ref = weakref.ref(model)
+        layer_refs = [weakref.ref(layer) for layer in model.layers]
+        weight_ref = weakref.ref(model.layers[0].experts.weight)
+
+        del model
+        gc.collect()
+
+        # Nothing else holds the model, so only the cache could keep its layers alive.
+        assert model_ref() is None
+        alive_layers = sum(layer_ref() is not None for layer_ref in layer_refs)
+        assert alive_layers == 0, f"the MoE layer cache keeps {alive_layers} dropped layers alive"
+        assert weight_ref() is None
+
+        replacement = _FakeMoEModel()
+        inference_utils.set_moe_metadata_sync(replacement)
+        flags = [
+            layer._inference_token_dispatcher._runs_metadata_sync for layer in replacement.layers
+        ]
+        assert flags == [True, False]
+        assert inference_utils._cached_moe_layers() == list(replacement.layers)
 
     @staticmethod
     def _head_capabilities(monkeypatch, general_gemm, batch_invariant=False):
