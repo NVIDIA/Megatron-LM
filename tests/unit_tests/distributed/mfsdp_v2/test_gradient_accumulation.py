@@ -443,7 +443,7 @@ def _full_tensor(tensor: DTensor) -> torch.Tensor:
 
 @pytest.mark.parametrize("fused", [False, True])
 @pytest.mark.parametrize("window", [1, 4])
-def test_reduction_window(distributed_setup, monkeypatch, fused, window):
+def test_reduction_window(distributed_setup, fused, window):
     """Count reductions and check each rank's contribution across changing trace lengths."""
     world = distributed_setup.world_size
     device = distributed_setup.device
@@ -471,16 +471,6 @@ def test_reduction_window(distributed_setup, monkeypatch, fused, window):
             mixed_precision_policy=MixedPrecisionPolicy(main_grads_dtype=torch.float32),
             schedule_policy=SchedulePolicy(reduce_scatter_window=window),
         )
-    (group,) = layer.parameter_groups
-    reduce = group.reduce_inner_gradients
-    calls = 0
-
-    def counted():
-        nonlocal calls
-        calls += 1
-        reduce()
-
-    monkeypatch.setattr(group, "reduce_inner_gradients", counted)
     inputs = torch.zeros(16, 64, dtype=torch.bfloat16, device=device)
     inputs[:, distributed_setup.rank] = 1
     for length, final, split in [
@@ -490,25 +480,31 @@ def test_reduction_window(distributed_setup, monkeypatch, fused, window):
         (7, True, 2),
         (13, False, 0),
     ]:
-        calls = 0
-        layer.zero_grad(set_to_none=False)
-        for i in range(length):
-            mode = (
-                GradientFinalizationMode.REDUCE_OUTER
-                if i + 1 == split or (final and i + 1 == length)
-                else GradientFinalizationMode.REDUCE_INNER_ONLY
-            )
-            with context.finalize_gradients(mode):
-                (layer(inputs).float().sum() * (i + 1)).backward()
-        context.post_backward()
+        with torch.profiler.profile(activities=[torch.profiler.ProfilerActivity.CPU]) as prof:
+            layer.zero_grad(set_to_none=False)
+            for i in range(length):
+                mode = (
+                    GradientFinalizationMode.REDUCE_OUTER
+                    if i + 1 == split or (final and i + 1 == length)
+                    else GradientFinalizationMode.REDUCE_INNER_ONLY
+                )
+                with context.finalize_gradients(mode):
+                    (layer(inputs).float().sum() * (i + 1)).backward()
+            context.post_backward()
+            with torch.profiler.record_function("finish_grad_sync"):
+                context.finish_grad_sync()
+        reductions = [
+            e for e in prof.events() if e.name.startswith("c10d::") and "reduce_scatter" in e.name
+        ]
         # An early finalization closes a partial window. Counting then restarts
         # from zero, regardless of where the recorded hook trace wraps.
         closed = (split + window - 1) // window
         remaining = length - split
         expected_calls = closed + (remaining + window - 1) // window
-        assert calls == (expected_calls if final else closed + remaining // window)
-        context.finish_grad_sync()
-        assert calls == expected_calls
+        assert len(reductions) == expected_calls
+        tail = next(e for e in prof.events() if e.name == "finish_grad_sync")
+        drained = sum(e.time_range.start >= tail.time_range.start for e in reductions)
+        assert drained == int(not final and remaining % window != 0)
         grad = layer.weight.grad.to_local()
         expected = torch.zeros_like(grad)
         expected[:, :world] = 16 * length * (length + 1) // 2
