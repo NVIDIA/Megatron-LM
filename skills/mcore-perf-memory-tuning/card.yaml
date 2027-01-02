@@ -1,0 +1,240 @@
+# Historical Bridge evidence, retained with its original dates and API spelling.
+# This card does not describe current MLM configuration or new validation.
+# Use SKILL.md for current MLM paths, APIs, constraints, and verification commands.
+source_revision: "364fbbf66a73a8b530825ab43113da71f0cff4fb"
+source_url: "https://github.com/NVIDIA-NeMo/Megatron-Bridge/blob/364fbbf66a73a8b530825ab43113da71f0cff4fb/skills/nemo-mbridge-perf-memory-tuning/card.yaml"
+applies_to: historical_bridge_only
+title: memory_tuning
+validated_on: "2026-06-29"
+guidance_updated_on: "2026-08-25"
+summary: >
+  Techniques for reducing peak GPU memory to fix OOM or increase headroom.
+  Current coverage: expandable segments (fragmentation fix), parallelism
+  resizing, activation recompute, LoRA sequence-parallel input re-gather, and
+  CPU offloading constraints. The most
+  common OOM fix is setting PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True,
+  which eliminates memory fragmentation at zero throughput cost. Measured on
+  Llama3 70B SFT (32x H100, FP8 CS): expandable_segments eliminated the
+  baseline OOM without any parallelism changes. By contrast, doubling PP
+  (4→8) cost ~6% and halved DP, while doubling TP (4→8) caused -28%
+  regression. CPU offloading is blocked when PP > 1.
+validation_status:
+  expandable_segments:
+    - verified  # standard PyTorch allocator option
+  cpu_offloading_pp_incompatibility:
+    - code_verified  # MCore transformer_config.py
+  llama3_70b_sft_fp8_cs_experiment:
+    - measured  # PR #3107, 32x H100, TP4 PP4 DP2
+  lora_sequence_parallel_input_regather:
+    - measured  # PR #4581, real checkpoints and SQuAD on H100
+    - parity_verified  # TP2 BF16/FP32 and fused two-microbatch main_grad
+training_dimensions:
+  speed:
+    effect: "zero cost for expandable_segments; LoRA input re-gather and parallelism changes vary"
+    confidence: high
+    rationale: >
+      expandable_segments:True has no throughput impact. Parallelism resizing
+      (TP, PP) can cost 6-28% depending on the strategy. Measured LoRA input
+      re-gather cost ranged from 0.34% to 6.74% depending on the workload.
+  memory:
+    effect: "eliminates fragmentation-induced OOM; reduces retained LoRA + SP activations"
+    confidence: high
+    rationale: >
+      The baseline OOM at 58.8 GB was caused by memory fragmentation, not
+      insufficient capacity. expandable_segments:True eliminated the OOM
+      without any model or parallelism changes. VPP changes do not
+      meaningfully affect peak memory. LoRA input re-gather saved 0.8-4.7 GB
+      in measured TP+SP workloads.
+  scale:
+    effect: "neutral for expandable_segments; LoRA input re-gather requires SP"
+    confidence: high
+    rationale: >
+      expandable_segments is a per-process allocator setting with no
+      distributed implications. LoRA input re-gather has no effect when
+      sequence parallelism is disabled.
+  convergence:
+    effect: "no change expected"
+    confidence: high
+    rationale: >
+      Allocator settings do not affect computation or numerics. LoRA input
+      re-gather matched baseline outputs and gradients in TP2 parity tests.
+  stability:
+    effect: "improved — reduces fragmentation-induced OOM"
+    confidence: high
+    rationale: >
+      expandable_segments reduces the likelihood of OOM from memory
+      fragmentation, which is the most common cause of borderline OOM.
+enable_when:
+  - training OOMs or is close to the GPU memory limit
+  - OOM occurs on a single rank while others have headroom (fragmentation)
+  - PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True is not yet set
+  - LoRA or PEFT training uses sequence parallelism and needs lower activation memory
+avoid_when:
+  - using --use-nccl-ub (NCCL user-buffer registration is incompatible with expandable allocator)
+interactions:
+  required: []
+  conditional:
+    - "with CUDA graphs: set NCCL_GRAPH_REGISTER=0 when using expandable_segments (required on pre-Blackwell GPUs)"
+    - "with NCCL UB: expandable_segments is incompatible with --use-nccl-ub"
+    - "with LoRA + SP: sequence_parallel_input_regather trades a backward all-gather for lower retained activation memory"
+  incompatible:
+    - "--use-nccl-ub with expandable_segments:True"
+feature_meaning:
+  PYTORCH_CUDA_ALLOC_CONF: >
+    PyTorch CUDA allocator configuration. expandable_segments:True uses
+    expandable memory segments that reduce fragmentation by allowing the
+    allocator to grow segments rather than allocating fixed-size blocks.
+  sequence_parallel_input_regather: >
+    LoRA option that retains the sequence-local LoRA-A input instead of the
+    full gathered input, then re-gathers it during backward for the LoRA-A
+    weight gradient. It has no effect when sequence parallelism is disabled.
+config_keys:
+  - "env: PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True"
+  - "peft: LoRA.sequence_parallel_input_regather=True"
+recommended_path:
+  first_try: "set PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True"
+  second: "for LoRA + SP, enable sequence_parallel_input_regather"
+  third: "add selective activation recompute (core_attn)"
+  fourth: "increase PP or use distributed optimizer"
+  last_resort: "increase TP (severe throughput cost)"
+  after_fit: "inspect per-rank peaks, then A/B one legal lower-TP step or higher MBS with fixed GBS"
+expected_metric_change:
+  - metric: peak_memory
+    direction: down
+    magnitude: "eliminates fragmentation overhead (variable, often 2-10 GB effective)"
+    conditions: any model, any GPU
+    evidence: measured_pr_3107
+  - metric: gpu_utilization
+    direction: unchanged
+    magnitude: "0%"
+    conditions: expandable_segments only
+    evidence: measured_pr_3107
+  - metric: peak_memory
+    direction: down
+    magnitude: "0.8-4.7 GB measured"
+    conditions: LoRA with eligible column-parallel adapters and sequence parallelism
+    evidence: measured_pr_4581
+  - metric: throughput
+    direction: down
+    magnitude: "0.34-6.74% measured"
+    conditions: LoRA sequence-parallel input re-gather
+    evidence: measured_pr_4581
+measured_results:
+  - model: Llama3 70B
+    task: sft
+    precision: FP8_CS
+    gpus: 32
+    gpu: H100_80GB
+    seq_length: 4096
+    mbs: 1
+    gbs: 32
+    golden_tflops: 709.93
+    regression_threshold_pct: 5
+    experiments:
+      - name: baseline_without_expandable_segments
+        tp: 4
+        pp: 4
+        vpp: 5
+        dp: 2
+        tflops: 704
+        vs_golden_pct: -0.8
+        peak_mem_gb: 58.8
+        status: OOM
+        note: "OOM caused by memory fragmentation"
+      - name: baseline_with_expandable_segments
+        tp: 4
+        pp: 4
+        vpp: 5
+        dp: 2
+        tflops: 704
+        vs_golden_pct: -0.8
+        peak_mem_gb: ~59
+        status: passed
+        note: "expandable_segments eliminated fragmentation-induced OOM"
+      - name: more_pp
+        tp: 4
+        pp: 8
+        vpp: 5
+        dp: 1
+        tflops: 668.0
+        vs_golden_pct: -5.9
+        peak_mem_gb: 53.2
+        status: passed_mem_borderline_perf
+        note: "halved DP (2→1) means 32 gradient accumulation steps"
+      - name: more_tp
+        tp: 8
+        pp: 4
+        vpp: 5
+        dp: 1
+        tflops: 508.7
+        vs_golden_pct: -28.4
+        peak_mem_gb: 50.2
+        status: severe_perf_regression
+        note: "doubling TP increases all-reduce comm volume, DP=1 means no micro-batch overlap"
+  - name: cpu_offloading_blocked
+    note: >
+      CPU activation offloading (cpu_offloading=True) was tested as an
+      alternative but is incompatible with PP > 1. All experiments raised
+      ValueError. This approach is blocked for any model using PP > 1.
+  - name: lora_sequence_parallel_input_regather
+    task: peft_sft
+    gpu: H100
+    dataset: SQuAD
+    experiments:
+      - model: Qwen3-8B
+        parallelism: TP2
+        seq_length: 8192
+        baseline_peak_mem_gb: 47.545
+        regather_peak_mem_gb: 42.814
+        throughput_change_pct: -6.74
+      - model: Qwen3-30B-A3B
+        parallelism: TP4_EP4
+        baseline_peak_mem_gb: 29.890
+        regather_peak_mem_gb: 28.321
+        throughput_change_pct: -2.89
+      - model: GPT-OSS-120B
+        parallelism: TP2_EP8
+        baseline_peak_mem_gb: 52.185
+        regather_peak_mem_gb: 51.371
+        throughput_change_pct: -0.34
+failure_modes:
+  - name: fragmentation_oom
+    symptom: "OOM on a single rank despite headroom on other ranks"
+    likely_cause: memory fragmentation from default allocator
+    fix: "set PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True"
+  - name: expandable_segments_nccl_ub_conflict
+    symptom: "RuntimeError with --use-nccl-ub"
+    likely_cause: expandable allocator incompatible with NCCL UB registration
+    fix: "remove expandable_segments:True or disable --use-nccl-ub"
+  - name: pp_increase_loses_dp
+    symptom: throughput drop despite lower memory
+    likely_cause: increasing PP reduces DP, increasing gradient accumulation steps
+    fix: try expandable_segments first before resizing parallelism
+  - name: lora_sp_gathered_input_retention
+    symptom: "LoRA + SP activation memory remains high"
+    likely_cause: full gathered LoRA-A inputs are retained until backward
+    fix: "set LoRA(sequence_parallel_input_regather=True) and verify the target is eligible"
+known_constraints:
+  - expandable_segments is incompatible with --use-nccl-ub
+  - CPU offloading requires pipeline_model_parallel_size = 1
+  - with CUDA graphs, set NCCL_GRAPH_REGISTER=0 alongside expandable_segments
+  - sequence_parallel_input_regather has no effect when sequence parallelism is disabled
+  - sequence_parallel_input_regather falls back for row-parallel, expert, TP1, CUDA graph, CPU-offload, and overlapping recompute paths
+known_limitations:
+  - expandable_segments fixes fragmentation but not genuine capacity limits
+  - parallelism resizing (TP/PP) has significant throughput costs
+  - no automatic memory profiling to recommend the optimal strategy
+  - LoRA input re-gather adds a backward all-gather and may not improve throughput
+  - LoRA input re-gather applies only to eligible non-expert column-parallel LoRA-A projections
+  - W&B and logger memory metrics expose headroom but do not select the optimal TP or MBS automatically
+evidence:
+  - https://github.com/NVIDIA-NeMo/Megatron-Bridge/blob/364fbbf66a73a8b530825ab43113da71f0cff4fb/docs/parallelisms.md
+  - https://github.com/NVIDIA-NeMo/Megatron-Bridge/blob/364fbbf66a73a8b530825ab43113da71f0cff4fb/docs/performance-guide.md
+  - "PR #3107 (Llama3 70B SFT OOM fix experiment)"
+  - "PR #4581 (LoRA sequence-parallel input re-gather experiments)"
+  - https://github.com/NVIDIA-NeMo/Megatron-Bridge/blob/364fbbf66a73a8b530825ab43113da71f0cff4fb/tests/unit_tests/peft/test_lora_sp_input_regather_distributed.py
+  - https://github.com/NVIDIA/Megatron-LM/blob/d6679f488a4091ed5fd2622cc3aadf08bb402569/megatron/core/transformer/moe/README.md
+follow_up_validation:
+  - Quantify expandable_segments memory savings across different model sizes.
+  - Measure interaction between expandable_segments and CUDA graph memory overhead.
+  - Measure LoRA input re-gather across more sequence lengths, TP sizes, and target-module sets.

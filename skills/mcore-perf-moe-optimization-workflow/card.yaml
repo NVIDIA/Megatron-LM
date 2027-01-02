@@ -1,0 +1,214 @@
+# Historical Bridge evidence, retained with its original dates and API spelling.
+# This card does not describe current MLM configuration or new validation.
+# Use SKILL.md for current MLM paths, APIs, constraints, and verification commands.
+source_revision: "364fbbf66a73a8b530825ab43113da71f0cff4fb"
+source_url: "https://github.com/NVIDIA-NeMo/Megatron-Bridge/blob/364fbbf66a73a8b530825ab43113da71f0cff4fb/skills/nemo-mbridge-perf-moe-optimization-workflow/card.yaml"
+applies_to: historical_bridge_only
+title: moe_optimization_workflow
+validated_on: "2026-07-31"
+guidance_updated_on: "2026-08-25"
+summary: >
+  Evidence-gated workflow for optimizing MoE training performance. It freezes
+  a measurement contract, follows fit -> scale -> profile -> retune -> validate,
+  operationalizes the paper's Three Walls as four diagnostic bottlenecks, and
+  separates training-equivalent acceptance from benchmark-only experiments.
+
+source: "https://arxiv.org/abs/2603.07685"
+source_title: "Scalable Training of Mixture-of-Experts Models with Megatron Core"
+
+validation_status:
+  three_walls_framework:
+    - documented
+  optimization_workflow:
+    - documented
+  measurement_contract:
+    - documented
+  final_acceptance_gate:
+    - documented
+  parallel_folding:
+    - documented
+  memory_optimization_stack:
+    - documented
+  fp8_recipes:
+    - documented
+  cuda_graphs_moe:
+    - documented
+  dsv3_case_study:
+    - measured
+  qwen3_30b_h100_case_study:
+    - measured
+  overlap_profile_method:
+    - measured
+
+core_concepts:
+  three_walls:
+    memory:
+      description: "All E experts stored but only K activate per token"
+      key_metric: "GB per GPU"
+      dsv3_example: "199.5 GB per GPU without optimization (PP4×VPP4×EP64, 256 GPUs)"
+    communication:
+      description: "EP all-to-all dispatches tokens across GPUs"
+      key_metric: "% of step time"
+      dsv3_example: "20-60% of step time depending on hardware topology"
+    compute_efficiency:
+      description: "Small expert GEMMs + host overhead"
+      key_metric: "GPU SM utilization"
+      dsv3_example: "GEMMs <50% of execution time vs ~70% in dense models"
+
+  operational_bottlenecks:
+    memory: "peak and reserved memory, OOM point, recompute/offload requirement"
+    communication: "exposed collective intervals and communication/compute overlap"
+    host_launch: "GPU gaps, launch rate, graph replay and CPU-side overhead"
+    compute: "SM utilization and intended kernel/backend activation"
+
+  parameter_compute_mismatch:
+    description: >
+      MoE total params scale with E (expert count) while per-token compute
+      scales only with K (top-k). DSV3: 685B total, 37B active = 18× gap.
+    implication: >
+      More GPUs needed for memory, but per-token compute doesn't grow to
+      match, leaving communication overhead exposed.
+
+  parallel_folding:
+    description: >
+      Decouples attention and MoE parallelism. Attention uses TP×CP×DP×PP;
+      MoE uses ETP×EP×EDP×PP. PP must match. Breaks EP≤DP constraint.
+    key_benefit: "EP can exceed DP by folding across TP×CP groups"
+
+optimization_phases:
+  phase_0_contract:
+    goal: "Freeze a comparable experiment and declare its semantic class"
+    key_action: >
+      Hold runtime, hardware, topology, task/data/routing, precision, batch
+      shape, parallelism, graph scopes, and timing window fixed.
+  phase_1_memory:
+    goal: "Fit training in GPU memory"
+    key_action: "Keep dense TP low, use a large legal EP, and prefer selective recompute before full recompute"
+    quick_test: "--fake-init-process-group for single-GPU emulation"
+  phase_2_parallelism:
+    goal: "Minimize communication overhead"
+    guidelines:
+      - "Minimize model parallelism, maximize DP"
+      - "Keep EP×TP within NVLink domain"
+      - "Use PP for multi-node scaling"
+      - "Prefer EP over TP for experts (Parallel Folding)"
+      - "Enable CP for sequences ≥ 8K"
+      - "Treat EP8 on 8 GPUs and EP32 on 32 GPUs as candidates only when the expert count and both meshes are legal"
+      - "After fit, use per-rank memory headroom to A/B lower TP or higher MBS while holding GBS fixed"
+  phase_3_bottleneck:
+    goal: "Profile and apply targeted optimizations"
+    approach: "Identify which wall dominates, apply targeted fix, re-profile"
+  phase_4_retune:
+    goal: "Screen one profile-driven variable at a time"
+    candidates: "dispatcher, overlap, lower precision, CUDA graphs, recompute"
+  phase_5_validate:
+    goal: "Validate the complete winner"
+    gate: >
+      At least 50 steps, declared post-warmup window, actual backend/kernel/replay
+      evidence, finite loss, skipped/NaN counts, memory, step time, and TFLOPS/GPU.
+
+memory_techniques:
+  - name: memory_efficient_permutation
+    overhead: zero
+    savings: "26 GB/GPU on DSV3"
+    mechanism: "Absorbs routing weights into activations before FC2"
+  - name: fp8_activations
+    overhead: low
+    savings: "16 GB/GPU on DSV3 (12% of activation budget)"
+    mechanism: "Store linear layer inputs in FP8"
+  - name: fine_grained_recompute
+    overhead: "<5% compute"
+    savings: "42 GB/GPU on DSV3"
+    targets: "MLA up-proj (30.4 GB), LayerNorm (8.2 GB), SwiGLU (3.8 GB)"
+  - name: fine_grained_offloading
+    overhead: "1.6-2% throughput"
+    savings: "10-18% memory"
+    mechanism: "Module-level D2H/H2D with stream overlap"
+  - name: optimizer_offloading
+    overhead: "0.1-0.2s per iteration"
+    savings: "15-20 GB/GPU on DSV3"
+    best_on: "GB200 with NVLink-C2C"
+  - name: fsdp_for_moe
+    overhead: "communication"
+    mechanism: "Dual DeviceMesh with zero-copy comms"
+
+fp8_recipes:
+  - name: per_tensor_fp8
+    platform: "Hopper, Blackwell"
+    granularity: "1 scale per tensor"
+    use_for: "Starting point, migration to FP8"
+  - name: blockwise_fp8
+    platform: "Hopper"
+    granularity: "128×128 blocks"
+    use_for: "Candidate after a stable BF16 baseline; verify target kernels and step time"
+  - name: mxfp8
+    platform: "Blackwell"
+    granularity: "1×32 elements"
+    use_for: "High-priority candidate after a stable BF16 baseline"
+  - name: nvfp4
+    platform: "Blackwell"
+    granularity: "16 elements, 2-level microscaling"
+    use_for: "Maximum throughput on Blackwell"
+    requires: "RHT, 2D scaling, stochastic rounding"
+
+dsv3_case_study:
+  gb200_config:
+    gpus: 256
+    parallelism: "TP1/PP4/EP64, VPP4"
+    precision: MXFP8
+    dispatcher: HybridEP
+    cuda_graphs: enabled
+    ep_overlap: disabled
+    tflops: 1048
+    dominant_bottleneck: "CPU overhead (after FP8 speeds up GEMMs)"
+  h100_config:
+    gpus: 1024
+    parallelism: "TP2/PP8/EP64, VPP4"
+    precision: FP8-Blockwise
+    dispatcher: DeepEP
+    cuda_graphs: disabled
+    ep_overlap: enabled
+    tflops: 368
+    dominant_bottleneck: "Communication (cross-node EP all-to-all)"
+
+qwen3_30b_h100_case_study:
+  hardware: "16×H100"
+  precision: BF16
+  parallelism: "TP1/PP1/CP1/EP16"
+  sequence_length: 4096
+  batch: "MBS1/GBS1024"
+  routing: force_balance
+  dispatcher: HybridEP
+  cuda_graph_scopes: "moe_router, moe_preprocess"
+  delayed_wgrad_compute: false
+  final_step_time_ms: 20147.290
+  final_tflops: 299.352
+  hybridep_num_sms: 32
+  combine_chunk_tokens: 64
+  earlier_overlap_ab:
+    baseline_step_time_ms: 24713.800
+    overlap_step_time_ms: 20992.030
+    baseline_tflops: 244.039
+    overlap_tflops: 287.305
+    throughput_gain_percent: 17.729
+    profile_comm_hidden_off_percent: 0.11
+    profile_comm_hidden_on_percent: 36.55
+  dominant_bottleneck: "Exposed HybridEP dispatch/combine communication"
+
+key_lessons:
+  - "Platform characteristics drive strategy, not just model architecture"
+  - "Parallel Folding unlocks independent attention/MoE optimization"
+  - "FP8 shifts bottleneck from memory/compute to CPU overhead"
+  - "Optimization is iterative: solving one wall exposes another"
+  - "Use unprofiled steady timing for acceptance and matched profiles for causality"
+  - "Use interval unions and communication/compute intersection; summed concurrent kernel durations are not wall time"
+  - "Hardware determines legal candidates, not the winning dispatcher or precision mode"
+  - "Separate a one-variable causal A/B from the final multi-knob winner"
+  - "Forced routing is benchmark-only and requires separate natural-routing validation"
+
+evidence:
+  - "arXiv:2603.07685 — Scalable Training of MoE with Megatron Core"
+  - "Megatron-Core v0.16 benchmarks"
+  - "DSV3 and Qwen3-235B empirical results"
+  - "https://github.com/NVIDIA-NeMo/Megatron-Bridge/blob/364fbbf66a73a8b530825ab43113da71f0cff4fb/examples/model_verification_cards/qwen3-30b-a3b/card.yaml"
+  - "https://github.com/NVIDIA-NeMo/Megatron-Bridge/blob/364fbbf66a73a8b530825ab43113da71f0cff4fb/src/megatron/bridge/perf_recipes/qwen/h100/qwen3_moe.py"
