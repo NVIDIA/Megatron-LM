@@ -99,13 +99,58 @@ class EmbeddingMinNorm(ParamNormRule):
         )
 
 
+class NormZeroEvent:
+    """Count vectors whose computed norm is zero since the last read."""
+
+    def __init__(self) -> None:
+        self.count: torch.Tensor | None = None
+
+    def record(self, norms: torch.Tensor) -> None:
+        """Accumulate one event for each zero norm, including underflow of the squared values."""
+        zeros = (norms == 0).sum()
+        if self.count is None:
+            self.count = zeros
+        else:
+            self.count.add_(zeros)
+
+    def consume(self) -> torch.Tensor | None:
+        """Start a new interval and return the prior count, if any vectors were checked."""
+        count, self.count = self.count, None
+        return count
+
+
+@dataclass(frozen=True)
+class UnitNorm(ParamNormRule):
+    """Normalize a vector whose computed FP32 L2 norm is finite and positive.
+
+    Squared values can underflow or their sum can overflow. A zero or non-finite computed
+    norm leaves the vector unchanged. A sum of squares that underflows to zero is counted as
+    a zero event. For n entries, the approximate ordinary FP32 range of norms is
+    sqrt(n) * 2**-63 through (but below) 2**64. Subnormal squares lose relative accuracy.
+    """
+
+    _zero_events: NormZeroEvent | None = field(
+        default=None, kw_only=True, compare=False, repr=False
+    )
+
+    def validation_key(self) -> tuple:
+        """Unit normalization has no configurable settings."""
+        return ()
+
+    def multipliers(self, norms: torch.Tensor) -> torch.Tensor:
+        """Return reciprocal finite positive norms and one elsewhere."""
+        if self._zero_events is not None:
+            self._zero_events.record(norms)
+        return torch.where(torch.isfinite(norms) & (norms > 0), norms, 1.0).reciprocal()
+
+
 @dataclass(frozen=True, eq=False)
 class ParamNormConstraint:
-    """Apply a rule to each logical row of a parameter."""
+    """Apply a rule to each logical row or column of a parameter."""
 
     parameter: torch.nn.Parameter
     rule: ParamNormRule
-    vector_axis: Literal["rows"] = field(kw_only=True)
+    vector_axis: Literal["rows", "columns"] = field(kw_only=True)
     name: str = field(default="", kw_only=True)
 
     @classmethod
@@ -113,8 +158,17 @@ class ParamNormConstraint:
         """Apply ``rule`` to each row of ``parameter``."""
         return cls(parameter, rule, vector_axis="rows")
 
+    @classmethod
+    def columns(cls, parameter: torch.nn.Parameter, rule: ParamNormRule) -> "ParamNormConstraint":
+        """Apply ``rule`` to each column of ``parameter``."""
+        return cls(parameter, rule, vector_axis="columns")
+
     def validation_key(self) -> tuple:
         """Identify the vector axis, rule type and rule settings."""
+        # A str subclass can match a layout key but fail to pickle during the plan exchange.
+        if type(self.vector_axis) is not str:
+            raise ValueError("vector_axis must be a plain string")
+
         rule_type = type(self.rule)
         # Local or shadowed classes can share a qualified name but apply different multipliers.
         module = sys.modules.get(rule_type.__module__)
@@ -309,6 +363,39 @@ class _RowNormMapping(_LocalNormMapping):
         shard.mul_(scales[rows])
 
 
+@dataclass(frozen=True)
+class _ColumnNormMapping(_LocalNormMapping):
+    """Use local column order on every peer, including owners with no valid elements."""
+
+    @classmethod
+    def bind(cls, tile: _LocalTile) -> "_ColumnNormMapping":
+        """Keep one norm slot per local column, even on a fully padded tile."""
+        return cls(tile.start, tile.end, num_vectors=tile.shape[1])
+
+    def _blocks(self, shard: torch.Tensor) -> Iterable[tuple[torch.Tensor, slice]]:
+        """Yield each partial row or block of whole rows with its slice of column slots."""
+        width = self.num_vectors
+        first_column = self.start % width
+        head_end = min(width - first_column, shard.numel()) if first_column else 0
+        if head_end:
+            yield shard[:head_end], slice(first_column, first_column + head_end)
+        full_rows, tail = divmod(shard.numel() - head_end, width)
+        full_end = head_end + full_rows * width
+        if full_rows:
+            yield shard[head_end:full_end].view(full_rows, width), slice(None)
+        if tail:
+            yield shard[full_end:], slice(0, tail)
+
+    def add_square_sums(self, sums: torch.Tensor, shard: torch.Tensor) -> None:
+        for block, columns in self._blocks(shard):
+            squares = block.square()
+            sums[columns].add_(squares.sum(dim=0) if block.ndim == 2 else squares)
+
+    def scale_(self, shard: torch.Tensor, scales: torch.Tensor) -> None:
+        for block, columns in self._blocks(shard):
+            block.mul_(scales[columns])
+
+
 @dataclass(frozen=True, eq=False)
 class _ParamNormPlanEntry:
     """A constraint bound to this rank's mapping, its reusable FP32 sums and its groups.
@@ -350,6 +437,7 @@ class ParamNormPlan:
 
     entries: tuple[_ParamNormPlanEntry, ...]
     _stats: EmbeddingMinNormStats = field(default_factory=EmbeddingMinNormStats, repr=False)
+    _unit_zero_events: NormZeroEvent = field(default_factory=NormZeroEvent, repr=False)
 
     @classmethod
     def build(
@@ -369,6 +457,7 @@ class ParamNormPlan:
         chunk_of = {p: chunk for chunk in reversed(model_chunks) for p in chunk.parameters()}
         entries = []
         stats = EmbeddingMinNormStats()
+        zero_events = NormZeroEvent()
         for constraint in constraints:
             entry = _bind_param_norm_constraint(
                 constraint,
@@ -377,22 +466,29 @@ class ParamNormPlan:
                 data_parallel_group=data_parallel_group,
             )
             rule = constraint.rule
-            # Custom rules own their constructor and state. Only the embedding floor uses the
+            # Custom rules own their constructor and state. Only the built-in rules use the
             # plan's interval counters, with one reporter for each logical vector partition.
-            if type(rule) is EmbeddingMinNorm:
+            if type(rule) in (UnitNorm, EmbeddingMinNorm):
                 reports = (
                     report_metrics
                     and not getattr(constraint.parameter, "shared", False)
                     and all(g.rank() == 0 for g in entry.reduction_groups + entry.replica_groups)
                 )
-                rule = replace(rule, stats=stats if reports else None)
+                if type(rule) is UnitNorm:
+                    rule = replace(rule, _zero_events=zero_events if reports else None)
+                else:
+                    rule = replace(rule, stats=stats if reports else None)
                 entry = replace(entry, constraint=replace(constraint, rule=rule))
             entries.append(entry)
-        return cls(tuple(entries), _stats=stats)
+        return cls(tuple(entries), _stats=stats, _unit_zero_events=zero_events)
 
     def consume_stats(self) -> torch.Tensor | None:
         """Return and clear this plan's embedding floor totals for the logging interval."""
         return self._stats.consume()
+
+    def consume_zero_norm_skip_count(self) -> torch.Tensor | None:
+        """Return and clear this plan's count of vectors skipped by UnitNorm for a zero norm."""
+        return self._unit_zero_events.consume()
 
     @torch.no_grad()
     def apply_(self) -> None:
@@ -428,7 +524,13 @@ class _NormLayout:
 _NORM_LAYOUT_BY_VECTOR_AXIS = {
     # Rows are whole on each TP and GTP rank: vocabulary-parallel and GTP shards own distinct
     # rows. Rows split by TP Shard(1) would add a TP reduction and are not implemented yet.
-    "rows": _NormLayout(_RowNormMapping.bind, {Replicate(): "replica", Shard(0): "partition"})
+    "rows": _NormLayout(_RowNormMapping.bind, {Replicate(): "replica", Shard(0): "partition"}),
+    # TP or GTP Shard(0) splits each column, so its group reduces after DP. Shard(1)
+    # assigns distinct columns to each rank.
+    "columns": _NormLayout(
+        _ColumnNormMapping.bind,
+        {Replicate(): "replica", Shard(0): "reduction", Shard(1): "partition"},
+    ),
 }
 
 
@@ -555,9 +657,8 @@ class ParamNormCheck:
     - each selected parameter has exactly one DistributedOptimizer owner;
     - for each optimizer and group, every expected peer reports the same ordered entries (an
       empty report is data), and no stub peer skips a reduction that an active peer schedules;
-    - per embedding group, the trainable shared-embedding copies have the same rules. Setup
-      cannot match a rank's tied copies to copies on other ranks, so they must all share one
-      rule or all be unselected.
+    - per embedding group, all trainable tied copies agree on selection and, if selected,
+      on the vector axis, rule class and settings.
 
     Tied copies use the model's ``embd_group`` or the optimizer's ``pg_collection.embd``.
     When both identify a group, their member ranks must agree. An active tied group must lie
@@ -734,9 +835,11 @@ class ParamNormCheck:
                 rows("reduction", optimizer_index, dp_group, stub)  # Report even when empty.
             for entry in plan.entries if plan is not None else ():
                 name, rule = entry.constraint.name, entry.constraint.validation_key()
+                # Equal buffer sizes can describe different partitions of the same matrix.
+                partition = tuple(group.rank() for group in entry.partition_groups)
                 for index, group in enumerate(entry.reduction_groups):
                     rows("reduction", optimizer_index, group).append(
-                        (name, rule, index, entry.square_sums.numel())
+                        (name, rule, index, entry.square_sums.numel(), partition)
                     )
                 for kind, groups in (
                     ("replica", entry.replica_groups),
@@ -750,12 +853,12 @@ class ParamNormCheck:
         return tables
 
     def _tied_report(self, constraints):
-        """Return the embedding group and one rule per trainable tied copy in it, or None.
+        """Return the embedding group and one constraint key per trainable tied copy, or None.
 
         Setup cannot match this rank's copies to copies on other ranks, so every trainable tied
-        copy here needs the same rule, or none if the recipe skips them all. A frozen copy, such
-        as a distillation teacher's, is not updated and is left out. A copy with a rule needs a
-        known embedding group.
+        copy here needs the same axis and rule, or the recipe must skip them all. Frozen copies
+        such as a distillation teacher's are left out. A selected copy needs a known embedding
+        group.
         """
         constrained = {c.parameter: c for c in constraints}
         copies = {}  # Each trainable tied copy, named as recipe declarations are named.
@@ -773,7 +876,7 @@ class ParamNormCheck:
                 for name, rule in zip(copies.values(), rules)
             )
             raise ValueError(
-                "Trainable tied copies on one rank must share one norm rule or all be "
+                "Trainable tied copies on one rank must share the same axis and rule or all be "
                 "unselected, because setup cannot match them to copies on other ranks; "
                 f"here they do not ({listed})"
             )
