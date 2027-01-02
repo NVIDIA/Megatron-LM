@@ -304,6 +304,7 @@ class FullyShardedDataParallelV2(_BaseDataParallel):
                     "microbatch backwards in the schedule."
                 )
             construction_context = nullcontext(active_context)
+        dense_units = []
         with construction_context:
             collector = FsdpUnitCollector(fsdp_unit_modules)
             for submodule in collector.collect(module):
@@ -321,8 +322,12 @@ class FullyShardedDataParallelV2(_BaseDataParallel):
                     ),
                     **common_fully_shard_kwargs,
                 )
+                if ddp_config.megatron_fsdp_retain_weights_for_vpp and not is_expert:
+                    dense_units.append(submodule)
 
         super().__init__(config=config, module=module)
+        self._vpp_dense_units = tuple(dense_units)
+        self._weight_windows = 0
         if config.overlap_moe_expert_parallel_comm:
             register_fsdp_module_hooks(self.module)
 
@@ -356,6 +361,13 @@ class FullyShardedDataParallelV2(_BaseDataParallel):
             ValueError: If a required process group is missing or the model,
                 topology, or data-parallel configuration uses an unsupported feature.
         """
+        if ddp_config.megatron_fsdp_retain_weights_for_vpp and (
+            not config.virtual_pipeline_model_parallel_size
+            or config.overlap_moe_expert_parallel_comm
+        ):
+            raise ValueError(
+                "Weight retention requires the standard interleaved pipeline schedule."
+            )
         if config.moe_virtual_expert_load_balance:
             raise ValueError(
                 "MoonEP is not yet integrated with Megatron-FSDP v2. Supporting it requires "
@@ -560,6 +572,21 @@ class FullyShardedDataParallelV2(_BaseDataParallel):
         if grads:
             torch._foreach_mul_(grads, scaling_factor)
 
+    def update_weight_window(self, *, begin: bool) -> None:
+        """Retain weights until both forward and backward groups have released this chunk."""
+        if not self._vpp_dense_units:
+            return
+        if not begin and not self._weight_windows:
+            raise RuntimeError("Closing a weight window that was never opened.")
+        self._weight_windows += 1 if begin else -1
+        if begin and self._weight_windows == 1:
+            for unit in self._vpp_dense_units:
+                unit.retain_weights = True
+        elif not self._weight_windows:
+            for unit in self._vpp_dense_units:
+                unit.retain_weights = False
+                unit.reshard()
+
     def start_param_sync(self, *unused, **unused_kwargs) -> None:
         """No-op: MFSDP v2 gathers parameters from its forward pre-hooks."""
 
@@ -568,6 +595,8 @@ class FullyShardedDataParallelV2(_BaseDataParallel):
 
     def finish_grad_sync(self, *unused, **unused_kwargs) -> None:
         """Wait on all submitted reductions, including delayed weight gradients."""
+        if self._weight_windows:
+            raise RuntimeError("A virtual pipeline weight window is still open.")
         self.module.context.finish_grad_sync()
 
     def synchronize_param_gather(self, *unused, **unused_kwargs) -> None:

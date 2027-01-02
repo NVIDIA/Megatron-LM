@@ -209,3 +209,46 @@ def test_shared_context_across_virtual_pipeline_chunks(distributed_setup, proces
                     torch.testing.assert_close(
                         parameter.grad, torch.full_like(parameter.grad, 4), rtol=0, atol=0
                     )
+
+
+@pytest.mark.parametrize("enabled", [False, True])
+def test_vpp_weight_window(distributed_setup, process_group_collection, enabled):
+    """Overlapping windows reuse one gather and release the buffer before the next group."""
+    if process_group_collection.dp_cp.size() < 2:
+        pytest.skip("Requires a sharded pipeline stage.")
+    config = TransformerConfig(
+        num_layers=4,
+        hidden_size=16,
+        num_attention_heads=1,
+        pipeline_dtype=torch.float32,
+        pipeline_model_parallel_size=2,
+        virtual_pipeline_model_parallel_size=2,
+    )
+    ddp = _mfsdp_v2_ddp_config()
+    ddp.megatron_fsdp_retain_weights_for_vpp = enabled
+    chunk = FullyShardedDataParallel(
+        config=config,
+        ddp_config=ddp,
+        module=_VirtualPipelineChunk(config).to(distributed_setup.device),
+        pg_collection=process_group_collection,
+    )
+    x = torch.ones(4, config.hidden_size, device=distributed_setup.device)
+    for _ in range(2):
+        chunk.zero_grad(set_to_none=True)
+        with torch.profiler.profile(activities=[torch.profiler.ProfilerActivity.CPU]) as prof:
+            chunk.update_weight_window(begin=True)
+            a = chunk(x)
+            b = chunk(x)
+            torch.testing.assert_close(a, b, rtol=0, atol=0)
+            chunk.update_weight_window(begin=True)
+            chunk.update_weight_window(begin=False)
+            with chunk.no_sync():
+                a.sum().backward()
+            b.sum().backward()
+            chunk.update_weight_window(begin=False)
+            chunk.module.context.post_backward()
+            chunk.finish_grad_sync()
+        gathers = sum(e.name.startswith("c10d::") and "allgather" in e.name for e in prof.events())
+        assert gathers == (1 if enabled else 4)
+        grad = next(chunk.parameters()).grad.to_local()
+        torch.testing.assert_close(grad, torch.full_like(grad, 8), atol=0, rtol=0)
