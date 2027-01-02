@@ -58,6 +58,40 @@ def test_worker_sweep_rejects_consecutive_invalid_counts(tmp_path):
     assert 'Processing data with 3 workers.' not in result.stdout
 
 
+@pytest.mark.parametrize("partitions", [1, 2])
+def test_failed_partition_ends_preprocessing(tmp_path: Path, partitions: int) -> None:
+    """A document that cannot be read must end the run with an error instead of a hang."""
+    root = Path(__file__).resolve().parents[3]
+    input_path = tmp_path / "input.jsonl"
+    # The blank second line is not valid JSON. With two partitions, only one of them gets it.
+    input_path.write_text('{"text": "1 2"}\n\n{"text": "3"}\n')
+    command = [
+        sys.executable,
+        "-m",
+        "tools.preprocess_data",
+        "--input",
+        str(input_path),
+        "--output-prefix",
+        str(tmp_path / "tokens"),
+        "--tokenizer-type",
+        "NullTokenizer",
+        "--vocab-size",
+        "32",
+        "--workers",
+        str(partitions),
+        "--partitions",
+        str(partitions),
+    ]
+    env = dict(os.environ)
+    env["PYTHONPATH"] = os.pathsep.join(filter(None, [str(root), env.get("PYTHONPATH")]))
+    result = subprocess.run(
+        command, cwd=tmp_path, env=env, capture_output=True, text=True, timeout=120
+    )
+    assert result.returncode != 0, result.stdout + result.stderr
+    assert "JSONDecodeError" in result.stderr
+    assert f"1 of {partitions} partition processes failed" in result.stderr
+
+
 @pytest.mark.parametrize('start_method', multiprocessing.get_all_start_methods())
 @pytest.mark.parametrize('keep_sequential_samples', [False, True])
 def test_partitioned_preprocessing(tmp_path, start_method, keep_sequential_samples):
