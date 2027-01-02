@@ -556,11 +556,6 @@ class CUDAGraphBatchDimensionBuilder:
             ):
                 cuda_graph_max_tokens = max_tokens
 
-            assert cuda_graph_max_tokens >= max_requests * (num_speculative_tokens + 1), (
-                f"cuda_graph_max_tokens ({cuda_graph_max_tokens}) must be >= max_requests * "
-                f"(num_speculative_tokens + 1) ({max_requests * (num_speculative_tokens + 1)})."
-            )
-
             if num_cuda_graphs != -1:
                 # if -1, no need to adjust. This will be taken care of in
                 # the _calculate_cuda_graph_token_counts function where we will generate
@@ -602,7 +597,11 @@ class CUDAGraphBatchDimensionBuilder:
                     cuda_graph_prefill_token_counts.append(count)
             cuda_graph_prefill_token_counts.sort(reverse=True)
 
-            # Calculate separate token counts for decode-only graphs.
+            # Calculate separate token counts for decode-only graphs. With speculative
+            # decoding, max_requests * (num_speculative_tokens + 1) can exceed
+            # cuda_graph_max_tokens (at most max_tokens). The widest decode graph then holds
+            # cuda_graph_max_tokens // (num_speculative_tokens + 1) requests, the most a
+            # decode step schedules when the ceiling is max_tokens.
             cuda_graph_max_tokens_decode = min(
                 cuda_graph_max_tokens, max_requests * (num_speculative_tokens + 1)
             )
