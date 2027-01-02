@@ -46,7 +46,8 @@ def disagg_config(**changes):
                 context_buffer_size_gb=0.02,
                 context_block_size_tokens=16,
                 context_max_requests=8,
-                context_max_tokens=256,
+                # Without chunked prefill, max_tokens must cover max_sequence_length.
+                context_max_tokens=512,
                 hidden_size=64,
                 num_cuda_graphs=None,
                 enable_prefix_caching=True,

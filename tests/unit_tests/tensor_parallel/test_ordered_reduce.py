@@ -690,6 +690,7 @@ def test_inference_scratch_covers_max_tokens_and_preserves_existing_graphs(
                     max_tokens=65792,
                     max_requests=16,
                     max_sequence_length=131072,
+                    enable_chunked_prefill=True,
                     cuda_graph_max_tokens=256,
                     num_cuda_graphs=2,
                     buffer_size_gb=0.5,

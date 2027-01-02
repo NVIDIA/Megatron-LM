@@ -311,7 +311,8 @@ async def routed_model(monkeypatch, *, coordinator_options=None, engine_factory=
         num_requests=0,
         max_sequence_length=256,
         context_max_requests=8,
-        context_max_tokens=128,
+        # Without chunked prefill, max_tokens must cover max_sequence_length.
+        context_max_tokens=256,
         context_block_size_tokens=16,
         context_buffer_size_gb=0.02,
         transformer_impl="transformer_engine",

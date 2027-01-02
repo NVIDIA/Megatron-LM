@@ -9,6 +9,12 @@
 #
 # On a checkout containing the resume accounting fix, all four requests finish.
 #
+# NOTE: this script originally reproduced the issue with chunked prefill off and
+# max_sequence_length (258: the 256-token prompt plus 2 generated tokens) above
+# max_tokens (256). Megatron now rejects that combination at startup, so the
+# script runs with --enable-chunked-prefill; it no longer reproduces the deadlock,
+# which unit tests cover.
+#
 # Usage:
 #   bash examples/inference/advanced/run_prefix_cache_lru_resume_repro.sh \
 #     --checkpoint /path/to/nemo_minitron-0.5b/v1 \
@@ -35,7 +41,7 @@ while [[ $# -gt 0 ]]; do
             shift 2
             ;;
         -h|--help)
-            sed -n '2,15p' "$0"
+            sed -n '2,21p' "$0"
             exit 0
             ;;
         *)
@@ -131,6 +137,7 @@ export CUBLAS_WORKSPACE_CONFIG=:4096:8
     --inference-dynamic-batching-block-size 256 \
     --inference-dynamic-batching-max-requests 1 \
     --inference-dynamic-batching-max-tokens 256 \
+    --enable-chunked-prefill \
     --inference-dynamic-batching-prefix-caching \
     --inference-dynamic-batching-prefix-caching-eviction-policy lru \
     --dist-ckpt-strictness log_unexpected \
