@@ -89,6 +89,12 @@ class FsdpUnitCollector:
                 self._partially_recomputed_units.add(unit)
         return self._units
 
+    def owns_attention(self, unit: nn.Module) -> bool:
+        """Return whether the unit owns attention outside separately wrapped children."""
+        from megatron.core.transformer.attention import Attention
+
+        return any(isinstance(child, Attention) for child in self._owned_modules(unit))
+
     def is_partially_recomputed(self, unit: nn.Module) -> bool:
         """Whether activation recomputation reruns part of this unit's forward without calling
         the unit.

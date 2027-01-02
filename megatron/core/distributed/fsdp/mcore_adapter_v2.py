@@ -260,6 +260,24 @@ class FullyShardedDataParallelV2(_BaseDataParallel):
         expert_dp_mesh, expert_placements = _build_expert_mesh_and_placements(
             config, ddp_config, pg_collection, device_type
         )
+        replicated_dense = None
+        if ddp_config.megatron_fsdp_shard_attention_only:
+            if (
+                has_outer_dp_axis
+                or ddp_config.data_parallel_sharding_strategy != "optim_grads_params"
+            ):
+                raise ValueError(
+                    "Selective attention sharding requires one dense optimizer instance "
+                    "and the optim_grads_params strategy."
+                )
+            # Dense units outside attention accumulate locally and reduce into the
+            # optimizer shard on the last backward. Expert placement is independent.
+            replicated_dense = Placements(
+                dp_axes=[0],
+                parameter=[Replicate()],
+                gradient=[Partial("avg")],
+                optimizer=dense_placements.optimizer,
+            )
         dense_grad_scale, expert_grad_scale = _get_grad_scales(config, dp_mesh, expert_dp_mesh)
 
         # NCCL symmetric memory requires UB. MFSDP v2 intentionally does not support UB
@@ -310,10 +328,17 @@ class FullyShardedDataParallelV2(_BaseDataParallel):
                 is_expert = isinstance(submodule, (TEGroupedMLP, SequentialMLP))
                 if config.init_model_with_meta_device:
                     _materialize_owned_meta_modules(submodule, device)
+                placements = expert_placements if is_expert else dense_placements
+                if (
+                    replicated_dense is not None
+                    and not is_expert
+                    and not collector.owns_attention(submodule)
+                ):
+                    placements = replicated_dense
                 fully_shard(
                     submodule,
                     mesh=expert_dp_mesh if is_expert else dp_mesh,
-                    placements=expert_placements if is_expert else dense_placements,
+                    placements=placements,
                     grad_scale=expert_grad_scale if is_expert else dense_grad_scale,
                     schedule_policy=replace(
                         schedule_policy,
