@@ -1,6 +1,7 @@
 # Copyright (c) 2024, NVIDIA CORPORATION. All rights reserved.
 
 import asyncio
+import json
 import logging
 import time
 from dataclasses import replace
@@ -36,6 +37,44 @@ def validate_offload_params(offload_params) -> Optional[str]:
     if reserved:
         return f"'offload_params' keys starting with '_' are reserved: {reserved}"
     return None
+
+
+# OpenAI and vLLM request fields that neither endpoint implements, each with the values that
+# change nothing (null always does). Any other value is rejected: ignoring it would give the
+# client a result other than the one it asked for, with nothing to tell it so.
+_UNSUPPORTED_FIELDS = {
+    "min_p": (0,),
+    "presence_penalty": (0,),
+    "frequency_penalty": (0,),
+    "repetition_penalty": (1,),
+    "logit_bias": ({},),
+    "response_format": ({"type": "text"},),
+    "prompt_logprobs": (),
+    "truncate_prompt_tokens": (),
+}
+# /v1/completions returns one choice per prompt.
+_UNSUPPORTED_COMPLETIONS_FIELDS = {**_UNSUPPORTED_FIELDS, "n": (1,)}
+# /v1/chat/completions always renders the template with a generation prompt, and its replies
+# never repeat the last message.
+_UNSUPPORTED_CHAT_FIELDS = {
+    **_UNSUPPORTED_FIELDS,
+    "echo": (False,),
+    "add_generation_prompt": (True,),
+    "continue_final_message": (False,),
+}
+
+
+def validate_unsupported_fields(req, *, completions_mode) -> Optional[str]:
+    """Return an error message if the request sets a field this endpoint ignores, else None."""
+    unsupported = _UNSUPPORTED_COMPLETIONS_FIELDS if completions_mode else _UNSUPPORTED_CHAT_FIELDS
+    errors = []
+    for field, neutral_values in unsupported.items():
+        value = req.get(field)
+        if value is None or any(value == neutral for neutral in neutral_values):
+            continue
+        accepted = " or ".join(["omit it"] + [f"send {json.dumps(v)}" for v in neutral_values])
+        errors.append(f"'{field}' is not supported: {accepted}")
+    return "; ".join(errors) or None
 
 
 def parse_stream_options(req) -> bool:
