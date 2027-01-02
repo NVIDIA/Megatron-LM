@@ -16,7 +16,14 @@ from megatron.inference.integrations.dynamo.args import add_engine_service_args
 from megatron.inference.integrations.dynamo.dynamic_engine import DynamoDynamicInferenceEngine
 from megatron.inference.integrations.dynamo.telemetry import EngineEventReporter
 from megatron.inference.utils import add_inference_args, get_dynamic_inference_engine
-from megatron.post_training.arguments import add_modelopt_args
+
+try:
+    from megatron.post_training.arguments import add_modelopt_args
+
+    HAVE_POST_TRAINING = True
+except ImportError:
+    HAVE_POST_TRAINING = False
+
 from megatron.training import get_args
 from megatron.training.argument_utils import inference_cfg_container_from_args
 from megatron.training.arguments import parse_and_validate_args
@@ -25,6 +32,8 @@ from megatron.training.initialize import initialize_megatron
 
 
 def _extra_args(parser):
+    if not HAVE_POST_TRAINING:
+        raise ImportError("megatron.post_training is required for Dynamo engine service.")
     parser = add_inference_args(add_modelopt_args(parser))
     parser.add_argument("--dynamo-parent-event-address", required=True)
     return add_engine_service_args(parser, include_coordinator_host=False)

@@ -9,9 +9,14 @@ import argparse
 import asyncio
 from dataclasses import dataclass
 
-import msgpack
-import zmq
-import zmq.asyncio
+try:
+    import msgpack
+    import zmq
+    import zmq.asyncio
+
+    HAVE_ZMQ = True
+except ImportError:
+    HAVE_ZMQ = False
 
 from megatron.core.inference.headers import Headers
 
@@ -45,6 +50,11 @@ async def confirm_terminated(address: str, owner: str, timeout: float = 30.0) ->
     Call on every source coordinator in the deployment, retrying unreachable
     sources. Discovery loss, a timeout or rank-zero death is not sufficient.
     """
+    if not HAVE_ZMQ:
+        raise ImportError(
+            "msgpack and pyzmq are required for handoff recovery. "
+            "Install via `pip install msgpack pyzmq`."
+        )
     if not owner:
         raise ValueError("A unique handoff owner is required")
     context = zmq.asyncio.Context()

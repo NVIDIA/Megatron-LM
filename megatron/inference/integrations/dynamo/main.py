@@ -3,12 +3,22 @@
 
 """Unified entrypoint for the Megatron-owned Dynamo backend."""
 
-from dynamo.common.backend.run import run
+try:
+    from dynamo.common.backend.run import run
+
+    HAVE_DYNAMO = True
+except ImportError:
+    HAVE_DYNAMO = False
 
 from megatron.inference.integrations.dynamo.llm_engine import MegatronLLMEngine
 
 
 def main() -> None:
+    if not HAVE_DYNAMO:
+        raise ImportError(
+            "ai-dynamo is required to run the Megatron Dynamo backend. "
+            "Install via `pip install ai-dynamo`."
+        )
     run(MegatronLLMEngine)
 
 
