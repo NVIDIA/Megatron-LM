@@ -177,10 +177,14 @@ class MaskedWordPieceDataset(MegatronDataset):
 
         if self.num_samples is not None:
             num_epochs = numpy.iinfo(numpy.int32).max - 1
+            max_num_samples = self.num_samples
         else:
             num_epochs = 1
+            max_num_samples = numpy.iinfo(numpy.int64).max - 1
 
-        if not cache_hit and torch.distributed.get_rank() == 0:
+        if not cache_hit and (
+            not torch.distributed.is_initialized() or torch.distributed.get_rank() == 0
+        ):
             log_single_rank(
                 logger,
                 logging.INFO,
@@ -209,7 +213,7 @@ class MaskedWordPieceDataset(MegatronDataset):
                 self.dataset.document_indices[indices],
                 self.dataset.sequence_lengths,
                 num_epochs,
-                self.num_samples,
+                max_num_samples,
                 sequence_length,
                 self.config.short_sequence_probability,
                 self.config.random_seed,
