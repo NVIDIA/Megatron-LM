@@ -659,7 +659,13 @@ def unpermute(
             # get probs from indices
             permuted_probs = probs_T_1D.index_select(0, indices_1D)
         else:
-            permuted_probs = probs.T.contiguous().masked_select(routing_map.T.contiguous())
+            permuted_probs = probs.T.contiguous().masked_select(routing_map.T.contiguous().bool())
+            if permuted_probs.shape[0] < permuted_tokens.shape[0]:
+                raise ValueError(
+                    f"permuted_tokens has {permuted_tokens.shape[0]} rows, exceeding the "
+                    f"{permuted_probs.shape[0]} routed entries in routing_map."
+                )
+            permuted_probs = permuted_probs[: permuted_tokens.shape[0]]
         # Here may promote permuted_tokens to higher precision (fp32/fp64) if probs is in
         # higher precision due to moe_router_dtype being enabled. This can lead to
         # additional GPU memory usage. Use --moe-permute-fusion flag to avoid this extra memory

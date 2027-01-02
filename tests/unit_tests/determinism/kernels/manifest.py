@@ -602,6 +602,7 @@ KERNELS: Tuple[KernelEntry, ...] = (
             K + "test_moe_kernels.py",
             K + "test_te_wrappers.py",
             "tests/unit_tests/inference/test_batch_invariant_nvls.py",
+            "tests/unit_tests/transformer/moe/test_unpermute.py",
         ),
         kind="torch-op",
         notes="permute/unpermute (index_add_ vs scatter_add_), routing (index_put_ vs scatter), sort_chunks, aux loss, "
