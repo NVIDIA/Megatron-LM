@@ -14,6 +14,7 @@ import torch
 from torch import Tensor, nn
 
 from megatron.core.context_parallel import ContextParallelLayoutManager, CPLayout, THDCPLayoutPlan
+from megatron.core.context_parallel.module import get_cp_boundary_layout
 from megatron.core.dist_checkpointing.mapping import ShardedStateDict
 from megatron.core.dist_checkpointing.utils import replace_prefix_for_sharding
 from megatron.core.enums import Fp8Recipe
@@ -24,6 +25,7 @@ from megatron.core.inference.contexts import BaseInferenceContext
 from megatron.core.inference.utils import InferenceMode
 from megatron.core.models.hybrid.hybrid_layer_allocation import (
     get_layer_type_list_from_layer_config_list,
+    validate_layer_group,
     validate_segment_layers,
 )
 from megatron.core.models.hybrid.layers import utils as layer_utils
@@ -128,7 +130,11 @@ class HybridStack(ChunkCudaGraphBlockMixin, GraphableMegatronModule):
             pipeline segment. When provided by HybridModel, pipeline stage selection has already
             been done via '|' separators in the pattern. Exactly one of ``layer_type_list`` or
             ``layer_config_list`` must be provided.
-        pp_layer_offset (int, optional): the global layer offset for this pipeline
+        schedule_group_sizes (Sequence[int], optional): number of consecutive layers in each
+            EP-overlap schedule entry, for example ``(1, 2, 1)`` for ``M[*E]-``. Read them from
+            ``HybridLayerPattern.schedule_group_sizes``. Only the EP-overlap schedule uses them.
+            Defaults to one entry per layer.
+        pp_layer_offset (int, optional): the global physical layer offset for this pipeline
             segment. Defaults to 0.
         vp_stage (int, optional): the virtual pipeline stage of this segment. Consumed by
             the attention-residual depth-source bookkeeping under interleaved VPP.
@@ -171,6 +177,7 @@ class HybridStack(ChunkCudaGraphBlockMixin, GraphableMegatronModule):
         name: str | None = None,
         layer_config_list: Sequence[TransformerConfig] | None = None,
         boundary_layout: CPLayout | None = None,
+        schedule_group_sizes: Sequence[int] | None = None,
     ) -> None:
         """
         Args:
@@ -192,6 +199,27 @@ class HybridStack(ChunkCudaGraphBlockMixin, GraphableMegatronModule):
             )
             layer_config_list = validate_segment_layers(segment, config)
 
+        assert layer_config_list is not None
+        if schedule_group_sizes is not None:
+            # Schedule entries only group layers for EP overlap. All modules and configs stay
+            # physical. Custom layers have no symbol, so only multi-layer groups map to one.
+            schedule_group_sizes = tuple(schedule_group_sizes)
+            if any(size < 1 for size in schedule_group_sizes) or sum(schedule_group_sizes) != len(
+                layer_config_list
+            ):
+                raise ValueError(
+                    f"schedule_group_sizes {schedule_group_sizes} do not partition "
+                    f"{len(layer_config_list)} layers."
+                )
+            group_start = 0
+            for size in schedule_group_sizes:
+                if size > 1:
+                    validate_layer_group(
+                        get_layer_type_list_from_layer_config_list(
+                            layer_config_list[group_start : group_start + size]
+                        )
+                    )
+                group_start += size
         for layer_config in layer_config_list:
             if layer_utils.get_custom_layer_type(layer_config) is None:
                 segment = layer_utils.get_layer_symbol_from_config(layer_config)
@@ -216,14 +244,10 @@ class HybridStack(ChunkCudaGraphBlockMixin, GraphableMegatronModule):
         # MTP consumes the decoder readout and shifted-token embedding at hidden_size.
         # Its auxiliary stack therefore remains ordinary width when the decoder is wide.
         self.uses_wide_residual_stream = self.config.wide_residual is not None and not is_mtp_layer
+        # The producer builds each batch at the global boundary (get_cp_boundary_layout), so
+        # the stack-owned conversions start from that layout, as main's stack does.
         boundary_layout = (
-            (
-                self.config.linear_cp_layout
-                if uses_stack_cp_layout
-                else self.config.cp_partition_mode
-            )
-            if boundary_layout is None
-            else boundary_layout
+            get_cp_boundary_layout(self.config) if boundary_layout is None else boundary_layout
         )
         self.mtp_layer_number = mtp_layer_number
         self.boundary_layout = boundary_layout
@@ -242,6 +266,7 @@ class HybridStack(ChunkCudaGraphBlockMixin, GraphableMegatronModule):
         self._mhc_block_end_plan: Optional[Tuple[bool, ...]] = None
 
         self.layer_config_list = layer_config_list
+        self.schedule_group_sizes = schedule_group_sizes
         self._has_custom_layers = any(
             layer_utils.get_custom_layer_type(layer_config) is not None
             for layer_config in self.layer_config_list
@@ -299,6 +324,7 @@ class HybridStack(ChunkCudaGraphBlockMixin, GraphableMegatronModule):
             )
         # Build layers from the pre-selected segment
         self.layers = nn.ModuleList()
+        required_cp_layouts = {self.boundary_layout}
         for i, layer_config in enumerate(self.layer_config_list):
             layer_number = i + 1 + pp_layer_offset
             if layer_config.fp8:
@@ -481,6 +507,17 @@ class HybridStack(ChunkCudaGraphBlockMixin, GraphableMegatronModule):
                     "wide-residual layer classes; "
                     f"layer {layer_number} constructed {type(layer).__name__}."
                 )
+            # Keep caller-owned configs intact, including custom constructor side effects.
+            # A stack-owned CP layout converts each layer's input before the layer runs, so
+            # the module boundary already sees the layer's own layout and stays a no-op.
+            layer.cp_boundary_layout = (
+                self.layer_cp_layouts[i] if uses_stack_cp_layout else self.boundary_layout
+            )
+            compute_layout = getattr(layer, "cp_input_layout", None)
+            if compute_layout is None and layer_utils.get_custom_layer_type(layer_config):
+                compute_layout = layer_config.linear_attention_cp_layout
+            if compute_layout is not None:
+                required_cp_layouts.add(compute_layout)
             if self.config.enable_mhc_connections:
                 layer = HyperConnectionHybridLayer(config=layer_config, layer=layer)
             if self.config.enable_attention_residuals:
@@ -490,6 +527,8 @@ class HybridStack(ChunkCudaGraphBlockMixin, GraphableMegatronModule):
                     config=layer_config, layer=layer, is_mtp_layer=self.is_mtp_layer
                 )
             self.layers.append(layer)
+
+        self.required_cp_layouts = frozenset(required_cp_layouts)
 
         if self.config.cuda_graph_impl == "local":
             annotate_first_last_layer(self.layers)
@@ -791,10 +830,16 @@ class HybridStack(ChunkCudaGraphBlockMixin, GraphableMegatronModule):
             and runtime_cp_group.size() > 1
             and packed_seq_params is not None
         ):
-            if packed_seq_params.seq_idx is None:
+            linear_params: PackedSeqParams | None = packed_seq_params
+            if packed_seq_params_by_layout is not None:
+                linear_params = packed_seq_params_by_layout["contiguous"]
+            elif packed_seq_params.cp_layout_views is not None:
+                # Metadata-only callers still provide the consumer's physical view.
+                linear_params = packed_seq_params.cp_layout_views.contiguous
+            if linear_params is None or linear_params.seq_idx is None:
                 raise ValueError("Packed chunkwise CP requires packed_seq_params.seq_idx")
             packed_sequence_cp_metadata = build_packed_sequence_cp_metadata(
-                packed_seq_params.seq_idx,
+                linear_params.seq_idx,
                 cp_rank=runtime_cp_group.rank(),
                 cp_size=runtime_cp_group.size(),
             )

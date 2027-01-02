@@ -32,6 +32,8 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import ClassVar
 
+from megatron.bridge.models.common.hybrid.model_config import BridgeHybridModelConfig
+from megatron.bridge.models.common.transformer_config import MLATransformerConfig, TransformerConfig
 from megatron.bridge.models.ernie.modeling_ernie55 import (
     validate_ernie55_config,
     validate_ernie55_hca_config,
@@ -40,8 +42,6 @@ from megatron.bridge.models.ernie.modeling_ernie55 import (
     validate_ernie55_multimax_config,
 )
 from megatron.bridge.models.ernie.modeling_ernie55.context_parallel import require_cp_layout_api
-from megatron.bridge.models.hybrid.model_config import BridgeHybridModelConfig
-from megatron.bridge.models.transformer_config import MLATransformerConfig, TransformerConfig
 from megatron.core.models.hybrid.hybrid_layer_allocation import Symbols, parse_hybrid_pattern
 
 __all__ = [

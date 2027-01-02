@@ -27,8 +27,8 @@ Gemma 4 layers read them from the ``TransformerConfig`` they are built with.
 from dataclasses import dataclass
 from typing import ClassVar
 
-from megatron.bridge.models.gpt.model_config import BridgeGPTModelConfig
-from megatron.bridge.models.transformer_config import TransformerConfig
+from megatron.bridge.models.common.gpt.model_config import BridgeGPTModelConfig
+from megatron.bridge.models.common.transformer_config import TransformerConfig
 
 
 def validate_gemma4_moe_orchestration(config: TransformerConfig) -> None:

@@ -22,7 +22,7 @@ import torch
 import transformers
 from packaging.version import Version
 
-from megatron.bridge.models.minimax_m3.modeling_minimax_m3_vl.model import (
+from megatron.bridge.models.minimax.minimax_m3.modeling.model import (
     MiniMaxM3LightningIndexerState,
     MiniMaxM3ProjectorMLP,
     MiniMaxM3VisionModel,
@@ -31,7 +31,7 @@ from megatron.bridge.models.minimax_m3.modeling_minimax_m3_vl.model import (
 )
 from tests.unit_tests.test_utilities import Utils
 
-_MODEL_MODULE = "megatron.bridge.models.minimax_m3.modeling_minimax_m3_vl.model"
+_MODEL_MODULE = "megatron.bridge.models.minimax.minimax_m3.modeling.model"
 
 
 class _Group:
@@ -49,7 +49,7 @@ class _Group:
 
 
 def test_package_keeps_the_public_names_of_the_modeling_module():
-    from megatron.bridge.models.minimax_m3 import modeling_minimax_m3_vl
+    from megatron.bridge.models.minimax.minimax_m3 import modeling as modeling_minimax_m3_vl
 
     assert modeling_minimax_m3_vl.MiniMaxM3VLModel is MiniMaxM3VLModel
     assert modeling_minimax_m3_vl.MiniMaxM3VisionModel is MiniMaxM3VisionModel

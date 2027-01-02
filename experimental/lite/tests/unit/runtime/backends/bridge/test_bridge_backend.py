@@ -162,16 +162,12 @@ def test_bridge_registers_qwen35_moe_compat_aliases(monkeypatch):
     gpt_mod = types.SimpleNamespace(GPTModel=object)
 
     monkeypatch.setitem(
-        sys.modules,
-        "megatron.bridge.models.conversion",
-        types.SimpleNamespace(model_bridge=model_bridge),
+        sys.modules, "megatron.bridge.conversion", types.SimpleNamespace(model_bridge=model_bridge)
     )
     monkeypatch.setitem(
-        sys.modules, "megatron.bridge.models.conversion.mapping_registry", mapping_registry_mod
+        sys.modules, "megatron.bridge.conversion.mapping_registry", mapping_registry_mod
     )
-    monkeypatch.setitem(
-        sys.modules, "megatron.bridge.models.conversion.param_mapping", param_mapping_mod
-    )
+    monkeypatch.setitem(sys.modules, "megatron.bridge.conversion.param_mapping", param_mapping_mod)
     monkeypatch.setitem(
         sys.modules, "megatron.bridge.models.qwen.qwen3_next_bridge", qwen_bridge_mod
     )

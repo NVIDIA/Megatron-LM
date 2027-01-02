@@ -24,8 +24,8 @@ import torch
 
 pytest.importorskip("transformers", minversion="5.23")
 
-from megatron.bridge.models.inkling.modeling_inkling2 import ops
-from megatron.bridge.models.inkling.modeling_inkling2.attention import (
+from megatron.bridge.models.inkling.inkling2.modeling import ops
+from megatron.bridge.models.inkling.inkling2.modeling.attention import (
     _eager_relative_sink_attention,
 )
 from megatron.core.fusions.fused_bias_swiglu import situ_glu

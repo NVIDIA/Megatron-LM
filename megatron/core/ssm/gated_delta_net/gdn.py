@@ -36,7 +36,10 @@ from megatron.core.ssm.gated_delta_net.common import (
     get_parameter_local_cp,
     l2norm,
 )
-from megatron.core.ssm.gdn_kernel_backend import check_deterministic_gdn_backend
+from megatron.core.ssm.gdn_kernel_backend import (
+    check_deterministic_gdn_backend,
+    check_te_gdn_head_dims,
+)
 from megatron.core.ssm.ops.common.causal_conv1d_triton import causal_conv1d_update
 from megatron.core.ssm.ops.common.causal_conv1d_varlen import (
     causal_conv1d_varlen_carry_states,
@@ -106,6 +109,14 @@ class GatedDeltaNet(SSMDynamicInferenceMixin, _GDNBase):
 
     def _setup_variant_attrs(self):
         """Set the GDN in_proj sizing, split tables, gate parameter dims, and kernel."""
+        if (
+            self.cp_size > 1
+            and self.config.linear_cp_mode == "chunkwise"
+            and self.config.gdn_kernel_backend != "fla"
+        ):
+            raise ValueError(
+                "GDN chunkwise CP requires FLA; deterministic torch/TE CP is headwise only"
+            )
         self.gdn_pre_gated_delta_rule_fusion = self.config.gdn_pre_gated_delta_rule_fusion
         if self.config.deterministic_mode and self.gdn_pre_gated_delta_rule_fusion:
             raise ValueError(
@@ -170,6 +181,7 @@ class GatedDeltaNet(SSMDynamicInferenceMixin, _GDNBase):
                 "gdn_kernel_backend='transformer_engine' requires TransformerEngine's "
                 "GatedDeltaNetAttention (GDN) support."
             )
+        check_te_gdn_head_dims(self.key_head_dim)
 
         # Q/K are expanded to the value-head count by
         # `_prepare_input_for_gated_delta_rule`, so this DPA instance operates on
@@ -338,20 +350,22 @@ class GatedDeltaNet(SSMDynamicInferenceMixin, _GDNBase):
                 not self.config.deterministic_mode
             ), "Packed sequence does not support deterministic mode."
 
+            # Chunkwise shards may cut through a document; headwise all-to-all may not.
+            headwise_cp_size = cp_size if self.config.linear_cp_mode == "headwise" else 1
             # Resolve cu_seqlens with alignment padding handling.
             cu_seqlens_q = self._resolve_cu_seqlens(
                 packed_seq_params.cu_seqlens_q_padded,
                 packed_seq_params.cu_seqlens_q,
                 seq_len,
                 "cu_seqlens_q",
-                cp_size=cp_size,
+                cp_size=headwise_cp_size,
             )
             cu_seqlens_kv = self._resolve_cu_seqlens(
                 packed_seq_params.cu_seqlens_kv_padded,
                 packed_seq_params.cu_seqlens_kv,
                 seq_len,
                 "cu_seqlens_kv",
-                cp_size=cp_size,
+                cp_size=headwise_cp_size,
             )
             assert torch.equal(cu_seqlens_q, cu_seqlens_kv), (
                 "Currently only support cu_seqlens_q equals to cu_seqlens_kv, "
@@ -365,6 +379,64 @@ class GatedDeltaNet(SSMDynamicInferenceMixin, _GDNBase):
         else:
             cu_seqlens_q = None
             cu_seqlens_kv = None
+
+        cp_context = None
+        if self.config.linear_cp_mode == "chunkwise" and cp_size > 1:
+            if self.config.cuda_graph_impl != "none":
+                raise ValueError(
+                    "FLA chunkwise CP context construction is not CUDA graph supported"
+                )
+            if self.gdn_backend != "fla" or self.gdn_pre_gated_delta_rule_fusion:
+                raise ValueError("GDN chunkwise CP requires the unfused FLA backend")
+            if batch != 1:
+                raise ValueError("GDN chunkwise CP requires THD or SBHD micro_batch_size=1")
+            if self.config.gdn_conv_pad_alignment is not None:
+                raise ValueError(
+                    "GDN chunkwise CP cannot pad local convolution inputs independently"
+                )
+            if build_cp_context is None:
+                raise ImportError("GDN chunkwise CP requires fla.ops.cp.build_cp_context")
+            if cu_seqlens_q is None:
+                # Runtime groups are part of the key: equal sizes need not identify the same grid.
+                key = (id(cp_group), cp_size, seq_len, batch)
+                cached = self._chunkwise_cp_context_cache.get(key)
+                if cached is None:
+                    cu_seqlens_q = (
+                        torch.arange(batch + 1, device=hidden_states.device, dtype=torch.int64)
+                        * seq_len
+                    )
+                    cached = (
+                        cu_seqlens_q,
+                        build_cp_context(
+                            cu_seqlens=cu_seqlens_q,
+                            group=cp_group,
+                            conv1d_kernel_size=self.conv_kernel_dim,
+                        ),
+                    )
+                    self._chunkwise_cp_context_cache[key] = cached
+                cu_seqlens_q, cp_context = cached
+            else:
+                # Reuse producer-owned recurrence metadata across matching layers in a batch.
+                cache = getattr(packed_seq_params, "_gdn_cp_contexts", None)
+                if cache is None:
+                    cache = {}
+                    packed_seq_params._gdn_cp_contexts = cache
+                key = (
+                    id(cp_group),
+                    self.conv_kernel_dim,
+                    cu_seqlens_q.data_ptr(),
+                    cu_seqlens_q._version,
+                )
+                if key not in cache:
+                    cache[key] = build_cp_context(
+                        cu_seqlens=cu_seqlens_q,
+                        group=cp_group,
+                        conv1d_kernel_size=self.conv_kernel_dim,
+                    )
+                cp_context = cache[key]
+            # Keep all TP-local heads. FLA owns sequence-neighbour communication.
+            seq_len //= cp_size
+            cp_group, cp_size = None, 1
 
         # Input projection
         nvtx_range_push(suffix="in_proj")
@@ -402,6 +474,7 @@ class GatedDeltaNet(SSMDynamicInferenceMixin, _GDNBase):
                 cp_size,
                 cp_group,
                 cu_seqlens_q,
+                chunkwise_cp_context=cp_context,
                 packed_seq_params=packed_seq_params,
             )
             kernel_inputs = {"q": query, "k": key, "v": value, "g": g, "beta": beta}
@@ -414,6 +487,7 @@ class GatedDeltaNet(SSMDynamicInferenceMixin, _GDNBase):
             output_final_state=False,
             use_qk_l2norm_in_kernel=False,
             cu_seqlens=cu_seqlens_q,
+            **({"cp_context": cp_context} if cp_context is not None else {}),
         )
         nvtx_range_pop(suffix="gated_delta_rule")
 
@@ -632,7 +706,6 @@ class GatedDeltaNet(SSMDynamicInferenceMixin, _GDNBase):
             )
         cp_size_chunkwise = cp_group_chunkwise.size() if cp_group_chunkwise is not None else 1
         cp_size_headwise = cp_group_headwise.size() if cp_group_headwise is not None else 1
-        cp_size_runtime = cp_group.size()
         back_to_input_converter = None
         if self.config.linear_cp_mode == "chunkwise":
             hidden_states, back_to_input_converter = convert_module_input_tensors_cp_partition_mode(
@@ -642,6 +715,7 @@ class GatedDeltaNet(SSMDynamicInferenceMixin, _GDNBase):
                 tp_group=self.tp_group,
                 tp_cp_group=getattr(active_pg_collection, "tp_cp", None),
                 target_partition_mode="contiguous",
+                source_partition_mode=self._cp_module_input_layout(packed_seq_params),
                 sequence_parallel=self.config.sequence_parallel,
                 config=self.config,
             )
@@ -706,11 +780,13 @@ class GatedDeltaNet(SSMDynamicInferenceMixin, _GDNBase):
             (
                 packed_seq_params is not None
                 and packed_seq_params.qkv_format == "thd"
-                and packed_seq_params.cp_partition_mode != "zigzag"
+                and packed_seq_params.cp_partition_mode not in (None, "zigzag")
             )
             or (
                 (packed_seq_params is None or packed_seq_params.qkv_format != "thd")
-                and self.config.cp_partition_mode != "zigzag"
+                # Non-THD inputs arrive in this layer's own layout: the stack or module
+                # boundary converts the residual (global_cp_layout) to it beforehand.
+                and self.config.linear_attention_cp_layout != "zigzag"
             )
         ):
             raise ValueError(
@@ -724,13 +800,14 @@ class GatedDeltaNet(SSMDynamicInferenceMixin, _GDNBase):
                 not self.config.deterministic_mode
             ), "Packed sequence does not support deterministic mode."
 
+            # Chunkwise shards may cut through a document; headwise all-to-all may not.
             # Resolve cu_seqlens with alignment padding handling.
             cu_seqlens_q = self._resolve_cu_seqlens(
                 packed_seq_params.cu_seqlens_q_padded,
                 packed_seq_params.cu_seqlens_q,
                 seq_len_global,
                 "cu_seqlens_q",
-                cp_size=cp_size_runtime,
+                cp_size=cp_size_headwise,
                 strict_runtime_validation=strict_runtime_validation,
             )
             cu_seqlens_kv = self._resolve_cu_seqlens(
@@ -738,7 +815,7 @@ class GatedDeltaNet(SSMDynamicInferenceMixin, _GDNBase):
                 packed_seq_params.cu_seqlens_kv,
                 seq_len_global,
                 "cu_seqlens_kv",
-                cp_size=cp_size_runtime,
+                cp_size=cp_size_headwise,
                 strict_runtime_validation=strict_runtime_validation,
             )
             if strict_runtime_validation:

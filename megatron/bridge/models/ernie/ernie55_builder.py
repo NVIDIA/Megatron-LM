@@ -20,6 +20,8 @@
 import inspect
 from typing import Any
 
+from megatron.bridge.models.common.hybrid.hybrid_builder import BridgeHybridModelBuilder
+from megatron.bridge.models.common.logit_dtype import logit_dtype_kwarg
 from megatron.bridge.models.ernie.ernie55_config import Ernie55ModelConfig
 from megatron.bridge.models.ernie.modeling_ernie55 import (
     Ernie55HybridModel,
@@ -28,8 +30,6 @@ from megatron.bridge.models.ernie.modeling_ernie55 import (
     ernie55_hybrid_stack_spec,
     validate_ernie55_mtp_sharing,
 )
-from megatron.bridge.models.hybrid.hybrid_builder import BridgeHybridModelBuilder
-from megatron.bridge.models.logit_dtype import logit_dtype_kwarg
 from megatron.core.models.hybrid.hybrid_model import HybridModel
 from megatron.core.pipeline_parallel.utils import is_pp_first_stage, is_pp_last_stage
 from megatron.core.process_groups_config import ProcessGroupCollection

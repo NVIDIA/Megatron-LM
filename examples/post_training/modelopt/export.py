@@ -6,12 +6,17 @@ Megatron-Bridge (``megatron.bridge``) writes the export at any TP / EP / PP, fro
 config and tokenizer with the loaded model's dimensions (e.g. after pruning). It writes quantized
 weights, or BF16 weights for unquantized checkpoints and ``--export-vllm-fq``. ModelOpt's
 deprecated ``export_mcore_gpt_to_hf`` writes it, at TP=1, only for what Megatron-Bridge can't
-export yet: speculative-decoding (EAGLE / Medusa) modules, GGML / IQ formats (also PP=1),
-quantizers or weight formats it can't pack, architectures it has no bridge for, ModelOpt older
-than 0.49, unclamped KV-cache scales (``--no-clamp-kv-scales``), and
+export yet: Medusa heads, EAGLE drafts with older ModelOpt (see below), GGML / IQ formats (also
+PP=1), quantizers or weight formats it can't pack, architectures it has no bridge for, ModelOpt
+older than 0.49, unclamped KV-cache scales (``--no-clamp-kv-scales``), and
 ``--modelopt-megatron-exporter``. With
 ``--export-vllm-fq``, ModelOpt's ``export_mcore_gpt_to_hf_vllm_fq`` writes it, at TP=1, for
 speculative-decoding modules, architectures with no bridge and ``--modelopt-megatron-exporter``.
+
+A checkpoint with an EAGLE draft or Medusa heads exports only that module
+(``--export-extra-modules`` is implied). Where the installed ModelOpt has it,
+``export_megatron_speculative_draft`` writes an EAGLE-3 draft at any TP / PP, in the Hugging Face
+format of drafts trained in Hugging Face.
 """
 
 import inspect
@@ -43,8 +48,11 @@ try:
 except ImportError:
     MODELOPT_SUPPORTS_BRIDGE_EXPORT = False
 
+# Exports EAGLE-3 drafts at any TP / PP; without it, export_mcore_gpt_to_hf exports them at TP=1.
+MODELOPT_SUPPORTS_DRAFT_EXPORT = hasattr(mtex, "export_megatron_speculative_draft")
+
 from megatron.bridge import AutoBridge
-from megatron.bridge.models.conversion.modelopt_utils import check_exportable_quantizers
+from megatron.bridge.conversion.modelopt_utils import check_exportable_quantizers
 from megatron.core.utils import unwrap_model
 from megatron.post_training.arguments import add_modelopt_args
 from megatron.post_training.model_config import (
@@ -67,8 +75,8 @@ def add_modelopt_export_args(parser):
     group.add_argument(
         "--export-extra-modules",
         action="store_true",
-        help="Export extra modules such as EAGLE or Medusa with ModelOpt's exporter. Implied "
-        "when the checkpoint has one.",
+        help="Export only the speculative-decoding module (EAGLE draft or Medusa heads) with "
+        "ModelOpt's exporter. Implied when the checkpoint has one.",
     )
     group.add_argument(
         "--pretrained-model-name",
@@ -126,6 +134,8 @@ class ExportRoute:
     ggml: bool
     # An EAGLE / Medusa module, which only the last pipeline stage holds.
     speculative: bool
+    # Export the EAGLE draft with export_megatron_speculative_draft, at any TP / PP.
+    draft: bool
     # Any enabled quantizer; Megatron-Bridge writes BF16 weights for a checkpoint without one.
     quantized: bool
 
@@ -135,11 +145,8 @@ def export_route(model: list, args, trust_remote_code: bool) -> ExportRoute:
     # Pipeline stages hold different layers: agree on every rank's findings first.
     flags = torch.tensor(
         [
-            any(
-                hasattr(unwrap_model(chunk), "eagle_module")
-                or hasattr(unwrap_model(chunk), "medusa_heads")
-                for chunk in model
-            ),
+            any(hasattr(unwrap_model(chunk), "eagle_module") for chunk in model),
+            any(hasattr(unwrap_model(chunk), "medusa_heads") for chunk in model),
             MODELOPT_SUPPORTS_BRIDGE_EXPORT
             and any(uses_iq_quantization(unwrap_model(chunk)) for chunk in model),
             MODELOPT_SUPPORTS_BRIDGE_EXPORT and (weight := unpackable_weight(model)) is not None,
@@ -160,7 +167,10 @@ def export_route(model: list, args, trust_remote_code: bool) -> ExportRoute:
         device=torch.cuda.current_device(),
     )
     torch.distributed.all_reduce(flags, op=torch.distributed.ReduceOp.MAX)
-    speculative, ggml, unpackable, quantized, kv_cache = (bool(flag) for flag in flags.tolist())
+    eagle, medusa, ggml, unpackable, quantized, kv_cache = (bool(f) for f in flags.tolist())
+    speculative = eagle or medusa
+    # The vLLM fake-quant export of a draft is ModelOpt's TP=1 one.
+    draft = eagle and MODELOPT_SUPPORTS_DRAFT_EXPORT and not args.export_vllm_fq
     if args.modelopt_megatron_exporter:
         reason = "--modelopt-megatron-exporter"
     elif speculative:
@@ -185,7 +195,7 @@ def export_route(model: list, args, trust_remote_code: bool) -> ExportRoute:
             reason = None
         except RuntimeError as e:
             reason = str(e)
-    return ExportRoute(reason, ggml, speculative, quantized)
+    return ExportRoute(reason, ggml, speculative, draft, quantized)
 
 
 def build_bridge(model: list, args, trust_remote_code: bool) -> AutoBridge:
@@ -300,7 +310,14 @@ if __name__ == "__main__":
         raise ValueError(f"Invalid load checkpoint directory: {cfg.checkpoint.load}")
 
     route = export_route(model, args, trust_remote_code)
-    if route.reason is None:
+    if route.draft:
+        # The draft's tensor-parallel shards are gathered with NCCL.
+        model = [chunk.cuda() for chunk in model]
+        print_rank_0("Exporting the EAGLE draft with ModelOpt's export_megatron_speculative_draft.")
+        mtex.export_megatron_speculative_draft(
+            unwrap_model(model)[0], args.export_dir, dtype=torch.bfloat16
+        )
+    elif route.reason is None:
         bridge = build_bridge(model, args, trust_remote_code)
         # Megatron-Bridge gathers the weights across ranks with NCCL.
         model = [chunk.cuda() for chunk in model]

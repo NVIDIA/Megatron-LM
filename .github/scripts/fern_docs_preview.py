@@ -98,7 +98,6 @@ def resolve(github: GitHub, repository: str, run_id: int) -> PreviewRequest | No
     pr = github.get(f"pulls/{number}")
     if (
         pr["state"] != "open"
-        or pr["draft"]
         or pr["base"]["repo"]["full_name"] != repository
         or not SHA.fullmatch(pr["head"]["sha"])
     ):

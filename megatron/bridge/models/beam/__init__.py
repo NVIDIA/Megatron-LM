@@ -7,7 +7,7 @@ from megatron.bridge.models.beam.beam_bridge import BeamBridge
 from megatron.bridge.models.beam.beam_builder import BeamModelBuilder
 from megatron.bridge.models.beam.beam_config import BeamModelConfig, BeamTransformerConfig
 from megatron.bridge.models.beam.beam_mappings import BeamQKVGateMapping
-from megatron.bridge.models.beam.modeling_beam.model import (
+from megatron.bridge.models.beam.modeling.model import (
     AttentionOutputGateBias,
     BeamMLPLayer,
     BeamMoETransformerLayer,

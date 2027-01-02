@@ -127,9 +127,9 @@ def _configure_provider(provider, cfg: BridgeConfig) -> None:
 
 def _register_bridge_compat_aliases() -> None:
     """Register local Megatron-Bridge aliases for supported checkpoint variants."""
-    from megatron.bridge.models.conversion import model_bridge
-    from megatron.bridge.models.conversion.mapping_registry import MegatronMappingRegistry
-    from megatron.bridge.models.conversion.param_mapping import (
+    from megatron.bridge.conversion import model_bridge
+    from megatron.bridge.conversion.mapping_registry import MegatronMappingRegistry
+    from megatron.bridge.conversion.param_mapping import (
         AutoMapping,
         GatedMLPMapping,
         GDNConv1dMapping,

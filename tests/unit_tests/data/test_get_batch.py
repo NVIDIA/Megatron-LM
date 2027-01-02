@@ -1,5 +1,7 @@
 # Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 
+import itertools
+import math
 import os
 import sys
 from types import SimpleNamespace
@@ -60,6 +62,7 @@ def initialize_test_environment(
     max_seqlen_per_cp_rank: int = 1024,
     create_attention_mask: bool = False,
     inter_document_masking: bool = False,
+    global_cp_layout: str | None = None,
 ):
     destroy_global_vars()
     destroy_num_microbatches_calculator()
@@ -83,6 +86,8 @@ def initialize_test_environment(
     args.hidden_size = 512
     args.num_attention_heads = 8
     args.max_position_embeddings = seq_length
+    if global_cp_layout is not None:
+        args.global_cp_layout = global_cp_layout
 
     os.environ['CUDA_DEVICE_MAX_CONNECTIONS'] = '1'
     os.environ['NCCL_NVLS_ENABLE'] = '0'  # NOTE(asolergi-nv): Without this, NCCL crashes
@@ -150,7 +155,7 @@ def test_gpt_dataset_config_preserves_inter_document_masking():
         Utils.destroy_model_parallel()
 
 
-def create_sft_data_iterator(max_seq_length: int = 1024):
+def create_sft_data_iterator(max_seq_length: int = 1024, padding_alignment: int = 1):
     """Create a mock SFT data iterator matching the old SFTDataset output after DataLoader collation.
 
     The old SFTDataset (megatron/training/datasets/sft_dataset.py) returns per-sample dicts with
@@ -164,6 +169,9 @@ def create_sft_data_iterator(max_seq_length: int = 1024):
     lengths = []
     total = 0
     for l in candidate_lengths:
+        # SFTDataset aligns every document before concatenation. IDM callers keep
+        # alignment=1 so the batch producer must handle their unaligned boundaries.
+        l = math.ceil(l / padding_alignment) * padding_alignment
         if total + l >= max_seq_length:
             break
         lengths.append(l)
@@ -262,7 +270,12 @@ def test_hybrid_scheduler_prebuilds_balanced_indexer_from_normalized_config(monk
         max_seqlen_per_dp_cp_rank=1024,
         context_parallel_size=4,
     )
-    packed_seq_params = PackedSeqParams(cp_group=object())
+    # NOTE(nightly-sync 2026-12-29): main's #9599 copies packed metadata whose
+    # cp_partition_mode is unset instead of mutating it, and the real scheduler callee
+    # builds it with a concrete layout, so the stub does too (as #9599 did for main's tests).
+    packed_seq_params = PackedSeqParams(
+        cp_group=object(), cp_partition_mode=config.linear_cp_layout
+    )
     scheduler_batch = (
         object(),  # tokens
         object(),  # labels
@@ -360,6 +373,7 @@ def test_gpt_scheduler_prebuilds_balanced_indexer_from_normalized_config(monkeyp
         pipeline_model_parallel_layout=None,
         mtp_num_layers=0,
         virtual_pipeline_model_parallel_size=None,
+        linear_cp_layout="contiguous",
         dsa_cp_balance_indexer=enabled,
         dsa_cp_balance_indexer_graph_dynamic_packs=enabled,
         pad_packed_seq_alignment="max",
@@ -367,7 +381,9 @@ def test_gpt_scheduler_prebuilds_balanced_indexer_from_normalized_config(monkeyp
         max_seqlen_per_dp_cp_rank=1024,
         context_parallel_size=4,
     )
-    packed_seq_params = PackedSeqParams(cp_group=object())
+    packed_seq_params = PackedSeqParams(
+        cp_group=object(), cp_partition_mode=config.linear_cp_layout
+    )
     scheduler_batch = (
         object(),  # tokens
         object(),  # labels
@@ -392,7 +408,23 @@ def test_gpt_scheduler_prebuilds_balanced_indexer_from_normalized_config(monkeyp
     # variable of the un-aliased name, so patching "mtp_on_this_rank" on the module would
     # raise AttributeError rather than stub the call.
     monkeypatch.setattr(pretrain_gpt, "mtp_on_this_rank_func", lambda *_args, **_kwargs: False)
-    scheduler = MagicMock(return_value=scheduler_batch)
+    # NOTE(nightly-sync 2026-12-29): the GPT entrypoint now passes main's
+    # return_context_parallel_batch=True as well, so the stub returns the
+    # ContextParallelBatch the real callee builds, as the hybrid twin above does.
+    scheduler = MagicMock(
+        return_value=ContextParallelBatch.from_single_layout(
+            config.linear_cp_layout,
+            {
+                "tokens": scheduler_batch[0],
+                "labels": scheduler_batch[1],
+                "loss_mask": scheduler_batch[2],
+                "attention_mask": scheduler_batch[3],
+                "position_ids": scheduler_batch[4],
+                "padding_mask": scheduler_batch[6],
+            },
+            packed_seq_params,
+        )
+    )
     finalize = MagicMock(return_value=packed_seq_params)
     prebuild = MagicMock()
     monkeypatch.setattr(pretrain_gpt, "get_batch_on_this_rank_for_sequence_packing", scheduler)
@@ -401,7 +433,8 @@ def test_gpt_scheduler_prebuilds_balanced_indexer_from_normalized_config(monkeyp
 
     result = pretrain_gpt.get_batch(None)
 
-    assert result is scheduler_batch
+    assert result.get_packed_seq_params() is packed_seq_params
+    assert result.get_batch()["tokens"] is scheduler_batch[0]
     scheduler.assert_called_once()
     finalize.assert_called_once_with(packed_seq_params)
     if enabled:
@@ -444,7 +477,9 @@ def test_scheduler_prebuild_marks_attention_eager_graph_scope(monkeypatch, front
         max_seqlen_per_dp_cp_rank=1024,
         context_parallel_size=4,
     )
-    packed_seq_params = PackedSeqParams(cp_group=object())
+    packed_seq_params = PackedSeqParams(
+        cp_group=object(), cp_partition_mode=config.linear_cp_layout
+    )
     scheduler_batch = (
         object(),
         object(),
@@ -462,26 +497,20 @@ def test_scheduler_prebuild_marks_attention_eager_graph_scope(monkeypatch, front
     monkeypatch.setattr(
         module, "get_run_config", lambda: SimpleNamespace(model=SimpleNamespace(transformer=config))
     )
-    # NOTE(nightly-sync 26_10_2026): main's DCP V2 rewrite (ea99fdfce) moved CP wrapping into the
-    # scheduler for the hybrid frontend (`return_context_parallel_batch=True`, main-only API that
-    # four of its own test files depend on), while the gpt frontend still returns the scheduler's
-    # tuple verbatim. The stub returns what the real callee now returns on each path; every
-    # assertion below is unchanged.
-    scheduler_return = (
-        scheduler_batch
-        if frontend == "gpt"
-        else ContextParallelBatch.from_single_layout(
-            config.linear_cp_layout,
-            {
-                "tokens": scheduler_batch[0],
-                "labels": scheduler_batch[1],
-                "loss_mask": scheduler_batch[2],
-                "attention_mask": scheduler_batch[3],
-                "position_ids": scheduler_batch[4],
-                "padding_mask": scheduler_batch[6],
-            },
-            packed_seq_params,
-        )
+    # NOTE(nightly-sync 2026-12-29): both frontends now pass main's
+    # return_context_parallel_batch=True, so the scheduler owns CP wrapping on each path
+    # and the stub returns the ContextParallelBatch the real callee builds.
+    scheduler_return = ContextParallelBatch.from_single_layout(
+        config.linear_cp_layout,
+        {
+            "tokens": scheduler_batch[0],
+            "labels": scheduler_batch[1],
+            "loss_mask": scheduler_batch[2],
+            "attention_mask": scheduler_batch[3],
+            "position_ids": scheduler_batch[4],
+            "padding_mask": scheduler_batch[6],
+        },
+        packed_seq_params,
     )
     monkeypatch.setattr(
         module,
@@ -500,7 +529,7 @@ def test_scheduler_prebuild_marks_attention_eager_graph_scope(monkeypatch, front
         # already used the alias, which is why only this branch needed updating.
         monkeypatch.setattr(module, "mtp_on_this_rank_func", lambda *_args, **_kwargs: False)
         result = module.get_batch(None)
-        assert result is scheduler_batch
+        assert result.get_packed_seq_params() is packed_seq_params
     else:
         monkeypatch.setattr(module.mpu, "get_tensor_model_parallel_rank", lambda: 0)
         monkeypatch.setattr(module, "mtp_on_this_rank_func", lambda **_kwargs: False)
@@ -558,7 +587,11 @@ def test_hybrid_thd_forward_prebuilds_batch_metadata_once(monkeypatch):
     monkeypatch.setattr(pretrain_hybrid, "get_batch", MagicMock(return_value=cp_batch))
     finalize = MagicMock(side_effect=lambda params: params)
     monkeypatch.setattr(packed_seq_utils, "finalize_packed_seq_params", finalize)
-    monkeypatch.setattr(pretrain_hybrid, "update_seqlen_stats_from_cu_seqlens", MagicMock())
+    # NOTE(nightly-sync 29_12_2026): main's #9901 moved hybrid seqlen stats from
+    # forward_step's update_seqlen_stats_from_cu_seqlens into get_batch's
+    # accumulate_seqlen_stats. get_batch is mocked here, so the stub follows that entry
+    # point to keep the stats side effect out of this test; every assertion is unchanged.
+    monkeypatch.setattr(pretrain_hybrid, "accumulate_seqlen_stats", MagicMock())
     monkeypatch.setattr(pretrain_hybrid, "stimer", MagicMock())
 
     def get_model_attr(_model, attr):
@@ -569,7 +602,17 @@ def test_hybrid_thd_forward_prebuilds_batch_metadata_once(monkeypatch):
         # KeyError on the third attribute. None is the value the real explicit-group path
         # treats as "bootstrap from MPU globals", and get_batch is mocked below, so it is
         # never dereferenced -- every assertion in this test is unchanged.
-        return {"vp_stage": None, "pg_collection": None, "config": config}[attr]
+        # NOTE(nightly-sync 29_12_2026): main's forward_step also reads
+        # "cp_required_layouts" (passed to get_batch as required_cp_layouts) and "training"
+        # (collect_seqlen_stats). get_batch is mocked, so an empty layout set and the
+        # training-mode default only satisfy the stub; every assertion is unchanged.
+        return {
+            "vp_stage": None,
+            "pg_collection": None,
+            "config": config,
+            "cp_required_layouts": frozenset(),
+            "training": True,
+        }[attr]
 
     monkeypatch.setattr(pretrain_hybrid, "get_attr_wrapped_model", get_model_attr)
     prebuild = MagicMock()
@@ -673,10 +716,14 @@ def test_sft_batch(tp_size, pp_size, cp_size, seq_length):
     data_iterator = None
     num_real_tokens = 0
     if mpu.get_tensor_model_parallel_rank() == 0:
-        data_iterator, num_real_tokens = create_sft_data_iterator(seq_length)
+        data_iterator, num_real_tokens = create_sft_data_iterator(
+            seq_length, padding_alignment=(2 * cp_size if cp_size > 1 else 1) * tp_size
+        )
 
     cp_batch = get_batch(data_iterator)
-    assert set(cp_batch.batches_by_layout) == {args.linear_cp_layout or args.cp_partition_mode}
+    assert set(cp_batch.batches_by_layout) == {
+        pretrain_hybrid.get_run_config().model.transformer.global_cp_layout
+    }
     batch = cp_batch.get_batch()
     (
         # NOTE(nightly-sync 26_10_2026): these names are positional -- they must stay in
@@ -700,7 +747,17 @@ def test_sft_batch(tp_size, pp_size, cp_size, seq_length):
     ) = [batch[key] for key in pretrain_hybrid.BATCH_KEYS]
     packed_seq_params = cp_batch.get_packed_seq_params()
 
-    assert padding_mask is None
+    seq_len_per_rank = seq_length // cp_size
+    if cp_size > 1:
+        # Main's CP sharding (#9599) always attaches the physical padding mask so that
+        # intermediate PP stages see it. The source was already aligned, so no position
+        # of this rank's shard is padding.
+        assert padding_mask is not None
+        assert padding_mask.dtype == torch.bool
+        assert padding_mask.shape == (1, seq_len_per_rank)
+        assert not padding_mask.any()
+    else:
+        assert padding_mask is None
     # Packed metadata moved from the forward-step constructor into CPBatch.
     assert (packed_seq_params is None) == (cu_seqlens is None)
     if packed_seq_params is not None:
@@ -714,7 +771,12 @@ def test_sft_batch(tp_size, pp_size, cp_size, seq_length):
 
     is_first = mpu.is_pipeline_first_stage()
     is_last = mpu.is_pipeline_last_stage()
-    seq_len_per_rank = seq_length // cp_size
+    if cp_size > 1:
+        # The source was already aligned, so per-sequence partitioning must not
+        # enlarge the fixed PP tensor. Explicit physical metadata is now retained.
+        torch.testing.assert_close(cu_seqlens_padded, cu_seqlens)
+    else:
+        assert cu_seqlens_padded is None
 
     if pp_size == 1:
         # Single pipeline stage: all tensors present
@@ -727,7 +789,6 @@ def test_sft_batch(tp_size, pp_size, cp_size, seq_length):
         assert attention_mask is None
         assert dynamic_cp_group is None
         assert local_cp_size is None
-        assert cu_seqlens_padded is None
 
         assert tokens.shape == (
             1,
@@ -775,7 +836,6 @@ def test_sft_batch(tp_size, pp_size, cp_size, seq_length):
         assert attention_mask is None
         assert dynamic_cp_group is None
         assert local_cp_size is None
-        assert cu_seqlens_padded is None
 
         assert tokens.shape == (
             1,
@@ -811,7 +871,6 @@ def test_sft_batch(tp_size, pp_size, cp_size, seq_length):
         assert attention_mask is None
         assert dynamic_cp_group is None
         assert local_cp_size is None
-        assert cu_seqlens_padded is None
 
         assert labels.shape == (
             1,
@@ -850,7 +909,6 @@ def test_sft_batch(tp_size, pp_size, cp_size, seq_length):
 
         assert cu_seqlens is not None
         assert max_seqlen is not None
-        assert cu_seqlens_padded is None
 
         assert cu_seqlens.dim() == 2
         assert cu_seqlens.shape[0] == 1
@@ -1059,7 +1117,15 @@ def test_inter_document_masking_batch(tp_size, pp_size, cp_size, seq_length):
         global_batch_size=global_batch_size,
         sft=False,
         inter_document_masking=True,
+        global_cp_layout="contiguous" if pp_size > 1 else "zigzag",
     )
+
+    # Training feeds every CP rank of a data-parallel replica the same micro-batch, and the
+    # padding check below sums the CP shards against one reference. Share one random seed so
+    # all ranks draw the same documents; each rank otherwise draws its own lengths.
+    seed = torch.randint(0, 2**31 - 1, (1,), dtype=torch.int64, device="cuda")
+    torch.distributed.broadcast(seed, src=0)
+    torch.manual_seed(seed.item())
 
     data_iterator = None
     if mpu.get_tensor_model_parallel_rank() == 0:
@@ -1089,7 +1155,10 @@ def test_inter_document_masking_batch(tp_size, pp_size, cp_size, seq_length):
     ) = [batch[key] for key in pretrain_hybrid.BATCH_KEYS]
     packed_seq_params = cp_batch.get_packed_seq_params()
 
-    assert padding_mask is None
+    # Main's canonical CP backend (#9599) adds a physical padding mask when its padded zigzag
+    # route inserts padding; the CP branch below checks it. No other route carries one.
+    if padding_mask is not None:
+        assert cp_size > 1 and pp_size == 1 and packed_seq_params is not None
     # Packed metadata moved from the forward-step constructor into CPBatch.
     assert (packed_seq_params is None) == (cu_seqlens is None)
     if packed_seq_params is not None:
@@ -1104,14 +1173,43 @@ def test_inter_document_masking_batch(tp_size, pp_size, cp_size, seq_length):
     is_first = mpu.is_pipeline_first_stage()
     is_last = mpu.is_pipeline_last_stage()
 
-    # Per-sequence zigzag balancing may pad each sequence to 2 * CP alignment, so the physical
-    # shard length comes from the padded metadata rather than the original sample length.
-    if cp_size > 1:
-        assert cu_seqlens_padded is not None
-        partitioned_seq_length = cu_seqlens_padded[0, -1].item() // cp_size
+    if cp_size > 1 and pp_size == 1:
+        # Independent scalar reference: each document owns two chunks per CP
+        # rank, then the complete local shard must also divide over SP ranks.
+        boundaries = cu_seqlens.flatten().tolist()
+        lengths = [
+            math.ceil((end - start) / (2 * cp_size)) * (2 * cp_size)
+            for start, end in zip(boundaries, boundaries[1:])
+        ]
+        local_length = sum(lengths) // cp_size
+        lengths[-1] += (-local_length % math.lcm(2, tp_size)) * cp_size
+        expected_cu = torch.tensor(
+            [list(itertools.accumulate([0, *lengths]))],
+            device=cu_seqlens.device,
+            dtype=cu_seqlens.dtype,
+        )
+        torch.testing.assert_close(cu_seqlens_padded, expected_cu)
+        partitioned_seq_length = sum(lengths) // cp_size
+        # The CP ranks together hold exactly the padding the reference layout adds, and every
+        # padded slot is masked and zero-filled.
+        inserted_padding = sum(lengths) - (boundaries[-1] - boundaries[0])
+        padded_slots = torch.zeros(1, dtype=torch.int64, device=cu_seqlens.device)
+        if padding_mask is not None:
+            padded_slots += padding_mask.sum()
+        torch.distributed.all_reduce(padded_slots, group=mpu.get_context_parallel_group())
+        assert padded_slots.item() == inserted_padding
+        if padding_mask is None:
+            assert inserted_padding == 0
+        else:
+            assert padding_mask.dtype == torch.bool
+            assert padding_mask.shape == (1, partitioned_seq_length)
+            for tensor in (tokens, labels, loss_mask, position_ids):
+                assert not tensor[padding_mask].any()
     else:
+        # PP uses the supported contiguous boundary and retains its fixed width.
+        # Do not derive this receive shape from the producer's padded output.
         assert cu_seqlens_padded is None
-        partitioned_seq_length = seq_length
+        partitioned_seq_length = seq_length // cp_size
 
     if pp_size == 1:
         assert tokens is not None
@@ -1357,7 +1455,6 @@ def test_get_batch_on_this_cp_rank_zigzag_packed(cp_rank, expected_indices, with
             dynamic_cp=False,
             cp_group=cp_group,
             additional_layouts=("zigzag",) if with_contiguous_layout else (),
-            use_per_sequence_balancing=True,
             sequence_parallel=True,
             tp_group=tp_group,
             tp_cp_group=MagicMock(),
@@ -1387,10 +1484,10 @@ def test_get_batch_on_this_cp_rank_zigzag_packed(cp_rank, expected_indices, with
     torch.testing.assert_close(result["decoder_input"], expected_decoder_input)
     torch.testing.assert_close(result["mtp_input_mask"], expected_mtp_input_mask)
     torch.testing.assert_close(result["padding_mask"], expected_padding_mask)
-    torch.testing.assert_close(
-        result["cu_seqlens_padded"], torch.tensor([[0, 8, 32]], dtype=torch.int32)
-    )
-    assert result["max_seqlen"].item() == 24
+    expected_cu = torch.tensor([[0, 8, 32]], dtype=torch.int32)
+    expected_max = 24
+    torch.testing.assert_close(result["cu_seqlens_padded"], expected_cu)
+    assert result["max_seqlen"].item() == expected_max
     assert (cp_batch.thd_plan is not None) == with_contiguous_layout
     assert set(cp_batch.batches_by_layout) == (
         {"contiguous", "zigzag"} if with_contiguous_layout else {"zigzag"}
@@ -1401,12 +1498,18 @@ def test_get_batch_on_this_cp_rank_zigzag_packed(cp_rank, expected_indices, with
         zigzag_packed_seq_params.cu_seqlens_q_padded, result["cu_seqlens_padded"].squeeze(0)
     )
     torch.testing.assert_close(zigzag_packed_seq_params.cu_seqlens_q, cu_seqlens.squeeze(0))
-    assert zigzag_packed_seq_params.max_seqlen_q == 24
+    assert zigzag_packed_seq_params.max_seqlen_q == expected_max
     assert zigzag_packed_seq_params.pad_between_seqs
     assert zigzag_packed_seq_params.total_tokens == 32
     torch.testing.assert_close(
-        zigzag_packed_seq_params.seq_idx, torch.tensor([[0] * 8 + [1] * 24], dtype=torch.int32)
+        zigzag_packed_seq_params.seq_idx,
+        torch.tensor([[0] * 8 + [1] * expected_max], dtype=torch.int32),
     )
+    if with_contiguous_layout:
+        views = cp_batch.prepare_module_layouts().get_packed_seq_params().cp_layout_views
+        assert views.plan is cp_batch.thd_plan
+        assert views.plan.contiguous_local_token_count == 1
+        assert views.plan.zigzag_local_token_count == 2
 
 
 def test_metadata_only_cp_batch_skips_sharding():
@@ -1417,6 +1520,7 @@ def test_metadata_only_cp_batch_skips_sharding():
 
     with (
         patch("torch.distributed.get_world_size", return_value=4),
+        patch("torch.distributed.get_rank", return_value=0),
         patch("megatron.core.utils.get_batch_on_this_cp_rank") as shard_batch,
     ):
         cp_batch = get_batches_on_this_cp_rank(
@@ -1499,6 +1603,8 @@ def test_get_batch_builds_required_cp_layouts():
     )
     cfg = pretrain_hybrid.get_run_config()
     cfg.model.transformer.linear_cp_layout = "contiguous"
+    cfg.model.transformer.linear_attention_cp_layout = "contiguous"
+    cfg.model.transformer.global_cp_layout = "contiguous"
     cfg.model.transformer.attention_cp_layout = "zigzag"
 
     tokens = torch.arange(seq_length, dtype=torch.int64).view(1, -1)
@@ -1616,6 +1722,8 @@ def test_intermediate_pipeline_batch_uses_config_layout(monkeypatch):
         dataloader_inter_document_masking=False,
         create_attention_mask_in_dataloader=False,
         linear_cp_layout="zigzag",
+        global_cp_layout="zigzag",
+        linear_attention_cp_layout="zigzag",
     )
     config = SimpleNamespace(
         sequence_packing_scheduler=None,
@@ -1624,6 +1732,8 @@ def test_intermediate_pipeline_batch_uses_config_layout(monkeypatch):
         mtp_num_layers=None,
         dynamic_context_parallel=False,
         linear_cp_layout="contiguous",
+        global_cp_layout="contiguous",
+        linear_attention_cp_layout="contiguous",
     )
     monkeypatch.setattr(pretrain_hybrid, "get_args", lambda: args)
     # The batch flags come from the data section (a loader-only one here: plain GPT flags).
@@ -1651,7 +1761,7 @@ def test_sequence_packing_batch_uses_context_parallel_batch_interface():
     loss_mask = torch.ones(1, 2)
     position_ids = torch.tensor([[0, 1]])
     padding_mask = torch.zeros(1, 2, dtype=torch.bool)
-    packed_seq_params = PackedSeqParams(qkv_format="thd")
+    packed_seq_params = PackedSeqParams(qkv_format="thd", cp_partition_mode="zigzag")
     scheduler_batch = ContextParallelBatch(
         boundary_layout="zigzag",
         batches_by_layout={
@@ -1673,6 +1783,8 @@ def test_sequence_packing_batch_uses_context_parallel_batch_interface():
         pipeline_model_parallel_layout=None,
         mtp_num_layers=1,
         linear_cp_layout="zigzag",
+        global_cp_layout="zigzag",
+        linear_attention_cp_layout="zigzag",
     )
     run_config = SimpleNamespace(
         model=SimpleNamespace(transformer=config),
@@ -1781,6 +1893,8 @@ def test_unpacked_get_batch_places_mtp_by_the_callers_pipeline_group(
         pipeline_model_parallel_layout=None,
         mtp_num_layers=1,
         linear_cp_layout="zigzag",
+        global_cp_layout="zigzag",
+        linear_attention_cp_layout="zigzag",
     )
     global_pp_group = object()
     global_grid = SimpleNamespace(

@@ -39,10 +39,10 @@ from types import SimpleNamespace
 import pytest
 import torch
 
-from megatron.bridge.models.conversion.model_bridge import MegatronModelBridge  # noqa: E402
+from megatron.bridge.conversion.model_bridge import MegatronModelBridge  # noqa: E402
+from megatron.bridge.hf_pretrained.state import StateDict  # noqa: E402
 from megatron.bridge.models.ernie import Ernie55Bridge  # noqa: E402
 from megatron.bridge.models.ernie import ernie55_mappings as mappings  # noqa: E402
-from megatron.bridge.models.hf_pretrained.state import StateDict  # noqa: E402
 
 pytestmark = pytest.mark.unit
 

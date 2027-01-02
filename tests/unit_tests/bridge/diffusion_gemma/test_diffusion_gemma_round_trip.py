@@ -28,8 +28,10 @@ from pathlib import Path
 import pytest
 import torch
 
-from megatron.bridge.models.diffusion_gemma.diffusion_gemma_config import DiffusionGemmaModelConfig
-from megatron.bridge.models.diffusion_gemma.modeling_diffusion_gemma.model import (
+from megatron.bridge.models.gemma.diffusion_gemma.diffusion_gemma_config import (
+    DiffusionGemmaModelConfig,
+)
+from megatron.bridge.models.gemma.diffusion_gemma.modeling_diffusion_gemma.model import (
     DiffusionGemmaModel,
 )
 from megatron.core.tensor_parallel.random import model_parallel_cuda_manual_seed

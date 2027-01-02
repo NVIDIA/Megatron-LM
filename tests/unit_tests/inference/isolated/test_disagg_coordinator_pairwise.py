@@ -43,8 +43,13 @@ def coordinator_world():
     prefill_dp = dist.new_group(ranks=[0, 2])
     decode_dp = dist.new_group(ranks=[1, 3])
     rank = dist.get_rank()
-    yield control, prefill_dp if rank % 2 == 0 else decode_dp
-    dist.destroy_process_group(prefill_dp if rank % 2 == 0 else decode_dp)
+    role_dp = prefill_dp if rank % 2 == 0 else decode_dp
+    # NCCL creates a group's communicator on its first collective, through the test
+    # store and its 60 s timeout. Create it while the ranks are in step: NIXL setup
+    # on EFA hosts can leave one rank minutes behind its peer at the first broadcast.
+    dist.all_reduce(torch.zeros(1, device="cuda"), group=role_dp)
+    yield control, role_dp
+    dist.destroy_process_group(role_dp)
     dist.destroy_process_group(control)
     Utils.destroy_model_parallel()
 

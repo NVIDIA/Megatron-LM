@@ -24,7 +24,7 @@ import torch
 from torch import nn
 from torch.nn import functional as F
 
-from megatron.bridge.models.diffusion_gemma.modeling_diffusion_gemma.model import (
+from megatron.bridge.models.gemma.diffusion_gemma.modeling_diffusion_gemma.model import (
     DiffusionGemmaEncoderOutput,
     DiffusionGemmaLanguageModelEmbedding,
     DiffusionGemmaModel,
@@ -33,8 +33,8 @@ from megatron.bridge.models.diffusion_gemma.modeling_diffusion_gemma.model impor
     _attention_qkv,
     _replace_attention_args,
 )
+from megatron.bridge.models.gemma.gemma_vl.modeling_gemma4_vl.model import Gemma4VLModel
 from megatron.bridge.models.gemma.modules import Gemma3LanguageModelEmbedding
-from megatron.bridge.models.gemma_vl.modeling_gemma4_vl.model import Gemma4VLModel
 from megatron.core.models.common.embeddings.language_model_embedding import LanguageModelEmbedding
 from megatron.core.transformer.enums import AttnMaskType
 

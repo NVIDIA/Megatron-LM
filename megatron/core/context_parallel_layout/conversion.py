@@ -146,6 +146,7 @@ def convert_module_input_tensors_cp_partition_mode(
     target_partition_mode: CpPartitionMode,
     sequence_parallel: bool,
     config: Any,
+    source_partition_mode: Optional[CpPartitionMode] = None,
     cp_group: Optional[torch.distributed.ProcessGroup] = None,
     tp_group: Optional[torch.distributed.ProcessGroup] = None,
     tp_cp_group: Optional[torch.distributed.ProcessGroup] = None,
@@ -158,12 +159,14 @@ def convert_module_input_tensors_cp_partition_mode(
     This helper performs the common "entry conversion" pattern used by modules
     that need to consume a different CP layout than their caller supplied.  It
     returns a converter for the opposite edge so the module output can be
-    converted back to the original input layout.
+    converted back to the original input layout. ``source_partition_mode`` names the layout
+    the caller actually supplies and defaults to ``config.cp_partition_mode``.
     """
     if cp_group is None or cp_group.size() <= 1:
         return hidden_states, None
 
-    source_partition_mode = getattr(config, "cp_partition_mode", None)
+    if source_partition_mode is None:
+        source_partition_mode = getattr(config, "cp_partition_mode", None)
     if source_partition_mode is None:
         raise ValueError(
             "config.cp_partition_mode is required before module input CP layout conversion when "

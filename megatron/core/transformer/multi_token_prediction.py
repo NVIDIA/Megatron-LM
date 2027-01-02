@@ -14,6 +14,7 @@ from torch import Tensor
 
 from megatron.core import parallel_state, tensor_parallel
 from megatron.core.context_parallel import ContextParallelBatch, convert_cp_layout
+from megatron.core.context_parallel.module import get_cp_boundary_layout
 from megatron.core.context_parallel.sequence_roll import (
     exchange_neighbor_tokens,
     roll_contiguous,
@@ -59,7 +60,6 @@ from megatron.core.typed_torch import apply_module
 from megatron.core.utils import (
     get_pg_rank,
     get_pg_size,
-    is_torch_min_version,
     make_tp_sharded_tensor_for_checkpoint,
     make_viewless_tensor,
     nvtx_range_pop,
@@ -71,10 +71,6 @@ if TYPE_CHECKING:
     from megatron.core.inference.contexts import BaseInferenceContext
     from megatron.core.models.hybrid.hybrid_block import HybridStackSubmodules
 
-if is_torch_min_version("1.13.0"):
-    dist_all_gather_func = torch.distributed.all_gather_into_tensor
-else:
-    dist_all_gather_func = torch.distributed._all_gather_base
 
 SUPPORTED_ATTN_MASK = [
     AttnMaskType.padding,
@@ -481,7 +477,9 @@ def prepare_mtp_sequence_roll_context(
     if needs_no_context:
         return None
 
-    cp_partition_mode = getattr(packed_seq_params, 'cp_partition_mode', 'zigzag')
+    # Main's PackedSeqParams leaves cp_partition_mode unset (None) until a CP layout fills it;
+    # unset metadata keeps the zigzag default this helper always assumed.
+    cp_partition_mode = getattr(packed_seq_params, 'cp_partition_mode', None) or 'zigzag'
     if cp_partition_mode != 'contiguous':
         return None
 
@@ -645,16 +643,42 @@ def tie_output_layer_state_dict(
     )
 
 
+class _ExchangeCPRollBoundaries(torch.autograd.Function):
+    """Zigzag CP boundary exchange whose backward returns each gradient to the token's owner."""
+
+    @staticmethod
+    def forward(ctx, first_boundary, second_boundary, cp_group):
+        """Receive the next rank's first token and the previous rank's second-chunk token."""
+        ctx.cp_group = cp_group
+        first_received, second_received = exchange_neighbor_tokens(
+            (first_boundary, second_boundary), cp_group, (-1, 1)
+        )
+        # On the last rank the first chunk is followed by this rank's own second chunk.
+        ctx.first_is_local = first_received is None
+        if first_received is None:
+            first_received = second_boundary.clone()
+        if second_received is None:
+            second_received = torch.zeros_like(second_boundary)
+        return first_received, second_received
+
+    @staticmethod
+    def backward(ctx, grad_first, grad_second):
+        """Send each boundary gradient back in the opposite direction of its token."""
+        grad_first_boundary, grad_second_boundary = exchange_neighbor_tokens(
+            (grad_first, grad_second), ctx.cp_group, (1, -1)
+        )
+        if grad_first_boundary is None:
+            grad_first_boundary = torch.zeros_like(grad_first)
+        if grad_second_boundary is None:
+            grad_second_boundary = torch.zeros_like(grad_second)
+        if ctx.first_is_local:
+            grad_second_boundary = grad_second_boundary + grad_first
+        return grad_first_boundary, grad_second_boundary, None
+
+
 def _exchange_cp_roll_boundaries(first_boundary, second_boundary, cp_group):
     """Exchange both roll boundaries with the adjacent context-parallel ranks."""
-    first_received, second_received = exchange_neighbor_tokens(
-        (first_boundary, second_boundary), cp_group, (-1, 1)
-    )
-    if first_received is None:
-        first_received = second_boundary
-    if second_received is None:
-        second_received = torch.zeros_like(second_boundary)
-    return first_received, second_received
+    return _ExchangeCPRollBoundaries.apply(first_boundary, second_boundary, cp_group)
 
 
 def roll_tensor(
@@ -951,7 +975,9 @@ def _roll_tensors_packed_seq(
                 result.masked_fill_(valid_end_mask, fill_value)
         return rolled
 
-    cp_partition_mode = getattr(packed_seq_params, 'cp_partition_mode', 'zigzag')
+    # Main's PackedSeqParams leaves cp_partition_mode unset (None) until a CP layout fills it;
+    # unset metadata keeps the zigzag default this helper always assumed.
+    cp_partition_mode = getattr(packed_seq_params, 'cp_partition_mode', None) or 'zigzag'
     if cp_partition_mode == 'zigzag':
         if roll_context is not None:
             raise ValueError(
@@ -1330,11 +1356,9 @@ def roll_tensor_precomputed_embeddings(
         return roll_contiguous(tensor, dims, cp_group, packed_seq_params, sp_group=sp_group)
     sp_size = get_pg_size(sp_group)
     if sp_size > 1:
-        gathered_shape = list(tensor.shape)
-        gathered_shape[dims] *= sp_size
-        full_tensor = torch.empty(gathered_shape, dtype=tensor.dtype, device=tensor.device)
-        dist_all_gather_func(full_tensor, tensor.contiguous(), group=sp_group)
-        tensor = full_tensor
+        assert dims == 0, f"Sequence-parallel roll only supports dims=0, got dims={dims}"
+        # Differentiable gather: its backward reduce-scatters the gradient back to each SP shard.
+        tensor = gather_from_sequence_parallel_region(tensor, group=sp_group)
     rolled, _ = roll_tensor(
         tensor,
         shifts=shifts,
@@ -3589,6 +3613,12 @@ class MultiTokenPredictionLayer(MegatronModule):
             Tensor: MTP hidden states [N, B, H].
         """
         decoder_input = embedding(input_ids=next_token_ids, position_ids=position_ids)
+        # As in the training forward: an embedding built without SP scatter (multimodal LMs)
+        # returns all N rows while hidden_states arrive sequence-parallel sharded.
+        if self.config.sequence_parallel and not getattr(
+            embedding, "scatter_to_sequence_parallel", True
+        ):
+            decoder_input = scatter_to_sequence_parallel_region(decoder_input, group=self.tp_group)
         hidden_states = make_viewless_tensor(
             inp=hidden_states, requires_grad=False, keep_graph=False
         )
@@ -4159,13 +4189,16 @@ class MultiTokenPredictionBlock(MegatronModule):
         attn_res_sources: Optional[tuple] = None,
     ) -> MultiTokenPredictionInputs:
         """Prepare MTP inputs, including the batch-major, optionally SP-sharded padding mask."""
+        # Without batch views, the microbatch's own cp_partition_mode tag names the layout its
+        # tensors are in (#9599), so a metadata-only call cannot skip a required redistribution.
+        # Untagged metadata falls back to the producer's global boundary, which HybridStack
+        # also uses, so an explicit linear_cp_layout alias cannot move it.
         source_layout = (
             cp_batch.boundary_layout
             if cp_batch is not None
             else (
-                self.config.linear_cp_layout
-                if getattr(self.config, "_linear_cp_layout_explicit", True)
-                else self.config.cp_partition_mode
+                getattr(packed_seq_params, "cp_partition_mode", None)
+                or get_cp_boundary_layout(self.config)
             )
         )
         target_layout = (

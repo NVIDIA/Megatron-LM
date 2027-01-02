@@ -26,13 +26,13 @@ import torch
 from safetensors.torch import save_file
 from transformers import GptOssConfig, GptOssForCausalLM
 
+from megatron.bridge.conversion.gtp import _gather_gtp_weight, _slice_gtp_weight
+from megatron.bridge.conversion.model_bridge import MegatronModelBridge
+from megatron.bridge.conversion.param_mapping import AutoMapping
+from megatron.bridge.conversion.quantization_utils import dequantize_mxfp4
+from megatron.bridge.conversion.transformers_compat import rope_theta_from_hf
 from megatron.bridge.models import AutoBridge
-from megatron.bridge.models.conversion.gtp import _gather_gtp_weight, _slice_gtp_weight
-from megatron.bridge.models.conversion.model_bridge import MegatronModelBridge
-from megatron.bridge.models.conversion.param_mapping import AutoMapping
-from megatron.bridge.models.conversion.quantization_utils import dequantize_mxfp4
-from megatron.bridge.models.conversion.transformers_compat import rope_theta_from_hf
-from megatron.bridge.models.gpt.model_config import BridgeGPTModelConfig
+from megatron.bridge.models.common.gpt.model_config import BridgeGPTModelConfig
 from megatron.bridge.models.gpt_oss.gpt_oss_bridge import (
     GPTOSSBridge,
     GPTOSSMLPDownProjMapping,
@@ -506,7 +506,7 @@ class TestGPTOSSExpertMappings:
             "bias1" if bias else "weight1"
         )
         local_rows = 8 // etp_size
-        mapping_path = "megatron.bridge.models.conversion.param_mapping"
+        mapping_path = "megatron.bridge.conversion.param_mapping"
         monkeypatch.setattr(
             f"{mapping_path}.get_pg_size", lambda group: group.size() if group is not None else 1
         )
@@ -583,7 +583,7 @@ class TestGPTOSSAutoBridge:
 
         with (
             patch(
-                "megatron.bridge.models.conversion.checkpoint.temporary_distributed_context",
+                "megatron.bridge.conversion.checkpoint.temporary_distributed_context",
                 return_value=nullcontext(),
             ),
             patch.object(AutoBridge, "get_model", return_value=megatron_model) as mock_get_model,

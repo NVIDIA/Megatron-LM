@@ -48,7 +48,8 @@ from types import SimpleNamespace
 import pytest
 import torch
 
-from megatron.bridge.models.conversion.model_bridge import MegatronModelBridge  # noqa: E402
+from megatron.bridge.conversion.model_bridge import MegatronModelBridge  # noqa: E402
+from megatron.bridge.hf_pretrained.state import SafeTensorsStateSource, StateDict  # noqa: E402
 from megatron.bridge.models.ernie import ernie55_mappings as mappings  # noqa: E402
 from megatron.bridge.models.ernie.ernie55_bridge import Ernie55Bridge  # noqa: E402
 from megatron.bridge.models.ernie.ernie55_mappings import (  # noqa: E402
@@ -64,10 +65,6 @@ from megatron.bridge.models.ernie.ernie55_mappings import (  # noqa: E402
     split_kv_b_proj,
 )
 from megatron.bridge.models.ernie.modeling_ernie55 import check_ernie55_mtp_aliases  # noqa: E402
-from megatron.bridge.models.hf_pretrained.state import (  # noqa: E402
-    SafeTensorsStateSource,
-    StateDict,
-)
 from megatron.core import parallel_state  # noqa: E402
 from megatron.core.models.common.embeddings.rope_utils import (  # noqa: E402
     _apply_rotary_pos_emb_bshd,

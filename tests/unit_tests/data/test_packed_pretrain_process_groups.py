@@ -18,15 +18,14 @@ def _scheduler_return(module):
 
     NOTE(nightly-sync 26_10_2026): get_batch now calls prepare_packed_seq_params on the
     scheduler's result (dev-only frontend hook, restored on main's structure), so an opaque
-    object() sentinel no longer survives the handoff -- gpt reads index 5 and hybrid calls
-    get_packed_seq_params(). The metadata is None on purpose: with real PackedSeqParams,
-    finalize_packed_seq_params would read parallel_state.get_context_parallel_group and trip
-    this module's own "must not read parallel_state" guard. Each test still asserts that
-    get_batch returns this exact object.
+    object() sentinel no longer survives the handoff. Both entrypoints request
+    return_context_parallel_batch=True (#9599), so the scheduler returns a ContextParallelBatch
+    and get_batch reads get_packed_seq_params() for gpt and hybrid alike. The metadata is None
+    on purpose: with real PackedSeqParams, finalize_packed_seq_params would read
+    parallel_state.get_context_parallel_group and trip this module's own "must not read
+    parallel_state" guard. Each test still asserts that get_batch returns this exact object.
     """
-    if module is pretrain_hybrid:
-        return ContextParallelBatch.from_single_layout("contiguous", {}, None)
-    return (None,) * 7
+    return ContextParallelBatch.from_single_layout("contiguous", {}, None)
 
 
 class _Wrapper:
@@ -89,7 +88,7 @@ def test_packed_batch_uses_supplied_groups_and_mtp_pipeline_stage(
     assert kwargs["dynamic_cp"] is True
     assert "dynamic_cp_group_func" not in kwargs
     assert "dynamic_tp_cp_group_func" not in kwargs
-    assert kwargs.get("return_context_parallel_batch", False) is (module is pretrain_hybrid)
+    assert kwargs["return_context_parallel_batch"] is True
     bootstrap.assert_not_called()
 
 
@@ -116,7 +115,17 @@ def test_direct_packed_entrypoint_bootstraps_collection(packed_entrypoint, monke
 def test_forward_step_passes_groups_from_wrapped_model(packed_entrypoint, monkeypatch):
     module, pgs, _ = packed_entrypoint
     output, iterator = object(), object()
-    model = _Wrapper(_Wrapper(Mock(spec=[], pg_collection=pgs, vp_stage=2, return_value=output)))
+    model = _Wrapper(
+        _Wrapper(
+            Mock(
+                spec=[],
+                pg_collection=pgs,
+                vp_stage=2,
+                cp_required_layouts={"zigzag"},
+                return_value=output,
+            )
+        )
+    )
     if module is pretrain_gpt:
         batch = (None,) * 7
     else:
@@ -148,8 +157,8 @@ def test_hybrid_forward_step_leaves_scheduler_batches_to_the_scheduler(
     get_batch already prepares the scheduler's packed metadata, so the forward step does not
     prepare it a second time; without a scheduler it still does. Like get_batch, it reads the
     scheduler from the run config, so a stale CLI value cannot make it skip the preparation.
-    The microbatch boundaries always go to update_seqlen_stats_from_cu_seqlens, which ignores
-    them once train_step has seeded the global statistics from the scheduler.
+    The forward step always asks get_batch to collect the microbatch's sequence-length
+    statistics, which main's #9901 moved there from update_seqlen_stats_from_cu_seqlens.
     """
     module = pretrain_hybrid
     monkeypatch.setattr(
@@ -163,26 +172,43 @@ def test_hybrid_forward_step_leaves_scheduler_batches_to_the_scheduler(
         ),
     )
     output, iterator = object(), object()
+    # NOTE(nightly-sync 29_12_2026): main's forward_step also reads "cp_required_layouts"
+    # (passed to get_batch as required_cp_layouts) and "training" (#9901's collect_seqlen_stats).
+    # get_batch is mocked, so an empty layout set and training mode only satisfy the stub.
     model = _Wrapper(
-        _Wrapper(Mock(spec=[], vp_stage=0, pg_collection=None, config=None, return_value=output))
+        _Wrapper(
+            Mock(
+                spec=[],
+                vp_stage=0,
+                pg_collection=None,
+                config=None,
+                cp_required_layouts=frozenset(),
+                training=True,
+                return_value=output,
+            )
+        )
     )
     cu_seqlens = torch.tensor([[0, 64, 128]], dtype=torch.int32)
     packed = object()
     batch = SimpleNamespace(
         get_batch=lambda: {"cu_seqlens": cu_seqlens}, get_packed_seq_params=lambda: packed
     )
-    monkeypatch.setattr(module, "get_batch", Mock(return_value=batch))
+    get_batch = Mock(return_value=batch)
+    monkeypatch.setattr(module, "get_batch", get_batch)
     monkeypatch.setattr(module, "get_timers", lambda: Mock())
     stimer = MagicMock()
     stimer.return_value = stimer
     monkeypatch.setattr(module, "stimer", stimer)
-    stats, prepare = Mock(), Mock()
-    monkeypatch.setattr(module, "update_seqlen_stats_from_cu_seqlens", stats)
+    prepare = Mock()
     monkeypatch.setattr(module, "prepare_packed_seq_params", prepare)
 
     forward_output, _ = module.forward_step(iterator, model)
     assert forward_output is output
-    stats.assert_called_once()
+    # NOTE(nightly-sync 29_12_2026): main's #9901 moved hybrid seqlen stats from forward_step's
+    # update_seqlen_stats_from_cu_seqlens into get_batch's accumulate_seqlen_stats, so the stats
+    # check follows that entry point: forward_step asks get_batch, once, to collect them.
+    get_batch.assert_called_once()
+    assert get_batch.call_args.kwargs["collect_seqlen_stats"] is True
     if scheduler is None:
         assert prepare.call_args.args[0] is packed
     else:

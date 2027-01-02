@@ -8,7 +8,7 @@ import os
 import warnings
 from copy import deepcopy
 from dataclasses import MISSING, dataclass, field, fields
-from typing import Any, Callable, Dict, List, Literal, Optional, Self, Tuple, Union
+from typing import Any, Callable, Dict, List, Literal, Optional, Self, Tuple, Union, cast
 
 import torch
 import torch.nn.functional as F
@@ -479,13 +479,6 @@ class TransformerConfig(ModelParallelConfig):
     Both gdn and gdn2 also select the layer built for the hybrid layer pattern symbol 'G'.
     ``gated_delta_net`` is a deprecated compatibility alias for ``gdn`` and is normalized in
     ``__post_init__`` with a ``DeprecationWarning``.
-    """
-
-    cp_partition_mode: Literal["zigzag", "contiguous"] = "zigzag"
-    """How THD sequence rows are partitioned across context-parallel ranks.
-
-    Contiguous partitioning is defined only for THD inputs; BSHD context parallelism uses the
-    standard zigzag layout.
     """
 
     experimental_attention_variant_loss_scale_func: Optional[Callable[[torch.Tensor], None]] = None
@@ -1671,20 +1664,40 @@ class TransformerConfig(ModelParallelConfig):
     Explicit settings take precedence. Layer-specific config views preserve Mamba's
     headwise default unless the explicit layout API requests chunkwise GDP execution."""
 
-    linear_cp_layout: Optional[CPLayout] = None
-    """Layout at linear-layer boundaries. Unset follows legacy cp_partition_mode;
-    GDN/KDA perform their own module-local chunkwise conversion. Set contiguous
-    explicitly with chunkwise GDP to use stack-level CP layout conversion."""
+    linear_attention_cp_layout: Literal["auto", "contiguous", "zigzag"] = "auto"
+    """Linear/recurrent compute layout. Auto resolves from linear_cp_mode during config setup."""
 
     _linear_cp_layout_explicit: Optional[bool] = field(default=None, repr=False, compare=False)
     """Internal: whether linear_cp_layout was set explicitly. Derived in __post_init__ and
-    carried by dataclasses.replace(), so the filled-in zigzag default stays implicit."""
+    carried by dataclasses.replace(), so a resolved default layout stays implicit."""
 
-    attention_cp_layout: CPLayout = "zigzag"
-    """CP layout for softmax-attention layers.
+    _cp_partition_mode_explicit: Optional[bool] = field(default=None, repr=False, compare=False)
+    """Internal: whether the cp_partition_mode alias was set explicitly. Derived in
+    __post_init__ and carried by dataclasses.replace(), so the alias normalized from
+    global_cp_layout stays implicit."""
+
+    attention_cp_layout: Literal["auto", "contiguous", "zigzag"] = "auto"
+    """Attention compute layout. Auto uses the selected attention variant's default.
 
     DSv4 zigzag CP requires static, per-document THD partitioning, window or
     ratio-128 layers, eager execution and no delayed weight gradients.
+    """
+
+    global_cp_layout: Literal["auto", "contiguous", "zigzag"] = "auto"
+    """Default CP layout for parts without a separate layout policy.
+
+    Auto follows the resolved linear layout, without scanning layers. Compute-layout auto
+    values resolve from their own rules; they do not inherit this field.
+    """
+
+    linear_cp_layout: CPLayout | None = None
+    """Compatibility alias for linear_attention_cp_layout; not an independent setting."""
+
+    cp_partition_mode: CPLayout | None = None
+    """Compatibility alias for a concrete global_cp_layout. Layer-run auto is removed.
+
+    It names how THD sequence rows are partitioned across context-parallel ranks. Contiguous
+    partitioning is defined only for THD inputs; BSHD context parallelism uses zigzag.
     """
 
     ##################
@@ -1712,6 +1725,13 @@ class TransformerConfig(ModelParallelConfig):
     """Number of warmup steps for CUDA graphs. Note: GTP (``gtp_weight_remat_size > 1``) forces a
     minimum of 2 per-graph warmup steps regardless of this value, because the first warmup builds
     the weight-prefetch chain and the second exercises the prefetch path before capture."""
+
+    cuda_graph_capture_eval: bool = False
+    """For cuda_graph_impl "local" only. When training graphs are captured, also capture one
+    forward-only graph per training input signature for eval-mode calls without autograd, such as
+    validation. Training graphs are never replayed in eval mode, so without this option those calls
+    run eagerly after capture. Megatron training enables it when validation runs during training
+    or when rl_training_cuda_graphs is set."""
 
     cuda_graph_pair_hybrid_layers: bool = False
     """With cuda_graph_impl="transformer_engine", capture each Hybrid mixer layer and the MoE or
@@ -2371,6 +2391,21 @@ class TransformerConfig(ModelParallelConfig):
     Same sign convention as moe_paged_stash_buffer_size_factor_cuda: positive = avg-based,
     negative = actual-max; scale = abs(factor)."""
 
+    moe_paged_stash_page_copy: Optional[bool] = field(
+        default=None,
+        metadata={
+            "argparse_meta": {
+                "action": argparse.BooleanOptionalAction,
+                "arg_names": ["--moe-paged-stash-page-copy"],
+            }
+        },
+    )
+    """Kernels the paged stash uses to copy activations. The page kernels copy a page in
+    contiguous chunks; the row kernels copy one row at a time. Results are bit-identical.
+    None (default) selects by row width: the page kernels when one chunk of a page holds more
+    than 4 rows (narrow rows such as scales and router probs; there they are up to 9x faster),
+    else the row kernels. True or False forces the page or the row kernels."""
+
     fine_grained_offloading_buffer_size_gib: float = 0.0
     """Fixed pinned activation buffer capacity per rank, in GiB; zero disables it.
     Capacity in bytes must be a positive multiple of 256 bytes and is pinned at that
@@ -2440,9 +2475,16 @@ class TransformerConfig(ModelParallelConfig):
         if self.experimental_attention_variant == "dsv4_hybrid":
             if self.cp_partition_mode == "contiguous":
                 self.attention_cp_layout = "contiguous"
-            self.cp_partition_mode = self.attention_cp_layout
-            if self.linear_cp_layout is None:
-                self.linear_cp_layout = self.attention_cp_layout
+            # An unset attention layout resolves in _validate_cp_layouts; the aliases accept
+            # only concrete layouts, so they follow the attention layout only once it is set.
+            # A concrete global_cp_layout or linear_attention_cp_layout was set explicitly or
+            # resolved by an earlier __post_init__ that dataclasses.replace() carries back, so it
+            # keeps its alias.
+            if self.attention_cp_layout != "auto":
+                if self.global_cp_layout == "auto":
+                    self.cp_partition_mode = self.attention_cp_layout
+                if self.linear_cp_layout is None and self.linear_attention_cp_layout == "auto":
+                    self.linear_cp_layout = self.attention_cp_layout
         for legacy, canonical, default in (
             ("moe_n_hash_layers", "moe_num_hash_layers", 0),
             ("actual_vocab_size", "hash_moe_vocab_size", None),
@@ -2503,21 +2545,23 @@ class TransformerConfig(ModelParallelConfig):
             )
         if self.linear_cp_layout is None:
             self._linear_cp_layout_explicit = False
-        elif self._linear_cp_layout_explicit is None or self.linear_cp_layout != "zigzag":
-            # dataclasses.replace() passes the filled-in zigzag default back through
-            # __init__; keep the carried flag so that default does not become explicit.
+        elif (
+            self._linear_cp_layout_explicit is None
+            or self.linear_cp_layout != self.linear_attention_cp_layout
+        ):
+            # dataclasses.replace() passes the alias normalized by _validate_cp_layouts back
+            # through __init__; keep the carried flag so the resolved layout stays implicit.
             self._linear_cp_layout_explicit = True
+        if self._cp_partition_mode_explicit is None:
+            # dataclasses.replace() passes the normalized alias back through __init__; keep the
+            # carried flag so an alias resolved from global_cp_layout does not become explicit.
+            self._cp_partition_mode_explicit = self.cp_partition_mode is not None
         if self.experimental_attention_variant == "dsv4_hybrid":
             # Preserve dev's uniform runtime-CP ownership for DSv4. Migrating dynamic
             # and balanced indexer routes to the newer per-layer layout manager is a
             # separate refactor; the attention modules already own these boundaries.
-            if self.linear_cp_layout not in (None, self.attention_cp_layout) and (
-                self.context_parallel_size > 1 or self.dynamic_context_parallel
-            ):
-                raise ValueError("DSv4 requires a uniform attention/linear CP layout.")
+            # _validate_cp_layouts checks the uniform layout once aliases and defaults resolve.
             self._linear_cp_layout_explicit = False
-        if self.linear_cp_layout is None:
-            self.linear_cp_layout = "zigzag"
         if hasattr(self, "o_groups"):
             for legacy, canonical, default in (
                 ("o_groups", "output_projection_groups", 8),
@@ -2543,7 +2587,95 @@ class TransformerConfig(ModelParallelConfig):
             )
 
     def _validate_cp_layouts(self) -> None:
-        """Validate context-parallel layout settings."""
+        """Resolve defaults once, before model construction; preserve explicit compute layouts."""
+        # Model configs may validate before __post_init__ picks dev's per-model default, so an
+        # unset linear_cp_mode stays unset here and resolves its layouts as an implicit mode.
+        # Dev validates linear_cp_mode only where it is consumed: always for KDA and otherwise
+        # under context parallelism, so a static CP=1 model keeps ignoring an unused mode.
+        linear_cp_mode_consumed = (
+            self.experimental_attention_variant == "kda"
+            or self.context_parallel_size > 1
+            or self.dynamic_context_parallel
+        )
+        if linear_cp_mode_consumed and self.linear_cp_mode not in (None, "headwise", "chunkwise"):
+            raise ValueError(
+                f"Unsupported linear_cp_mode: {self.linear_cp_mode!r}; "
+                "linear_cp_mode must be either 'headwise' or 'chunkwise'."
+            )
+        implicit_linear_cp_mode = self.linear_cp_mode is None or getattr(
+            self, "_linear_cp_mode_was_default", False
+        )
+        # Record the caller's explicit layouts before the aliases are normalized below, so a
+        # later __post_init__ keeps the layouts this early call resolves implicit.
+        if self._linear_cp_layout_explicit is None:
+            self._linear_cp_layout_explicit = self.linear_cp_layout is not None
+        if self._cp_partition_mode_explicit is None:
+            self._cp_partition_mode_explicit = self.cp_partition_mode is not None
+        for alias, target in (
+            ("linear_cp_layout", "linear_attention_cp_layout"),
+            ("cp_partition_mode", "global_cp_layout"),
+        ):
+            value = getattr(self, alias)
+            if value is not None:
+                if value not in ("contiguous", "zigzag"):
+                    raise ValueError(f"{alias} only accepts a concrete layout; use {target}=auto")
+                if getattr(self, target) not in ("auto", value):
+                    raise ValueError(f"Conflicting {alias} and {target}")
+                setattr(self, target, value)
+        # DSv4 keeps dev's uniform runtime-CP ownership: its attention layout resolves first,
+        # and its unset linear and global layouts follow it.
+        dsv4_uniform_cp = self.experimental_attention_variant == "dsv4_hybrid"
+        if dsv4_uniform_cp and self.attention_cp_layout == "auto":
+            self.attention_cp_layout = "zigzag"
+        # Only an explicit chunkwise mode selects the contiguous linear layout. dev picks
+        # chunkwise per model when linear_cp_mode is unset and keeps that layout at zigzag.
+        defaults = {
+            "linear_attention_cp_layout": (
+                self.attention_cp_layout
+                if dsv4_uniform_cp
+                else (
+                    "contiguous"
+                    if self.linear_cp_mode == "chunkwise" and not implicit_linear_cp_mode
+                    else "zigzag"
+                )
+            ),
+            "attention_cp_layout": "zigzag",
+        }
+        # dev picks linear_cp_mode per model when it is unset. A linear layout derived only
+        # from that implicit choice keeps dev's residual boundary at the attention layout.
+        global_follows_linear = not dsv4_uniform_cp and (
+            self.linear_attention_cp_layout != "auto" or not implicit_linear_cp_mode
+        )
+        for name in (*defaults, "global_cp_layout"):
+            value = getattr(self, name)
+            if value == "auto":
+                if name in defaults:
+                    value = defaults[name]
+                elif global_follows_linear:
+                    value = self.linear_attention_cp_layout
+                else:
+                    value = self.attention_cp_layout
+                setattr(self, name, value)
+            elif value not in ("contiguous", "zigzag"):
+                raise ValueError(f"Unsupported {name}: {value!r}")
+        # Normalize aliases too, so serialization/reconstruction retains concrete values.
+        self.linear_cp_layout = cast(CPLayout, self.linear_attention_cp_layout)
+        self.cp_partition_mode = cast(CPLayout, self.global_cp_layout)
+        # Checked after aliases and defaults resolve, so an alias naming the resolved layout
+        # passes and a canonical layout field cannot bypass the check.
+        if (
+            dsv4_uniform_cp
+            and (self.context_parallel_size > 1 or self.dynamic_context_parallel)
+            and len(
+                {self.attention_cp_layout, self.linear_attention_cp_layout, self.global_cp_layout}
+            )
+            > 1
+        ):
+            raise ValueError(
+                "DSv4 requires a uniform attention/linear CP layout; got "
+                f"attention={self.attention_cp_layout!r}, "
+                f"linear={self.linear_attention_cp_layout!r}, global={self.global_cp_layout!r}."
+            )
         if (
             self.linear_cp_mode == "chunkwise"
             and self.linear_cp_layout != "contiguous"
@@ -2561,7 +2693,10 @@ class TransformerConfig(ModelParallelConfig):
             raise ValueError("Contiguous attention CP does not support dynamic CP.")
         if (
             self.context_parallel_size > 1
-            and self.linear_cp_layout != self.attention_cp_layout
+            and any(
+                layout != self.global_cp_layout
+                for layout in (self.linear_attention_cp_layout, self.attention_cp_layout)
+            )
             and self.sequence_parallel
             and self.tensor_model_parallel_size > 1
             and self.tensor_model_parallel_size % 2 != 0
@@ -3181,9 +3316,16 @@ class TransformerConfig(ModelParallelConfig):
         if self.cp_partition_mode == "contiguous" and (
             self.context_parallel_size > 1 or self.dynamic_context_parallel
         ):
-            if self.sequence_packing_scheduler is None and not (
-                self.experimental_attention_variant == "dsv4_hybrid"
-                and not self.dynamic_context_parallel
+            # Dev's THD-only rule covers an explicit cp_partition_mode, the alias dev used for
+            # THD row partitioning. global_cp_layout follows main's canonical CP layout backend
+            # (#9599), and get_batch_on_this_cp_rank slices BSHD inputs for either layout.
+            if (
+                self._cp_partition_mode_explicit
+                and self.sequence_packing_scheduler is None
+                and not (
+                    self.experimental_attention_variant == "dsv4_hybrid"
+                    and not self.dynamic_context_parallel
+                )
             ):
                 raise ValueError(
                     "cp_partition_mode='contiguous' with context parallelism requires THD "
@@ -3192,6 +3334,17 @@ class TransformerConfig(ModelParallelConfig):
                 )
             # Static DSv4 callers may supply THD metadata directly (main #7469).
             # CSA validates the actual input format at runtime and still rejects SBHD CP.
+
+        # Dev rejects MTP with TP > 1 and sequence parallelism under contiguous CP because its
+        # runtime-CP path has a token-side padding-mask layout bug. DSv4 keeps that dev path and
+        # derives its contiguous layout from attention_cp_layout. Other models use main's
+        # canonical CP layout backend (#9599), whose hybrid_dynamic_cp_tp2_sp test runs MTP
+        # with TP 2, sequence parallelism and a contiguous global layout.
+        dev_contiguous_cp = (
+            self.experimental_attention_variant == "dsv4_hybrid"
+            and self.attention_cp_layout == "contiguous"
+        )
+        if dev_contiguous_cp and has_context_parallelism:
             if (
                 (self.mtp_num_layers or 0) > 0
                 and self.tensor_model_parallel_size > 1
@@ -3204,8 +3357,16 @@ class TransformerConfig(ModelParallelConfig):
                     "follow-up change."
                 )
 
+        # Dev keyed the checks below on cp_partition_mode. They restrict the attention layout
+        # they were written for, and main made cp_partition_mode an alias of global_cp_layout,
+        # so they key on attention_cp_layout. An explicit cp_partition_mode='contiguous' still
+        # requests dev's contiguous attention layout, so the checks also cover it when standard
+        # attention resolves to zigzag under main's alias mapping.
+        dev_contiguous_alias = (
+            bool(self._cp_partition_mode_explicit) and self.cp_partition_mode == "contiguous"
+        )
         if has_context_parallelism:
-            if self.cp_partition_mode == "contiguous":
+            if self.attention_cp_layout == "contiguous" or dev_contiguous_alias:
                 if (
                     self.multi_latent_attention
                     and self.experimental_attention_variant != "dsv4_hybrid"
@@ -3214,8 +3375,15 @@ class TransformerConfig(ModelParallelConfig):
                         "cp_partition_mode='contiguous' is not supported with "
                         "multi_latent_attention outside dsv4_hybrid."
                     )
-                if self.experimental_attention_variant != "dsv4_hybrid" and not (
-                    is_gated_delta_net_variant(self.experimental_attention_variant)
+                # Main runs contiguous standard attention under static CP. Dev's variant
+                # restriction covers dynamic CP and the sequence-packing scheduler, which
+                # main also rejects for contiguous attention.
+                if (
+                    self.experimental_attention_variant != "dsv4_hybrid"
+                    and not is_gated_delta_net_variant(self.experimental_attention_variant)
+                    and (
+                        self.dynamic_context_parallel or self.sequence_packing_scheduler is not None
+                    )
                 ):
                     raise ValueError(
                         "cp_partition_mode='contiguous' with context parallelism currently "

@@ -5,6 +5,7 @@ import contextlib
 import pytest
 import torch
 
+from megatron.core import parallel_state
 from megatron.core.activation_policy.recompute.checkpointing import (
     activation_recompute_context,
     is_activation_recomputing,
@@ -258,6 +259,43 @@ def test_checkpoint():
     Utils.destroy_model_parallel()
 
 
+def test_checkpoint_distributes_saved_input_over_the_given_tp_group():
+    """``distribute_saved_activations`` splits and regathers the saved input over ``tp_group``,
+    not over the global tensor-parallel group."""
+    if Utils.world_size < 4 or Utils.world_size % 2:
+        pytest.skip("needs an even world size of at least 4")
+    Utils.initialize_model_parallel(tensor_model_parallel_size=2)
+    try:
+        # The global TP groups are {0, 1}, {2, 3}, ...; the module's TP group is the
+        # data-parallel group {0, 2, ...} or {1, 3, ...}. The input is replicated over the
+        # module's group only, so a split and gather over the global group would restore a
+        # mix of two different inputs.
+        tp_group = parallel_state.get_data_parallel_group()
+        assert tp_group is not parallel_state.get_tensor_model_parallel_group()
+        group_id = min(torch.distributed.get_process_group_ranks(tp_group))
+        full = torch.arange(48.0, device="cuda").view(8, 6) + 100.0 * group_id
+        scale = torch.full((8, 6), 2.0, device="cuda")
+        recomputed_inputs = []
+
+        def forward(x, y):
+            if torch.is_grad_enabled():
+                # Only the recomputation in backward runs with grad enabled.
+                recomputed_inputs.append(x.detach().clone())
+            return x * x * y
+
+        x = full.clone().requires_grad_(True)
+        output = checkpoint(forward, True, x, scale, tp_group=tp_group)
+        assert x.data.numel() == full.numel() // tp_group.size()
+        output.sum().backward()
+
+        assert torch.equal(output, full * full * scale)
+        assert len(recomputed_inputs) == 1
+        assert torch.equal(recomputed_inputs[0], full)
+        assert torch.equal(x.grad, 2 * full * scale)
+    finally:
+        Utils.destroy_model_parallel()
+
+
 def test_checkpoint_without_output():
     def normal_forward(input):
         x = torch.nn.functional.gelu(input)
@@ -431,7 +469,7 @@ def test_checkpoint_backward_restores_fp8_state(fp8_enabled: bool) -> None:
         x = torch.arange(1, 9, dtype=torch.float32, device="cuda", requires_grad=True)
         ctx = CheckpointContext()
         with te.fp8_autocast(enabled=fp8_enabled, fp8_recipe=recipe):
-            output = CheckpointFunction.forward(ctx, record_and_square, False, x)
+            output = CheckpointFunction.forward(ctx, record_and_square, False, None, x)
         assert not FP8GlobalStateManager.is_fp8_enabled()
 
         # CUDA autograd callbacks may run on C++ threads that coverage cannot trace.
@@ -448,9 +486,9 @@ def test_checkpoint_backward_restores_fp8_state(fp8_enabled: bool) -> None:
             assert active_recipe is recipe
             assert grad_enabled == expected_grad_enabled
         assert not FP8GlobalStateManager.is_fp8_enabled()
-        assert grads[:2] == (None, None)
+        assert grads[:3] == (None, None, None)
         torch.testing.assert_close(output, x.square())
-        torch.testing.assert_close(grads[2], 2 * x * grad_output)
+        torch.testing.assert_close(grads[3], 2 * x * grad_output)
         assert x.grad is None
     finally:
         Utils.destroy_model_parallel()

@@ -84,6 +84,19 @@ mappings:
         - tests/unit_tests/dist_checkpointing/test_layer_wise_optimizer.py
         - tests/unit_tests/dist_checkpointing/test_layer_wise_optimizer_common_state_dict.py
   - source_dirs:
+      - megatron/core/models/hybrid
+      - megatron/core/transformer/module.py
+      - megatron/training/models
+      - megatron/training/training.py
+      - megatron/training/state.py
+      - megatron/training/one_logger_utils.py
+      - megatron/bridge/models
+    test_buckets:
+      dgx_h100:
+        - tests/unit_tests/training/test_bridge_hybrid_runtime.py
+        - tests/unit_tests/training/test_unavailable_flops.py
+        - tests/unit_tests/training/test_hybrid_flops_distributed.py
+  - source_dirs:
       - megatron/core/distributed/fsdp/src/megatron_fsdp/experimental
     test_buckets:
       dgx_h100:

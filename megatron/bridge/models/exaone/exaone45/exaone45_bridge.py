@@ -22,9 +22,9 @@ from typing import Any
 import torch.nn.functional as F
 from transformers import Exaone4_5_ForConditionalGeneration, PretrainedConfig
 
-from megatron.bridge.models.conversion.mapping_registry import MegatronMappingRegistry
-from megatron.bridge.models.conversion.model_bridge import MegatronModelBridge
-from megatron.bridge.models.conversion.param_mapping import (
+from megatron.bridge.conversion.mapping_registry import MegatronMappingRegistry
+from megatron.bridge.conversion.model_bridge import MegatronModelBridge
+from megatron.bridge.conversion.param_mapping import (
     AutoMapping,
     ConcatenatedQKVMapping,
     GatedMLPMapping,
@@ -32,10 +32,10 @@ from megatron.bridge.models.conversion.param_mapping import (
     ReplicatedMapping,
 )
 from megatron.bridge.models.exaone.exaone45.exaone45_config import Exaone45ModelConfig
-from megatron.bridge.models.exaone.exaone45.modeling_exaone45.exaone45_layer_spec import (
+from megatron.bridge.models.exaone.exaone45.modeling.exaone45_layer_spec import (
     exaone_45_transformer_layer_spec,
 )
-from megatron.bridge.models.exaone.exaone45.modeling_exaone45.model import Exaone45Model
+from megatron.bridge.models.exaone.exaone45.modeling.model import Exaone45Model
 
 # TERowParallelLinearLayerNorm is a row-parallel linear with a post-layernorm on its output.
 AutoMapping.register_module_type("TERowParallelLinearLayerNorm", "row")

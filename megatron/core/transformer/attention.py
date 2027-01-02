@@ -1677,6 +1677,13 @@ class Attention(MegatronModule, TwoStageAttentionLayer, ABC):
             packed_sequence_cp_metadata is None
         ), "Attention does not support packed-sequence chunkwise CP metadata."
         runtime_cp_group = resolve_cp_group(self.pg_collection.cp, packed_seq_params)
+        # The TransformerLayer CP boundary already delivers this module's input in
+        # attention_cp_layout. A THD producer route without layout views reaches attention in
+        # the layout packed_seq_params records, so convert from the layout actually received.
+        if packed_seq_params is not None and packed_seq_params.qkv_format == "thd":
+            input_cp_layout = packed_seq_params.cp_partition_mode or self.config.cp_partition_mode
+        else:
+            input_cp_layout = self.config.attention_cp_layout
         hidden_states, back_to_input_converter = convert_module_input_tensors_cp_partition_mode(
             hidden_states=hidden_states,
             key_value_states=key_value_states,
@@ -1684,7 +1691,8 @@ class Attention(MegatronModule, TwoStageAttentionLayer, ABC):
             cp_group=runtime_cp_group,
             tp_group=self.pg_collection.tp,
             tp_cp_group=getattr(self.pg_collection, "tp_cp", None),
-            target_partition_mode="zigzag",
+            source_partition_mode=input_cp_layout,
+            target_partition_mode=self.config.attention_cp_layout,
             sequence_parallel=self.config.sequence_parallel,
             config=self.config,
             attention_mask=attention_mask,
@@ -2823,6 +2831,8 @@ class CrossAttention(Attention):
             bias=self.config.add_bias_linear,
             skip_bias_add=False,
             is_expert=False,
+            tp_group=self.pg_collection.tp,
+            pg_collection=self.pg_collection,
             name=(name + ".linear_q") if name is not None else None,
         )
 
@@ -2835,6 +2845,8 @@ class CrossAttention(Attention):
             bias=self.config.add_bias_linear,
             skip_bias_add=False,
             is_expert=False,
+            tp_group=self.pg_collection.tp,
+            pg_collection=self.pg_collection,
             name=(name + ".linear_kv") if name is not None else None,
         )
 

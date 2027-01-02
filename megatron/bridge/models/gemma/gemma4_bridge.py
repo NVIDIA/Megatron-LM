@@ -36,9 +36,9 @@ from typing import Any, Mapping
 
 import torch
 
-from megatron.bridge.models.conversion.mapping_registry import MegatronMappingRegistry
-from megatron.bridge.models.conversion.model_bridge import MegatronModelBridge, WeightConversionTask
-from megatron.bridge.models.conversion.param_mapping import (
+from megatron.bridge.conversion.mapping_registry import MegatronMappingRegistry
+from megatron.bridge.conversion.model_bridge import MegatronModelBridge, WeightConversionTask
+from megatron.bridge.conversion.param_mapping import (
     AutoMapping,
     FusedExpertMapping,
     FusedGatedExpertMapping,
@@ -46,11 +46,12 @@ from megatron.bridge.models.conversion.param_mapping import (
     QKVMapping,
     ReplicatedMapping,
 )
-from megatron.bridge.models.conversion.transformers_compat import (
+from megatron.bridge.conversion.transformers_compat import (
     rope_local_base_freq_from_hf,
     rope_theta_from_hf,
 )
-from megatron.bridge.models.conversion.utils import mcore_to_hf_window_size
+from megatron.bridge.conversion.utils import mcore_to_hf_window_size
+from megatron.bridge.hf_pretrained.causal_lm import PreTrainedCausalLM
 from megatron.bridge.models.gemma.gemma4_builder import gemma4_moe_layer_spec
 from megatron.bridge.models.gemma.gemma4_config import Gemma4DenseModelConfig, Gemma4ModelConfig
 from megatron.bridge.utils import fusions
@@ -313,6 +314,10 @@ class Gemma4Bridge(MegatronModelBridge):
         if megatron_name in self._CONDITIONAL_MOE_FIELDS:
             return getattr(hf_config, "enable_moe_block", True)
         return super()._should_map_hf_config_field(hf_config, hf_name, megatron_name, value)
+
+    def text_only_pretrained(self, hf_pretrained: PreTrainedCausalLM) -> PreTrainedCausalLM:
+        """A standalone Gemma 4 text checkpoint already contains only language weights."""
+        return hf_pretrained
 
     def _text_config(self) -> Any | None:
         """Return the text config used to dispatch dense vs MoE behavior."""

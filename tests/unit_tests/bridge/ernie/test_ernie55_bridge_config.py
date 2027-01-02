@@ -33,8 +33,8 @@ import torch
 import torch.nn.functional as F
 from transformers import AutoConfig, PretrainedConfig
 
-from megatron.bridge.models.conversion import model_bridge
-from megatron.bridge.models.conversion.auto_bridge import AutoBridge
+from megatron.bridge.conversion import model_bridge
+from megatron.bridge.conversion.auto_bridge import AutoBridge
 from megatron.bridge.models.ernie.ernie55_bridge import ERNIE55_DEFAULT_VHA_RANK, Ernie55Bridge
 from megatron.bridge.models.ernie.ernie55_config import Ernie55ModelConfig, Ernie55TransformerConfig
 from megatron.bridge.models.ernie.ernie55_mappings import Ernie55HFLayout, ernie55_hf_param_dtypes

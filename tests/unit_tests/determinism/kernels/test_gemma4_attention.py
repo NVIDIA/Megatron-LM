@@ -26,11 +26,11 @@ import pytest
 import torch
 
 from megatron.bridge.models.gemma.gemma4_config import Gemma4TransformerConfig
+from megatron.bridge.models.gemma.gemma_vl.gemma4_vl_config import Gemma4VLTransformerConfig
 from megatron.bridge.models.gemma.modeling_gemma4.model import (
     Gemma4TEDotProductAttention,
     stack_gemma4_layer_masks,
 )
-from megatron.bridge.models.gemma_vl.gemma4_vl_config import Gemma4VLTransformerConfig
 from megatron.core.extensions.transformer_engine import HAVE_TE
 from megatron.core.tensor_parallel.random import model_parallel_cuda_manual_seed
 from megatron.core.transformer.enums import AttnMaskType

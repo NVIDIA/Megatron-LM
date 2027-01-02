@@ -24,13 +24,13 @@ import math
 import pytest
 import torch
 
+from megatron.bridge.models.common.transformer_config import MLATransformerConfig
 from megatron.bridge.models.ernie.ernie55_config import Ernie55TransformerConfig
 from megatron.bridge.models.ernie.modeling_ernie55 import (
     context_parallel,
     ernie55_d_layer_config,
     validate_ernie55_config,
 )
-from megatron.bridge.models.transformer_config import MLATransformerConfig
 from megatron.core.models.common.embeddings import _yarn_get_mscale
 from megatron.core.transformer.enums import AttnBackend
 from megatron.core.transformer.experimental_attention_variant import dsa

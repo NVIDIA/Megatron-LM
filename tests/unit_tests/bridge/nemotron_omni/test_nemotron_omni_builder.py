@@ -25,21 +25,27 @@ from unittest.mock import Mock
 import pytest
 import torch
 
-from megatron.bridge.models.hybrid.model_config import BridgeHybridModelConfig
-from megatron.bridge.models.nemotron_3 import super_vl_builder as super_vl_builder_module
-from megatron.bridge.models.nemotron_3.super_vl_builder import (
+from megatron.bridge.models.common.hybrid.model_config import BridgeHybridModelConfig
+from megatron.bridge.models.common.transformer_config import TransformerConfig
+from megatron.bridge.models.nemotron.nemotron_3_5_super_vl import (
+    super_vl_builder as super_vl_builder_module,
+)
+from megatron.bridge.models.nemotron.nemotron_3_5_super_vl.super_vl_builder import (
     Nemotron35SuperVLModelBuilder,
     _get_transformer_engine_projection_submodules,
 )
-from megatron.bridge.models.nemotron_3.super_vl_config import Nemotron35SuperVLModelConfig
-from megatron.bridge.models.nemotron_omni import nemotron_omni_builder as builder_module
-from megatron.bridge.models.nemotron_omni.modeling_nemotron_omni import (
-    sound_encoder as sound_module,
+from megatron.bridge.models.nemotron.nemotron_3_5_super_vl.super_vl_config import (
+    Nemotron35SuperVLModelConfig,
 )
-from megatron.bridge.models.nemotron_omni.nemotron_omni_bridge import NemotronOmniBridge
-from megatron.bridge.models.nemotron_omni.nemotron_omni_builder import NemotronOmniModelBuilder
-from megatron.bridge.models.nemotron_omni.nemotron_omni_config import NemotronOmniModelConfig
-from megatron.bridge.models.transformer_config import TransformerConfig
+from megatron.bridge.models.nemotron.nemotron_omni import nemotron_omni_builder as builder_module
+from megatron.bridge.models.nemotron.nemotron_omni.modeling import sound_encoder as sound_module
+from megatron.bridge.models.nemotron.nemotron_omni.nemotron_omni_bridge import NemotronOmniBridge
+from megatron.bridge.models.nemotron.nemotron_omni.nemotron_omni_builder import (
+    NemotronOmniModelBuilder,
+)
+from megatron.bridge.models.nemotron.nemotron_omni.nemotron_omni_config import (
+    NemotronOmniModelConfig,
+)
 from megatron.core.activations import squared_relu
 
 

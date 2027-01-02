@@ -24,9 +24,12 @@ import pytest
 import torch.nn.functional as F
 
 from megatron.bridge.models.common.base import ModelConfig
-from megatron.bridge.models.gpt.model_config import BridgeGPTMLAModelConfig, BridgeGPTModelConfig
+from megatron.bridge.models.common.gpt.model_config import (
+    BridgeGPTMLAModelConfig,
+    BridgeGPTModelConfig,
+)
+from megatron.bridge.models.common.transformer_config import MLATransformerConfig, TransformerConfig
 from megatron.bridge.models.llama.llama_bridge import LlamaBridge
-from megatron.bridge.models.transformer_config import MLATransformerConfig, TransformerConfig
 from megatron.training.models.gpt import GPTModelBuilder
 
 

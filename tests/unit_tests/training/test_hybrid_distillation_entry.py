@@ -17,6 +17,7 @@ from megatron.training import argument_utils, arguments, global_vars, utils
 def test_hybrid_cached_logits_loss_uses_reader_and_keeps_reporting(monkeypatch, run_config):
     # Since main #9786, the entry passes forward_step a loss callback built from the run
     # config's offline distillation section; args no longer carry the cached-logits inputs.
+    # Main's build_loss_func also forwards the transformer's global_cp_layout as cp_layout.
     from megatron.training import distillation
     from megatron.training.config import LogitsLoadConfig, OfflineDistillationConfig
 
@@ -47,6 +48,7 @@ def test_hybrid_cached_logits_loss_uses_reader_and_keeps_reporting(monkeypatch, 
         kd_loss_alpha=0.5,
         ignore_errors=False,
         ignore_hash=True,
+        cp_layout=run_config.model.transformer.global_cp_layout,
     )
     assert all(actual is wanted for actual, wanted in zip(result, expected))
 

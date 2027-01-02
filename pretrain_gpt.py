@@ -20,6 +20,8 @@ from typing import Optional
 
 from gpt_builders import gpt_builder
 from megatron.core import mpu
+from megatron.core.context_parallel import ContextParallelBatch, get_batches_on_this_cp_rank
+from megatron.core.context_parallel.module import get_cp_boundary_layout
 from megatron.core.datasets.data_schedule import get_batch_on_this_rank_for_sequence_packing
 from megatron.core.enums import ModelType
 from megatron.core.models.gpt import GPTModel
@@ -39,7 +41,6 @@ from megatron.core.utils import (
     StragglerDetector,
     flatten_batch_for_packed_sequences,
     get_attr_wrapped_model,
-    get_batch_on_this_cp_rank,
     get_batch_on_this_tp_rank,
     get_te_version,
     get_torch_version,
@@ -131,6 +132,7 @@ def get_batch(
             dynamic_cp=cfg.model.transformer.dynamic_context_parallel,
             pg_collection=pg_collection,
             config=cfg.model.transformer,
+            return_context_parallel_batch=True,
         )
         # NOTE(nightly-sync 26_10_2026): restored dev-only frontend hook. Main's DCP V2
         # rewrite (ea99fdfce) returned the scheduler's tuple directly, dropping this call.
@@ -140,7 +142,11 @@ def get_batch(
         # tests/unit_tests/data/test_get_batch.py::
         # test_gpt_scheduler_prebuilds_balanced_indexer_from_normalized_config asserts it
         # runs off the normalized TransformerConfig rather than raw args.
-        prepare_packed_seq_params(batch[5], cfg.model.transformer, cp_group=pg_collection.cp)
+        # return_context_parallel_batch=True makes ``batch`` a ContextParallelBatch, so read
+        # its boundary-layout metadata the same way pretrain_hybrid.get_batch does.
+        prepare_packed_seq_params(
+            batch.get_packed_seq_params(), cfg.model.transformer, cp_group=pg_collection.cp
+        )
         return batch
 
     # The data section's predicates and the dataset's fields; the packing path above needs
@@ -228,47 +234,35 @@ def get_batch(
 
     batch = flatten_batch_for_packed_sequences(batch)
 
-    # NOTE(nightly-sync 26_10_2026): `and not needs_padding_mask` restores dev's gating. Dev
-    # reached this reduced path only when is_packed_sequence was set, which varlen SBHD
-    # validation never sets, so dev's middle stages fell through to the full CP-partitioned
-    # batch -- every stage needs the mask so its local MoE layers exclude physical padding.
-    # Main cannot regress here: with needs_padding_mask set and has_cu_seqlens False, main's
-    # own `assert has_cu_seqlens` below would already fire, so main never ran this config.
-    if (
-        not is_first_or_last_pipeline_stage(vp_stage)
-        and not mtp_on_this_rank
-        and not needs_padding_mask
-    ):
-        assert has_cu_seqlens
-        # NOTE(nightly-sync 26_10_2026): keyed rather than positional. This was a 10-element
-        # tuple hand-aligned to BATCH_KEYS; restoring dev's "padding_mask" entry made that
-        # alignment silently wrong, so build it by key like the full return below does.
-        reduced = {
-            **dict.fromkeys(BATCH_KEYS),
-            'cu_seqlens': batch['cu_seqlens'],
-            'cu_seqlens_padded': batch['cu_seqlens_padded'],
-            'max_seqlen': batch['max_seqlen'],
-        }
-        return [reduced[key] for key in BATCH_KEYS]
-
-    batch = get_batch_on_this_cp_rank(
+    boundary = get_cp_boundary_layout(cfg.model.transformer)
+    cp_batch = get_batches_on_this_cp_rank(
         batch,
+        boundary_layout=boundary,
         dynamic_cp=False,
         cp_group=get_context_parallel_group(),
-        use_per_sequence_balancing=cfg.data.use_per_sequence_balancing(),
+        additional_layouts={
+            cfg.model.transformer.attention_cp_layout,
+            cfg.model.transformer.linear_attention_cp_layout,
+        }
+        - {boundary},
+        sequence_parallel=cfg.model.transformer.sequence_parallel,
+        tp_group=mpu.get_tensor_model_parallel_group(),
+        tp_cp_group=(
+            mpu.get_tensor_and_context_parallel_group()
+            if cfg.model.transformer.sequence_parallel
+            else None
+        ),
+        tokens_per_sample=seq_length,
     )
-
-    # Return values in BATCH_KEYS order so callers can unpack into the fixed
-    # names regardless of any provenance fields wrappers like BlendedDataset
-    # add (e.g. "dataset_id"). The for-loop above already populates every
-    # BATCH_KEYS entry on tp_rank 0; other tp_ranks receive a fresh dict from
-    # get_batch_on_this_tp_rank. BATCH_KEYS is already alphabetical, matching
-    # the historical sorted(batch.keys()) order.
-    return [batch[key] for key in BATCH_KEYS]
+    return cp_batch.prepare_module_layouts()
 
 
 def forward_step(
-    data_iterator, model: GPTModel, return_schedule_plan: bool = False, *, loss_func=language_model_loss
+    data_iterator,
+    model: GPTModel,
+    return_schedule_plan: bool = False,
+    *,
+    loss_func=language_model_loss,
 ):
     """Forward training step.
 
@@ -293,7 +287,20 @@ def forward_step(
         cu_seqlens = None
         cu_seqlens_padded = None
 
-        if len(batch) == 7:
+        if isinstance(batch, ContextParallelBatch):
+            values = batch.get_batch()
+            tokens, labels, loss_mask, attention_mask, position_ids = (
+                values.get(key)
+                for key in ("tokens", "labels", "loss_mask", "attention_mask", "position_ids")
+            )
+            padding_mask = values.get("padding_mask")
+            packed_seq_params = batch.get_packed_seq_params()
+            if packed_seq_params is not None:
+                cu_seqlens = values["cu_seqlens"].squeeze(0)
+                cu_seqlens_padded = packed_seq_params.cu_seqlens_q_padded
+                if cfg.model.transformer.sequence_packing_scheduler is None:
+                    update_seqlen_stats_from_cu_seqlens(cu_seqlens)
+        elif len(batch) == 7:
             (
                 tokens,
                 labels,
@@ -395,17 +402,13 @@ def forward_step(
                     cp_group=static_cp_group,
                 )
 
-        # Offline logits KD: record this microbatch's global (un-CP-sharded)
-        # document boundaries so the saver can persist them alongside the
-        # logits _forward_hook is about to capture -- required for
-        # document-aware CP reassembly of packed (--sft) sequences.
-        from megatron.training.distillation.logits_saver import get_logits_saver
+        from megatron.training.distillation.utils import prepare_cached_logits_batch
 
-        saver = get_logits_saver()
-        if saver is not None:
-            saver.set_current_cu_seqlens(
-                cu_seqlens_padded if cu_seqlens_padded is not None else cu_seqlens
-            )
+        prepare_cached_logits_batch(
+            batch if isinstance(batch, ContextParallelBatch) else None,
+            pg_collection=get_attr_wrapped_model(model, "pg_collection"),
+            packed_seq_params=packed_seq_params,
+        )
 
     timers('batch-generator').stop()
 

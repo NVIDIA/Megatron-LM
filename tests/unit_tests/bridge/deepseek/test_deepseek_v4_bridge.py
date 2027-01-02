@@ -32,14 +32,18 @@ import yaml
 from safetensors.torch import save_file
 from transformers import DeepseekV4Config
 
+from megatron.bridge.conversion import model_bridge as model_bridge_module
+from megatron.bridge.conversion import quantization_utils
+from megatron.bridge.conversion.auto_bridge import AutoBridge
+from megatron.bridge.conversion.checkpoint import load_model_config
+from megatron.bridge.conversion.model_bridge import MegatronModelBridge
+from megatron.bridge.conversion.param_mapping import AutoMapping, ReplicatedMapping
+from megatron.bridge.hf_pretrained.state import SafeTensorsStateSource
 from megatron.bridge.models.common.base import ModelConfig
-from megatron.bridge.models.conversion import model_bridge as model_bridge_module
-from megatron.bridge.models.conversion import quantization_utils
-from megatron.bridge.models.conversion.auto_bridge import AutoBridge
-from megatron.bridge.models.conversion.checkpoint import load_model_config
-from megatron.bridge.models.conversion.model_bridge import MegatronModelBridge
-from megatron.bridge.models.conversion.param_mapping import AutoMapping, ReplicatedMapping
-from megatron.bridge.models.deepseek.deepseek_v4_bridge import (
+from megatron.bridge.models.common.hybrid import BridgeHybridModelBuilder
+from megatron.bridge.models.common.hybrid.hybrid_builder import transformer_engine_hybrid_stack_spec
+from megatron.bridge.models.common.transformer_config import MLATransformerConfig
+from megatron.bridge.models.deepseek.deepseek_v4.deepseek_v4_bridge import (
     _DSV4_FUSED_DSA_WRAPPERS,
     DeepSeekV4Bridge,
     _dsv4_compress_ratios,
@@ -49,11 +53,7 @@ from megatron.bridge.models.deepseek.deepseek_v4_bridge import (
     deepseek_v4_supports_fused_dsa_kernels,
     set_deepseek_v4_pipeline_model_parallel_layout,
 )
-from megatron.bridge.models.deepseek.deepseek_v4_config import DeepSeekV4ModelConfig
-from megatron.bridge.models.hf_pretrained.state import SafeTensorsStateSource
-from megatron.bridge.models.hybrid import BridgeHybridModelBuilder
-from megatron.bridge.models.hybrid.hybrid_builder import transformer_engine_hybrid_stack_spec
-from megatron.bridge.models.transformer_config import MLATransformerConfig
+from megatron.bridge.models.deepseek.deepseek_v4.deepseek_v4_config import DeepSeekV4ModelConfig
 from megatron.core.dist_checkpointing.core import CheckpointingConfig, save_config
 from megatron.training.config.utils import serialize_value
 from megatron.training.config.yaml_utils import safe_yaml_representers
@@ -81,8 +81,8 @@ def _by_megatron(registry):
     return {m.megatron_param: m for m in registry.mappings}
 
 
-def _dummy_task(*, weight_dtype=None):
-    from megatron.bridge.models.conversion.model_bridge import WeightConversionTask
+def _dummy_task(*, weight_dtype="source"):
+    from megatron.bridge.conversion.model_bridge import WeightConversionTask
 
     return WeightConversionTask(
         param_name="", global_param_name="", mapping=None, weight_dtype=weight_dtype
@@ -241,7 +241,9 @@ class TestDeepSeekV4RouterExpertBias:
 
         assert result == {}
 
-    @pytest.mark.parametrize("weight_dtype", [None, torch.bfloat16], ids=["requantized", "bf16"])
+    @pytest.mark.parametrize(
+        "weight_dtype", ["source", torch.bfloat16], ids=["requantized", "bf16"]
+    )
     def test_export_keeps_trained_bias_absent_from_source_checkpoint(self, weight_dtype):
         """Training moves the synthesized zero bias, and dropping it would change expert selection."""
         bridge = DeepSeekV4Bridge()
@@ -269,7 +271,7 @@ class TestDeepSeekV4RouterExpertBias:
 
     @pytest.mark.parametrize(
         ("weight_dtype", "strict"),
-        [(None, True), (torch.bfloat16, False)],
+        [("source", True), (torch.bfloat16, False)],
         ids=["requantized-strict", "bf16-not-strict"],
     )
     def test_trained_bias_absent_from_source_survives_saving(
@@ -844,7 +846,7 @@ class TestDeepSeekV4HardwareDefaults:
             patch.object(torch.cuda, "is_available", return_value=True),
             patch.object(torch.cuda, "get_device_capability", return_value=capability),
             patch(
-                "megatron.bridge.models.deepseek.deepseek_v4_bridge.deepseek_v4_supports_fused_dsa_kernels",
+                "megatron.bridge.models.deepseek.deepseek_v4.deepseek_v4_bridge.deepseek_v4_supports_fused_dsa_kernels",
                 return_value=True,
             ),
         ):
@@ -870,7 +872,7 @@ class TestDeepSeekV4HardwareDefaults:
             patch.object(torch.cuda, "is_available", return_value=True),
             patch.object(torch.cuda, "get_device_capability", return_value=(10, 0)),
             patch(
-                "megatron.bridge.models.deepseek.deepseek_v4_bridge.deepseek_v4_supports_fused_dsa_kernels",
+                "megatron.bridge.models.deepseek.deepseek_v4.deepseek_v4_bridge.deepseek_v4_supports_fused_dsa_kernels",
                 return_value=False,
             ),
         ):
@@ -908,11 +910,28 @@ class TestDeepSeekV4MhcNormalization:
 
 
 class TestDeepSeekV4ExportWeightDtype:
+    def test_preserved_dtype_skips_requantization(self, monkeypatch):
+        task = model_bridge_module.WeightConversionTask(
+            param_name="w", global_param_name="w", mapping=None, weight_dtype="megatron"
+        )
+        weights = {
+            "layers.0.ffn.experts.0.w2.weight": torch.tensor([[0.25]], dtype=torch.bfloat16),
+            "layers.0.hc_ffn_scale": torch.tensor([0.123456789], dtype=torch.float32),
+            "layers.0.ffn.gate.tid2eid": torch.tensor([17], dtype=torch.int32),
+        }
+
+        def fail_requantize(*args, **kwargs):
+            raise AssertionError("preserved weights must not be requantized")
+
+        monkeypatch.setattr(quantization_utils, "requantize_hf_weight_scale_pairs", fail_requantize)
+        result = DeepSeekV4Bridge().maybe_modify_converted_hf_weight(task, weights, {})
+        assert result is weights
+
     def test_weight_dtype_set_skips_requantization(self, monkeypatch):
         from dataclasses import replace
         from unittest.mock import MagicMock
 
-        from megatron.bridge.models.conversion.model_bridge import WeightConversionTask
+        from megatron.bridge.conversion.model_bridge import WeightConversionTask
 
         bridge = DeepSeekV4Bridge.__new__(DeepSeekV4Bridge)
         task = WeightConversionTask(param_name="w", global_param_name="w", mapping=MagicMock())
@@ -930,23 +949,38 @@ class TestDeepSeekV4ExportWeightDtype:
 
         assert out is converted  # returned unchanged; generic path casts the dtype
 
-    def test_generic_export_cast_applies_plain_dtype(self):
+    @pytest.mark.parametrize(
+        "weight_dtype", ["source", "megatron", torch.bfloat16, torch.float16, torch.float32]
+    )
+    def test_generic_export_dtype_policy(self, weight_dtype):
         weights = {
-            "model.layers.0.mlp.weight": torch.randn(4, 4, dtype=torch.float32),
-            "model.layers.0.mlp.bias_idx": torch.ones(2, dtype=torch.int32),
+            "layers.0.ffn.experts.0.w2.weight": torch.tensor([[0.25]], dtype=torch.bfloat16),
+            "layers.0.hc_ffn_scale": torch.tensor([1.000000119], dtype=torch.float32),
+            "layers.0.ffn.gate.tid2eid": torch.tensor([17], dtype=torch.int32),
         }
-        out = MegatronModelBridge._cast_export_weight_dtype(weights, torch.bfloat16)
-        assert out["model.layers.0.mlp.weight"].dtype == torch.bfloat16
-        assert out["model.layers.0.mlp.bias_idx"].dtype == torch.int32  # int preserved
-        assert MegatronModelBridge._cast_export_weight_dtype(weights, None) is weights
+        out = MegatronModelBridge._cast_export_weight_dtype(weights, weight_dtype)
+        if isinstance(weight_dtype, torch.dtype):
+            for name, weight in weights.items():
+                expected = weight.to(weight_dtype) if weight.is_floating_point() else weight
+                assert out[name].dtype == expected.dtype
+                assert torch.equal(out[name], expected)
+        else:
+            assert out is weights
 
-    def test_no_weight_dtype_requantizes_by_default(self, monkeypatch):
+    @pytest.mark.parametrize("explicit_source", [False, True])
+    def test_source_weight_dtype_requantizes_by_default(self, monkeypatch, explicit_source):
         from unittest.mock import MagicMock
 
-        from megatron.bridge.models.conversion.model_bridge import WeightConversionTask
+        from megatron.bridge.conversion.model_bridge import WeightConversionTask
 
         bridge = DeepSeekV4Bridge.__new__(DeepSeekV4Bridge)
-        task = WeightConversionTask(param_name="w", global_param_name="w", mapping=MagicMock())
+        task = WeightConversionTask(
+            param_name="w",
+            global_param_name="w",
+            mapping=MagicMock(),
+            **({"weight_dtype": "source"} if explicit_source else {}),
+        )
+        assert task.weight_dtype == "source" and not task.skip_requantize
         called = {}
 
         def fake_requantize(converted, hf_state, *, use_mxfp4=None, fp8_block_scales=False):

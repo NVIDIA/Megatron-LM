@@ -1,0 +1,32 @@
+# Copyright (c) 2026, NVIDIA CORPORATION. All rights reserved.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""Symmetric-memory addressing helpers shared by the uneven DBuffer collectives."""
+
+import torch
+
+
+def view_offset(tensor: torch.Tensor) -> int:
+    """Element offset of ``tensor`` from the start of its storage."""
+    return (tensor.data_ptr() - tensor.untyped_storage().data_ptr()) // tensor.element_size()
+
+
+def has_full_lsa_coverage(handle) -> bool:
+    """Whether every peer in ``handle``'s process group is LSA (Load/Store Accessible).
+
+    The handle maps a peer's buffer only if this rank can reach it with memory loads and
+    stores, as over NVLink; peers in another NVLink domain have a null ``buffer_ptrs`` entry.
+    """
+    peers = getattr(handle, "buffer_ptrs", None)
+    return peers is not None and len(peers) == handle.world_size and all(peers)

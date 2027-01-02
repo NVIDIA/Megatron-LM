@@ -52,8 +52,8 @@ def test_nvls_pairwise_reduce_scatter_equals_ep1(ep_world):
     inv, (t, k) = _rank_inverse_map(idx, rank, experts // ep)
     valid = torch.tensor([tokens], dtype=torch.int32, device="cuda")
     y = vals[t, k].to(torch.bfloat16).contiguous()
-    inf_bi.unpermute_tokens_in_expert_order(
-        y, inv, valid, rsv["tensor"], eic.num_leaf_blocks(experts) // ep
+    eic.tree_combine_forward(
+        y, inv, eic.num_leaf_blocks(experts) // ep, valid_tokens=valid, out=rsv["tensor"]
     )
     out = torch.empty(counts[rank], hidden, dtype=torch.float32, device="cuda")
     inf_bi.ordered_reduce_scatter_v(

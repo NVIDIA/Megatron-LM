@@ -220,6 +220,9 @@ def test_loader_options_are_generated_from_the_dataloader_config():
         "data_sharding": "Shard the dataset per data-parallel rank",
         "pin_memory": "Pin host memory in the torch DataLoader",
         "persistent_workers": "Keep DataLoader workers alive between epochs.",
+        "dataloader_save": "Directory to save external-dataloader state",
+        "dataloader_load": "Directory to restore external-dataloader state",
+        "strict_dataloader_state_load": "Fail on resume if external-dataloader state",
     }
     assert {f.name for f in fields(DataloaderConfig)} == set(helps) | {"drop_last"}
     for dest, prefix in helps.items():

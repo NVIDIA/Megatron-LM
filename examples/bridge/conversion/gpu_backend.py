@@ -35,9 +35,9 @@ from utils import (
 )
 
 from megatron.bridge import AutoBridge
-from megatron.bridge.models.conversion.checkpoint import resolve_checkpoint_path
-from megatron.bridge.models.decorators import torchrun_main
-from megatron.bridge.models.hf_pretrained.utils import is_safe_repo
+from megatron.bridge.conversion.checkpoint import resolve_checkpoint_path
+from megatron.bridge.decorators import torchrun_main
+from megatron.bridge.hf_pretrained.utils import is_safe_repo
 from megatron.training.models.base import ModelConfig
 from megatron.training.utils.common_utils import print_rank_0
 
@@ -353,7 +353,7 @@ def export_checkpoint(
         distributed_save: Let ranks save assigned Hugging Face shards independently.
         save_every_n_ranks: Write files from every Nth rank.
         distributed_timeout_minutes: Process-group timeout in minutes.
-        export_weight_dtype: Optional dtype for exported weights.
+        export_weight_dtype: Source/Megatron export policy or floating output dtype.
         overwrite: Delete a non-empty destination before conversion.
         use_cpu: Use Gloo and CPU model initialization instead of NCCL/CUDA.
     """
@@ -367,6 +367,10 @@ def export_checkpoint(
         hf_path, overwrite=overwrite, source_paths=[megatron_path, hf_model]
     )
     dtype = parse_dtype(torch_dtype)
+    if export_weight_dtype in ("source", "megatron"):
+        export_dtype = export_weight_dtype
+    else:
+        export_dtype = parse_dtype(export_weight_dtype) if export_weight_dtype else "source"
 
     device_label = "CPU" if use_cpu else "GPU"
     print_rank_0(f"Distributed {device_label} export: {megatron_path} -> {hf_path}")
@@ -423,7 +427,7 @@ def export_checkpoint(
         strict=strict,
         distributed_save=distributed_save,
         save_every_n_ranks=save_every_n_ranks,
-        weight_dtype=parse_dtype(export_weight_dtype) if export_weight_dtype else None,
+        weight_dtype=export_dtype,
     )
     print_rank_0(f"Distributed {device_label} export complete: {hf_path}")
 

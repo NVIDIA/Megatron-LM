@@ -14,11 +14,11 @@
 # Adapted from https://github.com/NVIDIA-NeMo/Megatron-Bridge/blob/53c20f81cb575f19af34ff0ae1749fb13b07999b/tests/unit_tests/models/decorators/test_dispatch.py
 # Source license: Apache-2.0.
 
-"""Tests for megatron.bridge.models.decorators.dispatch module."""
+"""Tests for megatron.bridge.decorators.dispatch module."""
 
 import pytest
 
-from megatron.bridge.models.decorators.dispatch import dispatch
+from megatron.bridge.decorators.dispatch import dispatch
 
 
 class TestDispatch:

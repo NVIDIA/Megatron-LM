@@ -12,6 +12,7 @@ from torch import Tensor
 
 from megatron.core import tensor_parallel
 from megatron.core.config_logger import has_config_logger_enabled, log_config_to_disk
+from megatron.core.context_parallel import ContextParallelBatch
 from megatron.core.dist_checkpointing.mapping import ShardedStateDict
 from megatron.core.extensions.transformer_engine import TELMHeadColumnParallelLinear
 from megatron.core.fp8_utils import get_fp8_recipe, is_mxfp8_output_proj_active
@@ -137,6 +138,38 @@ class GPTPostProcessBlock(ChunkCudaGraphPostProcessBlock):
         )
 
 
+_MTP_CP_LAYOUT_MISMATCH_ERROR = (
+    "GPTModel MTP requires its residual layout to match attention_cp_layout; "
+    "use HybridModel for MTP across different CP layouts"
+)
+
+
+def _has_prebuilt_thd_cp_route(packed_seq_params) -> bool:
+    """Return whether the producer prebuilt a THD CP route instead of CPLayoutViews."""
+    return (
+        packed_seq_params is not None
+        and packed_seq_params.qkv_format == "thd"
+        and getattr(packed_seq_params, "cp_layout_views", None) is None
+        and getattr(packed_seq_params, "cp_partition_route", None) is not None
+    )
+
+
+def _packed_seq_local_cp_size(packed_seq_params, default_cp_size: int) -> int:
+    """Return the CP size this microbatch is partitioned over.
+
+    Dynamic CP names it per microbatch in ``local_cp_size``; a fixed-CP THD batch carries its
+    CP group. Without either, the model's configured CP size applies.
+    """
+    if packed_seq_params is not None:
+        local_cp_size = getattr(packed_seq_params, "local_cp_size", None)
+        if local_cp_size is not None:
+            return local_cp_size
+        cp_group = getattr(packed_seq_params, "cp_group", None)
+        if cp_group is not None:
+            return cp_group.size()
+    return default_cp_size
+
+
 class GPTModel(LanguageModule, GraphableMegatronModule):
     """GPT Transformer language model.
 
@@ -230,11 +263,22 @@ class GPTModel(LanguageModule, GraphableMegatronModule):
                             "decoder layer in the same pipeline chunk; standalone MTP chunks "
                             "do not carry both contracted and multistream decoder outputs."
                         )
+        mtp_cp_layout_mismatch = bool(
+            config.mtp_num_layers
+            and (config.context_parallel_size > 1 or config.dynamic_context_parallel)
+            and config.global_cp_layout != config.attention_cp_layout
+        )
+        # Main's guard (#9599). Dev's producer-prebuilt THD partition routes convert inside
+        # attention/GDN/KDA when linear_cp_layout is implicit, so only those batches may reach MTP
+        # with mismatched layouts; _postprocess rejects every other batch.
+        if mtp_cp_layout_mismatch and getattr(config, "_linear_cp_layout_explicit", True):
+            raise ValueError(_MTP_CP_LAYOUT_MISMATCH_ERROR)
         if config.rmsnorm_impl != "te":
             raise ValueError("rmsnorm_impl='liger' is supported only by HybridModel.")
         if config.context_parallel_size > 1 and config.attention_cp_layout == "contiguous":
             raise ValueError("GPTModel does not support contiguous attention CP.")
         super().__init__(config=config, pg_collection=pg_collection)
+        self._mtp_requires_prebuilt_thd_route = mtp_cp_layout_mismatch
         # MTP depth is model-wide; non-MTP pipeline stages still freeze their backbone.
         if self.config.mtp_kl_loss_weight > 0 and (
             self.config.mtp_num_layers is None or self.config.mtp_num_layers <= 0
@@ -536,7 +580,7 @@ class GPTModel(LanguageModule, GraphableMegatronModule):
             if padding_mask is not None and self.config.sequence_parallel:
                 padding_mask = (
                     tensor_parallel.scatter_to_sequence_parallel_region(
-                        padding_mask.transpose(0, 1).contiguous()
+                        padding_mask.transpose(0, 1).contiguous(), group=self.pg_collection.tp
                     )
                     .transpose(0, 1)
                     .contiguous()
@@ -785,6 +829,7 @@ class GPTModel(LanguageModule, GraphableMegatronModule):
         padding_mask: Optional[Tensor] = None,
         output_processor: Optional[Callable[..., Any]] = None,
         output_processor_context: Optional[Any] = None,
+        cp_batch: Optional[ContextParallelBatch] = None,
     ) -> Any:
         """Forward function of the GPT Model This function passes the input tensors
         through the embedding layer, and then the decoder and finally into the post
@@ -802,7 +847,14 @@ class GPTModel(LanguageModule, GraphableMegatronModule):
                 decoder hidden states and output-layer helpers, then returns the model output.
             output_processor_context (Any, optional): User-defined context object forwarded to
                 `output_processor`.
+            cp_batch (ContextParallelBatch, optional): Producer-owned layout views, as passed
+                by MIMO. Input tensors must already use this batch's boundary layout.
         """
+        if cp_batch is not None:
+            if cp_batch.boundary_layout != self.config.global_cp_layout:
+                raise ValueError("CP batch boundary must match global_cp_layout")
+            cp_batch.prepare_module_layouts()
+            packed_seq_params = cp_batch.get_packed_seq_params()
         if self.config.fine_grained_activation_offloading:
             self.preprocess_for_fine_grained_offloading()
 
@@ -1071,6 +1123,15 @@ class GPTModel(LanguageModule, GraphableMegatronModule):
             output_weight = self.shared_embedding_or_output_weight()
 
         if mtp_in_postprocess and not (in_inference_mode or is_spec_decode):
+            # A microbatch on a single CP rank (dynamic CP local_cp_size 1) has no CP layout,
+            # so the producer builds no route for it and its residual cannot mismatch.
+            if (
+                self._mtp_requires_prebuilt_thd_route
+                and _packed_seq_local_cp_size(packed_seq_params, self.config.context_parallel_size)
+                > 1
+                and not _has_prebuilt_thd_cp_route(packed_seq_params)
+            ):
+                raise ValueError(_MTP_CP_LAYOUT_MISMATCH_ERROR)
             hidden_states = self.mtp(
                 input_ids=input_ids,
                 position_ids=position_ids,

@@ -6,6 +6,7 @@ CPU tests compare each rank's rows, causal keys, halos and gradients with the fu
 CUDA tests check the CuTe maps and run real CP attention against contiguous and CP1 references.
 """
 
+import dataclasses
 import os
 from contextlib import nullcontext
 from types import SimpleNamespace
@@ -622,6 +623,31 @@ def test_dsv4_zigzag_layout_guards(overrides, error):
             == config.cp_partition_mode
             == expected
         )
+
+
+@pytest.mark.parametrize(
+    "overrides,error",
+    [
+        (dict(linear_cp_layout="zigzag"), None),
+        (dict(linear_attention_cp_layout="zigzag"), None),
+        (dict(linear_cp_layout="contiguous"), "uniform attention/linear CP layout"),
+        (dict(linear_attention_cp_layout="contiguous"), "uniform attention/linear CP layout"),
+        (dict(global_cp_layout="contiguous"), "uniform attention/linear CP layout"),
+    ],
+)
+def test_dsv4_uniform_cp_layout_checks_resolved_layouts(overrides, error):
+    with pytest.raises(ValueError, match=error) if error else nullcontext():
+        config = _dsv4_config(**overrides)
+    if error is None:
+        for candidate in (config, dataclasses.replace(config)):
+            assert (
+                candidate.attention_cp_layout
+                == candidate.linear_attention_cp_layout
+                == candidate.linear_cp_layout
+                == candidate.global_cp_layout
+                == candidate.cp_partition_mode
+                == "zigzag"
+            )
 
 
 @pytest.mark.parametrize("layout", ["contiguous", "zigzag"])

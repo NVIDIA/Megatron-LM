@@ -22,15 +22,15 @@ import pytest
 import torch.nn.functional as F
 from transformers import DeepseekV3Config
 
+from megatron.bridge.conversion.mapping_registry import MegatronMappingRegistry
+from megatron.bridge.conversion.model_bridge import MegatronModelBridge
 from megatron.bridge.models.common.base import ModelConfig
-from megatron.bridge.models.conversion.mapping_registry import MegatronMappingRegistry
-from megatron.bridge.models.conversion.model_bridge import MegatronModelBridge
-from megatron.bridge.models.hybrid.hybrid_builder import BridgeHybridModelBuilder
-from megatron.bridge.models.hybrid.model_config import (
+from megatron.bridge.models.common.hybrid.hybrid_builder import BridgeHybridModelBuilder
+from megatron.bridge.models.common.hybrid.model_config import (
     BridgeHybridMLAModelConfig,
     BridgeHybridModelConfig,
 )
-from megatron.bridge.models.transformer_config import MLATransformerConfig, TransformerConfig
+from megatron.bridge.models.common.transformer_config import MLATransformerConfig, TransformerConfig
 from megatron.core._rank_utils import safe_get_rank
 from megatron.core.activations import squared_relu
 from megatron.core.extensions.transformer_engine import TEDotProductAttention
@@ -242,7 +242,7 @@ class TestBuilderStackSpec:
         modelopt_spec = ModuleSpec(module=object)
 
         with patch(
-            "megatron.bridge.models.hybrid.hybrid_builder.get_hybrid_stack_modelopt_spec",
+            "megatron.bridge.models.common.hybrid.hybrid_builder.get_hybrid_stack_modelopt_spec",
             return_value=modelopt_spec,
         ) as get_spec:
             resolved = BridgeHybridModelBuilder(config)._resolve_hybrid_stack_spec()
@@ -263,7 +263,7 @@ class TestBuilderStackSpec:
         wide_spec = ModuleSpec(module=object)
 
         with patch(
-            "megatron.bridge.models.hybrid.hybrid_builder.resolve_hybrid_stack_spec",
+            "megatron.bridge.models.common.hybrid.hybrid_builder.resolve_hybrid_stack_spec",
             return_value=wide_spec,
         ) as resolve:
             resolved = BridgeHybridModelBuilder(config)._resolve_hybrid_stack_spec()

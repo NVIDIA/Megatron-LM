@@ -23,6 +23,8 @@ Both builders construct the same modules, in the same order, as the legacy
 
 from typing import Any
 
+from megatron.bridge.models.common.logit_dtype import logit_dtype_kwarg
+from megatron.bridge.models.common.transformer_config import TransformerConfig
 from megatron.bridge.models.gemma.gemma4_config import Gemma4DenseModelConfig, Gemma4ModelConfig
 from megatron.bridge.models.gemma.modeling_gemma4.model import (
     HAVE_TE,
@@ -38,8 +40,6 @@ from megatron.bridge.models.gemma.modeling_gemma4.model import (
     wire_gemma4_kv_sharing,
 )
 from megatron.bridge.models.gemma.modules import Gemma3LanguageModelEmbedding, extend_instance
-from megatron.bridge.models.logit_dtype import logit_dtype_kwarg
-from megatron.bridge.models.transformer_config import TransformerConfig
 from megatron.core.models.gpt import GPTModel
 from megatron.core.process_groups_config import ProcessGroupCollection
 from megatron.core.transformer import ModuleSpec
@@ -54,10 +54,12 @@ _DENSE_DUAL_ROPE_FIELDS = (
 )
 
 
-def gemma4_moe_layer_spec(config: MCoreGPTModelConfig | TransformerConfig) -> ModuleSpec:
+def gemma4_moe_layer_spec(
+    config: MCoreGPTModelConfig | TransformerConfig, vp_stage: int | None = None
+) -> ModuleSpec:
     """Return the Gemma 4 MoE block spec for a builder config or its transformer config."""
     transformer_config = config.transformer if isinstance(config, MCoreGPTModelConfig) else config
-    return gemma4_block_spec(transformer_config, use_transformer_engine=HAVE_TE)
+    return gemma4_block_spec(transformer_config, use_transformer_engine=HAVE_TE, vp_stage=vp_stage)
 
 
 def _install_softcapped_output_layer(model: GPTModel, config: TransformerConfig) -> None:
