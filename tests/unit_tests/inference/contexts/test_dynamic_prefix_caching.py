@@ -1659,6 +1659,48 @@ class TestMambaPrefixCaching(PrefixCachingTestBase):
         offsets = md._intermediate_offsets_cpu[0, :count].tolist()
         assert offsets == [bs]
 
+    @pytest.mark.internal
+    @pytest.mark.parametrize("shared_blocks", [3, 5])
+    def test_kv_divergence_snapshot_in_continuation_chunk(self, shared_blocks):
+        # A request snapshots its Mamba state where its prompt stops matching the KV
+        # cache, so a sibling with the same prefix can resume there. When that point
+        # falls in a continuation chunk, the snapshot must still land on it, although
+        # the chunk matches only the blocks after those owned from earlier chunks.
+        bs = 256
+        ctx = self._mctx(block_size_tokens=bs)
+        md = ctx.mamba_metadata
+
+        # The producer caches KV for 6 blocks, but no Mamba state.
+        producer = self._prompt(6 * bs)
+        ctx.add_request(self._req(ctx, producer.clone()))
+
+        # The consumer shares `shared_blocks` blocks with it, then diverges.
+        junction = shared_blocks * bs
+        prompt_len = 6 * bs + 64
+        suffix = self._prompt(prompt_len - junction, offset=50000)
+        req = self._req(ctx, torch.cat([producer[:junction], suffix]), request_id=2)
+
+        # A first chunk of 2 blocks, as when the step's token budget is short, then
+        # the engine's bookkeeping between chunks (the next chunk reuses the row).
+        first_chunk = 2 * bs
+        ctx.add_request(req, prefill_chunk_length=first_chunk)
+        req.remaining_prompt_tokens = req.remaining_prompt_tokens[first_chunk:]
+        req.finished_chunk_token_count += first_chunk
+        ctx.total_request_count -= 1
+
+        # The second chunk holds the junction.
+        ctx.add_request(req, prefill_chunk_length=prompt_len - first_chunk)
+
+        # Offsets are relative to the chunk start: the junction, then the last
+        # complete block.
+        count = md._intermediate_counts_cpu[1].item()
+        offsets = md._intermediate_offsets_cpu[1, :count].tolist()
+        assert offsets == [junction - first_chunk, 6 * bs - first_chunk]
+        # The junction's snapshot goes on the block shared with the producer, which
+        # a sibling with the same prefix matches.
+        junction_block = md._intermediate_block_ids_cpu[1, 0].item()
+        assert junction_block == ctx.request_to_kv_block_ids[0][shared_blocks - 1].item()
+
 
 def _prompt_logprob_params(top_n=0):
     """Sampling params for a request that returns prompt log-probs."""

@@ -1126,7 +1126,8 @@ class PrefixCachedMambaMetadata(MambaMetadata):
             current_id: Context request index.
             skip_tokens: Number of tokens being skipped (mamba match).
             prefill_chunk_length: Total prefill chunk length before skipping.
-            num_matched_blocks: Number of KV-matched blocks.
+            num_matched_blocks: Number of blocks this chunk KV-matched. They start at the
+                first block the request does not already own from earlier chunks.
             matched_block_ids: List of matched KV block IDs.
             overall_required_blocks: Total blocks needed for this request.
         """
@@ -1147,8 +1148,12 @@ class PrefixCachedMambaMetadata(MambaMetadata):
         seq_len = prefill_chunk_length - skip_tokens  # tokens computed this chunk
         chunk_end = req.finished_chunk_token_count + prefill_chunk_length
 
-        # Candidate absolute block boundaries at which to cache Mamba state.
-        kv_div_abs = num_matched_blocks * bs
+        # Candidate absolute block boundaries at which to cache Mamba state. The KV
+        # divergence boundary is where this chunk's matched blocks end; they follow
+        # the blocks owned from earlier chunks. A chunk that matched none has no
+        # divergence boundary.
+        first_matched_block = (req.finished_chunk_token_count + bs - 1) // bs
+        kv_div_abs = (first_matched_block + num_matched_blocks) * bs if num_matched_blocks else 0
         last_aligned_abs = (prompt_len // bs) * bs  # last complete block boundary
         penultimate_abs = (overall_required_blocks - 1) * bs
 
