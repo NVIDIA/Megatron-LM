@@ -142,9 +142,18 @@ class Qwen4ExpModelConfig(ModelConfigOverrideMixin, HybridModelConfig, ModelConf
                 )
         if self.virtual_pipeline_model_parallel_size is not None:
             raise NotImplementedError("Qwen4-Exp virtual pipeline stages are not supported.")
-        if self.cuda_graph_impl != "none" or self.recompute_granularity is not None:
+        if self.cuda_graph_impl != "none":
+            raise NotImplementedError("Qwen4-Exp CUDA graphs are not supported yet.")
+        # Replaying an entire layer would lose its forward-scoped PLE and rotary state.
+        # GDN and the expert MLP are self-contained submodules of the text model.
+        if self.recompute_granularity is not None and (
+            self.qwen4_mrope
+            or self.recompute_granularity != "selective"
+            or not self.recompute_modules
+            or not set(self.recompute_modules) <= {"gdn", "moe"}
+        ):
             raise NotImplementedError(
-                "Qwen4-Exp CUDA graphs and activation recomputation are not supported yet."
+                "Qwen4-Exp supports selective activation recomputation of text GDN and MoE only."
             )
         if self.vision_recompute_granularity is not None:
             raise NotImplementedError("Qwen4-Exp vision recomputation is not supported yet.")

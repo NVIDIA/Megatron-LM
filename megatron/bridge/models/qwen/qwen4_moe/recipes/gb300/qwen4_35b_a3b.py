@@ -12,12 +12,14 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""EARLY, UNOPTIMIZED 131,072-token packed SFT of the Qwen4-35B-A3B text model on GB300.
+"""131,072-token packed SFT of the Qwen4-35B-A3B text model on GB300.
 
-One recipe: supervised fine-tuning of the text-only model of Qwen/Qwen4-35B-A3B on tool-use
-conversations, packed (THD) into rows of 131,072 tokens and split over 16 context-parallel
-ranks. Run it with MLM's examples/bridge/recipes/run_recipe.py on each of 4 nodes:
+Fine-tune Qwen/Qwen4-35B-A3B on offline-packed tool-use conversations (THD).
+Use four nodes with four GB300s each in the same NVLink domain. On each node::
 
+    export PYTORCH_ALLOC_CONF=expandable_segments:True
+    export NCCL_EP_HT_EM_PULL_PUSH=1 CUDA_DEVICE_MAX_CONNECTIONS=32
+    export NVTE_FWD_LAYERNORM_SM_MARGIN=0 NVTE_BWD_LAYERNORM_SM_MARGIN=0
     MODULE=megatron.bridge.models.qwen.qwen4_moe.recipes.gb300.qwen4_35b_a3b
     RECIPE=qwen4_35b_a3b_text_128k_thd_sft_frozen_ngram_16gpu_gb300_bf16_config
     QWEN4_SFT_DATA=<prepared data> python -m torch.distributed.run --nnodes=4 \\
@@ -29,9 +31,9 @@ Prepared data. ``QWEN4_SFT_DATA`` names a directory with two files.
 
 ``train.jsonl`` is the input of MLM's SFT dataset: every line is one packed row,
 ``{"messages": [...]}``, and a new conversation starts at each ``system`` message. A row's
-conversations must fit 131,072 tokens after each is padded to a multiple of 32 (twice the
-context-parallel size); the dataset truncates what does not fit. Message fields are strings or
-null, so that the JSON loader infers one schema:
+conversations must fit 131,072 tokens after each is padded to a multiple of 16
+(twice the context-parallel size for CP8). The dataset truncates what does not fit.
+Message fields are strings or null, so the JSON loader infers one schema:
 
 * ``role``: ``system``, ``user``, ``assistant`` or ``tool``; ``content``: the text;
 * ``reasoning_content``: an assistant turn's reasoning;
@@ -75,7 +77,7 @@ from megatron.training.datasets.sft_dataset import SFTDatasetConfig
 
 DATA_ENV = "QWEN4_SFT_DATA"
 PACK_TOKENS = 131072
-CONTEXT_PARALLEL_SIZE = 16
+CONTEXT_PARALLEL_SIZE = 8
 _TOKENIZER_FILES = (
     "tokenization_qwen4.py",
     "encoding_qwen4.py",
@@ -232,25 +234,23 @@ def forward_step(data_iterator, model, return_schedule_plan=False):
 def qwen4_35b_a3b_text_128k_thd_sft_frozen_ngram_16gpu_gb300_bf16_config(
     *, hf_path: str = "Qwen/Qwen4-35B-A3B"
 ) -> PretrainConfigContainer:
-    """Return the EARLY, UNOPTIMIZED 128K packed SFT recipe for 16 GB300 GPUs.
+    """Return the 128K packed SFT recipe for 16 GB300 GPUs.
 
-    The layout, optimizer and freezing are the shared text recipe layout, with context
-    parallelism in place of data parallelism: TP1, CP16 and EP16/ETP1, one packed row of
-    131,072 tokens per update, so each rank holds 8,192 tokens of every row, 16 of the 256
-    experts and 1/16 of the n-gram table. CP16 is the largest the model allows: Gated
-    DeltaNet's head-wise context parallelism needs the 16 key heads divisible by it.
+    TP1, CP8, DP2 and EP8/ETP1 process eight packed rows per update. Each DP replica
+    accumulates four microbatches of one row each. A rank sees 16,384 tokens per
+    microbatch, 32 of 256 experts and 1/8 of the n-gram table. Keep the two expert
+    groups and both context-parallel groups in a single NVLink domain.
 
-    Only the hashed n-gram tables of the per-layer embedding are frozen (20.5B of the text
-    model's 55.5B parameters); the other 35.0B train, including the per-layer embedding's
-    projections, norms and convolution.
+    The hashed n-gram tables (20.5B parameters) and the hard top-k QSA indexers are
+    frozen. The 35.0B trainable parameters include the per-layer embedding's projections,
+    norms and convolution.
 
     Rows hold independent conversations (THD): attention, Gated DeltaNet state, the n-gram
     context and positions restart at each. Documents longer than 2,051 tokens use
     cuDNN indexed QSA (nvidia-cudnn-frontend >= 1.35.0 and CUDA 13 CuTe DSL >= 4.8).
 
-    The 100-update schedule is for bring-up, not convergence or performance. Checkpoint
-    saving, evaluation and recomputation stay disabled; the image + text model does not
-    support context parallelism.
+    The 100-update schedule is for short training runs. Checkpoint saving, evaluation and
+    recomputation stay disabled. Throughput includes the physical padding in each pack.
 
     Args:
         hf_path: Public model ID or local snapshot with the config and the tokenizer.
@@ -267,7 +267,11 @@ def qwen4_35b_a3b_text_128k_thd_sft_frozen_ngram_16gpu_gb300_bf16_config(
     cfg.model.seq_length = PACK_TOKENS
     transformer = cfg.model.transformer
     transformer.context_parallel_size = CONTEXT_PARALLEL_SIZE
-    transformer.expert_model_parallel_size = CONTEXT_PARALLEL_SIZE
+    transformer.expert_model_parallel_size = 8
+    transformer.apply_rope_fusion = True
+    transformer.qsa_fused_indexer = True
+    transformer.fused_gated_residual = True
+    transformer.gdn_fused_headwise_cp = True
     # Use the native packed and batched pre-GDN kernels. Shape-dependent
     # Q/K normalization differences can change routing even before the first QSA.
     transformer.gdn_pre_gated_delta_rule_fusion = True
@@ -277,7 +281,25 @@ def qwen4_35b_a3b_text_128k_thd_sft_frozen_ngram_16gpu_gb300_bf16_config(
     transformer.cp_comm_type = "all_gather"
     transformer.attention_backend = AttnBackend.flash
     transformer.flash_attention_version = 4
-    cfg.train.global_batch_size = 1
+    # TE fuses the grouped expert MLP and keeps per-expert token counts on device.
+    # Group each projection's local expert weights into a single parameter.
+    # Leave NCCL EP receive sizes dynamic for the learned routing distribution.
+    transformer.use_transformer_engine_op_fuser = True
+    transformer.moe_use_grouped_tensor = True
+    transformer.moe_single_grouped_weight = True
+    transformer.moe_token_dispatcher_type = "flex"
+    transformer.moe_flex_dispatcher_backend = "ncclep"
+    transformer.moe_flex_dispatcher_num_sms = 64
+    transformer.overlap_dispatch_backward_with_experts_wgrad = True
+    transformer.moe_router_fusion = True
+    transformer.bias_activation_fusion = True
+    transformer.gradient_accumulation_fusion = True
+    transformer.cross_entropy_loss_fusion = True
+    transformer.cross_entropy_fusion_impl = "te"
+    cfg.optimizer.overlap_param_gather = False
+    cfg.ddp.overlap_grad_reduce = False
+    cfg.train.global_batch_size = 8
+    cfg.logger.log_throughput = True
     cfg.data.dataset = SFTDatasetConfig(
         random_seed=cfg.rng.seed,
         sequence_length=PACK_TOKENS,

@@ -99,3 +99,22 @@ def test_release_config_builds_the_image_text_model_config():
     assert config.linear_attention_freq == [1, 1, 1, 0] * 10
     # The release carries an MTP head that the bridge leaves out.
     assert config.mtp_num_layers is None
+
+
+def test_text_selective_recompute_excludes_stateful_modules():
+    """Replaying GDN and MoE does not require access to the model's PLE state."""
+    cfg = _frozen_ngram_pretrain_config(HF_ID, text_only=True)
+    cfg.model.transformer.recompute_granularity = "selective"
+    cfg.model.transformer.recompute_modules = ["gdn", "moe"]
+    cfg.model.finalize()
+    cfg = _frozen_ngram_pretrain_config(HF_ID, text_only=True)
+    cfg.model.transformer.recompute_granularity = "selective"
+    cfg.model.transformer.recompute_modules = ["core_attn", "moe"]
+    with pytest.raises(NotImplementedError, match="selective activation recomputation"):
+        cfg.model.finalize()
+
+    vl = _frozen_ngram_pretrain_config(HF_ID, text_only=False)
+    vl.model.transformer.recompute_granularity = "selective"
+    vl.model.transformer.recompute_modules = ["gdn", "moe"]
+    with pytest.raises(NotImplementedError, match="selective activation recomputation"):
+        vl.model.finalize()
