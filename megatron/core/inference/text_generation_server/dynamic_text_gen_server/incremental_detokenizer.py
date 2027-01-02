@@ -87,12 +87,15 @@ class HuggingFaceFastIncrementalDetokenizer:
         text does not end in U+FFFD (a cut character, or a literal one); otherwise its first
         fragment would repeat that text. A start in the middle of a character can turn a whole
         run of byte-fallback tokens into U+FFFD, so the context starts on a whole character too.
+
+        The context stops at a negative id: a media position of a pre-expanded prompt (LLaVA's
+        image sentinel is -200), which the tokenizer cannot decode. The text after it decodes
+        on its own, as Megatron's multimodal tokenizer decodes it.
         """
-        kept = (
-            token_id
-            for token_id in reversed(prompt_token_ids)
-            if token_id not in self._skipped_token_ids
+        text_token_ids = itertools.takewhile(
+            lambda token_id: token_id >= 0, reversed(prompt_token_ids)
         )
+        kept = (token_id for token_id in text_token_ids if token_id not in self._skipped_token_ids)
         context = list(itertools.islice(kept, _PROMPT_CONTEXT_TOKENS))[::-1]
         while context and self._decode_text(context).startswith("\ufffd"):
             context.pop(0)
@@ -269,3 +272,37 @@ def detokenize_generated_tokens(
             tokenizer, generated_token_ids, remove_EOD=remove_eos, skip_special_tokens=True
         )
     return detokenizer.update(generated_token_ids) + detokenizer.finish()
+
+
+def detokenize_after_prompt(
+    tokenizer: Any,
+    prompt_token_ids: list[int],
+    generated_token_ids: list[int],
+    *,
+    remove_eos: bool = True,
+) -> str:
+    """Decode a completed generation in one pass, as its text reads after the prompt.
+
+    A decoder may read a sequence's first token differently from the same token after other
+    text: a Llama 2 style decoder drops the space that starts the first word, so `▁world` reads
+    "world" alone but " world" after "Hello". The generated ids are therefore decoded after the
+    prompt context that streaming starts from, and that context's text is removed. Unlike
+    `detokenize_generated_tokens`, which steps a decoder once per token, this decodes once, so a
+    caller that finishes many requests on one thread (the DP coordinator) pays about what
+    decoding the generated ids alone costs. Special tokens and trailing EOS ids are dropped as
+    `detokenize_tokens` drops them. Tokenizers without a Hugging Face fast tokenizer decode the
+    generated ids alone, as before.
+    """
+    try:
+        detokenizer = HuggingFaceFastIncrementalDetokenizer(tokenizer, prompt_token_ids)
+        context_token_ids = detokenizer._context_token_ids
+    except (ImportError, TypeError, ValueError):
+        context_token_ids = []
+    if context_token_ids:
+        context_text = detokenize_tokens(tokenizer, context_token_ids, remove_EOD=False)
+        text = detokenize_tokens(
+            tokenizer, context_token_ids + list(generated_token_ids), remove_EOD=remove_eos
+        )
+        if text.startswith(context_text):
+            return text[len(context_text) :]
+    return detokenize_tokens(tokenizer, generated_token_ids, remove_EOD=remove_eos)

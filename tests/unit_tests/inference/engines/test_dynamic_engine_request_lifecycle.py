@@ -65,6 +65,7 @@ REQUEST_FIELD_POLICY = {
     "offload_params": "checkpoint:share / merge:first / wire:drop",
     "payload_offloaded": "checkpoint:reset / merge:reset / wire:set-by-serialize",
     "payload_stage_metadata": "checkpoint:reset / merge:reset / wire:set-by-serialize",
+    "prompt_context_tokens": "checkpoint:reset / merge:reset / wire:set-by-serialize",
 }
 
 SAMPLING_FIELD_POLICY = {

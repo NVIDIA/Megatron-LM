@@ -29,7 +29,6 @@ from megatron.core.inference.inference_request import (
 )
 from megatron.core.inference.routing import select_engine
 from megatron.core.inference.sampling_params import SamplingParams
-from megatron.core.inference.utils import detokenize_tokens
 
 from .handlers import HANDLERS
 from .state import CoordinatorState
@@ -790,10 +789,21 @@ class DataParallelInferenceCoordinator:
         so their reply bodies pass through unchanged and the frontend detokenizes
         the generated token IDs while formatting the response.
 
+        The tokens are decoded after the prompt's last token IDs, which the request
+        carries in ``prompt_context_tokens`` (see ``DynamicInferenceRequest.serialize``),
+        so the text reads as it does after the prompt.
+
         Args:
             finished_request (dict): The serialized merged request containing the
                 generated tokens to be detokenized. It is modified in place.
         """
+        # Deferred: importing the text-generation server package loads its HTTP endpoints.
+        from megatron.core.inference.text_generation_server.dynamic_text_gen_server.incremental_detokenizer import (  # pylint: disable=line-too-long
+            detokenize_after_prompt,
+        )
+
+        # Only the coordinator reads the prompt's last ids, so the client does not get them.
+        prompt_context_tokens = finished_request.pop("prompt_context_tokens", None) or []
         # Defaults to True, matching SamplingParams: params serialized before
         # this field existed still expect detokenization.
         if not (finished_request.get("sampling_params", {}) or {}).get(
@@ -804,10 +814,11 @@ class DataParallelInferenceCoordinator:
         detokenize_stop_sequence = (finished_request.get("sampling_params", {}) or {}).get(
             "detokenize_stop_sequence", False
         )
-        finished_request["generated_text"] = detokenize_tokens(
+        finished_request["generated_text"] = detokenize_after_prompt(
             self.tokenizer,
+            prompt_context_tokens,
             finished_request["generated_tokens"],
-            remove_EOD=not detokenize_stop_sequence,
+            remove_eos=not detokenize_stop_sequence,
         )
 
     @classmethod
