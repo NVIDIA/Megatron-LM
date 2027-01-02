@@ -681,7 +681,8 @@ class EngineLoopMixin:
             self.expert_parallel_zmq_communicator.close()
         if hasattr(self, "world_zmq_communicator"):
             self.world_zmq_communicator.close()
-        if not self.zmq_context.closed:
+        # Only an engine started with a coordinator has a ZMQ context.
+        if hasattr(self, "zmq_context") and not self.zmq_context.closed:
             self.zmq_context.term()
 
         # Closing the pipe tells the coordinator to exit.
