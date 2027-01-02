@@ -45,7 +45,8 @@ MODEL_ARGS:
   --sequence-parallel: true
   --num-experts: 8
   --use-distributed-optimizer: true
-  # Exercise the default alltoall dispatcher and grouped experts, including optimizer resume.
+  # Exercise the alltoall dispatcher and grouped experts, including optimizer resume.
+  --moe-token-dispatcher-type: alltoall
   --moe-router-load-balancing-type: aux_loss
   --moe-router-topk: 2
   --moe-router-dtype: fp32

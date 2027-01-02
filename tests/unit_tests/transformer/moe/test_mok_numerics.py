@@ -122,6 +122,7 @@ def test_real_mok_ddp_numerics(gated, main_grad_dtype):
             hidden_size=256,
             num_attention_heads=4,
             num_moe_experts=2,
+            moe_token_dispatcher_type="alltoall",
             moe_ffn_hidden_size=256,
             moe_shared_expert_intermediate_size=256,
             moe_router_topk=2,

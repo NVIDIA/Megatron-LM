@@ -2,15 +2,16 @@
 
 """Utility functions related to FP8 that are used throughout Megatron core"""
 
-import importlib
 import weakref
 from contextlib import nullcontext
 from functools import wraps
-from typing import List, Optional, Union
+from typing import List, Optional
 
 import torch
 
-from megatron.core.enums import Fp4Recipe, Fp8Recipe
+from megatron.core.enums import Fp8Recipe
+from megatron.core.extensions.te_quantization import get_cached_custom_recipe
+from megatron.core.process_groups_config import ProcessGroupCollection, amax_reduction_group
 from megatron.core.tensor_parallel import ColumnParallelLinear, RowParallelLinear
 from megatron.core.transformer.transformer_config import TransformerConfig
 from megatron.core.utils import get_te_version, is_te_min_version
@@ -360,51 +361,6 @@ def dequantize_fp8_tensor(fp8_tensor: torch.Tensor) -> torch.Tensor:
         return fp8_tensor.dequantize()
     else:
         return fp8_tensor.from_float8()
-
-
-def _resolve_callable_from_python_import_path(dotted_path: str):
-    """Resolve a Python import path like 'pkg.mod.func' to a callable.
-
-    Raises ValueError with clear message on failure.
-    """
-    if not isinstance(dotted_path, str) or not dotted_path:
-        raise ValueError(
-            "fp8_quantizer_factory must be a non-empty string with format 'pkg.mod.func'."
-        )
-
-    parts = dotted_path.rsplit(".", 1)
-    if len(parts) == 1:
-        raise ValueError(f"Invalid fp8_quantizer_factory '{dotted_path}'. Expected 'pkg.mod.func'.")
-    module_path, attr = parts[0], parts[1]
-
-    try:
-        mod = importlib.import_module(module_path)
-    except Exception as exc:
-        raise ValueError(
-            f"Failed to import module '{module_path}' for fp8_quantizer_factory: {exc}"
-        ) from exc
-
-    fn = getattr(mod, attr, None)
-    if fn is None:
-        raise ValueError(
-            f"Attribute '{attr}' not found in module '{module_path}' for fp8_quantizer_factory."
-        )
-    if not callable(fn):
-        raise ValueError(
-            f"Resolved attribute '{module_path}.{attr}' is not callable for fp8_quantizer_factory."
-        )
-    return fn
-
-
-def _get_custom_recipe(quantizer_factory_python_path: str) -> Union[Fp8Recipe, Fp4Recipe]:
-    quantizer_factory = _resolve_callable_from_python_import_path(quantizer_factory_python_path)
-    try:
-        custom_recipe = transformer_engine.common.recipe.CustomRecipe(qfactory=quantizer_factory)
-    except AttributeError:
-        raise ValueError("""CustomRecipe recipe is not available in this version of 
-            Transformer Engine. Please make sure you are using TE version 
-            >= 2.9.0.dev0.""")
-    return custom_recipe
 
 
 def get_fp8_align_size(fp8_recipe: Fp8Recipe) -> int:
@@ -845,7 +801,12 @@ if HAVE_TE:
                 )
             elif config.fp8_recipe == Fp8Recipe.custom:
                 assert config.fp8_quantizer_factory is not None
-                fp8_recipe = _get_custom_recipe(config.fp8_quantizer_factory)
+                fp8_recipe = get_cached_custom_recipe(
+                    config,
+                    config.fp8_quantizer_factory,
+                    fp8_dpa=config.fp8_dot_product_attention,
+                    fp8_mha=config.fp8_multi_head_attention,
+                )
             else:
                 raise ValueError(
                     "Float8CurrentScaling, MXFP8BlockScaling, Float8BlockwiseScaling and "
@@ -894,7 +855,13 @@ if HAVE_TE:
             return transformer_engine.common.recipe.NVFP4BlockScaling()
         raise ValueError(f"Unsupported a2a wire dtype: {a2a_dtype!r}.")
 
-    def get_fp8_context(config: TransformerConfig, layer_no: int = -1, is_init: bool = False):
+    def get_fp8_context(
+        config: TransformerConfig,
+        layer_no: int = -1,
+        is_init: bool = False,
+        *,
+        pg_collection: Optional[ProcessGroupCollection] = None,
+    ):
         """Return fp8 context manager.
 
         Arguments:
@@ -902,6 +869,12 @@ if HAVE_TE:
             layer_no (int): *Global* layer index (including layers on other
                 pipeline-parallel ranks).
             is_init (bool): Whether the context is fp8_model_init (True) or fp8_autocast (False).
+            pg_collection (ProcessGroupCollection, optional): Process groups of the model that
+                owns the layer. The autocast context reduces amaxes over
+                ``amax_reduction_group(pg_collection, config.tp_only_amax_red)``. When omitted,
+                it uses the global amax reduction group of ``parallel_state`` if model
+                parallelism is initialized, and passes no group otherwise. Unused by
+                fp8_model_init, which does not reduce amaxes.
 
         Returns:
             FP8 context.
@@ -919,13 +892,15 @@ if HAVE_TE:
             # fp8 training and this layer_no is in fp8
             fp8_recipe = get_fp8_recipe(config)
 
-            fp8_group = None
-            if parallel_state.model_parallel_is_initialized():
-                fp8_group = parallel_state.get_amax_reduction_group(
-                    with_context_parallel=True, tp_only_amax_red=config.tp_only_amax_red
-                )
-
             if not is_init:
+                if pg_collection is not None:
+                    fp8_group = amax_reduction_group(pg_collection, config.tp_only_amax_red)
+                elif parallel_state.model_parallel_is_initialized():
+                    fp8_group = parallel_state.get_amax_reduction_group(
+                        with_context_parallel=True, tp_only_amax_red=config.tp_only_amax_red
+                    )
+                else:
+                    fp8_group = None
                 fp8_context = transformer_engine.pytorch.fp8_autocast(
                     enabled=True, fp8_recipe=fp8_recipe, fp8_group=fp8_group
                 )
@@ -954,29 +929,6 @@ if HAVE_TE:
 
         return fp8_context
 
-    def get_fp8_disabled_context(config: TransformerConfig, is_init: bool = False):
-        """Return a context manager that disables TE quantization.
-
-        Use this around submodule construction or execution that must stay in a higher
-        precision while its enclosing module uses an FP8 or FP4 context.
-
-        Args:
-            config: Transformer configuration that controls quantization.
-            is_init: Whether to disable the parameter-initialization context instead of
-                the forward autocast context.
-
-        Returns:
-            A disabled TE quantization context when quantization is active, otherwise a
-            no-op context.
-        """
-        if is_init:
-            if not (config.fp8_param or config.fp4_param):
-                return nullcontext()
-            return transformer_engine.pytorch.fp8_model_init(enabled=False)
-        if not (config.fp8 or config.fp4):
-            return nullcontext()
-        return transformer_engine.pytorch.fp8_autocast(enabled=False)
-
 else:
 
     def get_fp8_recipe(config: TransformerConfig):
@@ -991,13 +943,25 @@ else:
             f"a2a wire dtype {a2a_dtype!r} requires TransformerEngine, which is not available."
         )
 
-    def get_fp8_context(config: TransformerConfig, layer_no: int = -1, is_init: bool = False):
+    def get_fp8_context(
+        config: TransformerConfig,
+        layer_no: int = -1,
+        is_init: bool = False,
+        *,
+        pg_collection: Optional[ProcessGroupCollection] = None,
+    ):
         """Returns dummy fp8 context manager since TE is not available."""
         return nullcontext()
 
-    def get_fp8_disabled_context(config: TransformerConfig, is_init: bool = False):
-        """Return a no-op context manager since TE is not available."""
-        return nullcontext()
+
+def get_fp8_disabled_context(config: TransformerConfig, is_init: bool = False):
+    """Compatibility alias for the format-neutral quantization-disabled context.
+
+    New callers should use ``quantization.context.get_quantization_disabled_context``.
+    """
+    from megatron.core.quantization.context import get_quantization_disabled_context
+
+    return get_quantization_disabled_context(config, is_init)
 
 
 if HAVE_TE:

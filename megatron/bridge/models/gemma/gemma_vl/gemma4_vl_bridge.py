@@ -32,11 +32,18 @@ Usage::
                                         vl   → _dense_vl_mapping_registry()
                                  MoE:   text → _moe_mapping_registry()
                                         vl   → _moe_vl_mapping_registry()
+
+  AutoBridge.from_hf_pretrained("google/gemma-4-E4B-it", text_only=True)
+    └─ Gemma4Bridge, over a ``Gemma4ForCausalLM`` view of the checkpoint's language model
 """
 
+import copy
 import os
 from dataclasses import asdict, is_dataclass
+from pathlib import Path
 from typing import Any
+
+import torch
 
 from megatron.bridge.conversion.mapping_registry import MegatronMappingRegistry
 from megatron.bridge.conversion.model_bridge import MegatronModelBridge
@@ -47,6 +54,8 @@ from megatron.bridge.conversion.param_mapping import (
     GatedMLPMapping,
     ReplicatedMapping,
 )
+from megatron.bridge.hf_pretrained.causal_lm import PreTrainedCausalLM
+from megatron.bridge.hf_pretrained.state import SafeTensorsStateSource, StateDict
 from megatron.bridge.models.gemma.gemma4_bridge import Gemma4Bridge, _Gemma4QKVMapping
 from megatron.bridge.models.gemma.gemma4_config import Gemma4DenseModelConfig, Gemma4ModelConfig
 from megatron.bridge.models.gemma.gemma_vl.gemma4_vl_config import (
@@ -54,6 +63,44 @@ from megatron.bridge.models.gemma.gemma_vl.gemma4_vl_config import (
     Gemma4VLModelConfig,
 )
 from megatron.bridge.models.gemma.gemma_vl.modeling_gemma4_vl.model import Gemma4VLModel
+
+# Where a Gemma4ForConditionalGeneration checkpoint stores its language model.
+_LANGUAGE_MODEL_PREFIX = "model.language_model."
+
+
+class _Gemma4TextStateSource(SafeTensorsStateSource):
+    """The language model of a Gemma 4 vision-language checkpoint under ``Gemma4ForCausalLM`` names.
+
+    ``model.language_model.*`` reads as ``model.*``. Keys are selected from the index first, so
+    no vision or audio tensor is read, also when shards mix modalities.
+    """
+
+    def __init__(self, path: str | Path, *, revision: str | None, hub_kwargs: dict) -> None:
+        super().__init__(path, revision=revision, hub_kwargs=hub_kwargs)
+        self._language_model = SafeTensorsStateSource(
+            path, revision=revision, key_prefix=_LANGUAGE_MODEL_PREFIX, hub_kwargs=hub_kwargs
+        )
+
+    @property
+    def key_to_filename_map(self) -> dict[str, str]:
+        """Keep the source shard of each language tensor, under its text name."""
+        if self._key_to_filename_map_cache is None:
+            self._key_to_filename_map_cache = {
+                "model." + key: filename
+                for key, filename in self._language_model.key_to_filename_map.items()
+            }
+        return self._key_to_filename_map_cache
+
+    def load_tensors(self, keys_to_load: list[str]) -> dict[str, torch.Tensor]:
+        """Read only the requested language tensors."""
+        missing = set(keys_to_load) - self.key_to_filename_map.keys()
+        if missing:
+            raise KeyError(f"Not a Gemma 4 language model tensor: {sorted(missing)}")
+        keys = [key.removeprefix("model.") for key in keys_to_load]
+        return {
+            "model." + key: value for key, value in self._language_model.load_tensors(keys).items()
+        }
+
 
 # ---------------------------------------------------------------------------
 # Gemma4VLBridge — VL ConditionalGeneration bridge, inherits Gemma4Bridge
@@ -70,11 +117,62 @@ class Gemma4VLBridge(Gemma4Bridge):
     - vision_tower and embed_vision weight mappings
     - Dense and MoE vision-language builder configs
     - ``GEMMA4_CONVERSION_MODE`` dispatch (text / auto / vl)
+    - ``text_only=True``: a ``Gemma4ForCausalLM`` view of the language model
 
     In text mode, ``get_model_config()`` returns the Gemma 4 text builder config.
     """
 
     MODEL_CONFIG_CLASS = Gemma4VLModelConfig
+
+    def text_only_pretrained(self, hf_pretrained: PreTrainedCausalLM) -> PreTrainedCausalLM:
+        """Project the checkpoint to its standalone text architecture, ``Gemma4ForCausalLM``.
+
+        The view's config is the checkpoint's text config, and its weights are the language model's
+        under ``Gemma4ForCausalLM`` names. ``Gemma4Bridge`` therefore builds the same model config,
+        and loads and exports the same language weights, as ``GEMMA4_CONVERSION_MODE=text``.
+        """
+        if self._hf_layer_prefix() != _LANGUAGE_MODEL_PREFIX:
+            # Subclasses that keep their weights elsewhere (DiffusionGemma) have no such view.
+            return MegatronModelBridge.text_only_pretrained(self, hf_pretrained)
+        config = copy.deepcopy(hf_pretrained.config.text_config)
+        config.architectures = ["Gemma4ForCausalLM"]
+        if hasattr(config, "auto_map"):
+            del config.auto_map
+        kwargs = dict(hf_pretrained.init_kwargs)
+        if kwargs.get("subfolder"):
+            raise ValueError(
+                "text_only=True requires a local model directory or a checkpoint without subfolder."
+            )
+        revision = getattr(hf_pretrained.config, "_commit_hash", None) or kwargs.get("revision")
+        if revision is not None:
+            kwargs["revision"] = revision
+        text = PreTrainedCausalLM(
+            hf_pretrained.model_name_or_path,
+            device=hf_pretrained.device,
+            torch_dtype=hf_pretrained.torch_dtype,
+            trust_remote_code=hf_pretrained.trust_remote_code,
+            **kwargs,
+        )
+        text.config = config
+        text._text_only = True
+        text._state_dict_accessor = StateDict(
+            _Gemma4TextStateSource(
+                hf_pretrained.model_name_or_path,
+                revision=revision,
+                hub_kwargs={
+                    key: kwargs[key]
+                    for key in ("token", "cache_dir", "local_files_only", "force_download")
+                    if key in kwargs
+                },
+            )
+        )
+        for attr in ("_tokenizer", "_generation_config"):
+            if hasattr(hf_pretrained, attr):
+                setattr(text, attr, getattr(hf_pretrained, attr))
+        text._processor = None
+        text._image_processor = None
+        text.custom_file_patterns = []
+        return text
 
     def hf_config_to_model_config(
         self, hf_config: Any

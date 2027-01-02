@@ -36,7 +36,10 @@ from megatron.core.ssm.mamba_layer import MambaLayer
 from megatron.core.ssm.mamba_layer_config import MambaLayerConfig
 from megatron.core.ssm.mlp_layer import MLPLayer
 from megatron.core.ssm.mlp_layer_config import MLPLayerConfig
-from megatron.core.ssm.wide_residual_mamba_layer import WideResidualMambaLayer
+from megatron.core.ssm.wide_residual_mamba_layer import (
+    WideResidualMambaLayer,
+    WideResidualMambaLayerSubmodules,
+)
 from megatron.core.tensor_parallel.random import model_parallel_cuda_manual_seed
 from megatron.core.transformer import ModuleSpec, TransformerConfig
 from megatron.core.transformer.attention import SelfAttention
@@ -45,13 +48,17 @@ from megatron.core.transformer.experimental_attention_variant.absorbed_mla impor
     AbsorbedMLASelfAttention,
 )
 from megatron.core.transformer.experimental_attention_variant.dsa import DSAttention
+from megatron.core.transformer.layer_interface import AuxInputs
 from megatron.core.transformer.mla_layer_config import MLALayerConfig
 from megatron.core.transformer.mlp import MLP
 from megatron.core.transformer.multi_latent_attention import MLASelfAttention
 from megatron.core.transformer.transformer_config import MLATransformerConfig
 from megatron.core.transformer.transformer_layer import TransformerLayer
 from megatron.core.transformer.wide_residual_config import WideResidualConfig
-from megatron.core.transformer.wide_residual_transformer_layer import WideResidualTransformerLayer
+from megatron.core.transformer.wide_residual_transformer_layer import (
+    WideResidualTransformerLayer,
+    WideResidualTransformerLayerSubmodules,
+)
 from tests.unit_tests.test_utilities import Utils
 
 
@@ -96,7 +103,6 @@ def test_shortcut_checkpoint_keys_preserve_physical_layer_offsets(pp_layer_offse
     )
     block.layer_config_list = [object() for _ in range(5)]
     block._execution_layer_indices = [0, 2, 4]
-    block._execution_layer_config_list = [block.layer_config_list[index] for index in (0, 2, 4)]
     block._has_custom_layers = False
 
     sharded_state_dict = block.sharded_state_dict(prefix='decoder.')
@@ -113,6 +119,7 @@ def test_wide_residual_spec_preserves_unmodified_stack_submodules():
     wide = wide_residual_hybrid_stack_spec.submodules
 
     assert wide.mamba_layer.module is WideResidualMambaLayer
+    assert isinstance(wide.mamba_layer.submodules, WideResidualMambaLayerSubmodules)
     for layer_spec in (
         wide.gdn_layer,
         wide.gdn2_layer,
@@ -126,6 +133,8 @@ def test_wide_residual_spec_preserves_unmodified_stack_submodules():
         wide.moe_layer,
     ):
         assert layer_spec.module is WideResidualTransformerLayer
+        assert isinstance(layer_spec.submodules, WideResidualTransformerLayerSubmodules)
+    assert wide.mtp_stack_submodules is base
     assert wide.mtp_block_spec is base.mtp_block_spec
 
 
@@ -191,13 +200,14 @@ def test_all_layer_configs_route_to_matching_specs(monkeypatch, layer_pattern, e
     expected_layer_numbers = list(range(6, 6 + len(layer_pattern)))
     assert [kwargs["layer_number"] for _, kwargs in build_calls] == expected_layer_numbers
     assert [layer.layer_number for layer in block.layers] == expected_layer_numbers
-    # Every layer gets its name, so quant_recipe matchers see its submodules.
+    # Every layer gets its global, pipeline-aware name, so quant_recipe matchers see the
+    # same submodule names on every pipeline stage.
     assert [kwargs.get("name") for _, kwargs in build_calls] == [
-        f"decoder.layers.{i}" for i in range(len(layer_pattern))
+        f"decoder.layers.{5 + i}" for i in range(len(layer_pattern))
     ]
 
 
-def test_cp_layouts_are_selected_by_layer_config_type(monkeypatch):
+def test_layers_keep_residual_layout_and_declare_compute_requirements(monkeypatch):
     """Each layer config type selects the corresponding context-parallel layout."""
 
     class BuiltLayer(torch.nn.Module):
@@ -206,15 +216,12 @@ def test_cp_layouts_are_selected_by_layer_config_type(monkeypatch):
             super().__init__()
             self.config = config
             self.layer_number = layer_number
+            self.cp_input_layout = (
+                config.attention_cp_layout
+                if type(config) in layer_utils.Symbols.ATTENTION_LAYER_CONFIGS
+                else config.linear_attention_cp_layout
+            )
 
-    layout_manager_kwargs = {}
-
-    class CapturingLayoutManager:
-
-        def __init__(self, **kwargs):
-            layout_manager_kwargs.update(kwargs)
-
-    monkeypatch.setattr(hybrid_block_module, "ContextParallelLayoutManager", CapturingLayoutManager)
     monkeypatch.setattr(
         hybrid_block_module,
         "build_module",
@@ -232,7 +239,7 @@ def test_cp_layouts_are_selected_by_layer_config_type(monkeypatch):
         "D+", config
     )
 
-    HybridStack(
+    stack = HybridStack(
         config=config,
         submodules=hybrid_stack_spec.submodules,
         layer_config_list=layer_config_list,
@@ -244,17 +251,8 @@ def test_cp_layouts_are_selected_by_layer_config_type(monkeypatch):
         ),
     )
 
-    assert layout_manager_kwargs["layer_layouts"] == (
-        "contiguous",
-        "contiguous",
-        "contiguous",
-        "zigzag",
-        "contiguous",
-        "contiguous",
-        "zigzag",
-        "zigzag",
-    )
-    assert layout_manager_kwargs["boundary_layout"] == "contiguous"
+    assert stack.required_cp_layouts == {"contiguous", "zigzag"}
+    assert all(layer.config.global_cp_layout == "contiguous" for layer in stack.layers)
 
 
 @pytest.mark.parametrize("pp_layer_offset", [0, 5])
@@ -319,7 +317,8 @@ def test_group_inference_state_matches_flat_layers(monkeypatch, layer_pattern):
             self.mixer = SimpleNamespace(chunk_size=64, ssm_inference_chunk_size=64)
 
         def mamba_state_shapes_per_request(self):
-            return (self.layer_number,), (self.layer_number, 1)
+            # The inference cache sizes every recurrent layer from one shape, so all layers agree.
+            return (4,), (4, 1)
 
     monkeypatch.setattr(
         hybrid_block_module,
@@ -698,7 +697,7 @@ def test_dsv4_layers_forward_build_context_and_wrap_once(monkeypatch, qk_layerno
             "is_mtp_layer": True,
             "add_layer_offset": False,
             "pp_layer_offset": 7,
-            "name": f"decoder.layers.{index}",
+            "name": f"decoder.layers.{7 + index}",
         }
     assert all(
         wrapped_config is built_config
@@ -1225,6 +1224,7 @@ class TestHybridBlock:
             num_moe_experts=1,
             moe_router_topk=1,
             moe_router_pre_softmax=True,
+            moe_token_dispatcher_type="alltoall",
             moe_shortcut_connection=True,
             moe_shared_expert_intermediate_size=256,
             add_bias_linear=False,
@@ -1309,35 +1309,28 @@ class TestHybridBlock:
         layer.train()
         assert layer.supports_two_stage_attention()
 
-        hidden_states = torch.randn(16, 2, block.config.hidden_size, device="cuda")
+        hidden_states = torch.randn(
+            16, 2, block.config.hidden_size, device="cuda", dtype=block.config.params_dtype
+        )
         attention_mask = None
         if compute_symbol == Symbols.ATTENTION:
             attention_mask = torch.triu(
                 torch.ones(1, 1, 16, 16, dtype=torch.bool, device="cuda"), diagonal=1
             )
 
+        inputs = AuxInputs(attention_mask=attention_mask)
         with torch.no_grad():
             model_parallel_cuda_manual_seed(123)
-            atomic_output = layer(hidden_states, attention_mask=attention_mask)
+            atomic_output, _ = layer.forward_interface(hidden_states, inputs)
 
             model_parallel_cuda_manual_seed(123)
-            stage_one_state = layer.forward_pre_attn_and_core_attn(
-                hidden_states, attention_mask=attention_mask, packed_sequence_cp_metadata=None
-            )
+            stage_one_state = layer.core_interface(hidden_states, inputs)
             two_stage_output = layer.forward_post_core_attn(*stage_one_state)
 
-        def assert_bitwise_equal(actual, expected):
-            assert type(actual) is type(expected)
-            if isinstance(actual, tuple):
-                assert len(actual) == len(expected)
-                for actual_item, expected_item in zip(actual, expected):
-                    assert_bitwise_equal(actual_item, expected_item)
-            elif actual is None:
-                assert expected is None
-            else:
-                assert torch.equal(actual, expected)
-
-        assert_bitwise_equal(two_stage_output, atomic_output)
+        if isinstance(two_stage_output, tuple):
+            two_stage_output, context = two_stage_output
+            assert context is None
+        assert torch.equal(two_stage_output, atomic_output)
 
     @pytest.mark.parametrize(
         ("compute_symbol", "stack_spec", "compute_config"), TWO_STAGE_ATTENTION_CASES
@@ -1625,6 +1618,7 @@ class TestHybridBlock:
             num_layers=2,
             num_attention_heads=4,
             num_moe_experts=2,
+            moe_token_dispatcher_type="alltoall",
             use_cpu_initialization=True,
         )
         with pytest.raises(ValueError, match=match):

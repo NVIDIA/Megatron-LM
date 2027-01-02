@@ -181,6 +181,28 @@ def resolve_layer_wise_distributed_optimizer(
     return optimizer, bool(use_layer_wise_distributed_optimizer or use_distributed_optimizer)
 
 
+def is_muon_parameter(param: torch.Tensor) -> bool:
+    """Select trainable Muon matrices for initialization, optimizer groups, and DDP buffers."""
+    return (
+        param.requires_grad
+        and getattr(param, "use_muon", True)
+        and not getattr(param, "is_embedding_or_output_parameter", False)
+        and param.ndim == 2
+    )
+
+
+def validate_muon_h_radius(eps: float, radius: float | None) -> None:
+    """Validate the radius and tolerance shared by MuonH/HT initialization and updates."""
+    if not math.isfinite(eps) or eps <= 0.0:
+        raise ValueError(f"hyperball_eps must be finite and positive, got {eps}")
+    if radius is None:
+        return
+    if not math.isfinite(radius) or radius < eps:
+        raise ValueError(
+            f"hyperball_radius must be finite and at least hyperball_eps={eps}, got {radius}"
+        )
+
+
 def muon_effective_dense_mode(config) -> str:
     """NS mode the dense weights run under: ``muon_tp_mode``.
 
@@ -458,6 +480,15 @@ class OptimizerConfig:
     """Optimizer for nonlinear parameters (embeddings, biases, norms) when using muon.
     One of 'adam' or 'lion'. Defaults to 'adam'."""
 
+    muon_h_eps: float = 1e-15
+    """Minimum norm for both model initialization and updates with MuonH and MuonHT."""
+
+    muon_h_radius: float | None = None
+    """With MuonH or MuonHT, rescale managed matrices to this Frobenius radius at
+    initialization and preserve it during updates. None selects fan-in Gaussian
+    initialization and preserves each matrix's sampled logical norm. Derived radii
+    are reconstructed from restored weights, not stored in checkpoints."""
+
     # Lion.
     lion_beta1: float = 0.95
     """First beta coefficient for Lion optimizer (used in sign update). Defaults to 0.95."""
@@ -511,6 +542,13 @@ class OptimizerConfig:
 
     overlap_param_gather_with_optimizer_step: bool = False
     """If true, overlap param all-gather of first bucket with optimizer step."""
+
+    fused_main_grad_copy: bool = False
+    """Distributed optimizer only: build the FP32 main grads from the BF16/FP16 grad buffer with
+    one vectorized conversion per run of adjacent gradient shards (normally one per bucket)
+    instead of one ``.float()`` per parameter. The main grads are views of the run's FP32
+    tensor and have the same values. Not used with the precision-aware optimizer, which reads
+    the grad buffer directly."""
 
     #######################
     # Optimizer Offload
@@ -586,22 +624,25 @@ class OptimizerConfig:
     optimizer_cuda_graph: bool = False
     """If true, enables CUDA graph for optimizer step."""
 
-    def validate(self) -> None:
-        """Check optimizer-local settings without modifying the config."""
-
-        if self.embedding_min_norm is not None and (
-            not math.isfinite(self.embedding_min_norm) or self.embedding_min_norm <= 0.0
-        ):
+    def validate_embedding_min_norm(self) -> None:
+        """Check the embedding floor even on stages without a trainable embedding."""
+        if self.embedding_min_norm is None:
+            return
+        if not math.isfinite(self.embedding_min_norm) or self.embedding_min_norm <= 0.0:
             raise ValueError("embedding_min_norm must be a finite positive value")
 
-        if self.embedding_min_norm is not None and self.optimizer_cuda_graph:
+        if self.optimizer_cuda_graph:
             raise ValueError("embedding_min_norm is not supported with optimizer_cuda_graph")
 
         # HybridDeviceOptimizer keeps the authoritative master copy of offloaded parameters
         # on the CPU and overwrites the GPU copy from it, which would undo the projection.
         # Offload also requires the precision-aware optimizer, which has no FP32 master here.
-        if self.embedding_min_norm is not None and self.optimizer_cpu_offload:
+        if self.optimizer_cpu_offload:
             raise ValueError("embedding_min_norm is not supported with optimizer CPU offload")
+
+    def validate(self) -> None:
+        """Check optimizer-local settings without modifying the config."""
+        self.validate_embedding_min_norm()
 
         if self.rmsnorm_weight_decay_mult is not None and (
             not math.isfinite(self.rmsnorm_weight_decay_mult)

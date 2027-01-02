@@ -19,7 +19,7 @@ from megatron.core.fp8_utils import get_fp8_context
 from megatron.core.models.gpt.gpt_layer_specs import (
     get_gpt_layer_with_transformer_engine_submodules,
 )
-from megatron.core.transformer.moe.fused_a2a import HAVE_DEEP_EP, HAVE_HYBRIDEP
+from megatron.core.transformer.moe.fused_a2a import HAVE_HYBRIDEP
 from megatron.core.transformer.moe.moe_layer import MoELayer, MoESubmodules
 from megatron.core.transformer.moe.moe_utils import RandomSTE
 from megatron.core.transformer.spec_utils import get_submodules
@@ -312,13 +312,9 @@ def _check_env():
 
 
 def _check_dependencies(case: MoEPerformanceCase):
-    if case.token_dispatcher == "flex":
-        if case.moe_flex_dispatcher_backend == "deepep":
-            if not HAVE_DEEP_EP:
-                pytest.skip("DeepEP is not available")
-        elif case.moe_flex_dispatcher_backend == "hybridep":
-            if not HAVE_HYBRIDEP:
-                pytest.skip("HybridEP is not available")
+    if case.token_dispatcher == "flex" and case.moe_flex_dispatcher_backend == "hybridep":
+        if not HAVE_HYBRIDEP:
+            pytest.skip("HybridEP is not available")
 
 
 @pytest.mark.flaky(reruns=10)

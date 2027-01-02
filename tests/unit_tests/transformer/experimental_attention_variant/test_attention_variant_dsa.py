@@ -127,6 +127,8 @@ class TestDSAIndexShareHelpers:
         )
         config = SimpleNamespace(
             dsa_indexer_topk=8,
+            dynamic_context_parallel=False,
+            attention_cp_layout="zigzag",
             dsa_indexer_topk_freq=4,
             dsa_indexer_skip_topk_offset=1,
             kv_channels=16,
@@ -139,7 +141,7 @@ class TestDSAIndexShareHelpers:
             attn_mask_type=AttnMaskType.causal,
             attention_type="self",
             softmax_scale=1.0,
-            pg_collection=SimpleNamespace(),
+            pg_collection=SimpleNamespace(cp=None),
         )
 
         assert attention.skip_topk
@@ -149,6 +151,8 @@ class TestDSAIndexShareHelpers:
     def test_index_share_holder_uses_attention_mask_without_packed_seq_params(self):
         config = SimpleNamespace(
             dsa_indexer_topk=8,
+            dynamic_context_parallel=False,
+            attention_cp_layout="zigzag",
             dsa_indexer_topk_freq=4,
             dsa_indexer_skip_topk_offset=1,
             kv_channels=16,
@@ -160,7 +164,7 @@ class TestDSAIndexShareHelpers:
             attn_mask_type=AttnMaskType.causal,
             attention_type="self",
             softmax_scale=1.0,
-            pg_collection=SimpleNamespace(),
+            pg_collection=SimpleNamespace(cp=None),
         )
         attention_mask = torch.empty(1)
 
@@ -175,6 +179,8 @@ class TestDSAIndexShareHelpers:
     def test_index_share_holder_uses_packed_seq_params_when_available(self):
         config = SimpleNamespace(
             dsa_indexer_topk=8,
+            dynamic_context_parallel=False,
+            attention_cp_layout="zigzag",
             dsa_indexer_topk_freq=4,
             dsa_indexer_skip_topk_offset=1,
             kv_channels=16,
@@ -186,7 +192,7 @@ class TestDSAIndexShareHelpers:
             attn_mask_type=AttnMaskType.causal,
             attention_type="self",
             softmax_scale=1.0,
-            pg_collection=SimpleNamespace(),
+            pg_collection=SimpleNamespace(cp=None),
         )
         packed_seq_params = PackedSeqParams(qkv_format="thd")
         attention_mask = torch.empty(1)
@@ -207,6 +213,8 @@ class TestDSAIndexShareHelpers:
     ):
         config = SimpleNamespace(
             dsa_indexer_topk=8,
+            dynamic_context_parallel=False,
+            attention_cp_layout="zigzag",
             dsa_indexer_topk_freq=4,
             dsa_indexer_skip_topk_offset=1,
             kv_channels=16,
@@ -218,7 +226,7 @@ class TestDSAIndexShareHelpers:
             attn_mask_type=AttnMaskType.causal,
             attention_type="self",
             softmax_scale=1.0,
-            pg_collection=SimpleNamespace(),
+            pg_collection=SimpleNamespace(cp=None),
         )
         recomputed_supports = []
 
@@ -4250,6 +4258,34 @@ class TestDSAModuleSpecDispatch:
         assert spec.submodules.core_attention.module == DSAttention
         assert spec.submodules.core_attention.submodules.indexer.module == DSAIndexer
         assert spec.params["attn_mask_type"] == AttnMaskType.causal
+
+    @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA not available")
+    def test_dsa_spec_builds_with_semantic_module_name(self):
+        """Attention passes ``name`` to the core attention; DSA must accept and propagate it."""
+        from megatron.core.extensions.transformer_engine_spec_provider import TESpecProvider
+        from megatron.core.transformer.spec_utils import build_module
+
+        config = self._make_dsa_config(experimental_attention_variant="dsa")
+        spec = get_dsa_module_spec_for_backend(config, backend=TESpecProvider())
+
+        attention = build_module(
+            spec, config=config, layer_number=1, name="decoder.layers.0.self_attention"
+        )
+
+        core_attention = attention.core_attention
+        assert isinstance(core_attention, DSAttention)
+        assert core_attention.name == "decoder.layers.0.self_attention.core_attention"
+        indexer_prefix = "decoder.layers.0.self_attention.core_attention.indexer"
+        assert core_attention.indexer.linear_wq_b.name == f"{indexer_prefix}.linear_wq_b"
+        assert core_attention.indexer.linear_wk.name == f"{indexer_prefix}.linear_wk"
+        assert (
+            core_attention.indexer.linear_weights_proj.name
+            == f"{indexer_prefix}.linear_weights_proj"
+        )
+
+        # Unnamed construction must keep working for specs that do not name their modules.
+        unnamed = build_module(spec, config=config, layer_number=1)
+        assert unnamed.core_attention.name is None
 
     def test_get_dsa_module_spec_requires_mla(self):
         """get_dsa_module_spec_for_backend rejects configs without MLA."""

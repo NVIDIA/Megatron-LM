@@ -18,7 +18,7 @@ import torch
 import torch.distributed as dist
 import torch.distributed._symmetric_memory as symm_mem
 
-from .symm_mem_utils import has_full_lsa_coverage, view_offset
+from .symm_mem_utils import has_full_lsa_coverage, view_offset, window_offset
 
 
 class _DevicePointer:
@@ -72,11 +72,7 @@ def _copy_to_peers(handle, shard: torch.Tensor, out: torch.Tensor, start: int) -
     numel = shard.numel()
     if not numel:
         return
-    # get_buffer() offsets count from the window start, so all three offsets are added:
-    #
-    #   window start --handle.offset--> storage --view_offset(out)--> out[0] --start--> shard
-    #   |<--------------------------------- offset ------------------------------------>|
-    offset = handle.offset // out.element_size() + view_offset(out) + start
+    offset = window_offset(handle, out, start)
     for peer in range(handle.world_size):
         if peer == handle.rank:
             dst = out.narrow(0, start, numel)
@@ -89,14 +85,22 @@ def _copy_to_peers(handle, shard: torch.Tensor, out: torch.Tensor, start: int) -
 
 
 def symmetric_all_gather(
-    shard: torch.Tensor, out: torch.Tensor, start: int, group: dist.ProcessGroup
+    shard: torch.Tensor, out: torch.Tensor, start: int, group: dist.ProcessGroup, channel: int
 ) -> None:
     """Write ``shard`` straight into ``out[start:]`` on every peer of ``group``.
 
-    ``out`` is a symmetric-memory buffer holding the same range on every peer. Uses one of:
+    Uses one of:
 
     - ``_multicast_to_peers``: one write to the NVLS multicast address reaches every peer.
     - ``_copy_to_peers``: one write into each peer's buffer, without NVLS multicast.
+
+    Args:
+        shard: This rank's shard.
+        out: Symmetric-memory buffer holding the same range on every peer of ``group``.
+        start: Element offset of ``shard`` in ``out``.
+        group: Process group to gather over.
+        channel: Barrier channel. Handles of one allocation share its signal pad across
+            groups, so groups that gather into the same allocation need different channels.
     """
     handle = symm_mem.rendezvous(out, group=group.group_name)
     if not has_full_lsa_coverage(handle):
@@ -104,7 +108,7 @@ def symmetric_all_gather(
             "Symmetric-memory uneven allgather() requires all peers in the process group "
             "to be LSA-accessible (within one NVLink domain)."
         )
-    handle.barrier(channel=0)
+    handle.barrier(channel=channel)
     # Multicast sends the shard once whatever the group size, but multicast_ptr is null
     # without NVLS (no NVLS-capable NVSwitch, or NVLS disabled in NCCL), and a one-rank
     # group has no peers to reach. Per-peer copies need only the mappings checked above.
@@ -112,4 +116,4 @@ def symmetric_all_gather(
         _multicast_to_peers(handle, shard, out, start)
     else:
         _copy_to_peers(handle, shard, out, start)
-    handle.barrier(channel=0)
+    handle.barrier(channel=channel)

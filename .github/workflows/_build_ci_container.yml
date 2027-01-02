@@ -26,7 +26,7 @@ on:
         required: true
         type: boolean
       selected-runner:
-        description: Runner label for the H100 build
+        description: Runner label for the H100 build; ephe-v2 labels omit the run attempt
         required: false
         default: nvidia-ci-aws-gpu-x8
         type: string
@@ -145,6 +145,7 @@ jobs:
     runs-on: >-
       ${{ inputs.is-maintainer && matrix.cloud == 'aws-h100' && 'nvidia-ci-aws-cpu'
           || inputs.is-maintainer && matrix.cloud == 'gb-gpu' && 'nvidia-ci-aws-cpu-arm64'
+          || startsWith(matrix.runner, 'ephe-v2-') && format('{0}-a{1}', matrix.runner, github.run_attempt)
           || matrix.runner }}
     timeout-minutes: ${{ inputs.timeout-minutes }}
     env:

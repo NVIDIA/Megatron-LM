@@ -975,7 +975,7 @@ class TestAccumulatorDistributed:
         sample = torch.utils.data.default_collate([dataset[0]])
         # The two documents occupy 4 and 8 physical positions after padding.
         assert sample["cu_seqlens"][0, :3].tolist() == [0, 4, 12]
-        model = Mock(vp_stage=None, pg_collection=pg, training=True)
+        model = Mock(vp_stage=None, pg_collection=pg, training=True, cp_required_layouts=())
         monkeypatch.setattr(pretrain_hybrid, "get_timers", Mock())
         for scheduler in (None, "dp_balanced"):
             config.sequence_packing_scheduler = scheduler
@@ -991,13 +991,15 @@ class TestAccumulatorDistributed:
         # Virtual stages read identical microbatches; only stage 0 may contribute.
         config.sequence_packing_scheduler = None
         for vp_stage in (0, 1):
-            stage_model = Mock(vp_stage=vp_stage, pg_collection=pg, training=True)
+            stage_model = Mock(
+                vp_stage=vp_stage, pg_collection=pg, training=True, cp_required_layouts=()
+            )
             iterator = iter([sample.copy()]) if pg.tp.rank() == 0 else None
             pretrain_hybrid.forward_step(iterator, stage_model)
         assert consume_seqlen_stats_in_iteration() == (7 * pg.dp.size(), 25 * pg.dp.size())
 
         # Evaluation passes must not record stats into the training accumulator.
-        eval_model = Mock(vp_stage=0, pg_collection=pg, training=False)
+        eval_model = Mock(vp_stage=0, pg_collection=pg, training=False, cp_required_layouts=())
         iterator = iter([sample.copy()]) if pg.tp.rank() == 0 else None
         pretrain_hybrid.forward_step(iterator, eval_model)
         assert consume_seqlen_stats_in_iteration() == (None, None)
@@ -1200,10 +1202,14 @@ class TestAccumulatorTopology:
                 iterators = packed if vpp else [packed]
             else:
                 # Validation uses the same forward step before training resumes.
-                model = Mock(vp_stage=stages[0], pg_collection=pg, training=False)
+                model = Mock(
+                    vp_stage=stages[0], pg_collection=pg, training=False, cp_required_layouts=()
+                )
                 pretrain_hybrid.forward_step(iter([sample.copy()]), model)
             for stage, iterator in zip(stages, iterators):
-                model = Mock(vp_stage=stage, pg_collection=pg, training=True)
+                model = Mock(
+                    vp_stage=stage, pg_collection=pg, training=True, cp_required_layouts=()
+                )
                 for _ in range(count):
                     pretrain_hybrid.forward_step(iterator, model)
 

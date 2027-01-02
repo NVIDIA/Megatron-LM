@@ -2,6 +2,7 @@
 
 import logging
 from contextlib import nullcontext
+from copy import copy
 from dataclasses import dataclass
 from typing import List, Optional, Set, Union, cast
 
@@ -13,8 +14,7 @@ from megatron.core.dist_checkpointing.mapping import ShardedStateDict
 from megatron.core.dist_checkpointing.utils import replace_prefix_for_sharding
 from megatron.core.enums import Fp8Recipe
 from megatron.core.extensions.transformer_engine import HAVE_TE
-from megatron.core.fp4_utils import get_fp4_context
-from megatron.core.fp8_utils import get_fp8_context
+from megatron.core.fp8_utils import is_first_last_bf16_layer
 from megatron.core.inference.contexts import BaseInferenceContext
 from megatron.core.inference.utils import InferenceMode
 from megatron.core.ops.norm.fused_layer_norm import FusedLayerNorm
@@ -22,6 +22,8 @@ from megatron.core.ops.norm.torch_norm import LayerNormBuilder
 from megatron.core.packed_seq_params import PackedSeqParams
 from megatron.core.pipeline_parallel.utils import is_vp_first_stage, is_vp_last_stage
 from megatron.core.process_groups_config import ProcessGroupCollection
+from megatron.core.quantization.context import get_quantization_context
+from megatron.core.quantization.utils import is_quantization_enabled
 from megatron.core.recompute import checkpointed_forward
 from megatron.core.tensor_observation import observe_layer_residuals
 from megatron.core.transformer.cuda_graphs import annotate_first_last_layer
@@ -41,6 +43,7 @@ from megatron.core.utils import (
     WrappedTensor,
     deprecate_inference_params,
     get_pg_rank,
+    is_te_min_version,
     make_viewless_tensor,
 )
 
@@ -88,7 +91,7 @@ def get_num_layers_to_build(
     # return the number of decoders in the layout array.
     if config.pipeline_model_parallel_layout is not None:
         return config.pipeline_model_parallel_layout.get_num_layers_to_build(
-            layer_type=LayerType.decoder, vp_stage=vp_stage
+            layer_type=LayerType.decoder, vp_stage=vp_stage, pp_rank=pp_rank
         )
 
     # Fallback for legacy tests.
@@ -277,6 +280,7 @@ class TransformerBlock(GraphableMegatronModule, MegatronModule):
         name: str | None = None,
     ):
         super().__init__(config=config)
+        self.name = name
 
         if pg_collection is None:
             pg_collection = ProcessGroupCollection.use_mpu_process_groups()
@@ -348,18 +352,19 @@ class TransformerBlock(GraphableMegatronModule, MegatronModule):
                 layer_config = self.config.get_config_for_layer(global_layer_number)
             else:
                 layer_config = self.config
+            if (
+                layer_config.fp8
+                and layer_config.tp_comm_overlap
+                and not is_te_min_version("2.7.0")
+                and is_first_last_bf16_layer(layer_config, global_layer_number - 1)
+            ):
+                # Transformer Engine before 2.7 registers user buffers for one precision only.
+                layer_config = copy(layer_config)
+                layer_config.tp_comm_overlap = False
 
-            # Get appropriate quantization context (FP8 and FP4 are mutually exclusive)
-            if layer_config.fp8:
-                quantization_context = get_fp8_context(
-                    layer_config, global_layer_number - 1, is_init=True
-                )
-            elif layer_config.fp4:
-                quantization_context = get_fp4_context(
-                    layer_config, global_layer_number - 1, is_init=True
-                )
-            else:
-                quantization_context = nullcontext()
+            quantization_context = get_quantization_context(
+                layer_config, global_layer_number - 1, is_init=True
+            )
 
             with quantization_context:
                 # Pass names so per-module recipes choose storage before TE allocates
@@ -371,7 +376,7 @@ class TransformerBlock(GraphableMegatronModule, MegatronModule):
                 # HybridStack already passes names during construction. Keep unnamed
                 # custom layer specs unchanged by omitting the extra keyword argument.
                 layer_kwargs = (
-                    {"name": f"{self.name}.layers.{layer_number - 1}"}
+                    {"name": f"{self.name}.layers.{global_layer_number - 1}"}
                     if self.name is not None
                     else {}
                 )
@@ -654,9 +659,11 @@ class TransformerBlock(GraphableMegatronModule, MegatronModule):
             use_outer_quantization_context = self.config.fp8_recipe == Fp8Recipe.delayed
             use_inner_quantization_context = self.config.fp8_recipe != Fp8Recipe.delayed
             outer_quantization_context = (
-                get_fp8_context(self.config) if use_outer_quantization_context else nullcontext()
+                get_quantization_context(self.config)
+                if use_outer_quantization_context
+                else nullcontext()
             )
-        elif self.config.fp4:
+        elif is_quantization_enabled(self.config):
             use_outer_quantization_context = False
             use_inner_quantization_context = True
             outer_quantization_context = nullcontext()
@@ -716,16 +723,9 @@ class TransformerBlock(GraphableMegatronModule, MegatronModule):
                     residual_accumulator = hidden_states
                     # Get appropriate inner quantization context
                     if use_inner_quantization_context:
-                        if self.config.fp8:
-                            inner_quantization_context = get_fp8_context(
-                                self.config, layer.layer_number - 1
-                            )
-                        elif self.config.fp4:
-                            inner_quantization_context = get_fp4_context(
-                                self.config, layer.layer_number - 1
-                            )
-                        else:
-                            inner_quantization_context = nullcontext()
+                        inner_quantization_context = get_quantization_context(
+                            self.config, layer.layer_number - 1
+                        )
                     else:
                         inner_quantization_context = nullcontext()
 

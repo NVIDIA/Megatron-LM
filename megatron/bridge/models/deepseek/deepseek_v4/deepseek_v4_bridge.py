@@ -452,6 +452,10 @@ class DeepSeekV4Bridge(MegatronModelBridge):
     """
 
     MODEL_CONFIG_CLASS = DeepSeekV4ModelConfig
+    # DeepSeek-V4 stores FP8/MXFP4 encoding companions under <module>.scale.
+    PLAIN_EXPORT_IGNORED_SOURCE_KEY_SUFFIXES = (
+        MegatronModelBridge.PLAIN_EXPORT_IGNORED_SOURCE_KEY_SUFFIXES + (".scale",)
+    )
 
     # ------------------------------------------------------------------
     # Model configuration
@@ -981,8 +985,8 @@ class DeepSeekV4Bridge(MegatronModelBridge):
         has none, and export omits that bias again while it is still zero. A bias that
         training changed decides expert selection, so it is kept; its mapping sets
         ``export_if_missing_from_source``, so saving writes it to an extra shard. When
-        ``task.weight_dtype`` is set, skip requantization and return the weights unchanged —
-        the generic export path casts the dtype.
+        ``task.skip_requantize`` is true, skip the source codec; the generic export path
+        casts only explicit torch dtypes and retains native dtypes in ``"megatron"`` mode.
         """
         omitted_expert_biases = {
             key
@@ -997,7 +1001,7 @@ class DeepSeekV4Bridge(MegatronModelBridge):
                 for key, value in converted_weights_dict.items()
                 if key not in omitted_expert_biases
             }
-        if task.weight_dtype is not None:
+        if task.skip_requantize:
             return converted_weights_dict
 
         return quantization_utils.requantize_hf_weight_scale_pairs(
@@ -1006,3 +1010,17 @@ class DeepSeekV4Bridge(MegatronModelBridge):
             use_mxfp4=_dsv4_use_mxfp4_export,
             fp8_block_scales=True,
         )
+
+    def prepare_plain_hf_export_config(self, config: PretrainedConfig, native_dtype) -> None:
+        """Describe plain expert weights with the DeepSeek-V4 dtype aliases."""
+        super().prepare_plain_hf_export_config(config, native_dtype)
+        aliases = {torch.bfloat16: "bf16", torch.float16: "fp16", torch.float32: "fp32"}
+        for scope in (config, getattr(config, "text_config", None)):
+            if scope is None:
+                continue
+            values = scope if isinstance(scope, dict) else vars(scope)
+            if "expert_dtype" in values:
+                dtype = values["dtype"]
+                if isinstance(dtype, str):
+                    dtype = getattr(torch, dtype)
+                values["expert_dtype"] = aliases.get(dtype, str(dtype).removeprefix("torch."))

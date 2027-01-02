@@ -42,6 +42,7 @@ def _wide_config(
             "num_moe_experts": 8,
             "moe_router_topk": 2,
             "moe_grouped_gemm": True,
+            "moe_token_dispatcher_type": "alltoall",
             "add_bias_linear": False,
             "moe_num_hash_layers": moe_num_hash_layers,
             "hash_moe_vocab_size": 128 if moe_num_hash_layers else None,

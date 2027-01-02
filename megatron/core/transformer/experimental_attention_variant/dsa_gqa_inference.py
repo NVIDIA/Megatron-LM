@@ -8,6 +8,9 @@ import torch.nn.functional as F
 
 from megatron.core.inference.contexts import BaseInferenceContext
 from megatron.core.inference.contexts.attention_context.dsa_metadata import DSARowPlan
+from megatron.core.transformer.custom_layers.batch_invariant_kernels import (
+    is_batch_invariant_mode_enabled,
+)
 from megatron.core.tuning import use_deterministic_mode
 
 SCORE_BUFFER_BYTES = 1 << 30
@@ -187,6 +190,19 @@ def dynamic_sparse_attention(
     return output.view(num_tokens, 1, num_query_heads * value_cache.size(-1))
 
 
+def _topk_workspace(metadata, device: torch.device) -> dict[str, torch.Tensor]:
+    """The step metadata's FlashInfer GVR2 scratch, created on the first eager step."""
+    if metadata.topk_workspace is None:
+        from flashinfer.topk_varlen.kernels.gvr2_topk_host import workspace_bytes
+
+        if torch.cuda.is_current_stream_capturing():
+            raise RuntimeError("Warm DSA decode before capturing its shared top-k scratch")
+        metadata.topk_workspace = {
+            "gvr2_workspace": torch.zeros(workspace_bytes(), dtype=torch.uint8, device=device)
+        }
+    return metadata.topk_workspace
+
+
 @torch.no_grad()
 def _native_sparse_attention(
     *,
@@ -201,6 +217,26 @@ def _native_sparse_attention(
     index_topk: int,
     softmax_scale: float,
 ) -> torch.Tensor:
+    if is_batch_invariant_mode_enabled():
+        # Decode and prefill rows share one path with training: native Gluon scores, GVR2 with
+        # canonical tie order, and attention with a fixed slice count. Its results are also
+        # run-to-run repeatable, so it serves deterministic mode too.
+        from .dsa_gqa_batch_invariant import sparse_attention_rows
+
+        return sparse_attention_rows(
+            query=query,
+            key_cache=key_cache,
+            value_cache=value_cache,
+            index_query=index_query,
+            index_key_cache=index_key_cache,
+            block_table=plan.block_table,
+            row_requests=plan.row_requests,
+            row_lengths=plan.row_lengths,
+            width=inference_context.max_sequence_length,
+            index_topk=index_topk,
+            softmax_scale=softmax_scale,
+            workspace=_topk_workspace(inference_context.dsa_metadata, query.device),
+        )
     if use_deterministic_mode():
         # FlashInfer's GVR2 top-k may select different keys among equal scores from run to
         # run. In deterministic mode every row, decode included, takes the row path instead:
@@ -220,14 +256,7 @@ def _native_sparse_attention(
     rows = plan.decode_lengths.numel()
     max_context = inference_context.max_sequence_length
     metadata = inference_context.dsa_metadata
-    if metadata.topk_workspace is None:
-        from flashinfer.topk_varlen.kernels.gvr2_topk_host import workspace_bytes
-
-        if torch.cuda.is_current_stream_capturing():
-            raise RuntimeError("Warm DSA decode before capturing its shared top-k scratch")
-        metadata.topk_workspace = {
-            "gvr2_workspace": torch.zeros(workspace_bytes(), dtype=torch.uint8, device=query.device)
-        }
+    _topk_workspace(metadata, query.device)
     lengths = plan.decode_lengths
     native = dsa_gqa_decode(
         query=query[:rows],

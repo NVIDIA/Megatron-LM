@@ -42,7 +42,6 @@ from .parameter_group import (
 )
 from .phase import Phase
 from .placement import BlockAtomic, RowAtomic, ShardLayout
-from .runtime_policy import PrefetchOrder
 from .schedule_policy import SchedulePolicy
 
 
@@ -51,9 +50,9 @@ class FsdpModule:
 
     _parameter_groups: tuple[FsdpParameterGroup, ...]
     _context: FsdpContext
-    _trainable_parameter_countdown: Countdown
-    _num_trainable_parameters: int
     _schedule_policy: SchedulePolicy
+    # Called once per backward, after every owned trainable gradient completes.
+    _post_accumulate_grad_hooks: list[Callable[[FsdpModule], None]]
     # Recorded after preallocating and zeroing fused partial_grad buffers.
     _partial_grad_preallocated: torch.cuda.Event
     # ``phase`` is FORWARD between pre_forward() and post_forward(), BACKWARD
@@ -85,6 +84,7 @@ class FsdpModule:
         self._partial_grad_preallocated = torch.cuda.Event()
         self._phase = Phase.RESTING
         self._schedule_policy = schedule_policy
+        self._post_accumulate_grad_hooks = []
         owned_parameters = _collect_owned_parameters(self)
         if grad_scale <= 0:
             raise ValueError(f"grad_scale must be positive, got {grad_scale}.")
@@ -112,9 +112,6 @@ class FsdpModule:
                 )
             )
         self._parameter_groups = tuple(parameter_groups)
-        self._trainable_parameter_countdown = Countdown(
-            sum(1 for _ in self._trainable_fsdp_parameters())
-        )
         # The state-dict safety hook is registered unconditionally. It is still
         # required to keep loading a state dict safe when ``schedule_policy.register_hooks`` is
         # False (i.e. execution hooks are disabled), so it must not be turned off
@@ -194,16 +191,28 @@ class FsdpModule:
     def register_post_accumulate_grad_hook(
         self, post_accumulate_grad_hook: Callable[["FsdpModule"], None]
     ) -> None:
-        """Register completion of owned gradients via parameter or delayed TE hooks."""
+        """Register a callback for when all owned gradients are complete.
+
+        Registrations run in order, once per backward. The first one installs the single
+        per-parameter hook that counts completed gradients, via parameter or delayed TE hooks.
+        """
+        if not self._post_accumulate_grad_hooks:
+            self._register_gradient_completion_hooks()
+        self._post_accumulate_grad_hooks.append(post_accumulate_grad_hook)
+
+    def _register_gradient_completion_hooks(self) -> None:
+        """Hook each owned gradient once, however many callbacks are registered."""
         module = cast(nn.Module, self)
         module_ref = ref(self)
+        countdown = Countdown(sum(1 for _ in self._trainable_fsdp_parameters()))
 
         def post_accumulate_grad_hook_per_parameter(_: nn.Parameter) -> None:
             module = module_ref()
             if module is None:
                 return
-            if module._trainable_parameter_countdown.decrement():
-                post_accumulate_grad_hook(module)
+            if countdown.decrement():
+                for post_accumulate_grad_hook in module._post_accumulate_grad_hooks:
+                    post_accumulate_grad_hook(module)
 
         for group in self._parameter_groups:
             if not group.requires_grad:
@@ -273,9 +282,6 @@ class FsdpModule:
         # This is the first MFSDP hook to run, so finalize the context here once
         # before any module begins communication.
         context.ensure_finalized()
-        # A reentrant checkpoint recomputes before the child module's backward-pre
-        # hook runs. The active autograd GraphTask identifies that recomputation.
-        is_recomputing = self.phase is Phase.BACKWARD or is_in_backward()
         if self.phase is not Phase.BACKWARD:
             self.phase = Phase.FORWARD
         # forward/backward each span multiple lifecycle methods (pre_forward ->
@@ -290,33 +296,21 @@ class FsdpModule:
         order = context.execution_order
         recording = context.is_recording_execution_order
 
-        def should_prefetch() -> bool:
-            """Whether this forward hook can use the training trace for prefetch."""
-            if recording:
-                return False
-            # Evaluation usually runs forward only, so it needs a different execution
-            # order from the training trace, which includes backward events.
-            # Disabling prefetch may slow evaluation by losing all-gather/compute overlap.
-            # TODO: Use a separate forward-only execution order to restore that overlap.
-            if not cast(nn.Module, self).training:
-                return False
-            if context.prefetch_order is PrefetchOrder.RECORDED:
-                return True
-            # A REGISTRATION order has no recomputation events.
-            return not is_recomputing
-
-        prefetch = should_prefetch()
+        # Evaluation usually runs forward only, so it needs a different execution
+        # order from the training trace, which includes backward events.
+        # Disabling prefetch may slow evaluation by losing all-gather/compute overlap.
+        # TODO: Use a separate forward-only execution order to restore that overlap.
+        prefetch = not recording and cast(nn.Module, self).training
         if recording:
             # The first iteration is training. Include recomputation so replay
             # prefetches its forward weight planes.
             order.append(event)
         elif prefetch:
-            order.expect(event)
+            order.consume(event)
 
         self.unshard(Phase.FORWARD, wait=True)
         if prefetch:
             self._prefetch_parameter_groups(order, self._schedule_policy.forward_prefetch_size)
-            order.advance()
 
     def unshard(self, phase: Phase | None = None, *, wait: bool = True) -> None:
         """Enqueue this module's all-gather and optionally make compute wait for it.
@@ -353,7 +347,7 @@ class FsdpModule:
         """Prefetch weights for future hooks in this pass."""
 
         def weight_successors() -> Iterator[tuple[FsdpModule, Phase]]:
-            for event in order.successors():
+            for event in order.remaining():
                 phase = _weight_prefetch_phase(event.kind)
                 if phase is not None:
                     yield cast(FsdpModule, event.module), phase
@@ -462,6 +456,12 @@ class FsdpModule:
                 "around backward and backward_dw(), then finish_grad_sync() before "
                 "the optimizer step. Use REDUCE_INNER_ONLY for earlier accumulation calls."
             )
+        if self.context.autograd_completes_execution and self._has_delayed_weight_gradients:
+            raise RuntimeError(
+                "Delayed weight gradients require "
+                "RuntimePolicy(autograd_completes_execution=False) and context.post_backward() "
+                "after backward_dw(): backward_dw() produces gradients after autograd completes."
+            )
         context = self.context
         event = ExecutionEvent(cast(nn.Module, self), ExecutionEvent.Kind.PRE_BACKWARD)
         order = context.execution_order
@@ -469,7 +469,7 @@ class FsdpModule:
         if recording:
             order.append(event)
         else:
-            order.expect(event)
+            order.consume(event)
 
         self.phase = Phase.BACKWARD
         torch.cuda.nvtx.range_push(self._nvtx_label("backward"))
@@ -496,14 +496,13 @@ class FsdpModule:
             # https://github.com/NVIDIA/Megatron-LM/blob/main/megatron/core/distributed/fsdp/src/docs/runtime_schedule.md#fused-weight-gradients
             # Keep using backward order here. A follow-up could use the next
             # post_accumulate_grad event to choose which module's buffer to allocate early.
-            for next_event in order.successors():
+            for next_event in order.remaining():
                 phase = _weight_prefetch_phase(next_event.kind)
                 if phase is None:
                     continue
                 if phase is Phase.BACKWARD:
                     cast(FsdpModule, next_event.module)._preallocate_partial_gradients()
                 break
-            order.advance()
 
     def post_backward(self) -> None:
         """Finish this module's backward and release weights when safe."""
@@ -523,10 +522,8 @@ class FsdpModule:
         event = ExecutionEvent(cast(nn.Module, self), ExecutionEvent.Kind.POST_ACCUMULATE_GRAD)
         if context.is_recording_execution_order:
             context.execution_order.append(event)
-        elif context.prefetch_order is PrefetchOrder.RECORDED:
-            order = context.execution_order
-            order.expect(event)
-            order.advance()
+        else:
+            context.execution_order.consume(event)
         context.validate_grad_sync()
         self._reduce_gradient_groups()
         if self._has_delayed_weight_gradients:

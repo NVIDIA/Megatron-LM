@@ -26,6 +26,7 @@ def _memory_inputs(**overrides):
         moe_router_pre_softmax=True,
         moe_shared_expert_gate=False,
         moe_shared_expert_intermediate_size=8,
+        moe_token_dispatcher_type="alltoall",
         mtp_num_layers=None,
         multi_latent_attention=False,
         normalization="RMSNorm",

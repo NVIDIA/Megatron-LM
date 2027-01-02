@@ -30,6 +30,7 @@ def _hybrid_model(seed, pattern, pp, moe):
         ep = ps.get_expert_model_parallel_world_size()
         config_kwargs.update(
             num_moe_experts=8,
+            moe_token_dispatcher_type="alltoall",
             moe_grouped_gemm=True,
             add_bias_linear=False,
             moe_router_topk=2,

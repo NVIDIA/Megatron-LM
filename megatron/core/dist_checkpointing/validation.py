@@ -5,6 +5,7 @@ import json
 import logging
 import os
 from collections import Counter, defaultdict
+from concurrent.futures import ThreadPoolExecutor
 from enum import Enum
 from typing import TYPE_CHECKING, Dict, List, Optional, Set, Tuple, Union
 
@@ -39,7 +40,8 @@ _GlobalMetadata = List[_LocalMetadata]
 
 INTEGRITY_FNAME = 'integrity.json'
 _HASH_ALGORITHM = 'sha256'
-_READ_CHUNK_SIZE = 1 << 20  # 1 MiB
+_READ_CHUNK_SIZE = 16 << 20  # 16 MiB; large reads amortize per-call overhead on network filesystems
+_MAX_HASH_THREADS = 8
 
 
 class StrictHandling(Enum):
@@ -509,23 +511,48 @@ def _compute_file_hash(file_path: str) -> str:
     return h.hexdigest()
 
 
-def save_integrity_manifest(checkpoint_dir: str) -> None:
-    """Hash every file in `heckpoint_dir` and write an integrity manifest.
-    The manifest lists each filename (relative to `checkpoint_dir`)
-    together with its SHA-256 digest. The manifest file itself is excluded
-    from the listing.
-    Args:
-        checkpoint_dir: directory that contains the checkpoint files.
-    """
-    manifest: Dict[str, str] = {}
-
+def _list_checkpoint_files(checkpoint_dir: str) -> List[str]:
+    """Return sorted names of the regular files to hash (the manifest itself is excluded)."""
     ckpt_path = maybe_msc.Path(checkpoint_dir)
-    for entry in sorted(ckpt_path.iterdir(), key=lambda p: str(p)):
-        if entry.is_file() and entry.name != INTEGRITY_FNAME:
-            manifest[entry.name] = _compute_file_hash(str(entry))
+    return sorted(
+        entry.name
+        for entry in ckpt_path.iterdir()
+        if entry.is_file() and entry.name != INTEGRITY_FNAME
+    )
 
+
+def _hash_files(checkpoint_dir: str, names: List[str]) -> Tuple[Dict[str, str], Dict[str, str]]:
+    """Hash `names` (relative to `checkpoint_dir`) using a small thread pool.
+
+    `hashlib` releases the GIL on large buffers, so threads hash in parallel.
+    Never raises: per-file failures are returned in the second dict.
+
+    Returns:
+        (name -> digest, name -> error description)
+    """
+    hashes: Dict[str, str] = {}
+    errors: Dict[str, str] = {}
+
+    def _one(name: str):
+        try:
+            return name, _compute_file_hash(os.path.join(checkpoint_dir, name)), None
+        except Exception as exc:  # report every failure instead of hanging collective callers
+            return name, None, f'{exc!r}'
+
+    if not names:
+        return hashes, errors
+    with ThreadPoolExecutor(max_workers=min(_MAX_HASH_THREADS, len(names))) as pool:
+        for name, digest, err in pool.map(_one, names):
+            if err is None:
+                hashes[name] = digest
+            else:
+                errors[name] = err
+    return hashes, errors
+
+
+def _write_integrity_manifest(checkpoint_dir: str, manifest: Dict[str, str]) -> None:
     integrity_path = os.path.join(checkpoint_dir, INTEGRITY_FNAME)
-    payload = {'algorithm': _HASH_ALGORITHM, 'files': manifest}
+    payload = {'algorithm': _HASH_ALGORITHM, 'files': dict(sorted(manifest.items()))}
 
     with maybe_msc.open(integrity_path, 'w') as f:
         json.dump(payload, f, indent=2)
@@ -533,16 +560,70 @@ def save_integrity_manifest(checkpoint_dir: str) -> None:
     logger.info("Saved integrity manifest with %d file(s) to %s", len(manifest), integrity_path)
 
 
-def _verify_integrity_manifest_impl(checkpoint_dir: str) -> None:
-    """Single-process implementation of integrity verification.
-    Reads ``integrity.json``, recomputes each file's hash, and raises
-    `megatron.core.dist_checkpointing.core.CheckpointingException`
-    on any mismatch or missing file.
+def save_integrity_manifest(checkpoint_dir: str) -> None:
+    """Hash every file in `checkpoint_dir` and write an integrity manifest.
+
+    The manifest lists each filename (relative to `checkpoint_dir`)
+    together with its SHA-256 digest. The manifest file itself is excluded
+    from the listing.
+
+    Collective when `torch.distributed` is initialized with more than one rank:
+    it must then be called on all ranks. Rank 0 lists the files, every rank hashes
+    a round-robin slice of them, and rank 0 writes the merged manifest. Otherwise
+    it runs in a single process. All ranks raise if any file could not be hashed.
+
+    Args:
+        checkpoint_dir: directory that contains the checkpoint files.
+    """
+    distributed = torch.distributed.is_initialized() and torch.distributed.get_world_size() > 1
+    rank = torch.distributed.get_rank() if distributed else 0
+    world_size = torch.distributed.get_world_size() if distributed else 1
+
+    names_payload: List = [None]
+    if rank == 0:
+        try:
+            names_payload = [_list_checkpoint_files(checkpoint_dir)]
+        except Exception as exc:  # always reach the broadcast, or other ranks hang
+            names_payload = [f'{exc!r}']
+    if distributed:
+        torch.distributed.broadcast_object_list(names_payload, src=0)
+    if isinstance(names_payload[0], str):
+        raise CheckpointingException(
+            f'Failed to list {checkpoint_dir} for integrity manifest: {names_payload[0]}'
+        )
+
+    local = _hash_files(checkpoint_dir, names_payload[0][rank::world_size])
+    gathered = [None] * world_size
+    if distributed:
+        torch.distributed.all_gather_object(gathered, local)
+    else:
+        gathered = [local]
+
+    manifest: Dict[str, str] = {}
+    errors: Dict[str, str] = {}
+    for hashes, errs in gathered:
+        manifest.update(hashes)
+        errors.update(errs)
+    if errors:
+        raise CheckpointingException(_format_hash_errors(checkpoint_dir, errors))
+    if rank == 0:
+        _write_integrity_manifest(checkpoint_dir, manifest)
+
+
+def _format_hash_errors(checkpoint_dir: str, errors: Dict[str, str]) -> str:
+    return f'Failed to hash {len(errors)} file(s) in {checkpoint_dir}:\n' + '\n'.join(
+        f'  {name}: {err}' for name, err in sorted(errors.items())
+    )
+
+
+def _load_integrity_manifest(checkpoint_dir: str) -> Dict[str, str]:
+    """Read and validate ``integrity.json``; return its ``files`` mapping.
+
     Args:
         checkpoint_dir: checkpoint directory to verify.
     Raises:
-        CheckpointingException: if the manifest is absent, uses an unsupported
-            algorithm, or any file's hash does not match.
+        CheckpointingException: if the manifest is absent, malformed, or uses
+            an unsupported algorithm.
     """
     integrity_path = os.path.join(checkpoint_dir, INTEGRITY_FNAME)
 
@@ -581,28 +662,28 @@ def _verify_integrity_manifest_impl(checkpoint_dir: str) -> None:
         raise CheckpointingException(
             f"Malformed integrity manifest at {integrity_path}: 'files' must map str to str."
         )
-    mismatches = []
+    return manifest
 
-    for filename, expected_hash in manifest.items():
-        full_path = os.path.join(checkpoint_dir, filename)
-        try:
-            actual_hash = _compute_file_hash(full_path)
-        except (FileNotFoundError, OSError) as exc:
-            mismatches.append(f'  {filename}: file missing or unreadable ({exc})')
-            continue
-        if actual_hash != expected_hash:
+
+def _check_manifest_files(checkpoint_dir: str, expected: Dict[str, str]) -> List[str]:
+    """Re-hash the files in `expected` and describe every mismatch (empty list if all OK)."""
+    hashes, errors = _hash_files(checkpoint_dir, list(expected))
+    mismatches = [f'  {name}: file missing or unreadable ({err})' for name, err in errors.items()]
+    for name, actual_hash in hashes.items():
+        if actual_hash != expected[name]:
             mismatches.append(
-                f'  {filename}: hash mismatch '
-                f'(expected {expected_hash[:16]}..., got {actual_hash[:16]}...)'
+                f'  {name}: hash mismatch '
+                f'(expected {expected[name][:16]}..., got {actual_hash[:16]}...)'
             )
+    return sorted(mismatches)
 
+
+def _raise_on_mismatches(checkpoint_dir: str, mismatches: List[str]) -> None:
     if mismatches:
         raise CheckpointingException(
             f'Checkpoint integrity verification failed for {len(mismatches)} '
             f'file(s) in {checkpoint_dir}:\n' + '\n'.join(mismatches)
         )
-
-    logger.info("Checkpoint integrity verified: %d file(s) OK in %s", len(manifest), checkpoint_dir)
 
 
 def verify_integrity_manifest(checkpoint_dir: str) -> None:
@@ -613,18 +694,34 @@ def verify_integrity_manifest(checkpoint_dir: str) -> None:
         CheckpointingException: if ``integrity.json`` is absent or any file's
             hash no longer matches the stored value.
     """
-    import torch
-
     if torch.distributed.is_initialized() and torch.distributed.get_world_size() > 1:
-        error_payload = [None]
-        if torch.distributed.get_rank() == 0:
+        rank = torch.distributed.get_rank()
+        world_size = torch.distributed.get_world_size()
+        # Rank 0 reads/validates the manifest and shares it; every rank then hashes a
+        # round-robin slice of the files, so the work is spread across the whole job.
+        payload: List = [None]
+        if rank == 0:
             try:
-                _verify_integrity_manifest_impl(checkpoint_dir)
+                payload = [{'files': _load_integrity_manifest(checkpoint_dir)}]
             except Exception as exc:  # always reach the broadcast, or other ranks hang
                 logger.exception("Integrity manifest verification failed on rank 0")
-                error_payload = [str(exc) if isinstance(exc, CheckpointingException) else repr(exc)]
-        torch.distributed.broadcast_object_list(error_payload, src=0)
-        if error_payload[0] is not None:
-            raise CheckpointingException(error_payload[0])
+                msg = str(exc) if isinstance(exc, CheckpointingException) else repr(exc)
+                payload = [{'error': msg}]
+        torch.distributed.broadcast_object_list(payload, src=0)
+        if 'error' in payload[0]:
+            raise CheckpointingException(payload[0]['error'])
+        manifest = payload[0]['files']
+        names = sorted(manifest)[rank::world_size]
+        local = _check_manifest_files(checkpoint_dir, {n: manifest[n] for n in names})
+        gathered = [None] * world_size
+        torch.distributed.all_gather_object(gathered, local)
+        _raise_on_mismatches(checkpoint_dir, sorted(m for part in gathered for m in part))
+        logger.info(
+            "Checkpoint integrity verified: %d file(s) OK in %s", len(manifest), checkpoint_dir
+        )
     else:
-        _verify_integrity_manifest_impl(checkpoint_dir)
+        manifest = _load_integrity_manifest(checkpoint_dir)
+        _raise_on_mismatches(checkpoint_dir, _check_manifest_files(checkpoint_dir, manifest))
+        logger.info(
+            "Checkpoint integrity verified: %d file(s) OK in %s", len(manifest), checkpoint_dir
+        )
