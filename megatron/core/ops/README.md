@@ -275,6 +275,31 @@ below), not by an operation constructor. Say a library `foo` provides both.
   is an `ImportError` naming the backend when it is selected; the existing values
   never import it.
 
+## Liger fused linear cross entropy
+
+To compute the loss **before** materializing all logits, use a Liger build that
+exports `liger_kernel.megatron.LigerMegatronFusedLinearCrossEntropy`. Pass the
+processor only to labeled `GPTModel` or `HybridModel` forwards:
+
+```python
+from megatron.core.ops.loss.liger_fused_linear_cross_entropy import LigerFusedLinearCrossEntropy
+
+processor = LigerFusedLinearCrossEntropy(chunk_size=4096)  # construct once
+losses = model(tokens, position_ids, attention_mask, labels=labels, output_processor=processor)
+```
+
+Use the usual `[batch, sequence]` labels and apply the loss mask to the FP32
+result as usual. This replaces the main output projection and CE, not the
+separate MTP heads. No `--cross-entropy-fusion-impl` setting is needed.
+`chunk_size` counts tokens per projection: one chunk caches logits, multiple
+chunks recompute them in backward. Omit it for Liger's automatic size.
+
+Use a bias-free, vocabulary-sharded `ColumnParallelLinear` with matching BF16
+or FP16 hidden states and weights. Tied weights and sequence parallelism are
+supported. Disable fused gradient accumulation and deferred embedding weight
+gradients. The processor waits for pending DDP weight gathers but does not run
+custom output-layer hooks, support Megatron FSDP, or return inference logits.
+
 ## Liger RMSNorm
 
 Install `liger-kernel>=0.8.5` (the dev image has it) and select `--normalization RMSNorm
