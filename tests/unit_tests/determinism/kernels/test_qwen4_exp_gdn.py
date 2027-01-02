@@ -135,3 +135,61 @@ def test_bijective_row_gradients():
     expected = torch.empty_like(x)
     expected[rows] = grad
     assert torch.equal(grads["in[0]"], expected)
+
+
+def test_replay_keeps_both_headwise_exchanges_outside_checkpoint(monkeypatch):
+    """Compare VJPs and observe that backward replays only the local stage."""
+    from megatron.core.activation_policy.recompute.checkpointing import is_activation_recomputing
+
+    if Utils.world_size % 4:
+        pytest.skip("needs a CP4 group")
+    Utils.initialize_model_parallel(context_parallel_size=4)
+    try:
+        layer = _layer()
+        layer.pg_collection = ProcessGroupCollection.use_mpu_process_groups()
+        layer.tp_group = layer.pg_collection.tp
+        layer.recompute_norm_out = False
+        layer.config.gdn_fused_headwise_cp = True
+        layer.config.fp8 = layer.config.fp4 = None
+        seeded(42 + layer.pg_collection.cp.rank())
+        cu = torch.tensor([0, 128, 512], device="cuda", dtype=torch.int32)
+        params = PackedSeqParams(qkv_format="thd", cu_seqlens_q=cu, cu_seqlens_kv=cu)
+        events = []
+        layer.in_proj = lambda x: (x, None)
+        weight = torch.nn.Parameter(torch.randn(1024, device="cuda", dtype=torch.bfloat16))
+
+        def recurrence(projected, cu, seq_idx, group):
+            events.append(("local", is_activation_recomputing()))
+            return projected[..., :1024] * weight
+
+        layer._local_recurrence = recurrence
+        for op in ("to_head_parallel", "to_context_parallel"):
+            original = getattr(fused_gdn, op)
+
+            def wrapped(*args, name=op, fn=original):
+                events.append((name, is_activation_recomputing()))
+                return fn(*args)
+
+            monkeypatch.setattr(fused_gdn, op, wrapped)
+
+        hidden = torch.randn(128, 1, sum(SECTIONS), dtype=torch.bfloat16, device="cuda")
+        grad = torch.randn(128, 1, 4096, dtype=torch.bfloat16, device="cuda")
+
+        def run(recompute):
+            events.clear()
+            layer.recompute_local_gdn = recompute
+            weight.grad = None
+            x = hidden.detach().requires_grad_()
+            out = layer.forward_pre_attn_and_core_attn(x, None, packed_seq_params=params)
+            out.backward(grad)
+            return out.detach(), x.grad, weight.grad
+
+        reference = run(False)
+        actual = run(True)
+        assert [name for name, replay in events if replay] == ["local"]
+        for a, b in zip(actual, reference):
+            assert torch.equal(a, b)
+        with pytest.raises(ValueError, match="Local GDN replay"):
+            layer.forward_pre_attn_and_core_attn(hidden, None, packed_seq_params=None)
+    finally:
+        Utils.destroy_model_parallel()

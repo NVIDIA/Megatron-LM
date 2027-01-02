@@ -53,6 +53,15 @@ class Qwen4ExpTransformerConfig(TransformerConfig):
     qsa_fused_indexer: bool = False
     fused_gated_residual: bool = False
     gdn_fused_headwise_cp: bool = False
+    qwen4_recompute_residual_gates: bool = False
+    """Regenerate normalized residual streams and their up projection during backward."""
+    qwen4_recompute_local_experts: bool = False
+    """Checkpoint the routed expert MLP after dispatch and before combine."""
+    qwen4_full_gdn_recompute_layers: int | None = None
+    """For selective GDN recomputation, replay this many leading GDN layers in full.
+    Replay only the local recurrence and gate in the remaining GDN layers. None
+    keeps Core's ordinary all-or-nothing GDN recomputation policy.
+    """
     # The cuDNN indexed training backend needs Frontend 1.35 and CUDA 13 CuTe DSL.
     qsa_sparse_backend: str = "flex"
     ple_layer_ids: list[int] | None = None
@@ -100,6 +109,68 @@ class Qwen4ExpModelConfig(ModelConfigOverrideMixin, HybridModelConfig, ModelConf
             self.transformer.mrope_section = mrope_section
         if hetereogenous_dist_checkpoint is not None:
             self.transformer.hetereogenous_dist_checkpoint = hetereogenous_dist_checkpoint
+
+    def _validate_local_recomputation(self, gdn_layers: int) -> None:
+        """Keep local activation replay separate from stateful and sharded paths."""
+        full = self.qwen4_full_gdn_recompute_layers
+        if not (
+            self.qwen4_recompute_residual_gates
+            or self.qwen4_recompute_local_experts
+            or full is not None
+        ):
+            return
+        if (
+            self.qwen4_mrope
+            or self.params_dtype != torch.bfloat16
+            or (self.enable_autocast and self.autocast_dtype != torch.bfloat16)
+            or self.fp4
+            or self.tensor_model_parallel_size != 1
+        ):
+            raise ValueError("Qwen4 local recomputation requires BF16 text training with TP1.")
+        if self.qwen4_recompute_residual_gates and not (
+            self.fused_gated_residual
+            and (self.mhc_num_residual_streams, self.hidden_size, self.mhc_gated_residual_rank)
+            == (4, 2048, 256)
+        ):
+            raise ValueError("Qwen4 residual replay requires the fused 4 x 2048 BF16 read gate.")
+        modules = set(self.recompute_modules or ()) if self.recompute_granularity else set()
+        if full is not None:
+            if type(full) is not int or not 0 <= full <= gdn_layers:
+                raise ValueError(f"Expected a full GDN recompute count between 0 and {gdn_layers}.")
+            if not (
+                "gdn" in modules
+                and self.gdn_fused_headwise_cp
+                and self.gdn_pre_gated_delta_rule_fusion
+                and self.context_parallel_size in (4, 8)
+            ):
+                raise ValueError(
+                    "Partial GDN replay requires selective GDN recomputation and fused headwise CP4 or CP8."
+                )
+        if self.qwen4_recompute_local_experts:
+            if not (
+                self.expert_tensor_parallel_size == 1
+                and self.moe_grouped_gemm
+                and self.moe_use_grouped_tensor
+                and self.use_transformer_engine_op_fuser
+                and self.moe_megakernel_backend is None
+            ):
+                raise ValueError("Local expert replay requires TE grouped experts and ETP1.")
+            if (
+                "moe" in modules
+                or self.moe_layer_recompute
+                or self.moe_ncclep_zero_copy
+                or self.moe_paged_stash
+                or (
+                    self.fine_grained_activation_offloading
+                    and {"expert_fc1", "moe_act", "fused_group_mlp"}.intersection(
+                        self.offload_modules or ()
+                    )
+                )
+            ):
+                raise ValueError(
+                    "Local expert replay cannot combine with full MoE recomputation, "
+                    "zero-copy buffers or expert activation offload."
+                )
 
     def _validate_qwen4_exp(self) -> None:
         if self.ple_embedding_sharding not in ("tp", "ep"):
@@ -245,6 +316,7 @@ class Qwen4ExpModelConfig(ModelConfigOverrideMixin, HybridModelConfig, ModelConf
             raise ValueError(
                 "linear_attention_freq must select one attention type per decoder layer."
             )
+        self._validate_local_recomputation(sum(frequency))
         pattern = "".join("G" if value else "*" for value in frequency)
         if self.hybrid_layer_pattern is not None and self.hybrid_layer_pattern != pattern:
             raise ValueError("hybrid_layer_pattern must match the linear_attention_freq schedule.")

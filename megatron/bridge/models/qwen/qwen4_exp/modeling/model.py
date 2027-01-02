@@ -30,6 +30,7 @@ from megatron.bridge.models.qwen.qwen4_exp.modeling.context_parallel import (
 )
 from megatron.bridge.models.qwen.qwen4_exp.modeling.gated_residual import GatedResidualOutputMixer
 from megatron.core import tensor_parallel
+from megatron.core.activation_policy.recompute.checkpointing import precision_aware_checkpoint
 from megatron.core.inference.contexts import BaseInferenceContext
 from megatron.core.models.hybrid.hybrid_block import HybridStack, HybridStackSubmodules
 from megatron.core.models.hybrid.hybrid_model import HybridModel
@@ -99,6 +100,8 @@ class Qwen4ExpTransformerLayer(HyperConnectionTransformerLayer):
 class Qwen4ExpGatedDeltaNet(GatedDeltaNet):
     """Keep the SiLU convolution while using a separate sigmoid output gate."""
 
+    recompute_local_gdn: bool = False
+
     def forward_pre_attn_and_core_attn(
         self,
         hidden_states: torch.Tensor,
@@ -121,6 +124,12 @@ class Qwen4ExpGatedDeltaNet(GatedDeltaNet):
             or packed_sequence_cp_metadata is not None
             or not fused_gdn.supported(self, hidden_states, packed_seq_params, group)
         ):
+            if self.recompute_local_gdn and self.training and torch.is_grad_enabled():
+                # Core's full GDN checkpoint is disabled for these layers. Falling
+                # back silently would retain the entire projection and recurrence.
+                raise ValueError(
+                    "Local GDN replay requires a supported BF16 packed headwise CP layout."
+                )
             return super().forward_pre_attn_and_core_attn(
                 hidden_states,
                 attention_mask,
@@ -138,11 +147,40 @@ class Qwen4ExpGatedDeltaNet(GatedDeltaNet):
         )
         projected, _ = self.in_proj(hidden_states)
         projected = fused_gdn.to_head_parallel(projected, group, rows, inv)
+        if (
+            self.recompute_local_gdn
+            and self.training
+            and torch.is_grad_enabled()
+            and projected.requires_grad
+        ):
+            # Keep both CP all-to-alls and both projection GEMMs outside the checkpoint.
+            # Pass the sequence metadata explicitly so replay never needs the PLE state.
+            normalized = precision_aware_checkpoint(
+                self._local_recurrence,
+                self.config,
+                self.tp_group,
+                projected,
+                cu,
+                packed_seq_params.seq_idx,
+                group=group,
+            )
+        else:
+            normalized = self._local_recurrence(projected, cu, packed_seq_params.seq_idx, group)
+        return fused_gdn.to_context_parallel(normalized, group, rows, inv)
+
+    def _local_recurrence(
+        self,
+        projected: torch.Tensor,
+        cu: torch.Tensor,
+        seq_idx: torch.Tensor | None,
+        group: torch.distributed.ProcessGroup,
+    ) -> torch.Tensor:
+        """Apply the head-local convolution, recurrence and output gate."""
         q, k, v, gate, beta, g = self._fused_streamed_pre_gated_delta_rule(
             projected,
             cu_seqlens_q=cu,
-            seq_idx=packed_seq_params.seq_idx,
-            cp_size_headwise=size,
+            seq_idx=seq_idx,
+            cp_size_headwise=group.size(),
             cp_group_headwise=group,
         )
         output, _ = self.gated_delta_rule(
@@ -157,8 +195,7 @@ class Qwen4ExpGatedDeltaNet(GatedDeltaNet):
             cu_seqlens=cu,
         )
 
-        normalized = self._apply_gated_norm(output, gate, fused=True)
-        return fused_gdn.to_context_parallel(normalized, group, rows, inv)
+        return self._apply_gated_norm(output, gate, fused=True)
 
     def _apply_gated_norm(
         self, x: torch.Tensor, gate: torch.Tensor, *, fused: bool = False
@@ -203,6 +240,18 @@ class Qwen4ExpHybridStack(HybridStack):
         **kwargs: object,
     ) -> None:
         super().__init__(config, submodules, post_layer_norm=False, **kwargs)
+        full = getattr(config, "qwen4_full_gdn_recompute_layers", None)
+        if full is not None:
+            # PP1 gives the complete, ordered decoder. Count only GDN layers,
+            # since sparse-attention layers are interleaved in the schedule.
+            gdns = [
+                layer.self_attention
+                for layer in self.layers
+                if isinstance(layer.self_attention, Qwen4ExpGatedDeltaNet)
+            ]
+            for index, gdn in enumerate(gdns):
+                gdn.recompute_gdn = index < full
+                gdn.recompute_local_gdn = index >= full
         self.post_layer_norm = True
         if self.post_process:
             self.final_norm = GatedResidualOutputMixer(config)
