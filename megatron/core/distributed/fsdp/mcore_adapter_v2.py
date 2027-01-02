@@ -229,6 +229,15 @@ class FullyShardedDataParallelV2(_BaseDataParallel):
             self.mp_policy,
         )
 
+        if ddp_config.megatron_fsdp_fuse_attention_wgrad:
+            if ddp_config.megatron_fsdp_main_grads_dtype != torch.float32 or (
+                ddp_config.megatron_fsdp_grad_comm_dtype not in (None, torch.float32)
+            ):
+                raise ValueError(
+                    "Attention wgrad fusion requires FP32 main gradients and communication."
+                )
+            _enable_attention_wgrad_fusion(module)
+
         device_type = device.type if device is not None else "cuda"
 
         if has_outer_dp_axis := ddp_config.num_distributed_optimizer_instances > 1:
@@ -610,6 +619,22 @@ _DATA_PARALLEL_PLACEMENTS = {
     "optim_grads": _AxisPlacements(Replicate(), Shard(0), Shard(0)),  # ZeRO-2
     "optim_grads_params": _AxisPlacements(Shard(0), Shard(0), Shard(0)),  # ZeRO-3
 }
+
+
+def _enable_attention_wgrad_fusion(module: nn.Module) -> None:
+    """Enable direct writes only for TE linear projections owned by attention."""
+    from megatron.core.extensions.te_batched_linear import TEBatchedLinear
+    from megatron.core.extensions.transformer_engine import TELinear
+    from megatron.core.transformer.attention import Attention
+
+    for attention in module.modules():
+        if not isinstance(attention, Attention):
+            continue
+        for layer in attention.modules():
+            if isinstance(layer, TELinear):
+                layer.fuse_wgrad_accumulation = True
+            elif TEBatchedLinear is not None and isinstance(layer, TEBatchedLinear):
+                layer.enable_wgrad_accumulation()
 
 
 def _get_grad_scales(

@@ -21,8 +21,8 @@ pytestmark = pytest.mark.single_rank
     TEBatchedLinear is None, reason="Transformer Engine BatchedLinear is unavailable"
 )
 @pytest.mark.parametrize("mode", ["bf16", "mxfp8", "primary_mxfp8"])
-@pytest.mark.parametrize("fused", [False, True])
-def test_batched_linear_gradient_owner_replays(mode, fused):
+@pytest.mark.parametrize(("fused", "enable_on_wrap"), [(False, False), (True, False), (True, True)])
+def test_batched_linear_gradient_owner_replays(mode, fused, enable_on_wrap):
     """Replay outputs/dgrad/wgrad, including fresh buffers and two accumulated microbatches."""
     import transformer_engine.common.recipe as recipes
     import transformer_engine.pytorch as te
@@ -48,9 +48,12 @@ def test_batched_linear_gradient_owner_replays(mode, fused):
             bias=False,
             dtype=torch.bfloat16,
             device="cuda",
-            accumulate_into_main_grad=fused,
+            accumulate_into_main_grad=fused and not enable_on_wrap,
             save_original_input=True,
         )
+    if enable_on_wrap:
+        module.enable_wgrad_accumulation()
+        assert module.fuse_wgrad_accumulation
     weight = module.weight
     attention = SimpleNamespace(_uses_te_batched_linear=True, linear_o_group_proj=module)
     inputs = torch.randn(32, 2, 64, device="cuda", dtype=torch.bfloat16, requires_grad=True)

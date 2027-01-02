@@ -273,6 +273,9 @@ class DistributedDataParallelConfig:
       the native model weights become the main weights. Defaults to torch.float32.
     """
 
+    megatron_fsdp_fuse_attention_wgrad: bool = False
+    """MFSDP v2 only. Accumulate attention linear weight gradients directly into FP32 buffers."""
+
     megatron_fsdp_main_grads_dtype: Optional[torch.dtype] = None
     """Data type for the main gradient buffer utilized for distributed optimization with
       Megatron-FSDP. If set to None, main gradients will match the dtype of the model

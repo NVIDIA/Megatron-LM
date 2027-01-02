@@ -54,6 +54,11 @@ if BatchedLinear is not None:
             super().__init__(*args, **kwargs)
             self._flatten_weight()
 
+        def enable_wgrad_accumulation(self) -> None:
+            """Let MFSDP bind a main gradient and have the batched operation write into it."""
+            self.fuse_wgrad_accumulation = True
+            self._accumulate_into_main_grad = True
+
         def _flatten_weight(self) -> None:
             # Initialization/materialization only, before optimizer/fuser ownership.
             # Later resets already have the canonical shape and retain the object.

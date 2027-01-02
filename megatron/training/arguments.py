@@ -3689,6 +3689,11 @@ def _add_experimental_args(parser):
                        help="Data type for the main weight buffer utilized for distributed optimization "
                             "and quantization with Megatron-FSDP. If 'auto', then the native model parameter "
                             "data-type will be used for the main weight data-type. Replaces --main-params-dtype.")
+    group.add_argument(
+        "--megatron-fsdp-fuse-attention-wgrad",
+        action="store_true",
+        help="MFSDP v2 only. Accumulate attention linear weight gradients directly into FP32 buffers.",
+    )
     group.add_argument('--megatron-fsdp-main-grads-dtype', default='auto', choices=['fp32', 'bf16', 'fp16', 'auto'],
                        help="Data type for the main gradient buffer utilized for distributed optimization "
                             "with Megatron-FSDP. If 'auto', then the native model gradient data-type will "
