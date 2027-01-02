@@ -183,6 +183,7 @@ def test_qsa_mrope_uses_each_documents_actual_block_start_frequencies(packed):
         apply_rotary_pos_emb_in_fp32=False,
         rotary_interleaved=False,
     )
+    indexer.pg_collection = SimpleNamespace(cp=None)
     indexer.n_heads = indexer.kv_heads = 1
     indexer.head_dim = 4
     indexer.compress_ratio = 2

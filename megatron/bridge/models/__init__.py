@@ -47,6 +47,10 @@ from megatron.bridge.models.qwen.qwen4_exp.qwen4_exp_bridge import (
     Qwen4ExpBridge,
     Qwen4ExpTextBridge,
 )
+from megatron.bridge.models.qwen.qwen4_moe.qwen4_moe_bridge import (
+    Qwen4MoeBridge,
+    Qwen4MoeTextBridge,
+)
 from megatron.bridge.models.qwen.qwen35.qwen35_bridge import Qwen35Bridge, Qwen35MoEBridge
 from megatron.bridge.models.qwen.qwen35.qwen35_vl_bridge import Qwen35VLBridge, Qwen35VLMoEBridge
 from megatron.bridge.models.sarvam import SarvamMLABridge, SarvamMoEBridge

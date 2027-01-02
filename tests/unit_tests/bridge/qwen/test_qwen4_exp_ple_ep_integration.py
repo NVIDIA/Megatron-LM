@@ -300,12 +300,12 @@ def test_real_ple_prepare_and_dense_backward_keep_only_table_frozen(monkeypatch)
         config, 1, pg_collection=SimpleNamespace(tp=group, cp=group, ep=object(), expt_dp=object())
     )
     tokens = torch.tensor([[1, 2, 3, 4]])
-    model.cp_group = SimpleNamespace(size=lambda: 2)
-    with monkeypatch.context() as cp_patch:
-        cp_patch.setattr(torch.distributed, "is_initialized", lambda: True)
-        with pytest.raises(AssertionError, match="does not support context parallelism"):
-            model.prepare(tokens)
-    model.cp_group = group
+    # Context parallelism is supported, but not together with sequence parallelism.
+    parallel = SimpleNamespace(size=lambda: 2, rank=lambda: 0)
+    model.config.sequence_parallel, model.tp_group = True, parallel
+    with pytest.raises(NotImplementedError, match="together with sequence parallelism"):
+        model.prepare(tokens, cp_group=parallel)
+    model.config.sequence_parallel, model.tp_group = False, group
     model.prepare(tokens)
     hidden = torch.randn(4, 1, 8, requires_grad=True)
     model(hidden).square().sum().backward()
@@ -325,6 +325,7 @@ def test_hybrid_forward_prepares_ple_with_raw_ids_and_external_embeddings(monkey
     model = Qwen4ExpHybridModel.__new__(Qwen4ExpHybridModel)
     torch.nn.Module.__init__(model)
     model.config = SimpleNamespace(ple_layer_ids=[1], mhc_num_residual_streams=2)
+    model.pg_collection = SimpleNamespace(cp=None)
     prepare = Mock()
     model.decoder = SimpleNamespace(
         layers=[SimpleNamespace(per_layer_embedding=SimpleNamespace(prepare=prepare))]
@@ -351,7 +352,7 @@ def test_hybrid_forward_prepares_ple_with_raw_ids_and_external_embeddings(monkey
         packed_seq_params=packed,
     )
 
-    prepare.assert_called_once_with(tokens, boundaries)
+    prepare.assert_called_once_with(tokens, boundaries, None)
     assert parent_forward.call_args.kwargs["input_ids"] is tokens
     torch.testing.assert_close(output, embeddings.repeat(1, 1, 2))
     output.sum().backward()

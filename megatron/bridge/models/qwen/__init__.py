@@ -14,6 +14,10 @@ from megatron.bridge.models.qwen.qwen4_exp.qwen4_exp_config import (
     Qwen4ExpTransformerConfig,
     Qwen4ExpVLModelConfig,
 )
+from megatron.bridge.models.qwen.qwen4_moe.qwen4_moe_bridge import (
+    Qwen4MoeBridge,
+    Qwen4MoeTextBridge,
+)
 
 __all__ = [
     "Qwen4ExpBridge",
@@ -23,4 +27,6 @@ __all__ = [
     "Qwen4ExpTransformerConfig",
     "Qwen4ExpVLModelBuilder",
     "Qwen4ExpVLModelConfig",
+    "Qwen4MoeBridge",
+    "Qwen4MoeTextBridge",
 ]

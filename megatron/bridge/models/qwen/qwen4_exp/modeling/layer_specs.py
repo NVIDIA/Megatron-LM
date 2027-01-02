@@ -62,16 +62,14 @@ def get_qwen4_exp_block_spec(
 ) -> TransformerBlockSubmodules:
     """Replace family-specific slots in Core's GDN/MoE decoder spec.
 
-    The provider restricts this first migration to PP=CP=1. Tensor parallelism
-    and sequence parallelism retain Core's usual attention/MLP implementations.
+    The provider restricts this first migration to PP=1. Tensor parallelism
+    and sequence parallelism retain Core's usual attention/MLP implementations;
+    context parallelism is handled by Core for the Gated DeltaNet and dense
+    attention, and by QSA and PLE themselves.
     """
-    if (
-        config.pipeline_model_parallel_size != 1
-        or config.context_parallel_size != 1
-        or vp_stage is not None
-    ):
+    if config.pipeline_model_parallel_size != 1 or vp_stage is not None:
         raise NotImplementedError(
-            "Qwen4-Exp currently requires PP=CP=1 without virtual pipeline stages."
+            "Qwen4-Exp currently requires PP=1 without virtual pipeline stages."
         )
     backend = get_backend_from_config(config)
     layer_specs = deepcopy(
@@ -134,7 +132,17 @@ def get_qwen4_exp_block_spec(
         mlp_submodules = getattr(sub.mlp, "submodules", None)
         if mlp_submodules is None and isinstance(sub.mlp, partial):
             mlp_submodules = sub.mlp.keywords.get("submodules")
-        if mlp_submodules is not None and hasattr(mlp_submodules, "linear_fc1"):
+        if getattr(config, "qwen4_recompute_local_experts", False) and hasattr(
+            mlp_submodules, "experts"
+        ):
+            from megatron.bridge.models.qwen.qwen4_exp.modeling.recompute_experts import (
+                with_recomputed_experts,
+            )
+
+            # Core shares an MoE builder across decoder layers. Override it on this
+            # layer only, preserving the router and the shared expert.
+            sub.mlp = partial(sub.mlp, submodules=with_recomputed_experts(mlp_submodules))
+        elif mlp_submodules is not None and hasattr(mlp_submodules, "linear_fc1"):
             mlp_submodules.linear_fc1 = backend.column_parallel_linear()
 
     return TransformerBlockSubmodules(layer_specs=layer_specs, layer_norm=GatedResidualOutputMixer)

@@ -52,7 +52,7 @@ def _owner(*, sequence_parallel=False, force_sparse=False):
     module.config = SimpleNamespace(
         sequence_parallel=sequence_parallel, qsa_force_sparse=force_sparse, qwen4_mrope=True
     )
-    module.pg_collection = SimpleNamespace(tp=object())
+    module.pg_collection = SimpleNamespace(tp=object(), cp=None)
     module.indexer = Mock(block_topk=2, compress_ratio=4)
     module.core_attention = Mock()
     return module
