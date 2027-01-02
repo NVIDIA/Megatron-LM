@@ -26,7 +26,7 @@ def _clear_high_precision_init_val(param):
     param._high_precision_init_val = None
 
 
-TEBatchedLinear: type | None = None
+TEBatchedLinear: type["_TEBatchedLinear"] | None = None
 
 if BatchedLinear is not None:
 
