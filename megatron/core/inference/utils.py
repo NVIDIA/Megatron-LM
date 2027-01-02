@@ -50,6 +50,32 @@ def detokenize_tokens(
     return tokenizer.detokenize(tokens)
 
 
+def top_n_logprobs_by_text(
+    tokenizer: Any, logprobs: list[float], token_ids: list[int]
+) -> dict[str, float]:
+    """Key one position's top-n log-probs by each candidate token's text.
+
+    Distinct tokens can decode to the same text, such as partial UTF-8 bytes that each
+    decode to U+FFFD, or a word with and without a leading-space marker that the decoder
+    strips. Such a text keeps the highest log-prob of its tokens (the earlier one on a tie),
+    as vLLM's completions endpoint does, so a less likely token never replaces it.
+
+    Args:
+        tokenizer: Tokenizer that supplies ``detokenize``.
+        logprobs: The candidates' log-probs.
+        token_ids: The candidates' token IDs, aligned with ``logprobs``.
+
+    Returns:
+        Each distinct candidate text's log-prob, in the order the texts first appear.
+    """
+    by_text = {}
+    for logprob, token_id in zip(logprobs, token_ids):
+        text = tokenizer.detokenize([token_id])
+        if text not in by_text or logprob > by_text[text]:
+            by_text[text] = logprob
+    return by_text
+
+
 def get_language_model(model: torch.nn.Module) -> torch.nn.Module:
     """Return the language model: the one a multimodal wrapper holds, or the model itself.
 

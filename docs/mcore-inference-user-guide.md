@@ -420,7 +420,7 @@ asyncio.run(main())
 | `detokenize_stop_sequence` | Keep the stop word and EOD in `generated_text` |
 | `return_log_probs` | Return prompt and generated log-probs |
 | `skip_prompt_log_probs` | Skip prompt log-probs (only generated) |
-| `top_n_logprobs` | Return top-N log-probs per position |
+| `top_n_logprobs` | Return top-N log-probs per position, as `{token text: log-prob}`. Tokens that decode to the same text share one entry, which keeps the highest of their log-probs |
 | `return_segments` | Return per-token detokenized segments |
 | `return_prompt_tokens` | Echo `prompt_tokens` back in the response. **Defaults to `False`** |
 | `add_BOS` | Prepend BOS when tokenizing |

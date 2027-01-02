@@ -3894,6 +3894,83 @@ def test_cached_prompt_log_probs_wait_for_preceding_scores(scored_before):
     assert not request.cached_prompt_log_probs
 
 
+# Top-n candidates 2 and 22 decode to the same text, and so do 12 and 32.
+_ALIKE_TEXTS = {2: "x", 12: "y", 13: "z", 22: "x", 32: "y"}
+
+
+def test_top_n_logprobs_keep_the_most_likely_score_of_tokens_that_decode_alike():
+    """A top-n text that several candidates decode to keeps the most likely one's score."""
+    request = DynamicInferenceRequest(
+        request_id=7,
+        prompt_tokens=torch.tensor([1, 2]),
+        sampling_params=SamplingParams(
+            num_tokens_to_generate=4, termination_id=-1, return_log_probs=True, top_n_logprobs=3
+        ),
+    )
+    request.add_event_add_engine()
+    engine = DynamicInferenceEngine.__new__(DynamicInferenceEngine)
+    engine.requests = {
+        7: types.SimpleNamespace(record=DynamicInferenceRequestRecord.from_request(request))
+    }
+    engine.context = types.SimpleNamespace(kv_block_allocator=types.SimpleNamespace())
+    engine.controller = types.SimpleNamespace(
+        tokenizer=types.SimpleNamespace(detokenize=lambda tokens: _ALIKE_TEXTS[tokens[0]])
+    )
+    engine.track_generated_token_events = False
+    engine.num_speculative_tokens = 0
+    engine.stop_word_being_finished_ids = set()
+
+    # The prefill step scores prompt token 2, then samples token 12. In each row the
+    # least likely candidate decodes like the most likely one.
+    engine.post_process_requests(
+        request_ids=torch.tensor([7]),
+        finished_request_ids=torch.empty(0, dtype=torch.int64),
+        evict_request_ids=None,
+        step_time=0.0,
+        sample=torch.tensor([12]),
+        accepted_tokens=None,
+        log_probs=[[-0.5, -0.25]],
+        consumed_chunked_prefill_request_id=-1,
+        top_n_logprobs={
+            0: [
+                (torch.tensor([-0.5, -1.0, -2.0]), torch.tensor([2, 13, 22])),
+                (torch.tensor([-0.25, -1.0, -3.0]), torch.tensor([12, 13, 32])),
+            ]
+        },
+    )
+
+    request = engine.get_request(7)
+    assert (request.prompt_log_probs, request.generated_log_probs) == ([-0.5], [-0.25])
+    assert request.prompt_top_n_logprobs == [{"x": -0.5, "z": -1.0}]
+    assert request.generated_top_n_logprobs == [{"y": -0.25, "z": -1.0}]
+
+
+def test_cached_prompt_top_n_logprobs_keep_the_most_likely_score_of_tokens_that_decode_alike():
+    """A cached prompt row whose candidates decode alike keeps the most likely one's score."""
+    engine = DynamicInferenceEngine.__new__(DynamicInferenceEngine)
+    engine.controller = types.SimpleNamespace(
+        tokenizer=types.SimpleNamespace(detokenize=lambda tokens: _ALIKE_TEXTS[tokens[0]])
+    )
+    request = types.SimpleNamespace(
+        prompt_log_probs=None,
+        prompt_top_n_logprobs=None,
+        sampling_params=types.SimpleNamespace(top_n_logprobs=3),
+        cached_prompt_log_probs=[
+            (
+                0,
+                torch.tensor([-0.5]).numpy(),
+                torch.tensor([[-0.5, -1.0, -2.0]]).numpy(),
+                torch.tensor([[2, 13, 22]]).numpy(),
+            )
+        ],
+    )
+
+    engine._place_cached_prompt_log_probs(request)
+
+    assert request.prompt_log_probs == [-0.5]
+    assert request.prompt_top_n_logprobs == [{"x": -0.5, "z": -1.0}]
+
+
 def test_recomputed_prompt_scores_repair_the_original_segment():
     """Scores lost to a checkpoint are restored from the first complete recomputation."""
     engine = DynamicInferenceEngine.__new__(DynamicInferenceEngine)

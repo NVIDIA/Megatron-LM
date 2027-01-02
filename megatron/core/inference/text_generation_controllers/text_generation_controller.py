@@ -40,6 +40,7 @@ from megatron.core.inference.utils import (
     model_eos_token_ids,
     set_decode_expert_padding,
     set_moe_metadata_sync,
+    top_n_logprobs_by_text,
 )
 from megatron.core.tensor_parallel.mappings import gather_from_sequence_parallel_region
 from megatron.core.transformer.moe.moe_layer import BaseMoELayer
@@ -3778,11 +3779,11 @@ class TextGenerationController(MTPControllerMixin):
             zip(top_n_logprobs_this_step, top_n_logprobs_indices)
         ):
             if mask[batch_idx]:
-                logit_dict = {}
-                for logprob, logprob_index in zip(logprob_values, logprob_indices):
-                    key = self.tokenizer.detokenize([logprob_index.item()])
-                    logit_dict[key] = logprob.item()
-                top_n_logprobs_dict[batch_idx].append(logit_dict)
+                top_n_logprobs_dict[batch_idx].append(
+                    top_n_logprobs_by_text(
+                        self.tokenizer, logprob_values.tolist(), logprob_indices.tolist()
+                    )
+                )
 
     @torch.inference_mode()
     def generate_all_output_tokens_static_batch(
