@@ -11,7 +11,13 @@ import pytest
 
 from megatron.training import arguments, global_vars, training
 from megatron.training.argument_utils import _default_config_from_args
-from megatron.training.config import SchedulerConfig, TrainingConfig, container
+from megatron.training.config import (
+    RLConfig,
+    SchedulerConfig,
+    TrainingConfig,
+    ValidationConfig,
+    container,
+)
 
 
 def cli_config(*options):
@@ -362,3 +368,175 @@ def test_explicit_full_horizon_supplies_wsd_decay_when_unspecified(build_schedul
     config = SchedulerConfig(max_steps=200, lr_decay_style="WSD")
     kwargs = build_scheduler(config, train_iters=100)
     assert kwargs["lr_decay_steps"] == kwargs["wsd_decay_steps"] == 800
+
+
+def _configure_sample_wsd_cli(
+    monkeypatch, run_config, wsd_decay_iters, *extra_args, expect_builds_optimizer=True
+):
+    monkeypatch.setattr(run_config, "get_batch_parallel_size", lambda: 1)
+    options = [
+        "--train-samples",
+        "1000",
+        "--micro-batch-size",
+        "1",
+        "--global-batch-size",
+        "4",
+        "--lr-decay-style",
+        "WSD",
+        "--lr-wsd-decay-style",
+        "linear",
+        "--lr",
+        "0.001",
+        "--min-lr",
+        "0",
+    ]
+    if wsd_decay_iters is not None:
+        options.extend(["--lr-wsd-decay-iters", str(wsd_decay_iters)])
+    options.extend(extra_args)
+    args, scheduler_cfg = cli_config(*options)
+    run_config.train = _default_config_from_args(TrainingConfig, args)
+    run_config.validation = _default_config_from_args(ValidationConfig, args)
+    run_config.rl = _default_config_from_args(RLConfig, args)
+    run_config.scheduler = scheduler_cfg
+    run_config.optimizer.lr = 1e-3
+    run_config.optimizer.min_lr = 0.0
+    assert run_config.builds_optimizer() is expect_builds_optimizer
+
+
+@pytest.mark.parametrize("explicit_decay", [None, 600])
+def test_sample_based_wsd_defaults_wsd_decay_samples_when_unspecified(
+    build_scheduler, explicit_decay
+):
+    config = SchedulerConfig(
+        lr_decay_style="WSD",
+        lr_decay_samples=explicit_decay,
+        lr_wsd_decay_samples=None,
+        start_weight_decay=0.0,
+        end_weight_decay=0.0,
+    )
+    kwargs = build_scheduler(config, train_samples=1000)
+    expected_decay = explicit_decay if explicit_decay is not None else 1000
+    assert config.lr_wsd_decay_samples == expected_decay
+    assert kwargs["lr_decay_steps"] == kwargs["wsd_decay_steps"] == expected_decay
+
+
+@pytest.mark.parametrize("explicit_decay", [None, 600])
+@pytest.mark.parametrize("wsd_iters", [25, 0])
+def test_sample_based_wsd_rejects_wsd_decay_iters_without_samples(
+    build_scheduler, explicit_decay, wsd_iters
+):
+    config = SchedulerConfig(
+        lr_decay_style="WSD",
+        lr_decay_samples=explicit_decay,
+        lr_wsd_decay_samples=None,
+        lr_wsd_decay_iters=wsd_iters,
+        start_weight_decay=0.0,
+        end_weight_decay=0.0,
+    )
+    with pytest.raises(ValueError, match="lr-wsd-decay-samples"):
+        build_scheduler(config, train_samples=1000)
+    assert config.lr_wsd_decay_samples is None
+
+
+def test_sample_based_wsd_cli_rejects_wsd_decay_iters_without_samples(
+    monkeypatch, finalizable, run_config
+):
+    _configure_sample_wsd_cli(monkeypatch, run_config, wsd_decay_iters=25)
+    run_config.validate()
+    with pytest.raises(ValueError, match="lr-wsd-decay-samples"):
+        run_config.finalize()
+    assert run_config.scheduler.lr_wsd_decay_samples is None
+
+
+@pytest.mark.parametrize("wsd_decay_iters", [25, None])
+def test_sample_based_wsd_skip_train_finalize_skips_wsd_resolution(
+    monkeypatch, finalizable, run_config, wsd_decay_iters
+):
+    _configure_sample_wsd_cli(
+        monkeypatch, run_config, wsd_decay_iters, "--skip-train", expect_builds_optimizer=False
+    )
+    run_config.validate()
+    run_config.finalize()
+    assert run_config.train.train_iters == 250
+    assert run_config.scheduler.lr_wsd_decay_samples is None
+    assert run_config.checkpoint.load_optim is False
+
+
+@pytest.mark.parametrize("wsd_decay_iters", [25, None])
+def test_sample_based_wsd_rl_rollout_skip_optimizer_finalize_skips_wsd_resolution(
+    monkeypatch, finalizable, run_config, wsd_decay_iters
+):
+    _configure_sample_wsd_cli(
+        monkeypatch,
+        run_config,
+        wsd_decay_iters,
+        "--perform-rl-step",
+        "--rl-rollout-only",
+        "--rl-skip-optimizer",
+        expect_builds_optimizer=False,
+    )
+    run_config.validate()
+    run_config.finalize()
+    assert run_config.train.train_iters == 250
+    assert run_config.scheduler.lr_wsd_decay_samples is None
+    assert run_config.checkpoint.load_optim is False
+
+
+def test_sample_based_wsd_preserves_explicit_wsd_decay_samples(build_scheduler):
+    config = SchedulerConfig(
+        lr_decay_style="WSD",
+        lr_decay_samples=800,
+        lr_wsd_decay_samples=200,
+        start_weight_decay=0.0,
+        end_weight_decay=0.0,
+    )
+    kwargs = build_scheduler(config, train_samples=1000)
+    assert config.lr_wsd_decay_samples == 200
+    assert kwargs["lr_decay_steps"] == 800
+    assert kwargs["wsd_decay_steps"] == 200
+
+
+def test_sample_based_non_wsd_keeps_wsd_decay_unset(build_scheduler):
+    config = SchedulerConfig(
+        lr_decay_style="cosine",
+        lr_wsd_decay_samples=None,
+        start_weight_decay=0.0,
+        end_weight_decay=0.0,
+    )
+    kwargs = build_scheduler(config, train_samples=1000)
+    assert config.lr_wsd_decay_samples is None
+    assert kwargs["wsd_decay_steps"] is None
+
+
+@pytest.mark.parametrize("explicit_decay", [None, 600])
+def test_sample_based_wsd_runs_real_scheduler_when_wsd_decay_unspecified(
+    run_config, explicit_decay
+):
+    run_config.train = TrainingConfig(train_samples=1000, global_batch_size=4)
+    run_config.scheduler = SchedulerConfig(
+        lr_decay_style="WSD",
+        lr_wsd_decay_style="linear",
+        lr_decay_samples=explicit_decay,
+        lr_wsd_decay_samples=None,
+        lr_warmup_samples=100,
+        start_weight_decay=0.0,
+        end_weight_decay=0.0,
+    )
+    run_config.optimizer.lr = 1e-3
+    run_config.optimizer.min_lr = 0.0
+    run_config.scheduler.validate_run(
+        train_iters=None, train_samples=1000, skip_train=False, weight_decay=0.0
+    )
+    run_config._resolve_scheduler_step_fields()
+    optimizer = SimpleNamespace(param_groups=[{}])
+    scheduler = training.get_optimizer_param_scheduler(optimizer)
+
+    scheduler.step(100)
+    assert optimizer.param_groups[0]["lr"] == pytest.approx(1e-3)
+
+    expected_decay = explicit_decay if explicit_decay is not None else 1000
+    scheduler.step(400)  # cumulative 500 samples
+    assert optimizer.param_groups[0]["lr"] == pytest.approx(1e-3 * (1.0 - 500 / expected_decay))
+
+    scheduler.step(expected_decay - 500)  # cumulative expected_decay samples
+    assert optimizer.param_groups[0]["lr"] == pytest.approx(0.0)

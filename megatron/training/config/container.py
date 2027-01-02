@@ -522,6 +522,14 @@ class PretrainConfigContainer(ConfigContainerBase):
             update_train_iters(self.train, seq_length=get_training_data_sequence_length(self))
             if self.scheduler.lr_decay_samples is None:
                 self.scheduler.lr_decay_samples = self.train.train_samples
+            if self.builds_optimizer() and self.scheduler.lr_decay_style == "WSD":
+                if self.scheduler.lr_wsd_decay_samples is None:
+                    if self.scheduler.lr_wsd_decay_iters is not None:
+                        raise ValueError(
+                            "Sample-based WSD scheduling requires --lr-wsd-decay-samples "
+                            "and cannot be configured with --lr-wsd-decay-iters alone."
+                        )
+                    self.scheduler.lr_wsd_decay_samples = self.scheduler.lr_decay_samples
             self.scheduler.lr_decay_steps = self.scheduler.lr_decay_samples
             self.scheduler.wd_incr_steps = self.train.train_samples
             self.scheduler.wsd_decay_steps = self.scheduler.lr_wsd_decay_samples
