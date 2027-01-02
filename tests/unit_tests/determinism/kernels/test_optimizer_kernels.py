@@ -566,33 +566,48 @@ def test_whole_param_requantize_replays(recipe):
 
 
 @pytest.mark.parametrize("recipe", ["blockwise", "mxfp8"])
-def test_bf16_master_copy_replays(recipe):
+def test_bf16_master_copy_replays(recipe, monkeypatch):
     """LayerWise children on the compact layout write FP8 params that no gather
     publishes as Q(bf16(master)); other params take the multi-tensor copy."""
     from megatron.core.fp8_utils import requantize_whole_params_from_high_precision
     from megatron.core.optimizer.optimizer import Float16OptimizerWithFloat16Params
 
+    batches = []
+
+    def track_batch(params, srcs):
+        batches.append(sum(src.nbytes for src in srcs))
+        requantize_whole_params_from_high_precision(params, srcs)
+
+    monkeypatch.setattr(
+        "megatron.core.optimizer.optimizer.requantize_whole_params_from_high_precision", track_batch
+    )
     fp8_param = _fp8_param_factory(recipe)
     seeded()
     shapes = [(1024, 512), (384, 1024), (2048, 256)]
     masters = tuple(torch.randn(*shape, device="cuda") for shape in shapes)
+    size = masters[0].numel() * torch.bfloat16.itemsize
 
     def copy(quantized_master, gathered_master, plain_master):
-        quantized, gathered = fp8_param(quantized_master.shape), fp8_param(gathered_master.shape)
-        # The whole-param gather publishes this one; the copy leaves it alone.
+        quantized = [fp8_param(quantized_master.shape) for _ in range(3)]
+        gathered = fp8_param(gathered_master.shape)
         gathered.requantized_by_layer_wise_gather = True
         plain = torch.nn.Parameter(torch.empty_like(plain_master, dtype=torch.bfloat16))
         optimizer = Float16OptimizerWithFloat16Params.__new__(Float16OptimizerWithFloat16Params)
-        optimizer.float16_groups = [[quantized, gathered, plain]]
-        optimizer.fp32_from_float16_groups = [[quantized_master, gathered_master, plain_master]]
+        optimizer.float16_groups = [[quantized[0], gathered, plain], quantized[1:]]
+        optimizer.fp32_from_float16_groups = [
+            [quantized_master, gathered_master, plain_master],
+            [quantized_master, quantized_master],
+        ]
         optimizer._dummy_overflow_buf = torch.zeros(1, dtype=torch.int, device="cuda")
-        optimizer._copy_main_params_to_model_params_via_bf16()
-        return _fp8_buffers(quantized) + [plain.data]
+        optimizer._copy_main_params_to_model_params_via_bf16(staging_limit=2 * size)
+        return [buf for param in quantized for buf in _fp8_buffers(param)] + [plain.data]
 
     got = copy(*masters)
+    assert batches == [2 * size, size]
     reference = fp8_param(shapes[0])
     requantize_whole_params_from_high_precision([reference], [masters[0].to(torch.bfloat16)])
-    for a, b in zip(got, _fp8_buffers(reference) + [masters[2].to(torch.bfloat16)]):
+    expected = _fp8_buffers(reference) * 3 + [masters[2].to(torch.bfloat16)]
+    for a, b in zip(got, expected, strict=True):
         assert bytes_equal(a, b), "the copy must write Q(bf16(master))"
     assert_replays_bit_exact(
         copy, masters, replays=4, backward=False, contention=True, what=f"{recipe} master copy"

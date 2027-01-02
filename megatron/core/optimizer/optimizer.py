@@ -1420,21 +1420,36 @@ class Float16OptimizerWithFloat16Params(MixedPrecisionOptimizer):
             this=main_data, that=model_data, overflow_buf=self._dummy_overflow_buf
         )
 
-    def _copy_main_params_to_model_params_via_bf16(self):
+    def _copy_main_params_to_model_params_via_bf16(self, *, staging_limit: int = 1 << 30) -> None:
         """Master-to-model copy of a LayerWise child on the compact layout.
 
         That layout publishes plain MXFP8 / blockwise FP8 params by requantizing the gathered
         BF16 values on every rank, owner included. The gathered params are skipped here (the
         gather overwrites them); a param no rank gathers (a single-rank data-parallel group) gets
         the same Q(bf16(master)) here. Other params are copied as usual.
+
+        Args:
+            staging_limit: Maximum bytes of temporary BF16 values per batch. A single
+                larger parameter is converted on its own.
         """
-        model_data, main_data, quantized_params, values = [], [], [], []
+        model_data, main_data = [], []
+        quantized_params: List[torch.Tensor] = []
+        values: List[torch.Tensor] = []
+        # Keep a single parameter intact, even if it exceeds the staging budget.
+        staged_bytes = 0
         for model_group, main_group in zip(self.float16_groups, self.fp32_from_float16_groups):
             for model_param, main_param in zip(model_group, main_group):
                 if is_mxfp8tensor(model_param) or is_blockwise_float8tensor(model_param):
                     if not getattr(model_param, 'requantized_by_layer_wise_gather', False):
+                        nbytes = main_param.numel() * torch.bfloat16.itemsize
+                        if values and staged_bytes + nbytes > staging_limit:
+                            requantize_whole_params_from_high_precision(quantized_params, values)
+                            quantized_params.clear()
+                            values.clear()
+                            staged_bytes = 0
                         quantized_params.append(model_param)
                         values.append(main_param.detach().to(torch.bfloat16))
+                        staged_bytes += nbytes
                     continue
                 model_data.append(model_param.data)
                 main_data.append(main_param.data)
