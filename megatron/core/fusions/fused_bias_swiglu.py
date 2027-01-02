@@ -56,6 +56,30 @@ def _clamp_includes_boundaries():
     return _probe_clamp_boundaries()
 
 
+def _mark_feature_dim_static(*tensors: Optional[torch.Tensor]) -> None:
+    """Keep the GLU width a compile-time constant in the ``jit_fuser`` kernels below.
+
+    ``jit_fuser`` is ``torch.compile`` with automatic dynamic shapes, so once the kernels see
+    a second width (the dense MLP and the shared expert have different FFN sizes, and kernel
+    warmup compiles both), Dynamo recompiles them with a symbolic last dimension. The
+    ``chunk``/``cat`` of the two halves then needs runtime index math, and Inductor picks a
+    narrow-vector launch config that is several times slower. Marking the last dimension
+    static gives each width its own specialized kernel; the set of widths is small and
+    fixed by the model config. The token dimension stays free to become dynamic, so varying
+    token counts (packing, routed experts) still share one compiled kernel.
+    """
+    is_compiling = getattr(torch.compiler, "is_compiling", None)
+    if is_compiling is not None and is_compiling():
+        # Inside an enclosing compiled region the outer trace decides the shapes.
+        return
+    mark_static = getattr(getattr(torch, "_dynamo", None), "mark_static", None)
+    if mark_static is None:
+        return
+    for tensor in tensors:
+        if tensor is not None and tensor.dim() > 0:
+            mark_static(tensor, tensor.dim() - 1)
+
+
 ###### BIAS SWIGLU FUSION/ NO AUTOGRAD ################
 
 
@@ -330,6 +354,7 @@ class BiasSwiGLUFunction(torch.autograd.Function):
         ctx.clamp_value = clamp_value
         ctx.gate_clamp_scale = gate_clamp_scale
         ctx.linear_clamp_scale = linear_clamp_scale
+        _mark_feature_dim_static(input, bias)
         if gate_clamp_scale is not None:
             return bias_situ_glu(input, bias, gate_clamp_scale, linear_clamp_scale)
         if clamp_value is not None and clamp_value > 0:
@@ -353,6 +378,7 @@ class BiasSwiGLUFunction(torch.autograd.Function):
         """
         input, bias = ctx.saved_tensors
         input = input.to(ctx.ori_input_dtype) if ctx.fp8_input_store else input
+        _mark_feature_dim_static(grad_output, input, bias)
         if ctx.gate_clamp_scale is not None:
             tmp = bias_situ_glu_back(
                 grad_output, input, bias, ctx.gate_clamp_scale, ctx.linear_clamp_scale
@@ -403,6 +429,7 @@ class SwiGLUFunction(torch.autograd.Function):
         ctx.clamp_value = clamp_value
         ctx.gate_clamp_scale = gate_clamp_scale
         ctx.linear_clamp_scale = linear_clamp_scale
+        _mark_feature_dim_static(input)
         if gate_clamp_scale is not None:
             return situ_glu(input, gate_clamp_scale, linear_clamp_scale)
         if clamp_value is not None and clamp_value > 0:
@@ -425,6 +452,7 @@ class SwiGLUFunction(torch.autograd.Function):
         """
         input = ctx.saved_tensors[0]
         input = input.to(ctx.ori_input_dtype) if ctx.fp8_input_store else input
+        _mark_feature_dim_static(grad_output, input)
         if ctx.gate_clamp_scale is not None:
             tmp = situ_glu_back(grad_output, input, ctx.gate_clamp_scale, ctx.linear_clamp_scale)
         elif ctx.clamp_value is not None and ctx.clamp_value > 0:
@@ -450,6 +478,7 @@ class WeightedSwiGLUFunction(torch.autograd.Function):
         ctx.clamp_value = clamp_value
         ctx.gate_clamp_scale = gate_clamp_scale
         ctx.linear_clamp_scale = linear_clamp_scale
+        _mark_feature_dim_static(input)
         if gate_clamp_scale is not None:
             return weighted_situ_glu(input, weights, gate_clamp_scale, linear_clamp_scale)
         if clamp_value is not None and clamp_value > 0:
@@ -460,6 +489,7 @@ class WeightedSwiGLUFunction(torch.autograd.Function):
     def backward(ctx, grad_output):
         input, weights = ctx.saved_tensors
         input = input.to(ctx.ori_input_dtype) if ctx.fp8_input_store else input
+        _mark_feature_dim_static(grad_output, input)
         if ctx.gate_clamp_scale is not None:
             tmp, wgrad = weighted_situ_glu_back(
                 grad_output, input, weights, ctx.gate_clamp_scale, ctx.linear_clamp_scale
