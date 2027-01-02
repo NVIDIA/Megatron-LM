@@ -60,6 +60,7 @@ class FsdpModule:
     # exception is non-reentrant activation recomputation: it runs between pre_backward()
     # and post_backward(), preserving BACKWARD through its nested forward hooks.
     _phase: Phase
+    retain_weights: bool = False
 
     def __init__(
         self,
@@ -342,6 +343,10 @@ class FsdpModule:
             with torch.cuda.stream(self.context.current_stream()):
                 for group in self._parameter_groups:
                     group.wait_for_unshard(phase)
+                    # A previous invocation may have restored the shard bindings
+                    # while leaving the gathered buffers ready for this phase.
+                    if self.retain_weights:
+                        group.bind_unsharded_parameters()
 
     def _prefetch_parameter_groups(self, order: ExecutionOrder, prefetch_size: int | None) -> None:
         """Prefetch weights for future hooks in this pass."""
@@ -424,6 +429,8 @@ class FsdpModule:
 
     def _release_unsharded_storage(self, *, rowwise_only: bool = False) -> None:
         """Select and release gathered storage after the current compute finishes."""
+        if self.retain_weights:
+            return
         if rowwise_only:
             groups_to_release = tuple(
                 group for group in self._parameter_groups if group.is_rowwise_unsharded

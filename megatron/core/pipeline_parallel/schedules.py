@@ -1421,6 +1421,23 @@ def forward_backward_pipelining_with_interleaving(
 
         return
 
+    # Only MFSDP wrappers that support retention expose this callback.
+    weight_windows = [getattr(chunk, "update_weight_window", None) for chunk in model]
+
+    def update_weight_window(virtual_id, chunk_id, begin):
+        update = weight_windows[chunk_id]
+        if update is None:
+            return
+        # Backward reverses chunk order but uses the same microbatch indices.
+        microbatch = microbatch_id_table[virtual_id]
+        width = config.microbatch_group_size_per_vp_stage
+        if begin:
+            boundary = microbatch % width == 0
+        else:
+            boundary = (microbatch + 1) % width == 0 or microbatch + 1 == num_microbatches
+        if boundary:
+            update(begin=begin)
+
     def forward_step_helper(virtual_microbatch_id, checkpoint_activations_microbatch):
         """Helper method to run forward step with model split into chunks"""
         model_chunk_id = get_model_chunk_id(virtual_microbatch_id, forward=True)
@@ -1430,6 +1447,7 @@ def forward_backward_pipelining_with_interleaving(
             virtual_microbatch_id, model_chunk_id, microbatch_id
         )
 
+        update_weight_window(virtual_microbatch_id, model_chunk_id, True)
         output_tensor, num_tokens = forward_step(
             forward_step_func,
             data_iterator[model_chunk_id],
@@ -1452,6 +1470,7 @@ def forward_backward_pipelining_with_interleaving(
             is_last_stage=_is_vp_last_stage(vp_stage=model_chunk_id) and is_pp_last_stage(pp_group),
         )
 
+        update_weight_window(virtual_microbatch_id, model_chunk_id, False)
         forward_step_helper_postprocess(model_chunk_id, output_tensor, num_tokens)
 
         return output_tensor
@@ -1504,7 +1523,9 @@ def forward_backward_pipelining_with_interleaving(
             virtual_microbatch_id, model_chunk_id
         )
 
+        update_weight_window(virtual_microbatch_id, model_chunk_id, True)
         input_tensor_grad = backward_step(input_tensor, output_tensor, output_tensor_grad, config)
+        update_weight_window(virtual_microbatch_id, model_chunk_id, False)
 
         backward_step_helper_postprocess(virtual_microbatch_id)
 

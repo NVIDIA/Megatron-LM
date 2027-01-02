@@ -3705,6 +3705,11 @@ def _add_experimental_args(parser):
                        "it into generally unequal per-rank shards at row boundaries (32-row block "
                        "boundaries for MXFP8).")
     group.add_argument(
+        "--megatron-fsdp-retain-weights-for-vpp",
+        action="store_true",
+        help="MFSDP v2 only. Keep dense weights within each virtual pipeline microbatch group.",
+    )
+    group.add_argument(
             '--megatron-fsdp-enable-fine-grained-param-gather',
             action='store_true',
             default=False,
