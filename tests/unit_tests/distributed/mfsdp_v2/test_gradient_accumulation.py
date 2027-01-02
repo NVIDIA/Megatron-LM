@@ -441,6 +441,80 @@ def _full_tensor(tensor: DTensor) -> torch.Tensor:
     return torch.cat(shards, dim=0)
 
 
+@pytest.mark.parametrize("fused", [False, True])
+@pytest.mark.parametrize("window", [1, 4])
+def test_reduction_window(distributed_setup, monkeypatch, fused, window):
+    """Count reductions and check each rank's contribution across changing trace lengths."""
+    world = distributed_setup.world_size
+    device = distributed_setup.device
+    mesh = init_device_mesh(device.type, (world,))
+    context = FsdpContext(
+        device=device, runtime_policy=RuntimePolicy(autograd_completes_execution=False)
+    )
+    if fused:
+        layer = te.Linear(
+            64,
+            128,
+            bias=False,
+            device=device,
+            params_dtype=torch.bfloat16,
+            fuse_wgrad_accumulation=True,
+        )
+    else:
+        layer = nn.Linear(64, 128, bias=False, device=device, dtype=torch.bfloat16)
+    with fully_shard_context(context):
+        fully_shard(
+            layer,
+            mesh=mesh,
+            placements=_default_placements(),
+            grad_scale=float(world),
+            mixed_precision_policy=MixedPrecisionPolicy(main_grads_dtype=torch.float32),
+            schedule_policy=SchedulePolicy(reduce_scatter_window=window),
+        )
+    (group,) = layer.parameter_groups
+    reduce = group.reduce_inner_gradients
+    calls = 0
+
+    def counted():
+        nonlocal calls
+        calls += 1
+        reduce()
+
+    monkeypatch.setattr(group, "reduce_inner_gradients", counted)
+    inputs = torch.zeros(16, 64, dtype=torch.bfloat16, device=device)
+    inputs[:, distributed_setup.rank] = 1
+    for length, final, split in [
+        (8, True, 0),
+        (2, True, 0),
+        (5, False, 0),
+        (7, True, 2),
+        (13, False, 0),
+    ]:
+        calls = 0
+        layer.zero_grad(set_to_none=False)
+        for i in range(length):
+            mode = (
+                GradientFinalizationMode.REDUCE_OUTER
+                if i + 1 == split or (final and i + 1 == length)
+                else GradientFinalizationMode.REDUCE_INNER_ONLY
+            )
+            with context.finalize_gradients(mode):
+                (layer(inputs).float().sum() * (i + 1)).backward()
+        context.post_backward()
+        # An early finalization closes a partial window. Counting then restarts
+        # from zero, regardless of where the recorded hook trace wraps.
+        closed = (split + window - 1) // window
+        remaining = length - split
+        expected_calls = closed + (remaining + window - 1) // window
+        assert calls == (expected_calls if final else closed + remaining // window)
+        context.finish_grad_sync()
+        assert calls == expected_calls
+        grad = layer.weight.grad.to_local()
+        expected = torch.zeros_like(grad)
+        expected[:, :world] = 16 * length * (length + 1) // 2
+        torch.testing.assert_close(grad, expected, rtol=0, atol=0)
+
+
 def test_multiple_backward_calls_match_baseline(distributed_setup):
     """Match dense losses, gradients, and updates with multiple backward calls per microbatch."""
     setup = distributed_setup
@@ -632,66 +706,3 @@ def test_reduced_accumulation_scales_in_main_grad_dtype(distributed_setup, set_t
         actual = model.weight.grad.to_local().reshape(8, 4096)
         torch.testing.assert_close(actual, expected, rtol=1e-5, atol=1e-6)
         optimizer.step()
-
-
-@pytest.mark.parametrize("fused", [False, True])
-@pytest.mark.parametrize("window", [1, 4])
-def test_reduction_window(distributed_setup, monkeypatch, fused, window):
-    """Count reductions and check each rank's contribution across changing trace lengths."""
-    world = distributed_setup.world_size
-    device = distributed_setup.device
-    mesh = init_device_mesh(device.type, (world,))
-    context = FsdpContext(
-        device=device, runtime_policy=RuntimePolicy(autograd_completes_execution=False)
-    )
-    if fused:
-        layer = te.Linear(
-            64,
-            128,
-            bias=False,
-            device=device,
-            params_dtype=torch.bfloat16,
-            fuse_wgrad_accumulation=True,
-        )
-    else:
-        layer = nn.Linear(64, 128, bias=False, device=device, dtype=torch.bfloat16)
-    with fully_shard_context(context):
-        fully_shard(
-            layer,
-            mesh=mesh,
-            placements=_default_placements(),
-            grad_scale=float(world),
-            mixed_precision_policy=MixedPrecisionPolicy(main_grads_dtype=torch.float32),
-            schedule_policy=SchedulePolicy(reduce_scatter_window=window),
-        )
-    (group,) = layer.parameter_groups
-    reduce = group.reduce_inner_gradients
-    calls = 0
-
-    def counted():
-        nonlocal calls
-        calls += 1
-        reduce()
-
-    monkeypatch.setattr(group, "reduce_inner_gradients", counted)
-    inputs = torch.zeros(16, 64, dtype=torch.bfloat16, device=device)
-    inputs[:, distributed_setup.rank] = 1
-    for length, final in [(8, True), (2, True), (5, False), (7, True), (13, False)]:
-        calls = 0
-        layer.zero_grad(set_to_none=False)
-        for i in range(length):
-            mode = (
-                GradientFinalizationMode.REDUCE_OUTER
-                if final and i + 1 == length
-                else GradientFinalizationMode.REDUCE_INNER_ONLY
-            )
-            with context.finalize_gradients(mode):
-                (layer(inputs).float().sum() * (i + 1)).backward()
-        context.post_backward()
-        assert calls == ((length + window - 1) // window if final else length // window)
-        context.finish_grad_sync()
-        assert calls == (length + window - 1) // window
-        grad = layer.weight.grad.to_local()
-        expected = torch.zeros_like(grad)
-        expected[:, :world] = 16 * length * (length + 1) // 2
-        torch.testing.assert_close(grad, expected, rtol=0, atol=0)
