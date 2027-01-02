@@ -1,4 +1,4 @@
-# Copyright (c) 2022-2023, NVIDIA CORPORATION.  All rights reserved.
+# Copyright (c) 2027 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 
 """Utilities for exchanging data between ranks."""
 
@@ -7,7 +7,6 @@ import logging
 import os
 import pickle
 from collections import defaultdict
-from functools import reduce
 from itertools import zip_longest
 from typing import Any, Dict, List, NamedTuple, Optional, Set, Tuple, TypeVar, cast
 
@@ -642,7 +641,9 @@ def exchange_loaded_tensors_gather_object(
         all_loaded_tensors_list, loaded_tensors, group=parallelization_group
     )
     all_loaded_tensors_list = cast(List[Dict[_ShardId, torch.Tensor]], all_loaded_tensors_list)
-    all_loaded_tensors = reduce(lambda x, y: {**x, **y}, all_loaded_tensors_list)
+    all_loaded_tensors: Dict[_ShardId, torch.Tensor] = {}
+    for rank_loaded_tensors in all_loaded_tensors_list:
+        all_loaded_tensors.update(rank_loaded_tensors)
 
     # Error checks
     if len(all_loaded_tensors) != sum(map(len, all_loaded_tensors_list)):
@@ -673,7 +674,9 @@ def exchange_loaded_objects_gather_object(
     all_loaded_objects_list = [None] * torch.distributed.get_world_size()
     torch.distributed.all_gather_object(all_loaded_objects_list, loaded_objects, group=None)
     all_loaded_objects_list = cast(List[Dict[_ShardId, Any]], all_loaded_objects_list)
-    all_loaded_objects = reduce(lambda x, y: {**x, **y}, all_loaded_objects_list)
+    all_loaded_objects: Dict[_ShardId, Any] = {}
+    for rank_loaded_objects in all_loaded_objects_list:
+        all_loaded_objects.update(rank_loaded_objects)
 
     # Error checks
     if len(all_loaded_objects) != sum(map(len, all_loaded_objects_list)):
