@@ -119,11 +119,16 @@ def _pad_or_truncate_attention_mask(
         attention_mask = attention_mask[:, :, :target_length, :target_length]
         _, _, query_length, key_length = attention_mask.shape
         if query_length < target_length or key_length < target_length:
-            return F.pad(
+            padded = F.pad(
                 attention_mask,
                 (0, target_length - key_length, 0, target_length - query_length),
                 value=pad_value,
             )
+            # In Megatron 4D boolean masks, True blocks attention. Keep padded
+            # keys invisible to real queries without fully masking new rows.
+            if attention_mask.dtype == torch.bool:
+                padded[..., :query_length, key_length:] = True
+            return padded
         return attention_mask.contiguous()
     raise ValueError(f"attention_mask must be 2D or 4D, got shape {tuple(attention_mask.shape)}.")
 
