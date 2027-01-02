@@ -14,6 +14,7 @@
 
 """Parameter-group runtime state for the minimal Megatron-FSDP path."""
 
+import math
 from collections.abc import Iterable
 from contextlib import nullcontext
 from dataclasses import dataclass
@@ -142,6 +143,7 @@ class FsdpParameterGroup:
     pre_optimizer_main_grad: DBuffer | None
     # Whether backward can add to main_grad if the sharded .grad views are attached.
     _main_grad_is_fresh_if_grads: bool
+    _scale_at_outer_reduction: bool
     # dtype of the reduce-scatter input (partial_grad): MixedPrecisionPolicy.grad_comm_dtype,
     # or main_grad's dtype when unset.
     grad_comm_dtype: torch.dtype
@@ -409,6 +411,7 @@ class FsdpParameterGroup:
 
         self.main_grad = None
         self.partial_grad = None
+        self._scale_at_outer_reduction = False
         self.pre_optimizer_main_grad = None
         grad_dtype = mixed_precision_policy.main_grads_dtype or parameters[0].dtype
         self.grad_comm_dtype = mixed_precision_policy.grad_comm_dtype or grad_dtype
@@ -430,6 +433,16 @@ class FsdpParameterGroup:
         # main_grad is uninitialized, so the first backward must overwrite it, not add to it.
         self._main_grad_is_fresh_if_grads = False
         self.pre_optimizer_main_grad = self.main_grad.view(main_weight_placements)
+        # Fused local contributions share the FP32 accumulator until outer reduction.
+        # Scaling by a power of two preserves the normal-range significand exactly.
+        self._scale_at_outer_reduction = (
+            self.fuse_wgrad_accumulation
+            and self.pre_optimizer_main_grad is not self.main_grad
+            and not self.requires_inner_reduction
+            and grad_dtype == torch.float32
+            and self.grad_scale > 1
+            and math.frexp(self.grad_scale)[0] == 0.5
+        )
 
     def _build_fsdp_parameters(
         self, parameter_to_fqns: dict[nn.Parameter, list[str]]
@@ -690,9 +703,9 @@ class FsdpParameterGroup:
         """Bind TE's fused wgrad output views through each parameter's ``main_grad`` attribute.
 
         Like Megatron's DDP, every parameter gets one; TE uses it only for fused weights. They are
-        partial_grad's views when the group needs a DP-inner reduction. Otherwise temporarily
-        undo main_grad's scaling so TE can accumulate raw gradients directly into it.
-        accumulate_local_gradients() restores scaling after this backward's contributions.
+        partial_grad's views when the group needs a DP-inner reduction. Otherwise TE adds
+        directly to main_grad. If that buffer already includes a scale, undo it here and
+        restore it after adding the new contributions.
         """
         buffer = self.partial_grad
         assert buffer is not None
@@ -706,11 +719,7 @@ class FsdpParameterGroup:
                 # The first backward must clear the accumulator before TE adds to it.
                 buffer.local_buffer.zero_()
                 self._install_sharded_grads()
-            elif self.grad_scale != 1:
-                # main_grad holds the scaled sum after each accumulation. Undo the scale
-                # before TE adds raw gradients, then rescale in accumulate_local_gradients().
-                # Scaling only on the last microbatch would require keeping main_grad
-                # unscaled across earlier REDUCE_INNER_ONLY microbatches.
+            elif self.grad_scale != 1 and not self._scale_at_outer_reduction:
                 buffer.local_buffer.div_(self.grad_scale)
         for index, fsdp_parameter in enumerate(self.fsdp_parameters):
             fsdp_parameter.unsharded.main_grad = buffer.get_tensor_view(index)
@@ -748,7 +757,7 @@ class FsdpParameterGroup:
                 if parameter.grad is not None:
                     parameter.main_grad.add_(parameter.grad)
                 del parameter.main_grad
-            if self.grad_scale != 1:
+            if self.grad_scale != 1 and not self._scale_at_outer_reduction:
                 self.main_grad.local_buffer.mul_(self.grad_scale)
             self._main_grad_is_fresh_if_grads = True
             return
@@ -848,6 +857,8 @@ class FsdpParameterGroup:
         assert self.pre_optimizer_main_grad is not None
         if self.pre_optimizer_main_grad is self.main_grad:
             return
+        if self._scale_at_outer_reduction:
+            self.main_grad.local_buffer.mul_(self.grad_scale)
         self.main_grad.redistribute(self.main_weight.placements, out=self.pre_optimizer_main_grad)
         # When pre_optimizer_main_grad is narrower than main_grad, zero_grad(set_to_none=False)
         # clears only the optimizer shard. Overwrite all of main_grad on the next step.

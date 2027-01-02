@@ -632,3 +632,89 @@ def test_reduced_accumulation_scales_in_main_grad_dtype(distributed_setup, set_t
         actual = model.weight.grad.to_local().reshape(8, 4096)
         torch.testing.assert_close(actual, expected, rtol=1e-5, atol=1e-6)
         optimizer.step()
+
+
+@pytest.mark.parametrize(("length", "scale"), [(2, 64.0), (5, 64.0), (64, 64.0), (5, 3.0)])
+def test_local_fused_gradient_scaling(distributed_setup, length, scale):
+    """Keep TE writes, ordinary wgrads and a tied weight's extra gradient exactly once."""
+    device = distributed_setup.device
+    world = distributed_setup.world_size
+    rank = distributed_setup.rank
+    mesh = init_device_mesh(device.type, (world,))
+    width = max(320, world * length + 32)
+    torch.manual_seed(203)
+
+    class Mixed(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.fused = te.Linear(
+                width,
+                128,
+                bias=False,
+                params_dtype=torch.bfloat16,
+                device=device,
+                fuse_wgrad_accumulation=True,
+            )
+            self.ordinary = nn.Linear(width, 128, bias=False, device=device, dtype=torch.bfloat16)
+
+        def forward(self, x):
+            tied = nn.functional.linear(x, self.fused.weight)
+            return self.fused(x) + 2 * tied - 4 * self.ordinary(x)
+
+    model = Mixed()
+    context = FsdpContext(
+        device=device, runtime_policy=RuntimePolicy(autograd_completes_execution=False)
+    )
+    with fully_shard_context(context):
+        fully_shard(
+            model,
+            mesh=mesh,
+            placements=Placements([0], [Replicate()], [Partial("avg")], [Shard(0)]),
+            mixed_precision_policy=MixedPrecisionPolicy(
+                main_params_dtype=torch.float32, main_grads_dtype=torch.float32
+            ),
+            grad_scale=scale,
+        )
+
+    basis = torch.zeros((length, 32, width), dtype=torch.bfloat16, device=device)
+    for i in range(length):
+        basis[i, :, world * i + rank] = 1
+    basis[:, :, -1] = 1
+    inputs = basis.clone()
+
+    def run():
+        for i in range(length):
+            mode = (
+                GradientFinalizationMode.REDUCE_OUTER
+                if i + 1 == length
+                else GradientFinalizationMode.REDUCE_INNER_ONLY
+            )
+            with context.finalize_gradients(mode):
+                model(inputs[i]).float().sum().backward()
+        context.post_backward()
+        context.finish_grad_sync()
+
+    def check(amplitude):
+        for weight, coefficient in [(model.fused.weight, 3), (model.ordinary.weight, -4)]:
+            observed = _full_tensor(weight.grad)
+            expected = torch.zeros((128, width), device=device)
+            expected[:, : world * length] = coefficient * amplitude * 32 * scale / world
+            expected[:, -1] = coefficient * amplitude * 32 * scale * length
+            torch.testing.assert_close(observed, expected, rtol=0, atol=0)
+
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(stream):
+        for clear in (True, False, True, False):
+            model.zero_grad(set_to_none=clear)
+            run()
+            check(1)
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph, stream=stream):
+            model.zero_grad(set_to_none=False)
+            run()
+        for amplitude in (2, -1, 1):
+            inputs.copy_(basis).mul_(amplitude)
+            graph.replay()
+            check(amplitude)
+    torch.cuda.current_stream().wait_stream(stream)
