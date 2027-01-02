@@ -14,10 +14,12 @@ from dataclasses import fields
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
+import numpy as np
 import pytest
 
 from megatron.core.inference.async_stream import AsyncStream
 from megatron.core.inference.config import MultimodalPromptConfig
+from megatron.core.inference.inference_request import serialize_ndarray
 from megatron.core.inference.sampling_params import SamplingParams
 from megatron.core.inference.text_generation_server.dynamic_text_gen_server.endpoints.common import (
     abort_requests,
@@ -802,6 +804,29 @@ async def test_failed_requests_are_reported(path, replies, expected_by_path):
     response = await app.test_client().post(path, json=FAN_OUT_BODIES[path])
 
     assert (await response.get_data(as_text=True), response.status_code) == expected_by_path[path]
+
+
+# --- MoE routing replay -------------------------------------------------------
+
+
+@pytest.mark.asyncio
+@PATHS
+async def test_moe_routing_is_returned_as_nested_lists(path):
+    """Routing reaches the frontend in the wire form serialize() gives an ndarray; both endpoints
+    return it as [tokens][layers][topk] lists, and the prompt routing is its first prompt rows."""
+    # One row per token but the last: 3 prompt + 2 generated - 1 = 4 rows, 2 layers, top-2.
+    routing = np.arange(16, dtype=np.int16).reshape(4, 2, 2)
+    reply = completed_reply(
+        "req-moe", [10, 11, 12], [20, 21], routing_indices=["ndarray", serialize_ndarray(routing)]
+    )
+    app = build_app(path, ReplyingClient([reply]))
+
+    response = await app.test_client().post(path, json=BODIES[path])
+
+    assert response.status_code == 200, await response.get_data(as_text=True)
+    (choice,) = (await response.get_json())["choices"]
+    assert choice["moe_topk_indices"] == routing.tolist()
+    assert choice["prompt_moe_topk_indices"] == routing[:3].tolist()
 
 
 # --- streaming ----------------------------------------------------------------

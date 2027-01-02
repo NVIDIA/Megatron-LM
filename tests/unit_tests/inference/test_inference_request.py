@@ -104,9 +104,9 @@ def test_tensor_binary_deserialization_rejects_malformed_payload(payload, error)
 
 def test_serialization_helpers_round_trip():
     """serialize_tensor / serialize_ndarray pair with their deserialize inverses;
-    unwrap_serialized_tensors replaces ('tensor', payload) sentinels in place and
-    leaves other wrappers untouched. The wrapper protocol is the contract every
-    higher-level serialize() call depends on."""
+    unwrap_serialized_tensors replaces ('tensor', payload) and ('ndarray', payload)
+    sentinels with plain lists and leaves other values untouched. The wrapper protocol
+    is the contract every higher-level serialize() call depends on."""
     # Requests serialized by older clients remain readable.
     assert deserialize_tensor([4, 5, 6, 7]).tolist() == [4, 5, 6, 7]
 
@@ -115,15 +115,17 @@ def test_serialization_helpers_round_trip():
     assert arr_out.dtype == np.float64
     assert np.array_equal(arr_out, arr)
 
+    routing = np.array([[[0, 1]], [[2, 3]]], dtype=np.int16)
     obj = {
         "a": ("tensor", [1, 2, 3]),
         "b": "plain",
-        "c": ("ndarray", {"data": [], "dtype": "int32"}),
+        # msgpack turns serialize()'s ('ndarray', payload) tuple into a list.
+        "c": ["ndarray", serialize_ndarray(routing)],
     }
     out = unwrap_serialized_tensors(obj)
     assert out["a"] == [1, 2, 3]
     assert out["b"] == "plain"
-    assert out["c"] == ("ndarray", {"data": [], "dtype": "int32"})
+    assert out["c"] == [[[0, 1]], [[2, 3]]]
 
     binary_tensor = torch.tensor([4, 5, 6], dtype=torch.int64)
     out = unwrap_serialized_tensors({"tokens": ("tensor", serialize_tensor(binary_tensor))})

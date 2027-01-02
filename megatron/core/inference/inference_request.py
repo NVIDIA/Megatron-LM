@@ -661,22 +661,23 @@ def _merge_routing(parts: List[np.ndarray], total_rows: int) -> Optional[np.ndar
 
 
 def unwrap_serialized_tensors(serialized_request: dict) -> dict:
-    """Unwrap serialized tensor tuples produced by serialize() into plain lists.
+    """Unwrap serialized tensor and ndarray tuples produced by serialize() into plain lists.
 
     Args:
         serialized_request (dict): A dict produced by `serialize()`.
 
     Returns:
-        dict: A shallow copy with tensor wrapper tuples replaced by plain lists.
+        dict: A shallow copy with tensor and ndarray wrapper tuples replaced by plain lists.
     """
-    return {
-        k: (
-            deserialize_tensor(v[1]).tolist()
-            if isinstance(v, (list, tuple)) and len(v) == 2 and v[0] == "tensor"
-            else v
-        )
-        for k, v in serialized_request.items()
-    }
+    unwrapped = {}
+    for k, v in serialized_request.items():
+        if isinstance(v, (list, tuple)) and len(v) == 2 and v[0] == "tensor":
+            unwrapped[k] = deserialize_tensor(v[1]).tolist()
+        elif isinstance(v, (list, tuple)) and len(v) == 2 and v[0] == "ndarray":
+            unwrapped[k] = deserialize_ndarray(v[1]).tolist()
+        else:
+            unwrapped[k] = v
+    return unwrapped
 
 
 # class syntax
