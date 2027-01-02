@@ -84,14 +84,15 @@ def test_install_without_triton_has_nothing_to_patch(isolated_policy, monkeypatc
     assert not interception._installed
 
 
-def test_install_pins_in_tree_tuner_created_before_install(isolated_policy, monkeypatch):
+@pytest.mark.parametrize("module", ["megatron.core.ssm.ops.gdp.chunk_h", "fla.modules.norm.l2norm"])
+def test_install_pins_existing_tuner_in_default_scope(isolated_policy, monkeypatch, module):
     import torch
 
     from megatron.core.tuning import policy as tuning_policy
 
     monkeypatch.setattr(tuning_policy, "_deterministic_override", None)
     monkeypatch.setattr(torch, "are_deterministic_algorithms_enabled", lambda: False)
-    tuner, hooks = make_tuner(module="megatron.core.ssm.ops.gdp.chunk_h")
+    tuner, hooks = make_tuner(module=module)
     original_configs = tuner.configs
     assert selection.autotune_configs(original_configs) is original_configs
     assert len(original_configs) == 2
@@ -563,3 +564,18 @@ def test_failed_record_dump_is_logged_not_raised(isolated_policy, monkeypatch, t
     with caplog.at_level(logging.ERROR, logger=interception.__name__):
         interception._dump_records()
     assert "Could not write Triton autotune recording" in caplog.text
+
+
+def test_pinned_fla_ignores_cached_winner(isolated_policy, monkeypatch):
+    tuner, _ = make_tuner(module="fla.ops.kda.chunk_bwd")
+    monkeypatch.setattr(tuner, "_bench", forbid_benchmark)
+    tuner.cache[(128,)] = tuner.configs[-1]
+
+    interception.install(AutotunePolicy(mode="pinned", modules=("megatron.core",)))
+    assert tuner.run(None, 128) == 128
+    interception.install(AutotunePolicy(), deterministic=True)
+    assert tuner.run(None, 128) == 32
+
+    interception.install(AutotunePolicy(mode="pinned", on_miss="error"))
+    with pytest.raises(RuntimeError, match="on_miss='error'"):
+        tuner.run(None, 128)

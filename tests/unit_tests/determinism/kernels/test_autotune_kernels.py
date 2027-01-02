@@ -57,12 +57,12 @@ def test_pinned_reduction_replays(isolated_policy, monkeypatch, tmp_path, use_ta
         table.write(
             arch, {"row_sum": {"*": selection.config_data(chosen)}}, tmp_path / f"{arch}.json"
         )
+    # Exercise default FLA coverage on a real Triton launch with both selection paths.
+    kernel = getattr(row_sum, "base_fn", None) or row_sum.fn
+    monkeypatch.setattr(kernel, "__module__", "fla.ops.kda.chunk_bwd")
     interception.install(
         AutotunePolicy(
-            mode="pinned",
-            modules=(__name__,),
-            table_path=(tmp_path,),
-            on_miss="error" if use_table else "min_cost",
+            mode="pinned", table_path=(tmp_path,), on_miss="error" if use_table else "min_cost"
         )
     )
 

@@ -3,7 +3,6 @@
 import pytest
 
 from megatron.core.tuning import AutotunePolicy, install
-from megatron.core.tuning.policy import DEFAULT_MODULES
 from tests.unit_tests.test_utilities import frozen_heap
 
 
@@ -16,7 +15,7 @@ def pinned_triton_autotune():
     (FLA's gated delta rule and mamba_ssm's kernels among them). The timed winner depends on the
     machine, so no test can rely on it.
     """
-    install(AutotunePolicy(mode="pinned", modules=DEFAULT_MODULES + ("fla",)))
+    install(AutotunePolicy(mode="pinned"))
     yield
     install()
 
