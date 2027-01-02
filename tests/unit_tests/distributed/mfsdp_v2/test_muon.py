@@ -199,3 +199,76 @@ def test_muon_batches_each_optimizer_group(distributed_setup, weight_decay_metho
     reference_losses = _train(reference, (reference_optimizer,), inputs)
     losses = _train(model, (optimizer,), inputs)
     torch.testing.assert_close(losses, reference_losses, atol=0, rtol=0)
+
+
+@pytest.mark.parametrize("prefetch", [False, True])
+def test_muon_host_offload(distributed_setup, prefetch):
+    """Match resident updates, including a mixed-owner group and writes after step."""
+    from megatron.core.distributed.fsdp.src.megatron_fsdp.experimental.optimizer import (
+        OptimizerStateHostOffload,
+    )
+    from megatron.core.distributed.fsdp.src.megatron_fsdp.mixed_precision import (
+        MixedPrecisionPolicy,
+    )
+
+    device = distributed_setup.device
+    mesh = init_device_mesh(device.type, (distributed_setup.world_size,))
+    placements = Placements(
+        dp_axes=[0], parameter=[RowAtomic()], gradient=[RowAtomic()], optimizer=[RowAtomic()]
+    )
+
+    def build():
+        torch.manual_seed(1234)
+        layers = nn.ModuleList(
+            [
+                nn.Linear(16, 16, bias=False),
+                nn.Sequential(nn.Linear(16, 16, bias=False), nn.Linear(16, 16, bias=False)),
+            ]
+        ).to(device=device, dtype=torch.bfloat16)
+        with fully_shard_context(FsdpContext(device=device)):
+            for layer in layers:
+                fully_shard(
+                    layer,
+                    mesh=mesh,
+                    placements=placements,
+                    mixed_precision_policy=MixedPrecisionPolicy(
+                        main_params_dtype=torch.float32, main_grads_dtype=torch.float32
+                    ),
+                )
+        # The last matrix shares master weight storage but is updated by a different optimizer.
+        opt = muon.FsdpMuon([layers[0].weight, layers[1][0].weight], lr=0.03, momentum=0.9)
+        other = torch.optim.SGD([layers[1][1].weight], lr=0.01, foreach=False)
+        return layers, opt, other
+
+    ref, reference, ref_other = build()
+    model, optimizer, other = build()
+    transfers = OptimizerStateHostOffload(optimizer)
+    for step in range(5):
+        for layer in (ref, model):
+            for i, param in enumerate(layer.parameters()):
+                param.grad = torch.full_like(param, (1 + i) * (1 + step) / 64)
+        reference.step()
+        ref_other.step()
+        transfers.offload()
+        if prefetch:
+            transfers.prefetch()
+        with transfers.overlap_muon_step():
+            transfers.reload()
+            assert model[0].parameter_groups[0] in transfers._groups
+            assert model[1].parameter_groups[0] not in transfers._groups
+            optimizer.step()
+        other.step()
+        assert optimizer._stager is None
+        assert transfers._staged
+        if step == 2:
+            with torch.no_grad():
+                for layers, opt in ((model, optimizer), (ref, reference)):
+                    weight = layers[0].weight
+                    weight.to_local().add_(0.125)
+                    opt.state[weight]["momentum_buffer"].to_local().mul_(0.5)
+        for a, b in zip(model.parameters(), ref.parameters(), strict=True):
+            torch.testing.assert_close(a.to_local(), b.to_local(), rtol=0, atol=0)
+            if a in optimizer.state:
+                actual = optimizer.state[a]["momentum_buffer"]
+                expected = reference.state[b]["momentum_buffer"]
+                torch.testing.assert_close(actual.to_local(), expected.to_local(), rtol=0, atol=0)

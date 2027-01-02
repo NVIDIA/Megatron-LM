@@ -16,13 +16,19 @@
 
 import mmap
 import weakref
+from collections.abc import Iterator
+from contextlib import contextmanager
 from itertools import chain
 from typing import Any, NamedTuple
 
 import torch
 from torch import nn
 
-from .parameter_group import get_containing_parameter_group, sync_model_weights_from_main_weights
+from .parameter_group import (
+    FsdpParameterGroup,
+    get_containing_parameter_group,
+    sync_model_weights_from_main_weights,
+)
 
 __all__ = ["OptimizerStateHostOffload", "fully_shard_optimizer", "init_optimizer_state"]
 
@@ -204,6 +210,84 @@ class OptimizerStateHostOffload:
         self._reload_done: torch.cuda.Event | None = None
         # StorageImpl address -> offload entry, reused across steps across in-place resizes.
         self._host: dict[int, _OffloadedStorage] = {}
+        self._groups: dict[FsdpParameterGroup, list[tuple[int, torch.Tensor]]] = {}
+        self._write_stream: torch.cuda.Stream | None = None
+        self._staged: dict[int, tuple[torch.Tensor, list[tuple[torch.Tensor, int]]]] = {}
+        self._ready: dict[FsdpParameterGroup, torch.cuda.Event] = {}
+
+    @contextmanager
+    def overlap_muon_step(self) -> Iterator[None]:
+        """Overlap transfers only while Muon controls all accesses to its local shards."""
+        optimizer = self.optimizer
+        plan = getattr(optimizer, "_plan_storage_transfers", None)
+        if (
+            plan is None
+            or not self.offloaded
+            or optimizer._optimizer_step_pre_hooks
+            or optimizer._optimizer_step_post_hooks
+        ):
+            yield
+            return
+        try:
+            for group, tensors in plan():
+                entries = []
+                for tensor in tensors:
+                    key = tensor.untyped_storage()._cdata
+                    entry = self._host.get(key)
+                    if (
+                        entry is None
+                        or tensor.nbytes != entry.host.numel()
+                        or tensor.storage_offset()
+                    ):
+                        break
+                    entries.append((key, tensor))
+                else:
+                    self._groups[group] = entries
+            if self._groups:
+                if self._write_stream is None:
+                    self._write_stream = torch.cuda.Stream()
+                optimizer._stager = self
+            yield
+        finally:
+            if self._groups:
+                torch.cuda.current_stream().wait_stream(self._copy_stream)
+                if self._write_stream is not None:
+                    torch.cuda.current_stream().wait_stream(self._write_stream)
+                self._ready.clear()
+                self._groups.clear()
+                optimizer._stager = None
+
+    def stage(self, group: FsdpParameterGroup, *, momentum: bool) -> None:
+        """Copy each updated tensor after its final write. Retain it until zero_grad."""
+        pairs = self._groups.get(group, ())
+        pairs = pairs[1:] if momentum else pairs[:1]
+        if pairs:
+            stream = self._write_stream
+            assert stream is not None
+            stream.wait_stream(torch.cuda.current_stream())
+            with torch.cuda.stream(stream):
+                torch._foreach_copy_(
+                    [self._host[key].host for key, _ in pairs],
+                    [self._host[key].device_bytes for key, _ in pairs],
+                    non_blocking=True,
+                )
+            for key, tensor in pairs:
+                self._staged[key] = tensor, [(tensor, tensor._version)]
+            # DTensor sharded parameters can be rebuilt from storage and not share
+            # their version counter with the owning buffer.
+            if not momentum:
+                versions = self._staged[pairs[0][0]][1]
+                for fp in group.fsdp_parameters:
+                    param = fp.sharded
+                    local = param._local_tensor
+                    versions.extend(((param, param._version), (local, local._version)))
+            else:
+                for fp in group.fsdp_parameters:
+                    state = self.optimizer.state.get(fp.sharded, {}).get("momentum_buffer")
+                    if state is not None and state._local_tensor.numel():
+                        key = state._local_tensor.untyped_storage()._cdata
+                        if key in self._staged:
+                            self._staged[key][1].append((state, state._version))
 
     def _storages(self) -> list[torch.UntypedStorage]:
         storages: dict[int, torch.UntypedStorage] = {}
@@ -252,22 +336,85 @@ class OptimizerStateHostOffload:
                 entry = _OffloadedStorage.create(storage)
             entries.append(entry)
         if entries:
-            with torch.cuda.stream(stream):
-                torch._foreach_copy_(
-                    [entry.host for entry in entries],
-                    [entry.device_bytes for entry in entries],
-                    non_blocking=True,
-                )
+            staged = {
+                key
+                for key, (tensor, versions) in self._staged.items()
+                if tensor.untyped_storage()._cdata == key
+                and all(alias._version == version for alias, version in versions)
+            }
+            self._staged.clear()
+            pending = [
+                entry
+                for entry in entries
+                if entry.storage._cdata not in staged
+                or self._host.get(entry.storage._cdata) is not entry
+            ]
+            if pending:
+                with torch.cuda.stream(stream):
+                    torch._foreach_copy_(
+                        [entry.host for entry in pending],
+                        [entry.device_bytes for entry in pending],
+                        non_blocking=True,
+                    )
             for entry in entries:
                 entry.device_bytes.record_stream(stream)
                 entry.storage.resize_(0)
         self._host = {entry.storage._cdata: entry for entry in entries}
         self.offloaded = True
 
+    def ensure_ready(self, group: FsdpParameterGroup) -> None:
+        """Wait only for the chunk containing this group."""
+        event = self._ready.pop(group, None)
+        if event is not None:
+            torch.cuda.current_stream().wait_event(event)
+
+    def _reload_groups(self) -> None:
+        stream = self._copy_stream
+        lazy_keys = {key for group in self._groups.values() for key, _ in group}
+        eager = [entry for key, entry in self._host.items() if key not in lazy_keys]
+        for entry in self._host.values():
+            entry.storage.resize_(entry.host.numel())
+
+        stream.wait_stream(torch.cuda.current_stream())
+
+        def upload(entries: list[_OffloadedStorage]) -> torch.cuda.Event:
+            if entries:
+                torch._foreach_copy_(
+                    [entry.device_bytes for entry in entries],
+                    [entry.host for entry in entries],
+                    non_blocking=True,
+                )
+                for entry in entries:
+                    entry.device_bytes.record_stream(stream)
+            return stream.record_event()
+
+        with torch.cuda.stream(stream):
+            # Unrelated state must be ready before entering the optimizer. The
+            # remaining transfers are joined by ensure_ready and by the step scope.
+            self._reload_done = upload(eager)
+            chunk: list[_OffloadedStorage] = []
+            waiters: list[FsdpParameterGroup] = []
+            nbytes = 0
+            for group, pairs in self._groups.items():
+                for key, _ in pairs:
+                    entry = self._host[key]
+                    chunk.append(entry)
+                    nbytes += entry.host.numel()
+                waiters.append(group)
+                if nbytes >= 512 * 1024 * 1024:
+                    self._ready.update(dict.fromkeys(waiters, upload(chunk)))
+                    chunk, waiters, nbytes = [], [], 0
+            if chunk:
+                self._ready.update(dict.fromkeys(waiters, upload(chunk)))
+        OptimizerStateHostOffload._prefetching.add(self)
+
     @torch.no_grad()
     def prefetch(self) -> None:
         """Start reloading on the copy stream; a later ``reload()`` waits for completion."""
         if not self.offloaded or self._reload_done is not None:
+            return
+        if self._groups:
+            self._reload_groups()
             return
         device_bytes, host_bytes = [], []
         for entry in self._host.values():

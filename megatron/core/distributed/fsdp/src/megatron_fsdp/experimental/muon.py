@@ -2,7 +2,7 @@
 
 """Muon with sharded momentum and owner-compute updates for MFSDP v2."""
 
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from enum import Enum, auto
 from functools import cached_property
@@ -26,6 +26,7 @@ from emerging_optimizers.orthogonalized_optimizers.muon import Muon
 
 from .dbuffer import DBuffer
 from .gather_scatter import gather, scatter
+from .optimizer import OptimizerStateHostOffload
 from .owner_planning import assign_owner_work
 from .parameter_group import FsdpParameterGroup, get_containing_parameter_group
 from .range import intersect_ranges
@@ -140,7 +141,11 @@ class _GroupPipeline:
         owners = self._active_owners()
         assert owners
         active = {i: self.assignment.tensor_to_optimizer_group_index[i] for i in owners}
+        if optimizer._stager is not None:
+            optimizer._stager.ensure_ready(group)
         self._momentum_inputs = optimizer._compute_momentum_inputs(group, active)
+        if optimizer._stager is not None:
+            optimizer._stager.stage(group, momentum=True)
         buffer = group.main_weight
         owned = [i for i, owner in owners.items() if owner == group.mesh.get_rank()]
         if self.assignment.requires_communication:
@@ -198,6 +203,8 @@ class _GroupPipeline:
         """Apply received shards and owner-local full updates, then release both."""
         self.wait_for_scatter()
         optimizer._apply_local_updates(self.assignment, self._full_updates, self._local_updates)
+        if optimizer._stager is not None:
+            optimizer._stager.stage(self.assignment.fsdp_group, momentum=False)
         self._full_updates.clear()
         self._local_updates = None
         self._stage = _PipelineStage.IDLE
@@ -267,6 +274,7 @@ class FsdpMuon(Muon):
                 f"num_groups_in_flight must be non-negative, got {num_groups_in_flight}."
             )
         self.num_groups_in_flight = num_groups_in_flight
+        self._stager: OptimizerStateHostOffload | None = None
 
         # Preserve discovery order: communication must be posted identically on every rank.
         fsdp_groups: dict[FsdpParameterGroup, None] = {}
@@ -300,6 +308,26 @@ class FsdpMuon(Muon):
         self._group_pipelines = [
             _GroupPipeline(assignment) for assignment in self._fsdp_group_assignments
         ]
+
+    def _plan_storage_transfers(self) -> Iterator[tuple[FsdpParameterGroup, list[torch.Tensor]]]:
+        # Limit asynchronous copies to groups wholly owned by this optimizer.
+        # Eagerly reload mixed groups: another optimizer may use their weights.
+        ordered = self._group_pipelines.copy()
+        _schedule(ordered)
+        for pipeline in ordered:
+            group = pipeline.assignment.fsdp_group
+            if len(group.fsdp_parameters) != len(
+                pipeline.assignment.tensor_to_optimizer_group_index
+            ):
+                continue
+            if group.main_weight is group.model_weight:
+                continue
+            tensors = [group.main_weight.local_buffer]
+            for fp in group.fsdp_parameters:
+                value = self.state.get(fp.sharded, {}).get("momentum_buffer")
+                if value is not None and value._local_tensor.numel():
+                    tensors.append(value._local_tensor)
+            yield group, tensors
 
     def _validate_parameter_groups(self) -> None:
         """Validate optimizer parameters and the FSDP buffers that contain them."""

@@ -305,6 +305,9 @@ class DistributedDataParallelConfig:
     nccl_ub (symmetric memory).
     """
 
+    megatron_fsdp_overlap_muon_offload: bool = False
+    """Overlap host transfers with updates to parameter groups owned entirely by Muon."""
+
     megatron_fsdp_offload_optimizer_state: bool = False
     """Megatron-FSDP v2 only. Keep the main weights and the optimizer state in pinned host
     memory between optimizer steps. They are copied to the GPU before each step and back to the
@@ -409,6 +412,11 @@ class DistributedDataParallelConfig:
                 )
         if self.megatron_fsdp_version not in (1, 2):
             raise ValueError("megatron_fsdp_version must be either 1 or 2")
+        if (
+            self.megatron_fsdp_overlap_muon_offload
+            and not self.megatron_fsdp_offload_optimizer_state
+        ):
+            raise ValueError("Muon transfer overlap requires optimizer state offload.")
         if self.megatron_fsdp_offload_optimizer_state and (
             not self.use_megatron_fsdp or self.megatron_fsdp_version != 2
         ):

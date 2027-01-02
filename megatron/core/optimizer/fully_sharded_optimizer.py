@@ -2,6 +2,7 @@
 
 """MCore optimizer wrapper for experimental Megatron-FSDP v2."""
 
+from contextlib import nullcontext
 from typing import Any, Callable, List, Optional, override
 
 import torch
@@ -477,8 +478,14 @@ class FullyShardedOptimizer(MixedPrecisionOptimizer):
     @torch.no_grad()
     def step_with_ready_grads(self) -> bool:
         """Step the optimizer and restore MFSDP gradient dtypes."""
-        self.reload_offloaded_state()
-        success = super().step_with_ready_grads()
+        transfers = (
+            self._host_offload.overlap_muon_step()
+            if self._host_offload is not None and self.ddp_config.megatron_fsdp_overlap_muon_offload
+            else nullcontext()
+        )
+        with transfers:
+            self.reload_offloaded_state()
+            success = super().step_with_ready_grads()
         self._restore_model_grads()
         return success
 
