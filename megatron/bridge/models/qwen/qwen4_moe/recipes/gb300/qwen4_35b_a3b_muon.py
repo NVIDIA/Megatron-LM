@@ -32,10 +32,11 @@ def qwen4_35b_a3b_text_128k_thd_sft_frozen_ngram_16gpu_gb300_bf16_muon_config(
 
     Use four packed rows per update and the same warmup and decay horizon as
     the AdamW recipe. The 5e-5 peak learning rate was tested on a short
-    CoderForge run. Batched Newton-Schulz requires ``emerging-optimizers>=0.3.0``.
+    CoderForge run. Align the offline packs to 16 tokens for CP8. Batched
+    Newton-Schulz requires ``emerging-optimizers>=0.3.0``.
     """
     cfg = qwen4_35b_a3b.qwen4_35b_a3b_text_128k_thd_sft_frozen_ngram_16gpu_gb300_bf16_config(
-        hf_path=hf_path
+        hf_path=hf_path, context_parallel_size=8
     )
     # Keep grouped GEMMs, exposing each expert matrix separately for orthogonalization.
     cfg.model.transformer.expert_model_parallel_size = 16

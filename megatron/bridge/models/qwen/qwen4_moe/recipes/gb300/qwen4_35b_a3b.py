@@ -31,8 +31,8 @@ Prepared data. ``QWEN4_SFT_DATA`` names a directory with two files.
 
 ``train.jsonl`` is the input of MLM's SFT dataset: every line is one packed row,
 ``{"messages": [...]}``, and a new conversation starts at each ``system`` message. A row's
-conversations must fit 131,072 tokens after each is padded to a multiple of 16
-(twice the context-parallel size for CP8). The dataset truncates what does not fit.
+conversations must fit 131,072 tokens after each is padded to a multiple of twice the
+context-parallel size (8 tokens for CP4). The dataset truncates what does not fit.
 Message fields are strings or null, so the JSON loader infers one schema:
 
 * ``role``: ``system``, ``user``, ``assistant`` or ``tool``; ``content``: the text;
@@ -77,7 +77,7 @@ from megatron.training.datasets.sft_dataset import SFTDatasetConfig
 
 DATA_ENV = "QWEN4_SFT_DATA"
 PACK_TOKENS = 131072
-CONTEXT_PARALLEL_SIZE = 8
+CONTEXT_PARALLEL_SIZE = 4
 _TOKENIZER_FILES = (
     "tokenization_qwen4.py",
     "encoding_qwen4.py",
@@ -232,14 +232,14 @@ def forward_step(data_iterator, model, return_schedule_plan=False):
 
 
 def qwen4_35b_a3b_text_128k_thd_sft_frozen_ngram_16gpu_gb300_bf16_config(
-    *, hf_path: str = "Qwen/Qwen4-35B-A3B"
+    *, hf_path: str = "Qwen/Qwen4-35B-A3B", context_parallel_size: int = CONTEXT_PARALLEL_SIZE
 ) -> PretrainConfigContainer:
     """Return the 128K packed SFT recipe for 16 GB300 GPUs.
 
-    TP1, CP8, DP2 and EP8/ETP1 process eight packed rows per update. Each DP replica
-    accumulates four microbatches of one row each. A rank sees 16,384 tokens per
-    microbatch, 32 of 256 experts and 1/8 of the n-gram table. Keep the two expert
-    groups and both context-parallel groups in a single NVLink domain.
+    TP1, CP4, DP4 and EP8/ETP1 process 32 packed rows per update. Each DP replica
+    accumulates eight microbatches of one row each. A rank sees 32,768 tokens per
+    microbatch, 32 of 256 experts and 1/8 of the n-gram table. Keep all ranks in
+    one NVLink domain. AdamW uses FP32 master weights and moments.
 
     The hashed n-gram tables (20.5B parameters) and the hard top-k QSA indexers are
     frozen. The 35.0B trainable parameters include the per-layer embedding's projections,
@@ -249,16 +249,24 @@ def qwen4_35b_a3b_text_128k_thd_sft_frozen_ngram_16gpu_gb300_bf16_config(
     context and positions restart at each. Documents longer than 2,051 tokens use
     cuDNN indexed QSA (nvidia-cudnn-frontend >= 1.35.0 and CUDA 13 CuTe DSL >= 4.8).
 
-    The 100-update schedule is for short training runs. Checkpoint saving, evaluation and
-    recomputation stay disabled. Throughput includes the physical padding in each pack.
+    The 100-update schedule is for short training runs. Checkpoint saving and evaluation
+    stay disabled. Throughput includes physical padding. CP4 rematerializes residual
+    gates, local routed experts and GDN activations while keeping the full LM head.
+    When saving training state, keep the default DP-reshardable optimizer checkpoint.
+    Fully reshardable optimizer checkpoints cannot map the single grouped expert weight.
 
     Args:
         hf_path: Public model ID or local snapshot with the config and the tokenizer.
             Supply the pretrained weights separately at launch.
+        context_parallel_size: Select 4 for the default or 8 for the previous GBS8
+            layout without recomputation. Set this at construction so the batch and
+            recomputation policy follow the layout. The Muon factory requests 8.
 
     Returns:
         Text-only SFT configuration with frozen EP-sharded n-gram tables.
     """
+    if context_parallel_size not in (4, 8):
+        raise ValueError("The 16-GPU Qwen4 text recipe supports CP4 or CP8.")
     data = os.environ.get(DATA_ENV)
     if not data or not (Path(data) / "train.jsonl").is_file():
         raise ValueError(f"Set {DATA_ENV} to a directory with train.jsonl; see this module.")
@@ -266,7 +274,7 @@ def qwen4_35b_a3b_text_128k_thd_sft_frozen_ngram_16gpu_gb300_bf16_config(
     cfg.forward_step = f"{__name__}:forward_step"
     cfg.model.seq_length = PACK_TOKENS
     transformer = cfg.model.transformer
-    transformer.context_parallel_size = CONTEXT_PARALLEL_SIZE
+    transformer.context_parallel_size = context_parallel_size
     transformer.expert_model_parallel_size = 8
     transformer.apply_rope_fusion = True
     transformer.qsa_fused_indexer = True
@@ -298,7 +306,17 @@ def qwen4_35b_a3b_text_128k_thd_sft_frozen_ngram_16gpu_gb300_bf16_config(
     transformer.cross_entropy_fusion_impl = "te"
     cfg.optimizer.overlap_param_gather = False
     cfg.ddp.overlap_grad_reduce = False
-    cfg.train.global_batch_size = 8
+    if context_parallel_size == 4:
+        # Replay the first 16 of 30 GDN layers in full. On the other 14, keep both
+        # headwise exchanges outside the checkpoint. No MoE dispatch is replayed.
+        transformer.recompute_granularity = "selective"
+        transformer.recompute_modules = ["gdn"]
+        transformer.qwen4_full_gdn_recompute_layers = 16
+        transformer.qwen4_recompute_local_experts = True
+        transformer.qwen4_recompute_residual_gates = True
+        cfg.train.global_batch_size = 32
+    else:
+        cfg.train.global_batch_size = 8
     cfg.logger.log_throughput = True
     cfg.data.dataset = SFTDatasetConfig(
         random_seed=cfg.rng.seed,

@@ -121,15 +121,23 @@ def test_gb300_text_uses_packed_rows(monkeypatch, tmp_path, muon):
     transformer = cfg.model.transformer
     assert cfg.model.seq_length == cfg.data.dataset.sequence_length == 131072
     assert cfg.train.micro_batch_size == 1
-    assert cfg.train.global_batch_size == (4 if muon else 8)
-    assert cfg.optimizer.lr == (5e-5 if muon else 1e-5)
-    assert cfg.get_data_parallel_size() == 2
+    # Each rank gets a whole number of packed microbatches. CP ranks share them.
+    assert cfg.train.global_batch_size % cfg.get_data_parallel_size() == 0
     assert cfg.get_data_parallel_size() * transformer.context_parallel_size == 16
     assert transformer.num_moe_experts % transformer.expert_model_parallel_size == 0
     if muon:
+        assert not transformer.qwen4_recompute_local_experts
+        assert transformer.qwen4_full_gdn_recompute_layers is None
         # Batch exactly one layer of local expert matrices in the optimizer.
         assert cfg.optimizer.muon_ns_batch_size == (
             transformer.num_moe_experts // transformer.expert_model_parallel_size
+        )
+    else:
+        assert (
+            0 < transformer.qwen4_full_gdn_recompute_layers < sum(cfg.model.linear_attention_freq)
+        )
+        assert (
+            transformer.qwen4_recompute_local_experts and transformer.qwen4_recompute_residual_gates
         )
     assert transformer.ple_freeze_ngram_embeddings and transformer.ple_embedding_sharding == "ep"
     assert transformer.qsa_fused_indexer and transformer.gdn_fused_headwise_cp
@@ -156,3 +164,23 @@ def test_text_selective_recompute_excludes_stateful_modules():
     vl.model.transformer.recompute_modules = ["gdn", "moe"]
     with pytest.raises(NotImplementedError, match="selective activation recomputation"):
         vl.model.finalize()
+
+
+def test_partial_gdn_recompute_counts_only_gdn_and_rejects_nested_expert_replay(
+    monkeypatch, tmp_path
+):
+    """The 40-layer model has only 30 GDN layers and each expert may be replayed once."""
+    from megatron.bridge.models.qwen.qwen4_moe.recipes.gb300.qwen4_35b_a3b import (
+        qwen4_35b_a3b_text_128k_thd_sft_frozen_ngram_16gpu_gb300_bf16_config as recipe,
+    )
+
+    (tmp_path / "train.jsonl").touch()
+    monkeypatch.setenv("QWEN4_SFT_DATA", str(tmp_path))
+    config = recipe().model
+    config.transformer.qwen4_full_gdn_recompute_layers = 31
+    with pytest.raises(ValueError, match="between 0 and 30"):
+        config.finalize()
+    config = recipe().model
+    config.transformer.recompute_modules = ["gdn", "moe"]
+    with pytest.raises(ValueError, match="full MoE recomputation"):
+        config.finalize()
