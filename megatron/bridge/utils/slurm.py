@@ -1,5 +1,6 @@
 # Adapted from https://github.com/NVIDIA-NeMo/Megatron-Bridge/blob/08035723e7a86f94fc54a7f4473bd0519f2ac941/src/megatron/bridge/utils/slurm_utils.py
 # Source license: Apache-2.0.
+# configure_slurm_distributed_env adapted from https://github.com/NVIDIA-NeMo/Megatron-Bridge/blob/0ccde23a411049f90314d24d2ebb05a0b1cb753c/scripts/conversion/utils.py
 # Copyright (c) 2025, NVIDIA CORPORATION.  All rights reserved.
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
@@ -116,3 +117,23 @@ def _parse_slurm_nodelist(nodelist: str) -> str:
         first_element = inside.split(",")[0].split("-")[0]
         return f"{base}{first_element}"
     return first
+
+
+def configure_slurm_distributed_env() -> None:
+    """Export the torch.distributed variables for a direct srun launch with one task per rank.
+
+    torch.distributed.run exports RANK, WORLD_SIZE, LOCAL_RANK, MASTER_ADDR and MASTER_PORT to
+    each worker; under srun alone only Slurm's own variables exist. Does nothing outside a Slurm
+    job or when LOCAL_RANK is already set, which marks a torch.distributed.run worker. RANK
+    and LOCAL_RANK are the task's own; a WORLD_SIZE, MASTER_ADDR or MASTER_PORT that is already
+    set, as a batch script may export them for the whole job, is kept.
+    """
+    if "LOCAL_RANK" in os.environ or not is_slurm_job():
+        return
+    os.environ.setdefault("WORLD_SIZE", os.environ["SLURM_NTASKS"])
+    os.environ["RANK"] = os.environ.get("SLURM_PROCID", "0")
+    os.environ["LOCAL_RANK"] = os.environ.get("SLURM_LOCALID", "0")
+    os.environ.setdefault("MASTER_ADDR", resolve_slurm_master_addr())
+    master_port = resolve_slurm_master_port()
+    if master_port is not None:
+        os.environ.setdefault("MASTER_PORT", str(master_port))
