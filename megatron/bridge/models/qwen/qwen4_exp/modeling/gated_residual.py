@@ -137,23 +137,55 @@ class GatedResidualHyperConnection(MegatronModule):
             )
         )
 
+    def _gate_projection(self) -> Tensor:
+        """Combine both reads, padding 260 outputs to a multiple of 64 for the GEMM."""
+        assert self.block_inject_weight is not None
+        a, b = self.input_mix_weight_down.weight, self.block_inject_weight.weight
+        ensure_params_ready((a, b))
+        return torch.cat((a, b, a.new_zeros((60, a.size(1)))))
+
     def _mix(self, hidden_states: Tensor) -> Tuple[Tensor, Optional[Tensor]]:
         n = self.n
         # hc_norm only holds the gain. Reading it directly bypasses the module's
         # forward pre-hook that waits for an overlapped parameter all-gather.
         ensure_params_ready((self.hc_norm.weight,))
+        if (
+            getattr(self.config, "qwen4_recompute_residual_gates", False)
+            and self.block_inject_weight is not None
+            and self.training
+            and torch.is_grad_enabled()
+            and self.config.tensor_model_parallel_size == 1
+            and torch.version.hip is None
+            and self._can_fuse(
+                hidden_states,
+                self.hc_norm.weight,
+                self.input_mix_weight_down.weight,
+                self.block_inject_weight.weight,
+                self.input_mix_weight_up.weight,
+            )
+        ):
+            from megatron.bridge.models.qwen.qwen4_exp.modeling.fused_gated_residual import (
+                RecomputeResidualGates,
+            )
+
+            # The custom backward needs the up-projection weight too. Calling the
+            # functional linear op bypasses its module's parameter all-gather hook.
+            up_weight = self.input_mix_weight_up.weight
+            ensure_params_ready((up_weight,))
+            return RecomputeResidualGates.apply(
+                hidden_states,
+                self.hc_norm.weight,
+                self._gate_projection(),
+                up_weight,
+                self.norm_eps,
+            )
         xn = gated_residual_group_rmsnorm(hidden_states, self.hc_norm.weight, n, self.norm_eps)
         if self.block_inject_weight is not None and self._can_fuse(xn):
             from megatron.bridge.models.qwen.qwen4_exp.modeling.fused_gated_residual import (
                 MixStreams,
             )
 
-            # Fuse the two reads of xn. Pad the 260 outputs to a multiple of 64
-            # for the GEMM, keeping parameter and checkpoint layouts unchanged.
-            a, b = self.input_mix_weight_down.weight, self.block_inject_weight.weight
-            ensure_params_ready((a, b))
-            weights = torch.cat((a, b, a.new_zeros((60, a.size(1)))))
-            gates = torch.nn.functional.linear(xn, weights)
+            gates = torch.nn.functional.linear(xn, self._gate_projection())
             down = activate_residual_gate(gates[..., : self.rank].contiguous(), n)
             inject = 2.0 * torch.sigmoid(gates[..., self.rank : self.rank + n] / n)
             up = self.input_mix_weight_up(down)
@@ -177,17 +209,17 @@ class GatedResidualHyperConnection(MegatronModule):
 
         Args:
             hidden_states: [s, b, n*C] n-stream hidden states.
-            mhc_recompute_manager: Must be None; residual recomputation is unsupported.
+            mhc_recompute_manager: Core mHC recomputation is unsupported.
             return_residual: Also return the (unchanged) n-stream residual as a 4th element,
                 like :class:`HyperConnectionModule`.
-            checkpoint_fn: Must be None; residual recomputation is unsupported.
+            checkpoint_fn: Core mHC recomputation is unsupported.
 
         Returns:
             ``(block_input [s, b, C], h_res=empty tensor, h_post [s, b, n])``. ``h_post`` is ``None``
             for the output mixer (``use_combine=False``).
         """
         if mhc_recompute_manager is not None or checkpoint_fn is not None:
-            raise NotImplementedError("Qwen4-Exp gated residual recomputation is not supported.")
+            raise NotImplementedError("Qwen4-Exp does not support Core mHC recomputation.")
         block_input, inject = self._mix(hidden_states)
         # Core carries tensor-only residual state. Identity mixing needs no matrix.
         h_res = hidden_states.new_empty(0)
@@ -233,14 +265,14 @@ class GatedResidualHyperConnection(MegatronModule):
             layer_output_with_bias: ``(x [s, b, C], bias [C] or None)``.
             dropout_prob / training / fused: bias-dropout-add settings; dropout is applied to the
                 broadcast update when non-zero.
-            manager: Must be None; residual recomputation is unsupported.
-            checkpoint_fn: Must be None; residual recomputation is unsupported.
+            manager: Core mHC recomputation is unsupported.
+            checkpoint_fn: Core mHC recomputation is unsupported.
 
         Returns:
             [s, b, n*C] updated streams.
         """
         if manager is not None or checkpoint_fn is not None:
-            raise NotImplementedError("Qwen4-Exp gated residual recomputation is not supported.")
+            raise NotImplementedError("Qwen4-Exp does not support Core mHC recomputation.")
         x, bias = layer_output_with_bias
         if dropout_prob == 0.0 or not training:
             if (

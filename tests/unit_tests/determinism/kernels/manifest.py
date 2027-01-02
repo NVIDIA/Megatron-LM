@@ -1678,7 +1678,7 @@ KERNELS: Tuple[KernelEntry, ...] = (
     KernelEntry(
         name="qwen4_exp_grouped_rmsnorm",
         sources=("megatron/bridge/models/qwen/qwen4_exp/modeling/norms.py",),
-        tests=(K + "test_qwen4_exp_kernels.py",),
+        tests=(K + "test_qwen4_exp_kernels.py", K + "test_qwen4_exp_gated_residual.py"),
         kind="triton",
         notes="Zero-centered RMSNorm of each residual stream, adapted from Megatron-LM PR #7553: "
         "a fixed-tile forward kernel, a row-split backward that writes FP32 norm-gain partials, "

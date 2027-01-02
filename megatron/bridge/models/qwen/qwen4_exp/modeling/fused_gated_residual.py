@@ -21,6 +21,9 @@ row-local reduction so neither pass materializes four copies of the update.
 import torch
 import triton
 import triton.language as tl
+from torch.autograd.function import once_differentiable
+
+from megatron.bridge.models.qwen.qwen4_exp.modeling import norms
 
 
 @triton.jit
@@ -43,12 +46,21 @@ def _mix_fwd(U, N, Y, BLOCK: tl.constexpr):
 
 
 @triton.jit
-def _mix_bwd(U, N, DY, DU, DN, BLOCK: tl.constexpr):
+def _mix_bwd(U, N, DY, DU, DN, X, Weight, Rstd, BLOCK: tl.constexpr):
     # Recompute the gates to avoid writing and retaining a full-width activation.
     col = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
     pos = (col // 8192) * 2048 + col % 2048
     g = _bf(tl.sigmoid(tl.load(U + col).to(tl.float32)))
-    n = tl.load(N + col).to(tl.float32)
+    if X is None:
+        n = tl.load(N + col).to(tl.float32)
+    else:
+        # Each program stays inside one stream. Rebuild the normalized values
+        # for the gate derivative and share them with the projection dW GEMM.
+        raw = tl.load(X + col).to(tl.float32)
+        rstd = tl.load(Rstd + tl.program_id(0) * BLOCK // 2048)
+        gain = 1.0 + tl.load(Weight + col % 8192).to(tl.float32)
+        n = _bf(raw * rstd * gain)
+        tl.store(N + col, n)
     d = _bf(tl.load(DY + pos).to(tl.float32) * 0.25)
     dg = _bf(d * n)
     # Preserve CUDA BF16 sigmoid_backward's scalar operator boundaries.
@@ -102,6 +114,80 @@ def _check_inputs(streams, *operands):
         raise ValueError("Expected contiguous BF16 CUDA inputs with four 2048-channel streams.")
 
 
+def _read_streams(up, normalized):
+    out = up.new_empty((*up.shape[:-1], 2048))
+    _mix_fwd[(out.numel() // 512,)](up, normalized, out, 512, num_warps=4, enable_fp_fusion=False)
+    return out
+
+
+class RecomputeResidualGates(torch.autograd.Function):
+    """Retain the inverse RMS and narrow gates, dropping both full-width intermediates.
+
+    The shared projection has 256 read channels, four write channels and 60
+    padding channels. Backward replays the up projection and recovers the
+    normalized input from the forward statistics. Both norm consumers contribute
+    before the gain-gradient reduction, with the usual BF16 rounding boundaries.
+    """
+
+    @staticmethod
+    def forward(ctx, x, gain, projection, up_weight, eps):
+        _check_inputs(x)
+        if not (
+            gain.shape == (8192,)
+            and projection.shape == (320, 8192)
+            and up_weight.shape == (8192, 256)
+            and all(
+                t.is_contiguous() and t.device == x.device and t.dtype == x.dtype
+                for t in (gain, projection, up_weight)
+            )
+            and eps > 0
+        ):
+            raise ValueError("Expected BF16 Qwen4 residual projection weights and positive eps.")
+        xn, rstd = norms._triton_forward(x.view(-1, 8192), gain, 4, eps)
+        gates = torch.nn.functional.linear(xn, projection)
+        preact = gates[:, :256].contiguous() / 4
+        down = torch.nn.functional.silu(preact)
+        write = torch.sigmoid(gates[:, 256:260] / 4)
+        up = torch.nn.functional.linear(down, up_weight)
+        ctx.save_for_backward(x, gain, projection, up_weight, rstd, preact, down, write)
+        mixed = _read_streams(up.view_as(x), xn)
+        return mixed, 2.0 * write.view(*x.shape[:-1], 4)
+
+    @staticmethod
+    @once_differentiable
+    def backward(ctx, d_mixed, d_inject):
+        x, gain, projection, up_weight, rstd, preact, down, write = ctx.saved_tensors
+        rows = x.view(-1, 8192)
+        up = torch.nn.functional.linear(down, up_weight)
+        xn, du, direct = (torch.empty_like(rows) for _ in range(3))
+        _mix_bwd[(up.numel() // 2048,)](
+            up,
+            xn,
+            d_mixed.contiguous(),
+            du,
+            direct,
+            rows,
+            gain,
+            rstd,
+            2048,
+            num_warps=4,
+            enable_fp_fusion=False,
+        )
+        del up
+        d_up_weight = du.t() @ down
+        d_down = du @ up_weight
+        del du
+        # Keep each scalar multiply and activation derivative in BF16, as in autograd.
+        d_read = torch.ops.aten.silu_backward.default(d_down, preact) / 4
+        d_write = torch.ops.aten.sigmoid_backward.default(d_inject.reshape(-1, 4) * 2.0, write) / 4
+        d_gates = torch.cat((d_read, d_write, d_read.new_zeros((rows.size(0), 60))), dim=1)
+        d_projection = d_gates.t() @ xn
+        del xn
+        via_gates = d_gates @ projection
+        dx, d_gain = norms._triton_backward(rows, gain, rstd, via_gates, 4, direct=direct)
+        return dx.view_as(x), d_gain, d_projection, d_up_weight, None
+
+
 class MixStreams(torch.autograd.Function):
     """Apply the read gate and average four streams."""
 
@@ -109,11 +195,7 @@ class MixStreams(torch.autograd.Function):
     def forward(ctx, up, normalized):
         _check_inputs(normalized, (up, 8192))
         ctx.save_for_backward(up, normalized)
-        out = up.new_empty((*up.shape[:-1], 2048))
-        _mix_fwd[(out.numel() // 512,)](
-            up, normalized, out, 512, num_warps=4, enable_fp_fusion=False
-        )
-        return out
+        return _read_streams(up, normalized)
 
     @staticmethod
     def backward(ctx, grad):
@@ -125,7 +207,17 @@ class MixStreams(torch.autograd.Function):
         du = torch.empty_like(up)
         dn = torch.empty_like(normalized)
         _mix_bwd[(up.numel() // 1024,)](
-            up, normalized, grad.contiguous(), du, dn, 1024, num_warps=4, enable_fp_fusion=False
+            up,
+            normalized,
+            grad.contiguous(),
+            du,
+            dn,
+            None,
+            None,
+            None,
+            1024,
+            num_warps=4,
+            enable_fp_fusion=False,
         )
         return du, dn
 

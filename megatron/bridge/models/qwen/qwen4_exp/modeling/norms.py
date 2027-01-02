@@ -122,6 +122,7 @@ if triton is not None:
         weight_ptr,
         rstd_ptr,
         gradient_ptr,
+        direct_ptr,
         dx_ptr,
         partial_ptr,
         rows_count,
@@ -145,6 +146,10 @@ if triton is not None:
             offsets = row * width + columns
             values = tl.load(x_ptr + offsets, mask=mask, other=0.0).to(tl.float32)
             gradient = tl.load(gradient_ptr + offsets, mask=mask, other=0.0).to(tl.float32)
+            if direct_ptr is not None:
+                # Recreate the activation-dtype sum of the two residual read paths.
+                direct = tl.load(direct_ptr + offsets, mask=mask, other=0.0).to(tl.float32)
+                gradient = (gradient + direct).to(gradient_ptr.dtype.element_ty).to(tl.float32)
             rstd = tl.load(rstd_ptr + row * GROUPS + group)
             normalized = values * rstd
             scaled = gradient * gain
@@ -198,6 +203,75 @@ def _backward_partitions(
     return min(rows, (2 * multiprocessors + groups - 1) // groups, workspace_bytes // (width * 4))
 
 
+def _triton_forward(rows: Tensor, weight: Tensor, groups: int, eps: float) -> tuple[Tensor, Tensor]:
+    """Return the normalized matrix and the inverse RMS for each row and group."""
+    count, width = rows.shape
+    output = torch.empty_like(rows)
+    rstd = torch.empty(count, groups, 1, dtype=torch.float32, device=rows.device)
+    # Preserve separate FP32 multiply/add rounding in the tiled reduction.
+    with torch.cuda.device(rows.device):
+        _grouped_rmsnorm_fwd_kernel[(triton.cdiv(count, _NORM_BM), groups)](
+            rows,
+            weight,
+            rstd,
+            output,
+            count,
+            eps,
+            GROUPS=groups,
+            CHANNELS=width // groups,
+            BM=_NORM_BM,
+            BC=_NORM_BC,
+            num_warps=_NORM_WARPS,
+            enable_fp_fusion=False,
+        )
+    return output, rstd
+
+
+def _triton_backward(
+    rows: Tensor,
+    weight: Tensor,
+    rstd: Tensor,
+    gradients: Tensor,
+    groups: int,
+    workspace_bytes: int = _WORKSPACE_BYTES,
+    *,
+    direct: Tensor | None = None,
+) -> tuple[Tensor, Tensor]:
+    """Reduce contiguous gradients, optionally adding the direct read gradient in registers."""
+    count, width = rows.shape
+    channels = width // groups
+    dx = torch.empty_like(rows)
+    dw = torch.empty_like(weight)
+    with torch.cuda.device(rows.device):
+        partitions = _backward_partitions(
+            count,
+            width,
+            groups,
+            workspace_bytes,
+            torch.cuda.get_device_properties(rows.device).multi_processor_count,
+        )
+        partials = torch.empty(partitions, width, dtype=torch.float32, device=rows.device)
+        _grouped_rmsnorm_bwd_kernel[(partitions, groups)](
+            rows,
+            weight,
+            rstd,
+            gradients,
+            direct,
+            dx,
+            partials,
+            count,
+            GROUPS=groups,
+            CHANNELS=channels,
+            BLOCK=triton.next_power_of_2(channels),
+            num_warps=8,
+            enable_fp_fusion=False,
+        )
+        _grouped_rmsnorm_dw_kernel[(triton.cdiv(width, 256),)](
+            partials, dw, partitions, width, BLOCK=256, num_warps=8, enable_fp_fusion=False
+        )
+    return dx, dw
+
+
 class _GroupedRMSNorm(torch.autograd.Function):
     @staticmethod
     def forward(
@@ -207,27 +281,11 @@ class _GroupedRMSNorm(torch.autograd.Function):
         rows = x.reshape(-1, width)
         channels = width // groups
         chunk = norm_chunk_rows(width, workspace_bytes)
-        output = torch.empty_like(rows)
-        rstd = torch.empty(rows.shape[0], groups, 1, dtype=torch.float32, device=x.device)
         if _can_use_triton(x, weight):
-            # Keep eager's separate FP32 product/add rounding. The tiled sum order
-            # still differs from torch.mean; both save FP32 rstd for the same backward.
-            with torch.cuda.device(x.device):
-                _grouped_rmsnorm_fwd_kernel[(triton.cdiv(rows.shape[0], _NORM_BM), groups)](
-                    rows,
-                    weight,
-                    rstd,
-                    output,
-                    rows.shape[0],
-                    eps,
-                    GROUPS=groups,
-                    CHANNELS=channels,
-                    BM=_NORM_BM,
-                    BC=_NORM_BC,
-                    num_warps=_NORM_WARPS,
-                    enable_fp_fusion=False,
-                )
+            output, rstd = _triton_forward(rows, weight, groups, eps)
         else:
+            output = torch.empty_like(rows)
+            rstd = torch.empty(rows.shape[0], groups, 1, dtype=torch.float32, device=x.device)
             gain = (1.0 + weight.float()).reshape(groups, channels)
             for start in range(0, rows.shape[0], chunk):
                 end = min(start + chunk, rows.shape[0])
@@ -249,7 +307,6 @@ class _GroupedRMSNorm(torch.autograd.Function):
         rows = x.reshape(-1, width)
         gradients = grad_output.reshape(-1, width)
         channels = width // ctx.groups
-        dx = torch.empty_like(rows)
         if (
             _can_use_triton(x, weight)
             and grad_output.is_contiguous()
@@ -258,34 +315,11 @@ class _GroupedRMSNorm(torch.autograd.Function):
             and channels <= 16384
             and ctx.workspace_bytes >= width * 4
         ):
-            with torch.cuda.device(x.device):
-                partitions = _backward_partitions(
-                    rows.shape[0],
-                    width,
-                    ctx.groups,
-                    ctx.workspace_bytes,
-                    torch.cuda.get_device_properties(x.device).multi_processor_count,
-                )
-                partials = torch.empty(partitions, width, dtype=torch.float32, device=x.device)
-                dw = torch.empty_like(weight)
-                _grouped_rmsnorm_bwd_kernel[(partitions, ctx.groups)](
-                    rows,
-                    weight,
-                    rstd,
-                    gradients,
-                    dx,
-                    partials,
-                    rows.shape[0],
-                    GROUPS=ctx.groups,
-                    CHANNELS=channels,
-                    BLOCK=triton.next_power_of_2(channels),
-                    num_warps=8,
-                    enable_fp_fusion=False,
-                )
-                _grouped_rmsnorm_dw_kernel[(triton.cdiv(width, 256),)](
-                    partials, dw, partitions, width, BLOCK=256, num_warps=8, enable_fp_fusion=False
-                )
+            dx, dw = _triton_backward(
+                rows, weight, rstd, gradients, ctx.groups, ctx.workspace_bytes
+            )
             return dx.reshape(x.shape), dw, None, None, None
+        dx = torch.empty_like(rows)
         dw = torch.zeros_like(weight, dtype=torch.float32)
         gain = (1.0 + weight.float()).reshape(ctx.groups, channels)
         for start in range(0, rows.shape[0], ctx.chunk):
