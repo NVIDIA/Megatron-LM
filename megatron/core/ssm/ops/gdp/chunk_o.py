@@ -121,6 +121,7 @@ def chunk_fwd_kernel_o(
     else:
         b_m = ((o_t[:, None] >= o_t[None, :]) & (m_t[:, None] & m_t)).to(tl.float32)
 
+    b_o = b_o * scale
     for i_dp in range(num_householder):
         b_A = tl.zeros([BT, BT], dtype=tl.float32)
         for i_k in range(tl.cdiv(K, BK)):
@@ -149,8 +150,7 @@ def chunk_fwd_kernel_o(
             (1, 0),
         )
         b_v = tl.load(p_v, boundary_check=(0, 1))
-        b_o += tl.dot(b_A.to(b_v.dtype), b_v)
-    b_o = b_o * scale
+        b_o += tl.dot((b_A * scale).to(b_v.dtype), b_v)
     p_o = tl.make_block_ptr(o, (T, V), (H * V, 1), (i_t * BT, i_v * BV), (BT, BV), (1, 0))
     tl.store(p_o, b_o.to(p_o.dtype.element_ty), boundary_check=(0, 1))
 
