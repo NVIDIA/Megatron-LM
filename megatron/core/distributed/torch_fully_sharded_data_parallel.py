@@ -125,23 +125,39 @@ class TorchFullyShardedDataParallel(_BaseDataParallel):
             for f in fsdp_modules:
                 sub_modules_to_wrap.add(f)
 
-        prev_module = None
-        for sub_module in self.module.modules():
-            # Wrap individual submodules to fetch parameters just-in-time rather than
-            # conservatively fetching all parameters at the start of each iteration.
-            # See https://github.com/pytorch/pytorch/issues/114299.
-            if any(
+        modules_to_wrap = [
+            sub_module
+            for sub_module in self.module.modules()
+            if sub_module is not self.module
+            and any(
                 isinstance(sub_module, sub_module_to_wrap)
                 for sub_module_to_wrap in sub_modules_to_wrap
-            ):
-                fully_shard(sub_module, **kwargs)
+            )
+        ]
+        selected_modules = set(modules_to_wrap)
+        visited_modules = set()
 
-                # Explicitly set the FSDP backward prefetch schedule to prevent activation
-                # recomputation from disrupting the automatically generated default schedule.
-                if config.recompute_granularity is not None:
-                    sub_module.set_modules_to_backward_prefetch(
-                        [prev_module] if prev_module else []
-                    )
+        def postorder(current):
+            if current in visited_modules:
+                return
+            visited_modules.add(current)
+            for child in current.children():
+                yield from postorder(child)
+            if current in selected_modules:
+                yield current
+
+        # FSDP excludes parameters already owned by sharded children. A true
+        # postorder puts a shared child before every parent; reversing the unique
+        # preorder can instead shard a later parent before that child.
+        for sub_module in list(postorder(self.module)):
+            fully_shard(sub_module, **kwargs)
+
+        # Keep the prefetch schedule in forward traversal order, independently of
+        # initialization order. Recompute otherwise disrupts FSDP's inferred order.
+        if config.recompute_granularity is not None:
+            prev_module = None
+            for sub_module in modules_to_wrap:
+                sub_module.set_modules_to_backward_prefetch([prev_module] if prev_module else [])
                 prev_module = sub_module
 
         # Wrap the root module as required by the FSDP API.
