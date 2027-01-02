@@ -614,9 +614,13 @@ def test_source_dtype_skips_checkpoint_requantization_and_keeps_key_fixes(
         ),
     )
     bridge = object.__new__(DeepSeekV4Bridge)
-    for task in plan.conversion_tasks:
-        expected = task.param_weight.dtype if weight_dtype == "source" else weight_dtype
-        assert task.weight_dtype == expected
+    expected_dtypes = (
+        (quantized.weight.dtype, "megatron")
+        if weight_dtype == "source"
+        else (weight_dtype, weight_dtype)
+    )
+    for task, expected_dtype in zip(plan.conversion_tasks, expected_dtypes, strict=True):
+        assert task.weight_dtype == expected_dtype
         hf_name = task.mapping.hf_param
         result = bridge.maybe_modify_converted_hf_weight(
             task, {hf_name: task.param_weight, synthesized_bias: torch.zeros(4)}, hf_source

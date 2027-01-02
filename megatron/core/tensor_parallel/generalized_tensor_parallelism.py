@@ -53,7 +53,11 @@ from megatron.core.tensor_parallel.gtp_eager_wgrad import (
     bind_eager_wgrad_ring_slot,
     clear_eager_wgrad_rings,
 )
-from megatron.core.tensor_parallel.gtp_placements import GTPPlacement, RowShardPlacement
+from megatron.core.tensor_parallel.gtp_placements import (
+    GTPPlacement,
+    RowShardPlacement,
+    get_gtp_placement,
+)
 from megatron.core.tensor_parallel.gtp_symmetric_memory import (
     gtp_symm_pool_ctx,
     register_external_pool,
@@ -487,22 +491,42 @@ def _wgrad_pool_get(shape: tuple, dtype: torch.dtype, device) -> torch.Tensor:
 # Weights with active forward/backward counts. The fence resets even early-flushed windows.
 _GTP_PENDING_WGRAD_ACCUM: set = set()
 
-# In-flight async wgrad reduce-scatters, not yet added into main_grad, in issue order, one queue
-# per chain (keyed by chain_id): an RS issued on a chain drains the ones issued before it (lag 1).
+# In-flight async wgrad reduce-scatters per chain (issue order), bounded by
+# _max_inflight_wgrad_rs(): dense chains (eager & full-iteration CG) use wgrad_finalize_depth;
+# eager grouped MoE chains use grouped_wgrad_finalize_depth; partial/graphed-grouped stay at 1.
 _INFLIGHT_WGRAD_RS: Dict[str, List["GTPShardedParam"]] = defaultdict(list)
 # The output layer's accumulated RS: collected at the fence, or drained by that weight's next RS.
 _INFLIGHT_WGRAD_RS_AT_FENCE: List["GTPShardedParam"] = []
 
 
-def _drain_wgrad_reduce_scatters(
-    queue: List["GTPShardedParam"], through: Optional["GTPShardedParam"] = None
+def _schedule_drain_at_backward_end(
+    queue: List["GTPShardedParam"], param: "GTPShardedParam"
 ) -> None:
-    """Finalize ``queue``'s reduce-scatters in issue order: all, or up to and including ``through``
-    (nothing if it is not queued). See GTPShardedParam._finalize_pending_wgrad_rs.
+    """Drain ``queue`` through ``param`` when the active backward ends (prevents cross-microbatch
+    DDP grad-ready leaks and supports nested backwards). No-op during capture or outside autograd.
+    """
+    if torch.cuda.is_current_stream_capturing():
+        return
+    try:
+        torch.autograd.Variable._execution_engine.queue_callback(
+            lambda q=queue, p=param: _drain_wgrad_reduce_scatters(q, through=p)
+        )
+    except RuntimeError:
+        pass  # Direct call outside autograd; drained at chain head or GTP fence.
+
+
+def _drain_wgrad_reduce_scatters(
+    queue: List["GTPShardedParam"],
+    through: Optional["GTPShardedParam"] = None,
+    max_inflight: int = 0,
+) -> None:
+    """Finalize ``queue``'s reduce-scatters in issue order: all (or leaving at most
+    ``max_inflight`` entries), or up to and including ``through``.
     """
     if through is not None and not any(param is through for param in queue):
         return
-    while queue:
+    limit = 0 if through is not None else max(0, max_inflight)
+    while len(queue) > limit:
         param = queue.pop(0)
         param._finalize_pending_wgrad_rs()
         if param is through:
@@ -667,6 +691,11 @@ class GTPRematConfig:
     # TODO: Infer each domain's ring size automatically.
     graph_wgrad_ring_size: int = 2
     eager_wgrad_ring_size: int = 2
+    # Max in-flight wgrad RS per dense chain (eager & full-iteration CG); flat HBM via buffer
+    # recycling. Only active when async_reduction=True.
+    wgrad_finalize_depth: int = 4
+    # Max in-flight wgrad RS for eager grouped MoE chains (default 1 for flat HBM; opt-in > 1).
+    grouped_wgrad_finalize_depth: int = 1
 
 
 GTP_CONFIG = GTPRematConfig()
@@ -914,9 +943,17 @@ def _gtp_attach_attrs(
         # cuda_graph_modules at init time.
         gtp_shard.chain_id = GTPChain.UNGRAPHED.value
     gtp_shard.group = gtp_remat_group
-    gtp_shard.gtp_remat_size = gtp_remat_group.size()
-    # Flag to indicate that this GTP parameter needs symmetric ub backing for GTP all-gather
-    gtp_shard.needs_nccl_mem = uses_gtp_symm_pool(gtp_remat_group, collective="ag")
+    # Dim-0 sharding factor of this parameter (1 for unsharded placements like
+    # whole_matrix, so downstream shape/SwiGLU-checkpoint helpers don't scale dim 0).
+    gtp_shard.gtp_remat_size = (
+        gtp_remat_group.size() if gtp_shard.gtp_placement.shards_param_dim0 else 1
+    )
+    # Only pool weights whose placement runs AG directly from parameter storage
+    # (e.g., whole_matrix packs owned weights into a staging buffer instead).
+    gtp_shard.needs_nccl_mem = (
+        uses_gtp_symm_pool(gtp_remat_group, collective="ag")
+        and gtp_shard.gtp_placement.uses_direct_symm_ag
+    )
     if replica_group is not None:
         gtp_shard.gtp_replica_group = replica_group
     global _GTP_PARAMS
@@ -1007,7 +1044,13 @@ def _move_weight_to_symm_pool(param, gtp_remat_group):
 
 
 def attach_gtp_to_presharded_module(
-    module, gtp_remat_group, pad_length, is_grouped=False, replica_group=None
+    module,
+    gtp_remat_group,
+    pad_length,
+    is_grouped=False,
+    replica_group=None,
+    *,
+    storage_placement=None,
 ):
     """Turn each pre-sharded weight into a GTP param (FP8/BF16) and attach GTP wiring.
 
@@ -1027,6 +1070,12 @@ def attach_gtp_to_presharded_module(
         weight_names = (
             [f"weight{idx}" for idx in range(module.num_gemms)] if is_grouped else ["weight"]
         )
+    if storage_placement is None:
+        config = getattr(module, "config", None)
+        storage_placement = (
+            config.gtp_storage_placement if is_grouped and config is not None else "row_shard"
+        )
+    placement = get_gtp_placement(storage_placement)
     new_weights = []
     for idx, name in enumerate(weight_names):
         param = getattr(module, name, None)
@@ -1036,7 +1085,11 @@ def attach_gtp_to_presharded_module(
             # Quantized parameters are pooled now, before an outside owner can
             # take part of its storage. Plain BF16 parameters are placed after
             # wrapping via move_gtp_weights_to_symm_pool.
-            _move_weight_to_symm_pool(param, gtp_remat_group)
+            # Skip pooling when initialize_module will discard these initial shards (e.g.,
+            # whole_matrix): freeing them lazily via rank-local GC can desync pool reuse
+            # across ranks and deadlock collective NCCL window registration.
+            if placement.uses_direct_symm_ag:
+                _move_weight_to_symm_pool(param, gtp_remat_group)
             gtp_param = _gtp_reclass_native_fp8_shard(param)
         else:
             gtp_param = _gtp_wrap_bf16_shard(module, name, param)
@@ -1052,6 +1105,8 @@ def attach_gtp_to_presharded_module(
     if is_grouped and new_weights:
         new_weights[0].weight_list = new_weights
     _gtp_restore_replicated_bias(module, gtp_remat_group, pad_length, is_grouped=is_grouped)
+    if new_weights:
+        placement.initialize_module(module)
 
 
 def _gtp_restore_replicated_bias(module, gtp_remat_group, pad_length, is_grouped=False):
@@ -1633,9 +1688,7 @@ class GTPShardedParam(torch.nn.Parameter):
     @property
     def _unsharded_shape_padded(self):
         """Full unsharded shape *including* the pad rows on the last rank."""
-        out_shape = list(self.size())
-        out_shape[0] = out_shape[0] * self.group.size()
-        return tuple(out_shape)
+        return self.gtp_placement.unsharded_shape_padded(self)
 
     @property
     def _unsharded_shape(self):
@@ -2367,15 +2420,19 @@ class GTPShardedParam(torch.nn.Parameter):
         assert self.is_routed_expert and self.weight_list is not None
         return self.all_gather_and_prefetch(**kwargs)
 
+    def _uses_per_weight_symm_wgrad(self) -> bool:
+        """True when this weight's placement uses per-weight symmetric RS send buffers."""
+        return self.gtp_placement.uses_per_weight_symm_wgrad and uses_gtp_symm_pool(
+            self.group, collective="rs"
+        )
+
     def use_zero_copy_wgrad(self, wgrad_dtype) -> bool:
         """True when the wgrad GEMM should write straight into this weight's symmetric
         RS send buffer (dtype permitting): direct writes keep the RS send out of the
         copy-into-registered-memory path. Deliberately symm-only so behavior off the
         --gtp*-remat-nccl-ub flags is unchanged; ring slots keep the copy fallback in
         _prepare_wgrad_reduce_scatter_inputs."""
-        return self.main_grad.dtype == wgrad_dtype and uses_gtp_symm_pool(
-            self.group, collective="rs"
-        )
+        return self.main_grad.dtype == wgrad_dtype and self._uses_per_weight_symm_wgrad()
 
     def get_wgrad_tensor(self, *, persistent: bool = False):
         """Return writable logical-shape scratch; ``persistent`` keeps eager pointers fixed.
@@ -2404,7 +2461,7 @@ class GTPShardedParam(torch.nn.Parameter):
             return ring_slot.tensor[: self._unsharded_shape[0]]
 
         # TODO: Merge the ring wgrad slot and symmetric wgrad slot into a single slot.
-        if uses_gtp_symm_pool(self.group, collective="rs"):
+        if self._uses_per_weight_symm_wgrad():
             # Lifecycle invariant: get_wgrad_tensor -> GEMM -> _prepare consumes the slot -> RS.
             if self._wgrad_symm_slot is not None:
                 raise RuntimeError(
@@ -2422,14 +2479,17 @@ class GTPShardedParam(torch.nn.Parameter):
             # that one buffer. Partial graphs leave this scheduling to their runner.
             if (
                 GTP_CONFIG.async_reduction
-                and self._wgrad_rs_handle is not None
                 and (_FULL_ITERATION or not torch.cuda.is_current_stream_capturing())
                 and not symmetric_wgrad_pool.has_free(
                     self._unsharded_shape_padded, self.main_grad.dtype, self.group
                 )
             ):
-                # The drain waits on this stream: the wgrad GEMM cannot clobber an in-flight send.
-                self._drain_own_reduce_scatter()
+                if self._wgrad_rs_handle is not None:
+                    # The drain waits on this stream: the wgrad GEMM cannot clobber an in-flight
+                    # send.
+                    self._drain_own_reduce_scatter()
+                else:
+                    self._recycle_inflight_symm_wgrad_buf()
 
             buf = _alloc_symmetric_wgrad_buffer(self, self.main_grad.dtype, self.device)
             self._wgrad_symm_slot = buf
@@ -2508,9 +2568,16 @@ class GTPShardedParam(torch.nn.Parameter):
                 self._wgrad_rs_handle = None
                 if finalize_grad:
                     cache = get_global_GTP_cache()
+                    # Batch routed-expert adds into a single _foreach_add_ launch.
+                    if len(self._weights) == 1:
+                        w = self._weights[0]
+                        w.main_grad.add_(cache.get(w._rs_ticket))
+                    else:
+                        torch._foreach_add_(
+                            [w.main_grad for w in self._weights],
+                            [cache.get(w._rs_ticket) for w in self._weights],
+                        )
                     for w in self._weights:
-                        wgrad_rs = cache.get(w._rs_ticket)
-                        w.main_grad.add_(wgrad_rs)
                         cache.release(w._rs_ticket)
                     # Fire grad-ready AFTER all adds (separate loop so a bucket-completing
                     # grad-ready can't dispatch the RS before a sibling's add). With autograd
@@ -2684,8 +2751,9 @@ class GTPShardedParam(torch.nn.Parameter):
             if slot is None:
 
                 # With symmetric memory registration, send the padded parent tensor of the
-                # logical view that get_wgrad_tensor handed the GEMM.
-                if uses_gtp_symm_pool(weight.group, collective="rs"):
+                # logical view that get_wgrad_tensor handed the GEMM. Placements that pack
+                # into their own RS send buffer leave per-weight wgrads in the plain wgrad pool.
+                if weight._uses_per_weight_symm_wgrad():
                     symm_slot = weight._wgrad_symm_slot
                     weight._wgrad_symm_slot = None
                     if symm_slot is None:
@@ -2793,18 +2861,58 @@ class GTPShardedParam(torch.nn.Parameter):
             self._release_wgrad_scratch(ready_event=self.rs_event)
             ret = result if batched else result[0]
 
-        # Lag 1: drain what the chain issued before this RS (for a single-use chain walked in
-        # reverse, next_w's), then queue this one behind it.
+        # Bound in-flight RS per chain to _max_inflight_wgrad_rs(); register a backward-end
+        # callback so queued entries never leak into the next microbatch.
         queue = _INFLIGHT_WGRAD_RS[self.chain_id]
-        _drain_wgrad_reduce_scatters(queue)
         if async_op:
-            (_INFLIGHT_WGRAD_RS_AT_FENCE if collect_at_fence else queue).append(self)
+            if collect_at_fence:
+                _INFLIGHT_WGRAD_RS_AT_FENCE.append(self)
+            else:
+                queue.append(self)
+                _schedule_drain_at_backward_end(queue, self)
+            _drain_wgrad_reduce_scatters(queue, max_inflight=self._max_inflight_wgrad_rs())
+        else:
+            _drain_wgrad_reduce_scatters(queue)
         return ret
+
+    def _max_inflight_wgrad_rs(self) -> int:
+        """Max in-flight wgrad RS: wgrad_finalize_depth for dense (eager/full-CG),
+        grouped_wgrad_finalize_depth for eager grouped MoE, and 1 for partial/graphed-grouped CG.
+        """
+        if _chain_is_grouped(self.chain_id):
+            if _chain_is_graphed(self.chain_id):
+                return 1
+            return max(1, GTP_CONFIG.grouped_wgrad_finalize_depth)
+        if _chain_is_graphed(self.chain_id) and not _FULL_ITERATION:
+            return 1
+        return max(1, GTP_CONFIG.wgrad_finalize_depth)
 
     def _drain_own_reduce_scatter(self) -> None:
         """Finalize this weight's pending reduce-scatter, and anything queued before it."""
         for queue in (_INFLIGHT_WGRAD_RS[self.chain_id], _INFLIGHT_WGRAD_RS_AT_FENCE):
             _drain_wgrad_reduce_scatters(queue, through=self)
+
+    def _recycle_inflight_symm_wgrad_buf(self) -> None:
+        """Recycle an older matching symmetric send buffer via its rs_event without draining
+        ``_INFLIGHT_WGRAD_RS`` (stops if a larger unrecycled RS precedes it).
+        """
+        target_numel = math.prod(self._unsharded_shape_padded)
+        for param in _INFLIGHT_WGRAD_RS[self.chain_id]:
+            if len(param._weights) != 1:
+                return
+            if param._wgrad_input_bufs is None:
+                continue
+            param_numel = math.prod(param._unsharded_shape_padded)
+            if param_numel > target_numel:
+                return
+            if (
+                param_numel == target_numel
+                and param.main_grad.dtype == self.main_grad.dtype
+                and param.group is self.group
+                and param._rs_completion_recorded
+            ):
+                param._release_wgrad_scratch(("_wgrad_input_bufs",), ready_event=param.rs_event)
+                return
 
     def _finalize_pending_wgrad_rs(self) -> None:
         """Wait for this weight's async reduce-scatter, add it into main_grad on the current
@@ -3436,6 +3544,7 @@ def make_sharded_tensors_for_checkpoint_with_gtp_remat(
     inside :func:`make_tp_sharded_tensor_for_checkpoint`, always off their own stamped group.
     See :func:`gtp_replica_rank`.
     """
+    from megatron.core.tensor_parallel.gtp_api import is_gtp_empty_local_shard
     from megatron.core.transformer.utils import (  # noqa: E402
         make_sharded_object_for_checkpoint,
         make_sharded_tensors_for_checkpoint,
@@ -3475,6 +3584,8 @@ def make_sharded_tensors_for_checkpoint_with_gtp_remat(
 
     sharded_state_dict = {}
     for layer_name, tensor in state_dict.items():
+        if is_gtp_empty_local_shard(tensor):
+            continue
         layer_key = f"{prefix}{layer_name}"
         is_gtp_weight_remat = is_gtp_param(tensor)
 

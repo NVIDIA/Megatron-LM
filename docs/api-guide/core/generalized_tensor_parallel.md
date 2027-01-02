@@ -20,7 +20,7 @@ GTP splits the weight-parallel domain into two orthogonal sub-axes — **`GTP = 
 | **`TP`** | `1/TP` of the weight, permanently | **stays sharded** — ordinary tensor parallelism; the output is TP-sharded |
 | **`GTP_remat`** | `1/GTP_remat` of the TP slice, permanently | **rematerialized**: all-gathered across the `GTP_remat` group just before the GEMM, so the GEMM sees the full TP slice; freed afterwards, and the wgrad is reduce-scattered back on the way out |
 
-Each all-gather is issued one consume ahead (one MoE block ahead for routed experts) and each wgrad reduce-scatter completes one step later, so both can overlap neighbouring compute in forward *and* backward. Note the two cuts do not always fall on the same axis of the weight (§1.4).
+Each all-gather is issued one consume ahead (one MoE block ahead for routed experts) and each wgrad reduce-scatter is finalized lazily via a per-chain bounded FIFO queue (up to `GTP_CONFIG.wgrad_finalize_depth` steps later on non-grouped dense chains, or one step later on grouped MoE and partial-CG chains; §3.8), so both can overlap neighbouring compute in forward *and* backward. Note the two cuts do not always fall on the same axis of the weight (§1.4).
 
 **Turning it on.** The `GTP_remat` degree is `gtp_weight_remat_size`, derived from `--tensor-parallel-num-weight-shards` (= `tensor_model_parallel_size × gtp_weight_remat_size`). At **`gtp_weight_remat_size = 1` GTP is inactive and the path is byte-identical to plain TP + DP**, so it is safe to leave in the code path. It composes orthogonally with TP / SP / EP / DDP / CUDA Graphs.
 
@@ -32,6 +32,7 @@ Each all-gather is issued one consume ahead (one MoE block ahead for routed expe
 |---|---|
 | `generalized_tensor_parallelism.py` | Sharding, prefetch chains, buffer cache, AG/RS state machines, DDP and checkpoint hooks |
 | `gtp_api.py` | Public surface and `HAVE_GTP` gate |
+| `gtp_placements.py` | Placement descriptors (`row_shard`, `whole_matrix`) and whole-matrix expert storage / packing (§3.8) |
 | `gtp_cuda_graphs.py` | Per-capture communication tracking and graph wgrad rings |
 | `gtp_parallel_layout.py` | Weight / token views for batch and sequence partitioning (§2.8) |
 | `gtp_symmetric_memory.py` | NCCL symmetric-memory pools (§2.7) |
@@ -91,6 +92,8 @@ Low-precision tensor primitives (FP8 / MXFP8 / NVFP4) stay in TransformerEngine.
       - [Where padding lands](#where-padding-lands)
       - [Why pad this way](#why-pad-this-way)
       - [Trade-off](#trade-off)
+    - [3.8 Bounded FIFO wgrad reduce-scatter queue \& symmetric send-buffer recycling](#38-bounded-fifo-wgrad-reduce-scatter-queue--symmetric-send-buffer-recycling)
+    - [3.9 Whole-matrix expert placement](#39-whole-matrix-expert-placement)
   - [4. Testing](#4-testing)
   - [5. Citation](#5-citation)
 
@@ -104,10 +107,10 @@ Each weight is sharded 1/N across a GTP_remat group along `out_features`, stored
 
 - **Independent state per param**: each has its own AG state (`state`) and RS state (`rs_state`) machines, both cycling `NONE → ASYNC_WAIT → DATA_READY → NONE` and tracked separately so fwd and bwd async ops don't interfere.
 - **Prefetch chain for AG**: weights are linked in execution order (`prev_w` / `next_w`). Consuming a weight issues the async AG for the next one — `next_w` in forward, `prev_w` in backward — so each gather overlaps the current GEMM. Two variants: activation recompute gets its own chain (§3.1 *Recompute-forward prefetch chain*), and routed-expert weights, whose gathers leave the NVLink domain, prefetch one MoE block ahead (§3.4 *Grouped-expert chains*).
-- **Deferred RS finalize for wgrad**: `wgrad_reduce_scatter` on param *i* launches an **async** reduce-scatter (handle stashed in `_wgrad_rs_handle`), queues it on its chain's in-flight queue and returns `None` to autograd — the wgrad is NOT finalized into `main_grad` yet. Finalization is **deferred one step**: the chain's next `wgrad_reduce_scatter` (param *i−1*'s, on a chain walked in reverse) drains the queued one: it waits on the stashed handle, accumulates the reduced wgrad into `main_grad` and fires the DDP `register_grad_ready` hook. It drains earlier when the new RS is for the same weight. The chain's head (first-in-fwd, last-in-bwd) uses a synchronous RS since nothing follows it, and the end-of-backward fence collects whatever is still queued. This one-step deferral is what lets layer *i*'s RS overlap with layer *i−1*'s bwd GEMMs.
+- **Deferred RS finalize for wgrad**: `wgrad_reduce_scatter` on param *i* launches an **async** reduce-scatter (handle stashed in `_wgrad_rs_handle`), pushes it onto its chain's FIFO in-flight queue (`_INFLIGHT_WGRAD_RS[chain_id]`), and returns `None` to autograd — the wgrad is NOT finalized into `main_grad` yet. Finalization is **deferred up to `depth` steps** (`_max_inflight_wgrad_rs()`: `GTP_CONFIG.wgrad_finalize_depth` (default `4`) on non-grouped dense chains in eager mode and `full_iteration` CUDA graphs; `GTP_CONFIG.grouped_wgrad_finalize_depth` (default `1`) on eager grouped MoE chains; pinned to `1` on partial per-layer and graphed grouped chains; §3.8): once a newer RS pushes the queue past `depth`, the oldest entry is popped, waited, accumulated into `main_grad`, and signalled to DDP's `register_grad_ready` hook. It drains earlier when a new RS targets the same weight. A per-backward autograd callback (`_schedule_drain_at_backward_end`) drains any remaining queued entries at the end of each backward pass (including nested/overlapping backwards), while the chain head uses a synchronous RS and the end-of-backward fence collects any residual entries. Under `--gtp-remat-nccl-ub`, event-guarded symmetric send-buffer recycling (`_recycle_inflight_symm_wgrad_buf`) keeps dense HBM flat across depths (§3.8).
 - **Cold start only**: every weight's very first AG is synchronous (`DATA_READY_SYNC`, no prefetch has run yet); the async prefetch chain kicks in from the second forward onward.
 
-Contrast with FSDP: FSDP implementations gather through module hooks (typically per Transformer block), so a module's first GEMM waits for all of its gathers, and a hook cannot reach inside a fused operator (a fused MoE layer's FC1 also waits for FC2's weights). GTP_remat works at individual-GEMM granularity, gathers the quantized shard directly, with its own explicit ticket-based buffer pool and a one-step-deferred RS finalizer.
+Contrast with FSDP: FSDP implementations gather through module hooks (typically per Transformer block), so a module's first GEMM waits for all of its gathers, and a hook cannot reach inside a fused operator (a fused MoE layer's FC1 also waits for FC2's weights). GTP_remat works at individual-GEMM granularity, gathers the quantized shard directly, with its own explicit ticket-based buffer pool and a bounded-FIFO deferred RS finalizer.
 
 > **FSDP can't shrink into GTP_remat because FSDP's overlap is bucket-grained by design** — bucket granularity exists *to avoid* paying NCCL launch latency on tiny params (LayerNorm γ/β, biases, Mamba `dt_bias`/`D`/`A_log`) and *to avoid* the per-weight scheduling state that GTP_remat relies on (per-param prefetch chain, ticket-based buffer cache, stream choreography). Removing buckets doesn't make FSDP faster; it makes FSDP into GTP_remat, with all the engineering that entails — selective wrapping (only large GEMM weights), per-weight prefetch chain, per-param buffer ticket, and explicit AG/RS stream choreography on a side stream so external drains have something meaningful to wait on.
 
@@ -214,6 +217,7 @@ GTP_remat runs under both the standard **Adam** `DistributedOptimizer` and **Muo
   - **`auto` is pinned to `duplicated`** whenever a split is requested, since its shape-based cost model has no notion of `qkv_split_shapes` and could otherwise drop the split on some shapes and keep it on others.
   - **`blockwise` and `distributed`, chosen explicitly, fall back** to whole-matrix Newton–Schulz and **warn once**, since neither keeps a q/k/v boundary. `duplicated`, the default, is the path that gets the split.
 - **`--muon-tp-mode layer_sharded`** assigns each 2D weight one Newton–Schulz home rank in the GTP_remat × TP domain and moves shards there and back with all-to-all: the same math as `duplicated`, without redundant Newton–Schulz. It requires the layer-wise distributed optimizer and `--muon-no-split-qkv`.
+- **Communication-free Muon step for routed experts (`--gtp-storage-placement=whole_matrix`):** eliminates the optimizer-step matrix gather/scatter entirely for MoE routed experts by storing complete EP-local expert matrices on owning EGTP ranks instead of row-sharding every expert. Each owner holds its complete weights, reduced gradients, FP32 masters, and momentum locally so Newton–Schulz runs with zero communication and lower peak reserved memory, while forward/backward collective volume and numerics match `row_shard`. See [§3.9 Whole-matrix expert placement](#39-whole-matrix-expert-placement).
 - **Native-FP8 optimizer-state matching (Muon path).** The save-side dequantize (§3.3) hands DCP a *fresh* BF16 tensor, which breaks the id-based optimizer-param → model-`ShardedTensor` match for every native-FP8 GTP_remat weight. The dequantized copy carries a `_gtp_dequant_src` backlink to the live FP8 param, and `_backfill_gtp_sharded_param_map` reuses the model's **own** entry (backlink first, tagged-name second) — preserving its full offsets (expert axes included) and `replica_id`. Only truly-unmatched params (the SSM `in_proj` weights, saved through split factories) take the per-shard rebuild, which refuses expert-parallel params rather than emit EP-colliding shards.
 
 Neither path adds a GTP_remat-specific checkpoint format or call site.
@@ -264,6 +268,7 @@ The table below covers every GTP-related CLI flag and Python knob. "Required" me
 |---|---|---|---|---|
 | `--tensor-parallel-num-weight-shards` | **Required** | Always, to activate dense GTP | — | Total TP×GTP_remat shards per dense weight; GTP_remat degree = value ÷ TP. Must be ≥ TP and divisible by it. [§2.2](#22-required-flags) |
 | `--expert-tensor-parallel-num-weight-shards` | **Required** | MoE models (to shard routed-expert weights) | — | Total ETP×EGTP_remat shards per expert weight; EGTP_remat degree = value ÷ ETP. Independent of dense axis. [§2.2](#22-required-flags) |
+| `--gtp-storage-placement` | **Optional** | MoE routed experts with EGTP_remat (e.g. communication-free Muon) | `row_shard` | GTP weight storage placement (`row_shard` or `whole_matrix`; currently applies to routed-expert grouped weights). `whole_matrix` stores complete EP-local expert matrices on owning EGTP ranks so Muon updates run locally without matrix exchange. Supports BF16 and native MXFP8 (`TP=ETP=PP=CP=1`, eager). [§3.9](#39-whole-matrix-expert-placement) |
 | `--tensor-parallel-num-sequence-shards` | **Optional** | Split sequences within dense GTP groups | TP with SP, otherwise 1 | Includes TP/SP. Within each GTP_remat group, ranks are partitioned into batch-shard groups. Each group processes an independent microbatch, with its ranks handling different sequence partitions. [§2.8](#28-batch-and-sequence-partitioning-within-gtp_remat) |
 | `--gtp-remat-reduce-scatter-with-fp32-accumulation` | **Optional** | BF16 wgrads **and** GTP_remat axis ≥ 4 | off | Replaces the ring RS with an all-to-all + local FP32 sum to eliminate per-hop rounding error. Auto-bypassed at axis size ≤ 2. [§2.6](#26-fp32-accumulation-wgrad-reduce-scatter-optional) |
 | `--gtp-remat-nccl-ub [ag] [rs]` | **Optional** | For enabling symmetric-memory NCCL kernels on supported systems | off | Enables symmetric memory registration on the dense gtp_remat group. Takes a subset of `{ag, rs}`: `ag` covers the weight all-gather buffers (except the NVFP4 backward gather), `rs` the wgrad reduce-scatter send buffers; bare flag enables both. `rs` takes precedence over fp32-accum on its group; incompatible with `--disable-symmetric-registration`. [§2.7](#27-nccl-symmetric-memory-gtp-communication-optional) |
@@ -605,7 +610,7 @@ Row 1b is chain 1 applied to a *homogeneous* chain: routed-expert `fc1`/`fc2` li
 
 Chain 3 exists only when activation recompute is on. It mirrors chain 1 (rowwise, prefetch `next`) but runs *during* backward, so it overlaps chain 2 in time on the same weight — hence its **own** slot. fwd (1) and bwd-dgrad (2) never overlap in time, so they safely share `_prefetch_handle`. See *Recompute-forward prefetch chain* below.
 
-At bwd step *i* the step is launching *RS of wgrad_i* while finalizing the *previous* iter's wgrad (`wgrad_{i+1}` in bwd order = the next-one-over in fwd order). That one-step deferral is what makes the RS run concurrent with the next layer's dgrad/wgrad GEMMs instead of blocking after every layer.
+At bwd step *i* the step is launching *RS of wgrad_i* while finalizing the oldest entry once the chain's FIFO exceeds `_max_inflight_wgrad_rs()` (`wgrad_{i+depth}` in bwd order — `GTP_CONFIG.wgrad_finalize_depth` (default `4`) on non-grouped dense chains in eager and `full_iteration` CUDA graphs, `GTP_CONFIG.grouped_wgrad_finalize_depth` (default `1`) on eager grouped MoE chains, and `1` on partial/graphed-grouped CG chains; §3.8). That bounded deferral lets each RS overlap multiple downstream dgrad/wgrad GEMMs instead of stalling backward whenever a collective outlasts a single GEMM.
 
 Beyond the cold start and enforced serialization points (CG/eager drains, finalize-grads barrier), communication is exposed only when a gather or reduce-scatter outlasts the compute it overlaps.
 
@@ -930,7 +935,7 @@ The chain stays a plain linear list — one slot per weight, no branching. MTP i
   Pipeline-parallel and CUDA-graphed weights retain per-consume reduction. TE-backed weights
   never reach this accumulation hook.
 
-- **The deferred finalize follows issue order, not the chain.** Each reduce-scatter finalizes the one its chain issued before it, hiding that latency behind the next backward. Once backward stops following chain order, that is not the chain successor, so the in-flight reduce-scatters are queued per chain rather than looked up through `next_w`.
+- **The deferred finalize follows issue order, not the chain.** Each reduce-scatter is pushed onto its chain's FIFO queue (`_INFLIGHT_WGRAD_RS[chain_id]`) and finalized in FIFO order once the queue exceeds `_max_inflight_wgrad_rs()` (§3.8), rather than looked up through `next_w`. This remains valid even when MTP causes backward to stop following forward chain order.
 
 The first rule applies with or without `async_reduction`, and so does output-layer accumulation. Deferred finalization applies only when that option is on; with it off, each issued reduce-scatter completes inline.
 
@@ -1104,6 +1109,45 @@ Case A is what §1.3's "tail slice" framing describes for the reassembled tensor
 - **Negligible in the common case, severe in the small-`dim0` one.** That fraction is ~0 when `dim0 ≫ pad_for_alignment × gtp_remat_size`, but Case B's `dim0 = 1` weight pads to 64 rows — **98% (63/64) padding**, with 3 of its 4 per-rank shards pure padding and contributing nothing.
 - **No automatic mitigation.** Choosing `gtp_remat_size` to divide (or nearly divide) a weight's real `dim0` avoids this, but GTP does not warn when it doesn't — it's on the caller to notice.
 - **A bookkeeping tax on every raw-buffer consumer.** Checkpointing, `num_zeros`, and the wgrad ring all have to explicitly account for padding rather than assume a shard's buffer is fully real.
+
+### 3.8 Bounded FIFO wgrad reduce-scatter queue & symmetric send-buffer recycling
+
+![GTP bounded FIFO wgrad reduce-scatter overlap](../../images/generalized_tensor_parallel/1228_gtp_wgrad_rs_fifo_overlap.png)
+
+To avoid stalling backward when a wgrad reduce-scatter outlasts a single GEMM, GTP_remat queues in-flight collectives per chain in `_INFLIGHT_WGRAD_RS[chain_id]` and pops the oldest entry (`main_grad.add_` + DDP `register_grad_ready`) only when the queue exceeds `_max_inflight_wgrad_rs()`:
+
+| Chain type | Knob (default) | Behavior |
+|---|---|---|
+| **Non-grouped dense** (eager & `full_iteration` CG) | `GTP_CONFIG.wgrad_finalize_depth` (`4`) | Overlaps multiple downstream GEMMs with near-zero extra HBM via buffer recycling |
+| **Grouped MoE** (`egtp_fc1` / `egtp_fc2`, eager) | `GTP_CONFIG.grouped_wgrad_finalize_depth` (`1`) | Opt-in `> 1` via `update_gtp_config(...)` when spare HBM is available |
+| **Partial per-layer CG & graphed grouped chains** | Pinned to `1` | Preserves lag-1 ring slot contracts |
+
+![Why dense chains default to depth 4 with buffer recycling while grouped MoE chains default to depth 1](../../images/generalized_tensor_parallel/1228_gtp_wgrad_dense_vs_moe_recycling.png)
+
+**Key mechanisms:**
+- **Send-buffer recycling (`_recycle_inflight_symm_wgrad_buf`):** Under `--gtp-remat-nccl-ub`, heterogeneous dense weights (`fc2 → fc1 → proj → qkv`) reuse an older matching in-flight send buffer (`_wgrad_input_bufs`) guarded by its `rs_event` **without draining `_INFLIGHT_WGRAD_RS`** (stopping if a larger unrecycled RS precedes it), keeping dense HBM overhead near zero across depths. Grouped MoE chains have uniform consecutive shapes, so they default to `depth = 1` (actual throughput gains and HBM overhead are workload-dependent).
+- **Per-backward scoped drain (`_schedule_drain_at_backward_end`):** Registers a callback on the active autograd `GraphTask` so each backward (including nested/overlapping backwards) drains its own chains before returning to DDP.
+- **Batched routed accumulation:** Multi-weight routed leaders finalize shards via `torch._foreach_add_`.
+
+### 3.9 Whole-matrix expert placement
+
+Currently, `whole_matrix` applies only to routed-expert grouped weights across EGTP ranks; dense GTP weights remain row-sharded.
+
+By default (`--gtp-storage-placement=row_shard`), `EGTP_remat` shards every routed expert's `FC1` and `FC2` matrices along rows across the EGTP group. Setting **`--gtp-storage-placement=whole_matrix`** instead partitions along the **expert axis**: as illustrated below for 8 EP-local experts (`E0`–`E7`) across `EGTP_remat = 4`, each rank stores complete `FC1` and `FC2` matrices for its owned experts (Rank 0 owns `E0`–`E1`, Rank 1 owns `E2`–`E3`, etc., giving 4 complete matrices per rank instead of 16 quarter-matrix row shards) and keeps empty zero-row local shards for non-owned experts.
+
+![Routed-expert ownership across EGTP ranks: row_shard versus whole_matrix](../../images/generalized_tensor_parallel/gtp_whole_matrix_ownership.png)
+
+**Why use `whole_matrix`:**
+- **Communication-free Muon updates:** Matrix-level optimizers such as Muon (Newton-Schulz orthogonalization) operate on full 2D matrices during `optimizer.step()`. With `row_shard`, Muon must gather row shards before orthogonalization and scatter the updated shards back every step, adding two matrix exchanges and large temporary buffers. With `whole_matrix`, each owning rank already holds the complete weight, reduced gradient, FP32 master, and momentum locally — eliminating optimizer-time matrix communication and reducing peak reserved memory.
+- **Unchanged weight footprint and fwd/bwd collectives:** Persistent weight bytes per rank, forward/backward collective count (one packed AG and one stacked RS per prefetch group), wire volume, and step-for-step numerics match `row_shard`.
+
+As shown in the architecture diagram below, both `RowShardPlacement` (`row_shard`, default) and `WholeMatrixPlacement` (`whole_matrix`, opt-in) plug into the same GTP scheduler, `GTPPlacement` contract (`all_gather` / `reduce_scatter` in `gtp_placements.py`), completion/scratch lifecycle, and DDP hooks — only ownership and collective packing differ.
+
+![Shared GTP scheduling and transport contract, placement-specific ownership and packing, and orthogonal storage representation](../../images/generalized_tensor_parallel/gtp_placements.png)
+
+- **Orthogonal storage formats:** Supports **BF16** and **native MXFP8** (`--fp8-recipe mxfp8 --fp8-param-gather`) through the same placement API. Initialization redistributes dense weights with one all-to-all (preserving `row_shard` RNG order), leaving empty zero-row local shards on non-owners that are excluded from optimizer groups; MXFP8 transports native data, block scales, and rowwise/columnwise orientations.
+- **Checkpoints:** Distributed checkpoints convert bidirectionally between `row_shard` and `whole_matrix` (model and optimizer state) with no offline conversion.
+- **Current limitations:** Requires `num_moe_experts % (EP * EGTP) == 0` (`EGTP=1` is a no-op), `TP=ETP=PP=CP=1`, eager execution (no CUDA graphs), bias-free TE grouped experts, and BF16 or native MXFP8 (`--fp8-recipe mxfp8 --fp8-param-gather`).
 
 ## 4. Testing
 

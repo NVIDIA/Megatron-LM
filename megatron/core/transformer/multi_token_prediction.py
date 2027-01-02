@@ -24,8 +24,6 @@ from megatron.core.context_parallel.sequence_roll import (
 from megatron.core.dist_checkpointing.mapping import ShardedStateDict
 from megatron.core.dist_checkpointing.utils import apply_prefix_mapping, replace_prefix_for_sharding
 from megatron.core.enums import Fp8Recipe
-from megatron.core.fp4_utils import get_fp4_context
-from megatron.core.fp8_utils import get_fp8_context
 from megatron.core.fusions.fused_mtp_acceptance_counts import fused_mtp_acceptance_counts
 from megatron.core.fusions.fused_row_copy import cat_last_dim
 from megatron.core.inference.utils import InferenceMode
@@ -38,6 +36,8 @@ from megatron.core.process_groups_config import (
     ProcessGroupCollection,
     warn_global_process_group_fallback,
 )
+from megatron.core.quantization.context import get_quantization_context
+from megatron.core.quantization.utils import disable_quantization, is_quantization_enabled
 from megatron.core.tensor_observation import is_observing_tensor, observe_tensor
 from megatron.core.tensor_parallel import (
     gather_from_sequence_parallel_region,
@@ -1601,8 +1601,7 @@ class MultiTokenPredictionLayer(MegatronModule):
             if config.fp8 is not None and not is_te_min_version("2.7.0"):
                 # Transformer Engine before 2.7 registers user buffers for one precision only.
                 config.tp_comm_overlap = False
-            config.fp4 = None
-            config.fp8 = None
+            disable_quantization(config)
         super().__init__(config=config)
         if mamba_submodules is not None:
             if hybrid_submodules is not None:
@@ -1767,8 +1766,7 @@ class MultiTokenPredictionLayer(MegatronModule):
                 layer_config.mtp_num_layers = self.config.mtp_num_layers
                 layer_config.mtp_use_repeated_layer = self.config.mtp_use_repeated_layer
                 if self.config.keep_mtp_in_bf16:
-                    layer_config.fp4 = None
-                    layer_config.fp8 = None
+                    disable_quantization(layer_config)
             stack_config = self.config
             if self.config.moe_shortcut_disable_mtp:
                 # The stack groups its layers from its own config, and each layer reads its
@@ -1871,10 +1869,10 @@ class MultiTokenPredictionLayer(MegatronModule):
 
     def get_inner_quantization_context(self) -> AbstractContextManager:
         """Return the quantization context for fine-grained MTP execution."""
-        if self.config.fp8 and self.config.fp8_recipe != Fp8Recipe.delayed:
-            return get_fp8_context(self.config)
-        if self.config.fp4:
-            return get_fp4_context(self.config)
+        if is_quantization_enabled(self.config) and not (
+            self.config.fp8 and self.config.fp8_recipe == Fp8Recipe.delayed
+        ):
+            return get_quantization_context(self.config)
         return nullcontext()
 
     def _shift_and_embed(
@@ -2067,15 +2065,10 @@ class MultiTokenPredictionLayer(MegatronModule):
         else:
             rng_context = nullcontext()
 
-        # Unlike transformer_block.py which needs to support mixed-precision in
-        # different layers, currently MTP only uses a global quantization context.
-        # FP8 and FP4 are mutually exclusive.
-        if self.config.fp8:
-            quantization_context = get_fp8_context(self.config)
-            transformer_layer_quantization_context = get_fp8_context(self.config)
-        elif self.config.fp4:
-            quantization_context = get_fp4_context(self.config)
-            transformer_layer_quantization_context = get_fp4_context(self.config)
+        # Unlike TransformerBlock, MTP uses one global quantization recipe.
+        if is_quantization_enabled(self.config):
+            quantization_context = get_quantization_context(self.config)
+            transformer_layer_quantization_context = get_quantization_context(self.config)
         else:
             quantization_context = nullcontext()
             transformer_layer_quantization_context = nullcontext()
@@ -2084,10 +2077,8 @@ class MultiTokenPredictionLayer(MegatronModule):
             with quantization_context:
                 hidden_states = self._concat_embeddings(hidden_states, decoder_input)
 
-            # Use a separate quantization context for the transformer layer. This is to ensure
-            # that when the transformer layer is cudagraphed, the
-            # FP8GlobalStateManager.is_first_fp8_module() is True so that the fp8 weight caching
-            # can be triggered correctly.
+            # Use a separate context for the transformer layer so TE sees it as
+            # the first quantized module and can trigger its weight cache.
             with transformer_layer_quantization_context:
                 hidden_states, aux_outputs = self.mtp_model_layer.forward_interface(
                     hidden_states, layer_inputs
@@ -2210,7 +2201,7 @@ class MultiTokenPredictionLayer(MegatronModule):
         # Delayed FP8 scaling needs its context at checkpoint entry to save the
         # amax state used during replay. Other recipes enter it inside the layer.
         if self.config.fp8 and self.config.fp8_recipe == Fp8Recipe.delayed:
-            outer_quantization_context = get_fp8_context(self.config)
+            outer_quantization_context = get_quantization_context(self.config)
         else:
             outer_quantization_context = nullcontext()
 
@@ -2583,12 +2574,7 @@ class MultiTokenPredictionBlock(MegatronModule):
 
         def build_layer_legacy(layer_spec, layer_number):
             """Build layer using legacy spec-based approach."""
-            if self.config.fp8:
-                quant_init_context = get_fp8_context(self.config, is_init=True)
-            elif self.config.fp4:
-                quant_init_context = get_fp4_context(self.config, is_init=True)
-            else:
-                quant_init_context = nullcontext()
+            quant_init_context = get_quantization_context(self.config, is_init=True)
             with quant_init_context:
                 module = build_module(
                     layer_spec,
@@ -2605,12 +2591,7 @@ class MultiTokenPredictionBlock(MegatronModule):
 
         def build_hybrid_layer(layer_spec, layer_number):
             """Build a hybrid MTP layer from the canonical config list."""
-            if self.config.fp8:
-                quant_init_context = get_fp8_context(self.config, is_init=True)
-            elif self.config.fp4:
-                quant_init_context = get_fp4_context(self.config, is_init=True)
-            else:
-                quant_init_context = nullcontext()
+            quant_init_context = get_quantization_context(self.config, is_init=True)
             with quant_init_context:
                 module = build_module(
                     layer_spec,

@@ -17,6 +17,10 @@ from megatron.core.extensions.transformer_engine import TEColumnParallelGroupedL
 from megatron.core.inference.utils import InferenceMode
 from megatron.core.models.gpt.gpt_layer_specs import get_gpt_layer_with_transformer_engine_spec
 from megatron.core.models.gpt.gpt_model import GPTModel
+from megatron.core.muon_h_initialization import initialize_muon_h_parameters
+from megatron.core.optimizer import HAVE_EMERGING_OPTIMIZERS, get_megatron_optimizer
+from megatron.core.optimizer.distrib_optimizer import DistributedOptimizer
+from megatron.core.optimizer.optimizer_config import is_muon_parameter
 from megatron.core.process_groups_config import ProcessGroupCollection
 from megatron.core.tensor_parallel import ColumnParallelLinear, RowParallelLinear
 from megatron.core.tensor_parallel.random import model_parallel_cuda_manual_seed
@@ -31,7 +35,7 @@ from megatron.training.models import GPTModelConfig, HybridModelConfig
 from megatron.training.models.mimo import MimoBuildConfig
 from megatron.training.peft import LoRAConfig
 from megatron.training.peft.transform import apply_lora
-from megatron.training.peft.utils import checkpoint_kwargs
+from megatron.training.peft.utils import checkpoint_kwargs, prepare_lora_model
 from tests.unit_tests.test_utilities import Utils
 
 
@@ -211,6 +215,75 @@ def test_lora_freezes_base_and_updates_only_adapter():
     assert not torch.equal(model(x), expected)
     model[0].disable_adapter_layers()
     torch.testing.assert_close(model(x), expected, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize(
+    "optimizer_name,radius", [("muon_h", None), ("muon_ht", 2.5), ("muon", None)]
+)
+def test_hyperball_preserves_lora_initialization(monkeypatch, run_config, optimizer_name, radius):
+    """LoRA starts with zero delta and keeps both projections out of Hyperball only."""
+    monkeypatch.setattr("megatron.training.peft.utils.load_base_weights", Mock())
+    run_config.optimizer.optimizer = optimizer_name
+    run_config.model.peft = LoRAConfig(target_modules=["0"], dim=2)
+    model = nn.Sequential(nn.Linear(8, 4))
+    model.pg_collection = ProcessGroupCollection()
+    prepare_lora_model([model], config=run_config)
+    adapter = model[0].adapter
+    if optimizer_name == "muon":
+        assert all(is_muon_parameter(p) for p in adapter.parameters())
+        return
+
+    initial = [p.detach().clone() for p in adapter.parameters()]
+    initialize_muon_h_parameters([model], model.pg_collection, radius=radius, eps=1e-15)
+    for param, before in zip(adapter.parameters(), initial):
+        assert param.requires_grad and not is_muon_parameter(param)
+        torch.testing.assert_close(param, before, rtol=0, atol=0)
+    delta = adapter(torch.randn(3, 8))
+    torch.testing.assert_close(delta, torch.zeros_like(delta), rtol=0, atol=0)
+
+
+@pytest.mark.skipif(not HAVE_EMERGING_OPTIMIZERS, reason="requires emerging-optimizers")
+def test_hyperball_lora_only_uses_distributed_scalar_optimizer(monkeypatch, run_config):
+    """An adapter-only model has scalar optimizer buffers but no LayerWise matrices."""
+    from megatron.training.training import wrap_model_chunks_with_ddp
+
+    monkeypatch.setattr("megatron.training.peft.utils.load_base_weights", Mock())
+    run_config.model.peft = LoRAConfig(target_modules=["0"], dim=8)
+    config = run_config.optimizer
+    config.optimizer = "muon_h"
+    config.lr = 0.01
+    config.weight_decay = 0.0
+    config.use_layer_wise_distributed_optimizer = True
+    with Utils.interleaved_group(1) as local:
+        dp = torch.distributed.group.WORLD
+        groups = ProcessGroupCollection(
+            tp=local,
+            pp=local,
+            ep=local,
+            mp=local,
+            tp_ep_pp=local,
+            dp=dp,
+            dp_cp=dp,
+            expt_dp=dp,
+            intra_dist_opt=dp,
+        )
+        model = nn.Sequential(nn.Linear(16, 16, device="cuda"))
+        model.pg_collection = groups
+        prepare_lora_model([model], config=run_config)
+        chunks = wrap_model_chunks_with_ddp(
+            [model],
+            run_config.model.transformer,
+            run_config.ddp,
+            use_layer_wise_distributed_optimizer=True,
+            pg_collection=groups,
+        )
+        optimizer = get_megatron_optimizer(
+            config, chunks, pg_collection=groups, use_gloo_process_groups=False
+        )
+        (owner,) = optimizer.chained_optimizers
+        assert isinstance(owner, DistributedOptimizer)
+        buffered = {p for buf in owner.buffers for p in buf.params}
+        assert buffered == set(model[0].adapter.parameters())
 
 
 @pytest.mark.parametrize("use_peft", [False, True])
