@@ -26,7 +26,7 @@ def _clear_high_precision_init_val(param):
     param._high_precision_init_val = None
 
 
-TEBatchedLinear: type | None = None
+TEBatchedLinear: type["_TEBatchedLinear"] | None = None
 
 if BatchedLinear is not None:
 
@@ -53,6 +53,11 @@ if BatchedLinear is not None:
             self._preserve_initial_value = FP8GlobalStateManager.with_high_precision_init_val()
             super().__init__(*args, **kwargs)
             self._flatten_weight()
+
+        def enable_wgrad_accumulation(self) -> None:
+            """Let MFSDP bind a main gradient and have the batched operation write into it."""
+            self.fuse_wgrad_accumulation = True
+            self._accumulate_into_main_grad = True
 
         def _flatten_weight(self) -> None:
             # Initialization/materialization only, before optimizer/fuser ownership.

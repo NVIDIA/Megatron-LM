@@ -13,7 +13,7 @@ from megatron.core.distributed.fsdp.mcore_fsdp_adapter import FullyShardedDataPa
 from megatron.core.distributed.fsdp.src.megatron_fsdp.experimental.uneven_dtensor import (
     chunk_metadata_by_fqn,
 )
-from megatron.core.extensions.transformer_engine import TEColumnParallelLinear, TENorm
+from megatron.core.extensions.transformer_engine import TEColumnParallelLinear, TELinear, TENorm
 from megatron.core.models.hybrid.hybrid_layer_specs import hybrid_stack_spec
 from megatron.core.models.hybrid.hybrid_model import HybridModel
 from megatron.core.models.hybrid.layers.hybrid_hyper_connection import HyperConnectionHybridLayer
@@ -131,8 +131,14 @@ def process_group_collection(distributed_setup):
 
 
 @pytest.mark.parametrize("recompute_mhc", [False, True], ids=["no-recompute", "recompute"])
-@pytest.mark.parametrize("pattern", ["**", "E*"], ids=["attention", "moe"])
-def test_mhc_training_matches_reference(process_group_collection, recompute_mhc, pattern):
+@pytest.mark.parametrize(
+    "pattern, attention_wgrad",
+    [("**", False), ("E*", False), ("**", True)],
+    ids=["attention", "moe", "attention_wgrad"],
+)
+def test_mhc_training_matches_reference(
+    process_group_collection, recompute_mhc, pattern, attention_wgrad
+):
     """Compare gradients and updates, including replay before an early MoE owner's hook."""
     if torch.distributed.get_world_size() < 2:
         pytest.skip("Parameter sharding requires at least two ranks.")
@@ -176,6 +182,8 @@ def test_mhc_training_matches_reference(process_group_collection, recompute_mhc,
         ddp_config=DistributedDataParallelConfig(
             use_megatron_fsdp=True,
             megatron_fsdp_version=2,
+            megatron_fsdp_fuse_attention_wgrad=attention_wgrad,
+            megatron_fsdp_main_grads_dtype=torch.float32,
             use_distributed_optimizer=False,
             data_parallel_sharding_strategy="optim_grads_params",
             # Gather on demand so prefetch cannot hide missing replay hooks.
@@ -194,6 +202,10 @@ def test_mhc_training_matches_reference(process_group_collection, recompute_mhc,
         ),
         [model],
     )
+    if attention_wgrad:
+        projections = [m for m in model.modules() if isinstance(m, TELinear)]
+        assert projections and any(m.fuse_wgrad_accumulation for m in projections)
+
     reference_parameters = dict(reference.named_parameters())
     parameters = dict(model.module.named_parameters())
     assert parameters.keys() == reference_parameters.keys()
