@@ -279,6 +279,9 @@ class DistributedDataParallelConfig:
       compute parameters specified by the user model. Defaults to None.
     """
 
+    megatron_fsdp_rs_window: int = 1
+    """MFSDP v2 only. Dense gradients per reduce-scatter. Defaults to one."""
+
     megatron_fsdp_grad_comm_dtype: Optional[torch.dtype] = None
     """Data type for gradient gather / scatter communications. Can be utilized to reduce
       communication latency, but adds overhead for type-casting and copy operations.
@@ -426,6 +429,12 @@ class DistributedDataParallelConfig:
                 )
         if self.megatron_fsdp_version not in (1, 2):
             raise ValueError("megatron_fsdp_version must be either 1 or 2")
+        if self.megatron_fsdp_rs_window < 1:
+            raise ValueError("megatron_fsdp_rs_window must be positive.")
+        if self.megatron_fsdp_rs_window > 1 and not (
+            self.use_megatron_fsdp and self.megatron_fsdp_version == 2
+        ):
+            raise ValueError("A reduce-scatter window requires Megatron-FSDP v2.")
         if self.overlap_outer_communication:
             if not self.use_megatron_fsdp:
                 raise ValueError("overlap_outer_communication requires Megatron-FSDP.")

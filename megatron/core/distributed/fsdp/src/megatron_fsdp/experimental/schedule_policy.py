@@ -26,6 +26,9 @@ class SchedulePolicy:
             None prefetches one successor; 0 disables prefetching.
         backward_prefetch_size: Backward prefetch budget in parameter elements.
             None prefetches one successor; 0 disables prefetching.
+        reduce_scatter_window: Maximum number of backwards per inner reduction. A larger
+            window keeps the unsharded gradient until submission. End it early by requesting
+            outer finalization or calling finish_grad_sync().
         register_hooks: Register automatic forward/backward execution hooks.
             Disable when an external scheduler drives the FSDP lifecycle explicitly.
             The state-dict safety hook remains registered independently.
@@ -41,9 +44,12 @@ class SchedulePolicy:
     backward_prefetch_size: int | None = None
     register_hooks: bool = True
     unshard_all_planes_in_backward: bool = False
+    reduce_scatter_window: int = 1
 
     def __post_init__(self) -> None:
         """Validate non-negative prefetch budgets."""
+        if self.reduce_scatter_window < 1:
+            raise ValueError("reduce_scatter_window must be positive.")
         if self.forward_prefetch_size is not None and self.forward_prefetch_size < 0:
             raise ValueError(
                 "forward_prefetch_size must be non-negative, " f"got {self.forward_prefetch_size}."

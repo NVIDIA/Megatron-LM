@@ -317,6 +317,9 @@ class FullyShardedDataParallelV2(_BaseDataParallel):
                     grad_scale=expert_grad_scale if is_expert else dense_grad_scale,
                     schedule_policy=replace(
                         schedule_policy,
+                        reduce_scatter_window=(
+                            1 if is_expert else ddp_config.megatron_fsdp_rs_window
+                        ),
                         unshard_all_planes_in_backward=collector.is_partially_recomputed(submodule),
                     ),
                     **common_fully_shard_kwargs,
