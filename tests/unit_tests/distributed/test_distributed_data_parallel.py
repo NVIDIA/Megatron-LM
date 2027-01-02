@@ -1,5 +1,7 @@
 # Copyright (c) 2025, NVIDIA CORPORATION. All rights reserved.
 
+import weakref
+
 import pytest
 import torch
 from packaging import version
@@ -76,6 +78,24 @@ class TestDistributedDataParallel:
     @classmethod
     def teardown_class(cls):
         Utils.destroy_model_parallel()
+
+    def test_backward_hooks_release_ddp(self):
+        """An outstanding autograd graph must not keep DDP or its process groups alive."""
+        model = torch.nn.Linear(8, 8, bias=False, device="cuda")
+        ddp = DistributedDataParallel(
+            TransformerConfig(num_layers=1, hidden_size=8, num_attention_heads=1),
+            DistributedDataParallelConfig(use_distributed_optimizer=True),
+            model,
+        )
+        inputs = torch.ones(2, 8, device="cuda")
+        loss = ddp(inputs).sum()
+        ddp_ref = weakref.ref(ddp)
+        del ddp
+        assert ddp_ref() is None
+
+        # The graph still owns AccumulateGrad. Its stale hook must leave the gradient alone.
+        loss.backward()
+        torch.testing.assert_close(model.weight.grad, torch.full_like(model.weight, 2))
 
     @pytest.mark.skipif(
         version.parse(torch.__version__) < version.parse('2.3.0'),

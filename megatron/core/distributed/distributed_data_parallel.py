@@ -700,14 +700,22 @@ class DistributedDataParallel(_BaseDataParallel):
         in a batch).
         """
 
+        # DDP owns the AccumulateGrad nodes. A strong reference back from their hooks
+        # would keep DDP and its process groups alive until cyclic garbage collection.
+        ddp_ref = weakref.ref(self)
+
         def hook(*unused):
             if is_graph_capturing():
                 return
 
-            if param in self.param_to_bucket_group:
+            ddp = ddp_ref()
+            if ddp is None:
+                return
+
+            if param in ddp.param_to_bucket_group:
                 assert param.requires_grad
                 cudagraph_wgrad_ready_event = getattr(param, '_cudagraph_wgrad_ready_event', None)
-                if self.ddp_config.overlap_grad_reduce and cudagraph_wgrad_ready_event is None:
+                if ddp.ddp_config.overlap_grad_reduce and cudagraph_wgrad_ready_event is None:
                     # GTP_remat drives grad readiness after its wgrad finalize step. For
                     # other fused-wgrad parameters, main_grad already holds the gradient
                     # even when autograd receives no param.grad.
@@ -723,9 +731,9 @@ class DistributedDataParallel(_BaseDataParallel):
                     param.main_grad.add_(param.grad.data)
                 param.grad = None
 
-                if self.ddp_config.overlap_grad_reduce:
-                    self.param_to_bucket_group[param].register_grad_ready(
-                        param, self.force_all_reduce
+                if ddp.ddp_config.overlap_grad_reduce:
+                    ddp.param_to_bucket_group[param].register_grad_ready(
+                        param, ddp.force_all_reduce
                     )
 
         return hook

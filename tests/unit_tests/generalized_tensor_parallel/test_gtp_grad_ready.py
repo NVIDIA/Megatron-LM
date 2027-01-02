@@ -23,12 +23,13 @@ from megatron.core.tensor_parallel.generalized_tensor_parallelism import GTPShar
 def _make_hook(param):
     """Use the real DDP callback with a mock bucket to observe readiness notifications."""
     bucket = Mock()
-    ddp = SimpleNamespace(
+    ddp = Mock(
         param_to_bucket_group={param: bucket},
         ddp_config=SimpleNamespace(overlap_grad_reduce=True),
         force_all_reduce=False,
     )
-    return DistributedDataParallel._make_backward_post_hook(ddp, param), bucket
+    # The hook only holds a weak reference to its owner.
+    return DistributedDataParallel._make_backward_post_hook(ddp, param), bucket, ddp
 
 
 @pytest.mark.parametrize(
@@ -60,7 +61,7 @@ def test_grad_ready_accumulation(
     param.zero_out_wgrad = zero_out
     if ready_event:
         param._cudagraph_wgrad_ready_event = torch.cuda.Event()
-    hook, bucket = _make_hook(param)
+    hook, bucket, _ddp = _make_hook(param)
     if expected is None:
         with pytest.raises(AssertionError, match="param.grad must not be None"):
             hook()
@@ -103,7 +104,7 @@ def test_grad_ready_with_none_autograd_gradient() -> None:
     param = torch.nn.Parameter(torch.ones(4, device="cuda"))
     param.main_grad = torch.zeros_like(param)
     scale = torch.full_like(param, 2)
-    hook, bucket = _make_hook(param)
+    hook, bucket, _ddp = _make_hook(param)
     grad_acc = param.expand_as(param).grad_fn.next_functions[0][0]
     handle = grad_acc.register_hook(hook)
     try:
@@ -129,7 +130,7 @@ def test_repeated_gtp_capture_with_stale_grad() -> None:
         param.grad_added_to_main_grad = False
         param.zero_out_wgrad = True
         scale = torch.ones_like(param)
-        hook, bucket = _make_hook(param)
+        hook, bucket, _ddp = _make_hook(param)
         grad_acc = param.expand_as(param).grad_fn.next_functions[0][0]
         param.register_grad_accum_hook(grad_acc, hook)
 
@@ -171,7 +172,7 @@ def test_gtp_capture_clears_stale_grad() -> None:
     param.grad_added_to_main_grad = True
     param.zero_out_wgrad = True
     real_grad = torch.full_like(param, 3)
-    hook, bucket = _make_hook(param)
+    hook, bucket, _ddp = _make_hook(param)
     param.register_grad_accum_hook(None, hook)
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
