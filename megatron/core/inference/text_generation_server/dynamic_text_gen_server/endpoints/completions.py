@@ -1,5 +1,6 @@
 # Copyright (c) 2025, NVIDIA CORPORATION. All rights reserved.
 
+import asyncio
 import base64
 import dataclasses
 import logging
@@ -222,8 +223,17 @@ try:
             return str(e), 400
 
         # --- 1. Parse Prompt ---
+        # Tokenizing is synchronous and O(prompt); on the event loop a long prompt stalls every
+        # other request this replica owns. Run it on the tokenize executor with its private copy,
+        # as chat rendering does. Apps built without them use the default executor and tokenizer.
+        loop = asyncio.get_running_loop()
         try:
-            prompts_as_tokens, prompts_as_strings = parse_prompt(req.get("prompt"), tokenizer)
+            prompts_as_tokens, prompts_as_strings = await loop.run_in_executor(
+                current_app.config.get("tokenize_executor"),
+                parse_prompt,
+                req.get("prompt"),
+                current_app.config.get("tokenizer_copy", tokenizer),
+            )
         except ValueError as e:
             return str(e), 400
         except Exception as e:
