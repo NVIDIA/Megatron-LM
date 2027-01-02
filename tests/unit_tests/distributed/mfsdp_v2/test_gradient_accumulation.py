@@ -632,3 +632,66 @@ def test_reduced_accumulation_scales_in_main_grad_dtype(distributed_setup, set_t
         actual = model.weight.grad.to_local().reshape(8, 4096)
         torch.testing.assert_close(actual, expected, rtol=1e-5, atol=1e-6)
         optimizer.step()
+
+
+@pytest.mark.parametrize("fused", [False, True])
+@pytest.mark.parametrize("window", [1, 4])
+def test_reduction_window(distributed_setup, monkeypatch, fused, window):
+    """Count reductions and check each rank's contribution across changing trace lengths."""
+    world = distributed_setup.world_size
+    device = distributed_setup.device
+    mesh = init_device_mesh(device.type, (world,))
+    context = FsdpContext(
+        device=device, runtime_policy=RuntimePolicy(autograd_completes_execution=False)
+    )
+    if fused:
+        layer = te.Linear(
+            64,
+            128,
+            bias=False,
+            device=device,
+            params_dtype=torch.bfloat16,
+            fuse_wgrad_accumulation=True,
+        )
+    else:
+        layer = nn.Linear(64, 128, bias=False, device=device, dtype=torch.bfloat16)
+    with fully_shard_context(context):
+        fully_shard(
+            layer,
+            mesh=mesh,
+            placements=_default_placements(),
+            grad_scale=float(world),
+            mixed_precision_policy=MixedPrecisionPolicy(main_grads_dtype=torch.float32),
+            schedule_policy=SchedulePolicy(reduce_scatter_window=window),
+        )
+    (group,) = layer.parameter_groups
+    reduce = group.reduce_inner_gradients
+    calls = 0
+
+    def counted():
+        nonlocal calls
+        calls += 1
+        reduce()
+
+    monkeypatch.setattr(group, "reduce_inner_gradients", counted)
+    inputs = torch.zeros(16, 64, dtype=torch.bfloat16, device=device)
+    inputs[:, distributed_setup.rank] = 1
+    for length, final in [(8, True), (2, True), (5, False), (7, True), (13, False)]:
+        calls = 0
+        layer.zero_grad(set_to_none=False)
+        for i in range(length):
+            mode = (
+                GradientFinalizationMode.REDUCE_OUTER
+                if final and i + 1 == length
+                else GradientFinalizationMode.REDUCE_INNER_ONLY
+            )
+            with context.finalize_gradients(mode):
+                (layer(inputs).float().sum() * (i + 1)).backward()
+        context.post_backward()
+        assert calls == ((length + window - 1) // window if final else length // window)
+        context.finish_grad_sync()
+        assert calls == (length + window - 1) // window
+        grad = layer.weight.grad.to_local()
+        expected = torch.zeros_like(grad)
+        expected[:, :world] = 16 * length * (length + 1) // 2
+        torch.testing.assert_close(grad, expected, rtol=0, atol=0)

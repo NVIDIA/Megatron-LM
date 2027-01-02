@@ -267,6 +267,7 @@ class FsdpContext:
         # materializes fresh weights. All backward work, including delayed wgrad,
         # must be complete here.
         for module in self._module_names:
+            module.finish_inner_gradients()
             module.reshard()
         self.current_stream().wait_stream(self.inner_reduction_stream)
         if self.outer_reduction_stream is not self.inner_reduction_stream:

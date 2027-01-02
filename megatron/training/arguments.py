@@ -3693,6 +3693,12 @@ def _add_experimental_args(parser):
                        help="Data type for the main gradient buffer utilized for distributed optimization "
                             "with Megatron-FSDP. If 'auto', then the native model gradient data-type will "
                             "be used for the main gradient / accumulation data-type. Replaces --main-grads-dtype.")
+    group.add_argument(
+        "--megatron-fsdp-rs-window",
+        type=int,
+        default=1,
+        help="MFSDP v2 only. Dense gradients per reduce-scatter. Defaults to one.",
+    )
     group.add_argument("--megatron-fsdp-grad-comm-dtype", default='auto', choices=['fp32', 'fp16', 'bf16', 'auto'],
                         help="When using Megatron-FSDP, this controls the data-type used when communicating "
                              "model gradients during FSDP. If 'auto', then the main gradient data-type will "
