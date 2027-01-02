@@ -1730,6 +1730,20 @@ KERNELS: Tuple[KernelEntry, ...] = (
         "zigzag query redistribution and the resulting gradients against causal attention.",
     ),
     KernelEntry(
+        name="qwen4_exp_fused_gdn",
+        sources=("megatron/bridge/models/qwen/qwen4_exp/modeling/fused_gdn.py",),
+        tests=(K + "test_qwen4_exp_gdn.py",),
+        kind="triton",
+        notes="Packed headwise CP exchanges and BF16 sigmoid gate with strided inputs.",
+    ),
+    KernelEntry(
+        name="qwen4_exp_fused_gated_residual",
+        sources=("megatron/bridge/models/qwen/qwen4_exp/modeling/fused_gated_residual.py",),
+        tests=(K + "test_qwen4_exp_gated_residual.py",),
+        kind="triton",
+        notes="BF16 read and write gates with four residual streams, including backward.",
+    ),
+    KernelEntry(
         name="qwen4_exp_frozen_ep_ngram_lookup",
         sources=("megatron/bridge/models/qwen/qwen4_exp/modeling/ep_ngram_embedding.py",),
         kind="torch-op",

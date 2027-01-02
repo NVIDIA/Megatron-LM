@@ -121,12 +121,43 @@ class GatedResidualHyperConnection(MegatronModule):
             for param in self.parameters():
                 setattr(param, "sequence_parallel", True)
 
+    def _can_fuse(self, streams: Tensor, *others: Tensor) -> bool:
+        return (
+            getattr(self.config, "fused_gated_residual", False)
+            and not getattr(self.config, "batch_invariant_mode", False)
+            and (self.n, self.hidden_size, self.rank) == (4, 2048, 256)
+            and streams.ndim == 3
+            and streams.size(-1) == 8192
+            and 0 < streams.numel() < 2**31
+            and streams.is_cuda
+            and streams.device.index == torch.cuda.current_device()
+            and all(
+                t.dtype == torch.bfloat16 and t.device == streams.device and t.is_contiguous()
+                for t in (streams, *others)
+            )
+        )
+
     def _mix(self, hidden_states: Tensor) -> Tuple[Tensor, Optional[Tensor]]:
         n = self.n
         # hc_norm only holds the gain. Reading it directly bypasses the module's
         # forward pre-hook that waits for an overlapped parameter all-gather.
         ensure_params_ready((self.hc_norm.weight,))
         xn = gated_residual_group_rmsnorm(hidden_states, self.hc_norm.weight, n, self.norm_eps)
+        if self.block_inject_weight is not None and self._can_fuse(xn):
+            from megatron.bridge.models.qwen.qwen4_exp.modeling.fused_gated_residual import (
+                MixStreams,
+            )
+
+            # Fuse the two reads of xn. Pad the 260 outputs to a multiple of 64
+            # for the GEMM, keeping parameter and checkpoint layouts unchanged.
+            a, b = self.input_mix_weight_down.weight, self.block_inject_weight.weight
+            ensure_params_ready((a, b))
+            weights = torch.cat((a, b, a.new_zeros((60, a.size(1)))))
+            gates = torch.nn.functional.linear(xn, weights)
+            down = activate_residual_gate(gates[..., : self.rank].contiguous(), n)
+            inject = 2.0 * torch.sigmoid(gates[..., self.rank : self.rank + n] / n)
+            up = self.input_mix_weight_up(down)
+            return MixStreams.apply(up, xn), inject
         down = activate_residual_gate(self.input_mix_weight_down(xn), n)
         block_input = mix_residual_streams(self.input_mix_weight_up(down), xn, n)
         if self.block_inject_weight is None:
@@ -212,6 +243,17 @@ class GatedResidualHyperConnection(MegatronModule):
             raise NotImplementedError("Qwen4-Exp gated residual recomputation is not supported.")
         x, bias = layer_output_with_bias
         if dropout_prob == 0.0 or not training:
+            if (
+                bias is None
+                and self._can_fuse(original_residual, h_post, x)
+                and h_post.shape == (*original_residual.shape[:-1], self.n)
+                and x.shape == (*original_residual.shape[:-1], self.hidden_size)
+            ):
+                from megatron.bridge.models.qwen.qwen4_exp.modeling.fused_gated_residual import (
+                    InjectStreams,
+                )
+
+                return InjectStreams.apply(original_residual, h_post, x)
             return self._inject(original_residual, h_post, x, bias, self.n)
         from megatron.core.fusions.fused_bias_dropout import get_bias_dropout_add
 

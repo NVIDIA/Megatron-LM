@@ -23,6 +23,7 @@ from typing import TYPE_CHECKING
 import torch
 
 from megatron.bridge.models.qwen.qwen3.modeling.rope import Qwen3VLMultimodalRotaryEmbedding
+from megatron.bridge.models.qwen.qwen4_exp.modeling import fused_gdn
 from megatron.bridge.models.qwen.qwen4_exp.modeling.context_parallel import (
     context_parallel_layout,
     gather_context_parallel,
@@ -98,9 +99,83 @@ class Qwen4ExpTransformerLayer(HyperConnectionTransformerLayer):
 class Qwen4ExpGatedDeltaNet(GatedDeltaNet):
     """Keep the SiLU convolution while using a separate sigmoid output gate."""
 
-    def _apply_gated_norm(self, x: torch.Tensor, gate: torch.Tensor) -> torch.Tensor:
+    def forward_pre_attn_and_core_attn(
+        self,
+        hidden_states: torch.Tensor,
+        attention_mask: torch.Tensor,
+        inference_context=None,
+        packed_seq_params: PackedSeqParams | None = None,
+        sequence_len_offset=None,
+        *,
+        inference_params=None,
+        packed_sequence_cp_metadata=None,
+        **kwargs,
+    ) -> torch.Tensor:
+        """Specialize only the two exchanges around Core's packed, fused recurrence."""
+        group = resolve_cp_group(self.pg_collection.cp, packed_seq_params)
+        if (
+            not getattr(self.config, "gdn_fused_headwise_cp", False)
+            or inference_context is not None
+            or inference_params is not None
+            or self.recompute_norm_out
+            or packed_sequence_cp_metadata is not None
+            or not fused_gdn.supported(self, hidden_states, packed_seq_params, group)
+        ):
+            return super().forward_pre_attn_and_core_attn(
+                hidden_states,
+                attention_mask,
+                inference_context=inference_context,
+                packed_seq_params=packed_seq_params,
+                sequence_len_offset=sequence_len_offset,
+                inference_params=inference_params,
+                packed_sequence_cp_metadata=packed_sequence_cp_metadata,
+                **kwargs,
+            )
+
+        size = group.size()
+        cu, rows, inv = fused_gdn.packed_layout(
+            self, packed_seq_params, size, hidden_states.size(0) * size
+        )
+        projected, _ = self.in_proj(hidden_states)
+        projected = fused_gdn.to_head_parallel(projected, group, rows, inv)
+        q, k, v, gate, beta, g = self._fused_streamed_pre_gated_delta_rule(
+            projected,
+            cu_seqlens_q=cu,
+            seq_idx=packed_seq_params.seq_idx,
+            cp_size_headwise=size,
+            cp_group_headwise=group,
+        )
+        output, _ = self.gated_delta_rule(
+            q=q,
+            k=k,
+            v=v,
+            g=g,
+            beta=beta,
+            initial_state=None,
+            output_final_state=False,
+            use_qk_l2norm_in_kernel=False,
+            cu_seqlens=cu,
+        )
+
+        normalized = self._apply_gated_norm(output, gate, fused=True)
+        return fused_gdn.to_context_parallel(normalized, group, rows, inv)
+
+    def _apply_gated_norm(
+        self, x: torch.Tensor, gate: torch.Tensor, *, fused: bool = False
+    ) -> torch.Tensor:
         x_dtype = x.dtype
         normalized = self.out_norm(x.reshape(-1, x.shape[-1]))
+        if (
+            fused
+            and normalized.is_contiguous()
+            and x_dtype == normalized.dtype == gate.dtype == torch.bfloat16
+            and normalized.numel() == gate.numel()
+            and gate.ndim == 4
+            and gate.shape[0] == 1
+            and gate.stride(-2) == gate.size(-1)
+            and gate.stride(-1) == 1
+        ):
+            return fused_gdn.SigmoidGate.apply(normalized, gate)
         gate = gate.reshape(-1, gate.shape[-1]).float()
         if self.config.linear_attention_output_gate_activation == "sigmoid":
             gate = torch.sigmoid(gate)
