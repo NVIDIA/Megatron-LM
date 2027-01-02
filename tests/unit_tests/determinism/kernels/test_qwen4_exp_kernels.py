@@ -400,3 +400,124 @@ def test_cudnn_indexed_qsa_context_parallel():
             assert (x.float() - y[rows]).norm() < 0.01 * y[rows].norm()
     finally:
         Utils.destroy_model_parallel()
+
+
+@pytest.mark.skipif(norms.triton is None, reason="needs Triton")
+def test_qsa_block_indices_replay():
+    """All invalid slots, partial causal tails, and unaligned prefixes match the reference."""
+    from megatron.bridge.models.qwen.qwen4_exp.modeling.cudnn_qsa import _token_indices
+    from megatron.bridge.models.qwen.qwen4_exp.modeling.qsa_kernels import (
+        expand_block_ids,
+        order_block_ids,
+    )
+
+    seeded()
+    rows, width = 4099, 512
+    ids = torch.randint(-70, 2048, (rows, width), dtype=torch.int32, device="cuda")
+    ids[0].fill_(-1)
+    ids[-1] = torch.arange(width - 1, -1, -1, device="cuda")
+    pos = torch.arange(rows, dtype=torch.int32, device="cuda") % 2051
+    end = rows + 123
+
+    def expand(ids, pos):
+        ordered = order_block_ids(ids, 2048)
+        return ordered, expand_block_ids(ordered, pos, end)
+
+    values, _ = assert_replays_bit_exact(
+        expand,
+        (ids, pos),
+        backward=False,
+        contention=True,
+        what="packed block ID sorting and expansion",
+    )
+    expected = ids.masked_fill(ids < 0, 2048).sort(-1).values
+    expected.masked_fill_(expected == 2048, -1)
+    assert torch.equal(values["out[0]"], expected)
+    assert torch.equal(values["out[1]"], _token_indices(expected, pos, end))
+
+
+@pytest.mark.launch_on_gb200
+@pytest.mark.parametrize("cp_size", [4, 8])
+def test_fused_qsa_packed_replay(cp_size):
+    """Verify block-start RoPE, causal selection and unequal CP shards against FP32 attention."""
+    _require_cudnn_qsa()
+    if torch.cuda.get_device_capability() == (10, 7) or Utils.world_size % cp_size:
+        pytest.skip(
+            "Packed QSA with unequal Q and KV lengths requires SM100/103 and a supported CP group"
+        )
+    Utils.initialize_model_parallel(context_parallel_size=cp_size)
+    try:
+        group = ProcessGroupCollection.use_mpu_process_groups().cp
+        seeded()
+        start, total, heads = 1024, 1024 * cp_size, 16
+        cu = torch.tensor([0, start, total], device="cuda", dtype=torch.int32)
+        params = PackedSeqParams(qkv_format="thd", cu_seqlens_q=cu, cu_seqlens_kv=cu)
+        rows = build_context_parallel_layout(cu, group.size(), group.rank()).local_to_global
+        indexer = qsa.QSAIndexer.__new__(qsa.QSAIndexer)
+        torch.nn.Module.__init__(indexer)
+        indexer.n_heads, indexer.kv_heads, indexer.head_dim = INDEXER_HEADS, 1, INDEXER_DIM
+        indexer.compress_ratio, indexer.block_topk = RATIO, BUDGET // RATIO
+        indexer.rotary_interleaved = False
+        indexer.k_layernorm = torch.nn.Identity()
+        # Only the final 512 blocks of document two have positive scores. Rotating
+        # by block ordinal would leave every key in the negative-score prefix.
+        freq = torch.zeros(total - start, 1, 1, 2, device="cuda")
+        freq[: total - start - BUDGET] = math.pi
+        keys = torch.zeros(len(rows), 1, INDEXER_DIM, device="cuda", dtype=torch.bfloat16)
+        keys[..., 0] = 1
+        queries = keys.expand(-1, INDEXER_HEADS, -1).contiguous()
+
+        def attention(q, k, v):
+            selection = indexer._fused_selection(queries, keys, freq, params, group)
+            assert selection.query_shard is not None
+            out = cudnn_qsa(q, k, v, selection, params, scale=1 / 16, deterministic=True)
+            return out, selection.block_ids
+
+        tensors = [
+            torch.randn(total, h, HEAD_DIM, device="cuda", dtype=torch.bfloat16)
+            for h in (heads, KV_HEADS, KV_HEADS)
+        ]
+        inputs = {name: x[rows].requires_grad_() for name, x in zip(("q", "k", "v"), tensors)}
+        # Probe all first-document chunk boundaries and the second document's
+        # dense-to-sparse transition and final query. Check gradients on every row.
+        probes = torch.tensor(
+            [*range(0, start, 128), start, 3069, 3070, 3071, 3072, 3073, 3074, total - 1],
+            device="cuda",
+        )
+        grad = torch.zeros(total, heads * HEAD_DIM, device="cuda", dtype=torch.bfloat16)
+        grad[probes] = torch.randn_like(grad[probes])
+        outputs, grads = assert_replays_bit_exact(
+            attention,
+            inputs,
+            grad_outputs={"out[0]": grad[rows]},
+            what=f"packed fused QSA CP{cp_size}",
+        )
+        ids = outputs["out[1]"]
+        complete = (torch.where(rows < start, rows, rows - start) + 1) // RATIO
+        assert torch.equal((ids >= 0).sum(1), complete.clamp_max(BUDGET // RATIO))
+        assert (ids < complete[:, None]).all()
+        assert ((ids[:, 1:] < 0) | ((ids[:, :-1] >= 0) & (ids[:, 1:] > ids[:, :-1]))).all()
+        if group.rank() == 0:
+            end_block = (total - start) // RATIO
+            assert torch.equal(
+                ids[-1], torch.arange(end_block - BUDGET // RATIO, end_block, device="cuda")
+            )
+
+        q, k, v = (x.float().requires_grad_() for x in tensors)
+        k_full, v_full = (x.repeat_interleave(heads // KV_HEADS, dim=1) for x in (k, v))
+        scores = torch.einsum("thd,shd->ths", q[probes], k_full) / math.sqrt(HEAD_DIM)
+        first = torch.where(probes < start, 0, start)
+        first[probes == total - 1] = total - BUDGET
+        tokens = torch.arange(total, device="cuda")
+        visible = (tokens >= first[:, None]) & (tokens <= probes[:, None])
+        probs = scores.masked_fill(~visible[:, None], -torch.inf).softmax(-1)
+        ref = torch.einsum("ths,shd->thd", probs, v_full).flatten(1)
+        expected = torch.autograd.grad(ref, (q, k, v), grad[probes].float())
+        mask = torch.isin(rows, probes)
+        target = ref[torch.isin(probes, rows)]
+        assert (outputs["out[0]"][mask].float() - target).norm() < 0.01 * target.norm()
+        for name, expected_grad in zip(inputs, expected):
+            diff = grads[f"in.{name}"].float() - expected_grad[rows]
+            assert diff.norm() < 0.01 * expected_grad[rows].norm()
+    finally:
+        Utils.destroy_model_parallel()

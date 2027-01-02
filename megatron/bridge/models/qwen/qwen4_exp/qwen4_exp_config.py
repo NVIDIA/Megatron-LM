@@ -49,6 +49,7 @@ class Qwen4ExpTransformerConfig(TransformerConfig):
     qsa_indexer_budget: int | None = None
     qsa_indexer_compress_ratio: int | None = None
     qsa_force_sparse: bool = False
+    qsa_fused_indexer: bool = False
     # The cuDNN indexed training backend needs Frontend 1.35 and CUDA 13 CuTe DSL.
     qsa_sparse_backend: str = "flex"
     ple_layer_ids: list[int] | None = None

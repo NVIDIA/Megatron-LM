@@ -63,6 +63,7 @@ from megatron.bridge.models.qwen.qwen4_exp.modeling.context_parallel import (
     gather_context_parallel,
 )
 from megatron.bridge.models.qwen.qwen4_exp.modeling.cudnn_qsa import IndexedQSASelection, cudnn_qsa
+from megatron.bridge.models.qwen.qwen4_exp.modeling.qsa_packed import packed_qsa_plan
 from megatron.bridge.models.qwen.qwen4_exp.modeling.qsa_selection import select_document_blocks
 from megatron.core.inference.contexts import BaseInferenceContext
 from megatron.core.models.common.embeddings.rope_utils import _rotate_half, apply_rotary_pos_emb
@@ -360,6 +361,45 @@ class QSAIndexer(MegatronModule):
         )
 
     # ------------------------------------------------------------------ forward
+    @torch.no_grad()
+    def _fused_selection(
+        self,
+        queries: Tensor,
+        raw_keys: Tensor,
+        freqs: Tensor,
+        params: PackedSeqParams,
+        group: torch.distributed.ProcessGroup,
+    ) -> IndexedQSASelection | None:
+        """Use cuDNN's detached BF16 scorer on aligned packed zigzag rows."""
+        if (
+            group.size() not in (4, 8, 16)
+            or self.kv_heads != 1
+            or (self.n_heads, self.head_dim, self.compress_ratio, self.block_topk)
+            != (4, 128, 4, 512)
+            or queries.dtype != torch.bfloat16
+            or raw_keys.dtype != torch.bfloat16
+            or not queries.is_cuda
+            or torch.cuda.get_device_capability(queries.device) not in ((10, 0), (10, 3))
+        ):
+            return None
+        plan = packed_qsa_plan(params, group, queries.size(0))
+        if plan is None:
+            return None
+        # Each physical document has a multiple of 2*CP tokens. Mean pooling
+        # flat groups of four therefore never crosses a document boundary.
+        keys = gather_context_parallel(raw_keys, plan.layout, group)
+        blocks = keys.view(-1, 4, self.head_dim).mean(1, dtype=torch.float32).to(keys.dtype)
+        # Indexer RoPE uses the first token's position, not its block number.
+        blocks = self._rope_at_positions(self.k_layernorm(blocks), freqs, plan.key_positions[::4])
+        return IndexedQSASelection(
+            block_ids=plan.select(queries, blocks),
+            key_positions=plan.key_positions[None],
+            all_selected=False,
+            cp_layout=plan.layout,
+            cp_group=group,
+            query_shard=plan.shard,
+        )
+
     def forward(
         self,
         hidden_states: Tensor,
@@ -387,23 +427,10 @@ class QSAIndexer(MegatronModule):
         cp_size = get_pg_size(cp_group)
         is_thd = packed_seq_params is not None and packed_seq_params.qkv_format == "thd"
         s, b, _ = hidden_states.shape
-        layout = None
-        with torch.no_grad():
-            # Every token of the sequence is a key; the queries are the tokens this rank holds.
-            key_doc_ids, key_positions, max_doc_len = _sequence_layout(
-                b, s * cp_size, packed_seq_params, hidden_states.device
+        if cp_size > 1 and self.config.qwen4_mrope:
+            raise NotImplementedError(
+                "QSA with multimodal RoPE does not support context parallelism."
             )
-            doc_ids, positions = key_doc_ids, key_positions
-            if cp_size > 1:
-                if self.config.qwen4_mrope:
-                    raise NotImplementedError(
-                        "QSA with multimodal RoPE does not support context parallelism."
-                    )
-                layout = context_parallel_layout(
-                    s, packed_seq_params, cp_group, hidden_states.device
-                )
-                doc_ids = key_doc_ids[:, layout.local_to_global].contiguous()
-                positions = key_positions[:, layout.local_to_global].contiguous()
         qk, _ = self.index_qk_proj(hidden_states)  # [s, b, (H+1)*D]
         q, raw_keys = torch.split(
             qk, [self.n_heads * self.head_dim, self.kv_heads * self.head_dim], dim=-1
@@ -439,6 +466,28 @@ class QSAIndexer(MegatronModule):
             q = apply_rotary_pos_emb(q, rotary_pos_emb, config=self.config, cp_group=cp_group)
         # Flatten [s, b] -> [b*s] token order (batch-major) to match doc_ids/positions [b, s].
         q_flat = q.transpose(0, 1).reshape(b * s, self.n_heads, self.head_dim)
+        if (
+            is_thd
+            and b == 1
+            and cp_size > 1
+            and self.return_block_ids
+            and getattr(self.config, "qsa_fused_indexer", False)
+        ):
+            selection = self._fused_selection(
+                q_flat, raw_keys, rotary_pos_emb, packed_seq_params, cp_group
+            )
+            if selection is not None:
+                return selection
+        # Every token of the sequence is a key; queries are the tokens this rank holds.
+        layout = None
+        key_doc_ids, key_positions, max_doc_len = _sequence_layout(
+            b, s * cp_size, packed_seq_params, hidden_states.device
+        )
+        doc_ids, positions = key_doc_ids, key_positions
+        if cp_size > 1:
+            layout = context_parallel_layout(s, packed_seq_params, cp_group, hidden_states.device)
+            doc_ids = key_doc_ids[:, layout.local_to_global].contiguous()
+            positions = key_positions[:, layout.local_to_global].contiguous()
         doc_flat = doc_ids.reshape(-1)
         pos_flat = positions.reshape(-1)
 

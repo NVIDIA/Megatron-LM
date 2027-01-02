@@ -34,6 +34,20 @@ from megatron.core.packed_seq_params import PackedSeqParams
 from megatron.core.tensor_parallel.mappings import gather_from_sequence_parallel_region
 
 
+class PermuteRows(torch.autograd.Function):
+    """Every index occurs once, so backward can gather without a scatter reduction."""
+
+    @staticmethod
+    def forward(ctx, x, rows, inverse):
+        ctx.save_for_backward(inverse)
+        return x.index_select(0, rows)
+
+    @staticmethod
+    def backward(ctx, grad):
+        (inverse,) = ctx.saved_tensors
+        return grad.index_select(0, inverse), None, None
+
+
 @dataclass(frozen=True)
 class ContextParallelLayout:
     """Where every token of one batch row lives under zigzag context parallelism.
@@ -146,6 +160,7 @@ def gather_context_parallel(
 
 __all__ = [
     "ContextParallelLayout",
+    "PermuteRows",
     "build_context_parallel_layout",
     "context_parallel_layout",
     "gather_context_parallel",

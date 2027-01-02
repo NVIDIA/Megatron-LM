@@ -1709,8 +1709,19 @@ KERNELS: Tuple[KernelEntry, ...] = (
         "torch.use_deterministic_algorithms(True), as --deterministic-mode sets it.",
     ),
     KernelEntry(
+        name="qwen4_exp_packed_qsa_indices",
+        sources=("megatron/bridge/models/qwen/qwen4_exp/modeling/qsa_kernels.py",),
+        tests=(K + "test_qwen4_exp_kernels.py",),
+        kind="triton",
+        notes="Order block indices and expand causal rows for packed indexed QSA.",
+    ),
+    KernelEntry(
         name="qwen4_exp_cudnn_indexed_qsa",
-        sources=("megatron/bridge/models/qwen/qwen4_exp/modeling/cudnn_qsa.py",),
+        sources=(
+            "megatron/bridge/models/qwen/qwen4_exp/modeling/cudnn_qsa.py",
+            "megatron/bridge/models/qwen/qwen4_exp/modeling/qsa_packed.py",
+            "megatron/bridge/models/qwen/qwen4_exp/modeling/context_parallel.py",
+        ),
         tests=(K + "test_qwen4_exp_kernels.py",),
         kind="dispatch",
         notes="cuDNN indexed QSA with deterministic backward on packed BF16, 16Q/2KV. "
