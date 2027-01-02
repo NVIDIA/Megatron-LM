@@ -101,6 +101,44 @@ def test_release_config_builds_the_image_text_model_config():
     assert config.mtp_num_layers is None
 
 
+@pytest.mark.parametrize("muon", [False, True], ids=["adam", "muon"])
+def test_gb300_text_uses_packed_rows(monkeypatch, tmp_path, muon):
+    """Both optimizers train the same packs with a frozen, EP-sharded table."""
+    from megatron.bridge.models.qwen.qwen4_moe.recipes.gb300.qwen4_35b_a3b import (
+        qwen4_35b_a3b_text_128k_thd_sft_frozen_ngram_16gpu_gb300_bf16_config as adam_recipe,
+    )
+    from megatron.bridge.models.qwen.qwen4_moe.recipes.gb300.qwen4_35b_a3b_muon import (
+        qwen4_35b_a3b_text_128k_thd_sft_frozen_ngram_16gpu_gb300_bf16_muon_config as muon_recipe,
+    )
+
+    monkeypatch.setenv("QWEN4_SFT_DATA", str(tmp_path))
+    monkeypatch.setattr(container, "safe_get_world_size", lambda: 16)
+    (tmp_path / "train.jsonl").touch()
+    (tmp_path / "tokenizer_metadata.json").write_text("{}")
+    cfg = (muon_recipe if muon else adam_recipe)()
+    cfg = PretrainConfigContainer.from_dict(cfg.to_dict())
+    cfg.finalize()
+    transformer = cfg.model.transformer
+    assert cfg.model.seq_length == cfg.data.dataset.sequence_length == 131072
+    assert cfg.train.micro_batch_size == 1
+    assert cfg.train.global_batch_size == (4 if muon else 8)
+    assert cfg.optimizer.lr == (5e-5 if muon else 1e-5)
+    assert cfg.get_data_parallel_size() == 2
+    assert cfg.get_data_parallel_size() * transformer.context_parallel_size == 16
+    assert transformer.num_moe_experts % transformer.expert_model_parallel_size == 0
+    if muon:
+        # Batch exactly one layer of local expert matrices in the optimizer.
+        assert cfg.optimizer.muon_ns_batch_size == (
+            transformer.num_moe_experts // transformer.expert_model_parallel_size
+        )
+    assert transformer.ple_freeze_ngram_embeddings and transformer.ple_embedding_sharding == "ep"
+    assert transformer.qsa_fused_indexer and transformer.gdn_fused_headwise_cp
+    assert transformer.fused_gated_residual and transformer.moe_use_grouped_tensor
+    assert transformer.moe_flex_dispatcher_backend == "ncclep"
+    assert transformer.moe_single_grouped_weight is not muon
+    assert (cfg.optimizer.optimizer == "muon") is muon
+
+
 def test_text_selective_recompute_excludes_stateful_modules():
     """Replaying GDN and MoE does not require access to the model's PLE state."""
     cfg = _frozen_ngram_pretrain_config(HF_ID, text_only=True)
