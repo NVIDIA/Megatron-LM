@@ -8,6 +8,8 @@ that an explicit ``pg_collection`` built from a ``HyperCommGrid`` (no
 and that the default ``pg_collection=None`` path still falls back to MPU groups.
 """
 
+from types import SimpleNamespace
+
 import pytest
 import torch
 import torch.nn as nn
@@ -17,6 +19,7 @@ from megatron.core.distributed import DistributedDataParallel, DistributedDataPa
 from megatron.core.hyper_comm_grid import HyperCommGrid
 from megatron.core.process_groups_config import ProcessGroupCollection
 from megatron.core.transformer import TransformerConfig
+from megatron.core.transformer.module import MegatronModule
 from tests.unit_tests.test_utilities import Utils
 
 pytestmark = pytest.mark.skipif(torch.cuda.device_count() < 8, reason="Requires 8 GPUs")
@@ -67,6 +70,49 @@ class TestExplicitPgCollection:
         assert isinstance(chunk, DistributedDataParallel)
         # DDP was constructed against the grid-derived dp_cp group, not parallel_state.
         assert chunk.dp_cp_group is dp
+        grid.destroy()
+
+
+class _TinyMegatronModel(MegatronModule):
+    def __init__(self, config):
+        super().__init__(config=config)
+        self.fc1 = nn.Linear(16, 8)
+
+    def forward(self, x):
+        return self.fc1(x)
+
+
+class TestGetModelExplicitPgCollection:
+    """get_model wraps plain DDP with the caller's collection, without parallel_state."""
+
+    def test_get_model_forwards_pg_collection_to_ddp(self, monkeypatch, run_config):
+        from megatron.training import training
+
+        Utils.initialize_distributed()  # torch.distributed only, no model-parallel state
+        grid = HyperCommGrid([1, 1, 1, 1, 8], ["tp", "cp", "pp", "ep", "dp"], backend="nccl")
+        dp = grid.create_pg("dp")
+        pg_collection = ProcessGroupCollection(
+            tp=grid.create_pg("tp"),
+            cp=grid.create_pg("cp"),
+            pp=grid.create_pg("pp"),
+            ep=grid.create_pg("ep"),
+            dp=dp,
+            dp_cp=dp,
+            expt_dp=dp,
+        )
+        run_config.ddp = DistributedDataParallelConfig(use_distributed_optimizer=True)
+        monkeypatch.setattr(training, "get_args", lambda: SimpleNamespace())
+
+        model = training.get_model(
+            lambda config, pg_collection, **kwargs: _TinyMegatronModel(config),
+            config=_config(),
+            pg_collection=pg_collection,
+        )
+
+        chunk = model[0]
+        assert isinstance(chunk, DistributedDataParallel)
+        assert chunk.dp_cp_group is dp
+        assert chunk.buffers[0].data_parallel_group is dp
         grid.destroy()
 
 
