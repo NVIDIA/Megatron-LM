@@ -42,7 +42,9 @@ def _make_postprocess_engine(request, num_speculative_tokens=2, track_generated_
         remove_vlm_request_data=mock.Mock(),
     )
     engine.controller = TextGenerationController.__new__(TextGenerationController)
-    engine.controller.tokenizer = SimpleNamespace(detokenize=lambda token_ids: str(token_ids[0]))
+    engine.controller.tokenizer = SimpleNamespace(
+        detokenize=lambda token_ids: " ".join(str(token) for token in token_ids)
+    )
     engine.controller.extra_eos_token_id_set = frozenset({98})
     engine.requests = {request.request_id: RequestEntry(record=record, future=Future())}
     engine.finished_request_count = 0
@@ -75,7 +77,6 @@ def _make_decode_request(request_id=7, output_limit=8, keep_stop=False):
         generated_log_probs=[-0.1],
         generated_top_n_logprobs=[{"10": -0.1}],
     )
-    request.stop_word_ids = None
     request.add_event_add_engine()
     request.add_event_generated_token(10)
     return request
@@ -156,7 +157,7 @@ def test_stop_boundary_output_is_aligned_for_keep_and_strip(keep_stop):
 
     request = _make_decode_request(keep_stop=keep_stop)
     request.generated_tokens = NoFullHistoryCopy(request.generated_tokens)
-    request.stop_word_ids = [[20, 20]]
+    request.sampling_params.stop_words = ["20 20"]
     engine = _make_postprocess_engine(
         request, num_speculative_tokens=3, track_generated_token_events=True
     )

@@ -136,7 +136,7 @@ class RequestIntakeMixin:
                 )
             request.ttft = event.timestamp - request.event_add_engine.timestamp
             stop_word_hit = False
-            if request.stop_word_ids:
+            if request.sampling_params.stop_words:
                 stop_word_hit, _, _ = self._check_stop_words_for_request_post_append(request)
             # Match on every model-declared EOS, not just the request's termination_id, so
             # a prefill that already produced e.g. `<|im_end|>` stops here.
@@ -461,14 +461,6 @@ class RequestIntakeMixin:
         if request_block_count > usable_blocks:
             request.status = Status.FAILED
             request.add_event_error_nontransient(BlockOverflowError(request_id))
-
-        # Tokenize stop words if provided
-        if request.sampling_params.stop_words:
-            stop_word_ids = [
-                self.controller.tokenize_prompt(self.controller.tokenizer, stop_word, add_BOS=False)
-                for stop_word in request.sampling_params.stop_words
-            ]
-            request.stop_word_ids = stop_word_ids
 
         if request.status != Status.FAILED:
             self.waiting_request_ids.append(request_id)

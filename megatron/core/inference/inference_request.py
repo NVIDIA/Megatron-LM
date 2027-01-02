@@ -1043,7 +1043,6 @@ class DynamicInferenceRequest(InferenceRequest):
     # routing_indices is reconstructed from per-block storage when a request finishes.
     routing_indices: Optional[np.ndarray] = None
     finished_chunk_token_count: int = 0
-    stop_word_ids: Optional[List[List[int]]] = None  # Tokenized stop words (populated internally)
     # Consecutive steps this request has been deferred by CG-aware admission gating.
     # Reset to 0 on successful admission. Used only for starvation logging.
     cg_wait_iters: int = 0
@@ -1579,7 +1578,6 @@ class DynamicInferenceRequestRecord:
             finish_reason=old_request.finish_reason,
             policy_epoch=policy_epoch,
             kv_cache_epoch=kv_cache_epoch,
-            stop_word_ids=copy.deepcopy(old_request.stop_word_ids),
             block_size_tokens=old_request.block_size_tokens,
             enable_prefix_caching=old_request.enable_prefix_caching,
             block_hash_salt=old_request.block_hash_salt,

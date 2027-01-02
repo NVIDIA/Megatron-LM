@@ -156,15 +156,11 @@ async def test_routed_stream_holdback_keeps_top_n_scores_aligned(monkeypatch, in
     )
     async with routed_model(monkeypatch) as h:
         direct = await h.direct(prompt, params)
-        # Choose a genuine three-token stop pattern absent from the model's output.
-        # Its two-token holdback still executes at every streaming boundary.
+        # Choose a stop word the output never completes: the text of its last two tokens
+        # followed by an id past the vocabulary. The output's text ends in a proper prefix
+        # of it, so its last two tokens are withheld from every partial.
         generated = direct["generated_tokens"]
-        stop = next(
-            [token, token, token]
-            for token in range(h.config.vocab_size)
-            if not any(generated[i : i + 3] == [token] * 3 for i in range(len(generated) - 2))
-        )
-        params.stop_words = [" ".join(map(str, stop))]
+        params.stop_words = [f"{h.tokenizer.detokenize(generated[-2:])} {h.config.vocab_size}"]
         await h.start()
         replies = None
         if h.rank == 0:
