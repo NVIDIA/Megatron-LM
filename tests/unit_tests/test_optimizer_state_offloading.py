@@ -843,6 +843,59 @@ def test_chunked_step_propagates_group_writes_and_clones_tensor_step():
     assert all(torch.equal(param, torch.ones_like(param)) for param in params)
 
 
+@pytest.mark.parametrize("offload_fraction, num_chunks", [(0.5, 2), (1.0, 3)])
+def test_chunked_step_preserves_empty_group_metadata_on_cpu(offload_fraction, num_chunks):
+    """Compare sequential subset steps with one full step, including an empty group."""
+
+    class AdamWWithGroupStep(torch.optim.AdamW):
+        def step(self, closure=None):
+            # Like TE FusedAdam, advance group metadata even for locally empty groups.
+            for group in self.param_groups:
+                group["step"] = group.get("step", 0) + 1
+            return super().step(closure)
+
+    def make_optimizer():
+        params = [nn.Parameter(torch.full((4,), float(index + 1))) for index in range(3)]
+        optimizer = AdamWWithGroupStep(
+            [{"params": [], "weight_decay": 0.0}, {"params": params}], lr=0.01, foreach=False
+        )
+        return params, optimizer
+
+    params, optimizer = make_optimizer()
+    reference_params, reference = make_optimizer()
+    # Each selected parameter gets its own chunk. CPU tensors exercise the
+    # scheduler without issuing CUDA transfers.
+    manager = ChunkedOptimizerStateOffloader(
+        optimizer=optimizer,
+        master_params=[],
+        chunk_size_bytes=32,
+        offload_fraction=offload_fraction,
+        state_dtypes=(torch.float32, torch.float32),
+        d2h_stream=mock.sentinel.d2h_stream,
+        h2d_stream=mock.sentinel.h2d_stream,
+    )
+    assert len(manager.chunks) == num_chunks
+    for step in range(1, 4):
+        for index, (param, reference_param) in enumerate(zip(params, reference_params)):
+            grad = None if index == 0 and step == 1 else torch.full_like(param, step + index)
+            param.grad = grad
+            reference_param.grad = grad
+
+        manager.step()
+        reference.step()
+        groups = optimizer.state_dict()["param_groups"]
+        assert [group.get("step") for group in groups] == [step, step]
+        assert groups == reference.state_dict()["param_groups"]
+        for param, reference_param in zip(params, reference_params):
+            torch.testing.assert_close(param, reference_param, atol=0, rtol=0)
+            torch.testing.assert_close(
+                optimizer.state.get(param, {}),
+                reference.state.get(reference_param, {}),
+                atol=0,
+                rtol=0,
+            )
+
+
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="Requires CUDA")
 def test_state_staging_views_are_aligned_and_non_overlapping():
     """Flat staging pools must preserve a distinct aligned region for every state tensor."""

@@ -1059,7 +1059,8 @@ KERNELS: Tuple[KernelEntry, ...] = (
         "The opt-in per-head split-QKV Muon update (batched Newton-Schulz per head width) is "
         "replayed in test_optimizer_kernels.py. Precision-aware TE FusedAdam FP16 moments with "
         "chunked offload (prefetch, mixed BF16/FP32 store_param_remainders init, checkpoint "
-        "restore, and resumed step) are also replayed in test_optimizer_kernels.py.",
+        "restore, and resumed step) are also replayed in test_optimizer_kernels.py, with a "
+        "param group that is empty on the rank and must advance its step with the others.",
     ),
     KernelEntry(
         name="param_norm_constraints",

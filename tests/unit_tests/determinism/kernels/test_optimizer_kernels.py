@@ -6,12 +6,14 @@ Adam update. These run once per step on every parameter, so any drift here chang
 whole trajectory even when the model kernels are deterministic.
 """
 
+import contextlib
 import os
 import socket
 import subprocess
 import sys
 from pathlib import Path
 from types import SimpleNamespace
+from unittest import mock
 from unittest.mock import Mock
 
 import pytest
@@ -537,8 +539,55 @@ def test_embedding_min_norm_projection_replays(monkeypatch, end_in_padding):
     assert bytes_equal(projected[flat_unchanged], shard[flat_unchanged])
 
 
+# Param-group key (overrides, is_expert_parallel, is_dsa_indexer) of the DSA indexer group.
+_REMOTE_ONLY_GROUP_KEY = (None, False, True)
+
+
+@contextlib.contextmanager
+def _param_group_populated_on_another_rank():
+    """Make the param-group alignment see a group that only another rank populates.
+
+    ``_get_param_groups`` all-gathers the group keys of every rank and gives each rank all
+    groups, so a group can be empty on one rank and populated on others, e.g. the DSA indexer
+    group on a pipeline stage without indexer layers. This adds that key to this rank's report.
+    """
+    real_all_gather_object = torch.distributed.all_gather_object
+    reports = []
+
+    def all_gather_object(object_list, obj, group=None):
+        real_all_gather_object(object_list, obj, group=group)
+        report = object_list[0]
+        is_group_key_report = (
+            isinstance(report, tuple)
+            and len(report) == 2
+            and isinstance(report[0], list)
+            and all(isinstance(key, tuple) for key in report[0])
+        )
+        if is_group_key_report:
+            object_list[0] = (report[0] + [_REMOTE_ONLY_GROUP_KEY], report[1])
+            reports.append(object_list[0])
+
+    with mock.patch.object(torch.distributed, "all_gather_object", all_gather_object):
+        yield reports
+    assert reports, "the param-group alignment did not run"
+
+
+def _fused_adam_advances_empty_groups() -> bool:
+    """Return whether the fused Adam advances ``step`` of a param group without params."""
+    probe = torch.nn.Parameter(torch.zeros(1, device="cuda"))
+    probe.grad = torch.zeros_like(probe)
+    optimizer = Adam([{"params": []}, {"params": [probe]}], lr=0.0)
+    optimizer.step()
+    return optimizer.param_groups[0].get("step") is not None
+
+
 def _replay_precision_aware_fp16_chunked_offload() -> None:
-    """Replay TE precision-aware FP16 moments + chunked offload across prefetch and restore."""
+    """Replay TE precision-aware FP16 moments + chunked offload across prefetch and restore.
+
+    The optimizer also has a param group without params on this rank. Every group, the empty
+    one included, must carry the same ``step`` after each step and after the restore, as TE
+    FusedAdam keeps them without chunked offload.
+    """
     assert int(os.environ.get("CUDA_DEVICE_MAX_CONNECTIONS", "1")) > 1
 
     class _MixedDtypeModel(torch.nn.Module):
@@ -554,6 +603,8 @@ def _replay_precision_aware_fp16_chunked_offload() -> None:
 
     Utils.initialize_model_parallel(1, 1)
     try:
+        # Older TE FusedAdam releases leave the step of empty groups unset; probe the behavior.
+        check_empty_group_step = _fused_adam_advances_empty_groups()
         seeded()
         init_weights = [
             torch.randn(512, 1536, device="cuda", dtype=torch.bfloat16) for _ in range(4)
@@ -596,8 +647,27 @@ def _replay_precision_aware_fp16_chunked_offload() -> None:
                 chunked_optimizer_state_offload=True,
                 optimizer_state_offload_chunk_size_mb=1,
             )
-            optimizer = get_megatron_optimizer(opt_config, [ddp_model])
+            with _param_group_populated_on_another_rank():
+                optimizer = get_megatron_optimizer(opt_config, [ddp_model])
+            inner = optimizer.chained_optimizers[0].optimizer
+            empty_groups = [group for group in inner.param_groups if not group["params"]]
+            assert len(empty_groups) == 1 and empty_groups[0]["is_dsa_indexer"]
             return ddp_model, optimizer
+
+        def group_steps(param_groups):
+            """Return the step of each checked group, or None where it is unset."""
+            return [
+                None if group.get("step") is None else int(group["step"])
+                for group in param_groups
+                if group["params"] or check_empty_group_step
+            ]
+
+        def assert_group_steps(param_groups, expected, where):
+            steps = group_steps(param_groups)
+            assert steps == [expected] * len(steps), (
+                f"{where}: param group steps {steps} (params per group "
+                f"{[len(group['params']) for group in param_groups]}), expected {expected}"
+            )
 
         def assign_grads(ddp_model, layer_grads, alpha_grad):
             for layer, grad in zip(ddp_model.module.layers, layer_grads):
@@ -614,11 +684,13 @@ def _replay_precision_aware_fp16_chunked_offload() -> None:
                 assign_grads(ddp_a, *step_grads[0])
                 opt_a.step()
                 opt_a.offload_optimizer_state_for_forward()
+                assert_group_steps(dist_a.optimizer.param_groups, 1, "first step")
 
                 mgr_a.prefetch_for_step()
                 assign_grads(ddp_a, *step_grads[1])
                 opt_a.step()
                 opt_a.offload_optimizer_state_for_forward()
+                assert_group_steps(dist_a.optimizer.param_groups, 2, "second step")
 
                 opt_a.synchronize_optimizer_state_for_checkpoint()
 
@@ -649,6 +721,7 @@ def _replay_precision_aware_fp16_chunked_offload() -> None:
                     for idx, state in raw_inner_sd["state"].items()
                 },
             }
+            assert_group_steps(inner_sd["param_groups"], 2, "saved inner state dict")
 
             # Restore into a fresh optimizer via initialize_state_for_loading() (exercising
             # init_state_fn's BF16 vs native FP32 store_param_remainders gating), public
@@ -677,16 +750,20 @@ def _replay_precision_aware_fp16_chunked_offload() -> None:
 
                 mgr_b.prefetch_for_step()
                 mgr_b.load_state_dict_without_device_cast(inner_sd)
+                assert_group_steps(dist_b.optimizer.param_groups, 2, "restore")
 
                 mgr_b.prefetch_for_step()
                 assign_grads(ddp_b, *step_grads[2])
                 opt_b.step()
                 opt_b.offload_optimizer_state_for_forward()
                 opt_b.synchronize_optimizer_state_for_checkpoint()
+                assert_group_steps(dist_b.optimizer.param_groups, 3, "resumed step")
 
             torch.cuda.synchronize()
             inner_b = mgr_b.optimizer
             outputs = [param.detach().cpu().clone() for param in ddp_b.parameters()]
+            steps = group_steps(inner_b.param_groups)
+            outputs.append(torch.tensor([-1 if step is None else step for step in steps]))
             for group in inner_b.param_groups:
                 for shard in group["params"]:
                     state = inner_b.state[shard]
