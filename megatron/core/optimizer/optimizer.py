@@ -1432,7 +1432,9 @@ class Float16OptimizerWithFloat16Params(MixedPrecisionOptimizer):
             staging_limit: Maximum bytes of temporary BF16 values per batch. A single
                 larger parameter is converted on its own.
         """
-        model_data, main_data, quantized_params, values = [], [], [], []
+        model_data, main_data = [], []
+        quantized_params: List[torch.Tensor] = []
+        values: List[torch.Tensor] = []
         # Keep a single parameter intact, even if it exceeds the staging budget.
         staged_bytes = 0
         for model_group, main_group in zip(self.float16_groups, self.fp32_from_float16_groups):
