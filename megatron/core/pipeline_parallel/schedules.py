@@ -115,9 +115,12 @@ def get_forward_backward_func(
         The number of microbatches to go through
 
     seq_length (int, required): Sequence length of the current global batch. If this is a dual-stack
-        transformer, this is the encoder's sequence length. This is ignored if variable_seq_lengths
-        in the config is True. Otherwise, each microbatch in the current global batch size must use
-        this sequence length.
+        transformer, this is the encoder's sequence length. It sizes the inter-stage activation
+        buffers when pipeline parallelism is enabled and variable_seq_lengths in the config is
+        False; each microbatch in the current global batch must then use this sequence length.
+        With variable_seq_lengths True, the pipeline stages exchange the tensor shapes they
+        actually send, so seq_length does not determine the received shape. It is unused when
+        pipeline parallelism is disabled.
 
     micro_batch_size (int, required): The number of sequences in a microbatch.
 
@@ -1220,6 +1223,8 @@ def forward_backward_pipelining_with_interleaving(
 
     model_type = get_model_type(model[0])
 
+    # Only a fallback: with config.variable_seq_lengths the P2P communicator exchanges the actual
+    # tensor shapes between stages and does not use this shape to size received activations.
     tensor_shape = [seq_length, micro_batch_size, _get_pipeline_hidden_size(config)]
     tensor_shape[0] = tensor_shape[0] // cp_group.size()
     if config.sequence_parallel:
