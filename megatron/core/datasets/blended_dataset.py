@@ -88,10 +88,9 @@ class BlendedDataset(torch.utils.data.Dataset):
 
     def __len__(self) -> int:
         if self.config.defer_npy_index_mmap:
-            size = sum(self.weights)
             if self.size is not None:
-                size = self.size
-            return size
+                return self.size
+            return sum(map(int, self.weights))
 
         return self.dataset_index.shape[0]
 
@@ -178,7 +177,7 @@ class BlendedDataset(torch.utils.data.Dataset):
                     _VERBOSE,
                 )
             else:
-                size = sum(self.weights)
+                size = sum(map(int, self.weights))
                 dataset_index = numpy.zeros(size, dtype=numpy.int16)
                 dataset_sample_index = numpy.zeros(size, dtype=numpy.int64)
                 helpers.build_exhaustive_blending_indices(
