@@ -89,6 +89,7 @@ def test_full_iteration_and_optimizer_cuda_graph_match_eager(
                 # With the default None, MFSDP v2 uses BF16 main grads with FP32 main
                 # params. Capturable FusedAdam in the TE revision under test requires
                 # matching dtypes (https://github.com/NVIDIA/TransformerEngine/issues/3358).
+                grad_reduce_in_fp32=True,
                 megatron_fsdp_main_grads_dtype=torch.float32,
                 megatron_fsdp_cuda_graph_mode=enable_cuda_graph,
             ),
